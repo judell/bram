@@ -13956,6 +13956,60 @@ fn claude_jsonl_record_is_notification(entry: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
+// issue-519: the synthetic assistant record Claude Code writes when it gives
+// up on the API (`isApiErrorMessage: true`, `model: "<synthetic>"`,
+// `stop_reason: "stop_sequence"`, text such as "API Error: Can't reach the API
+// server ... (ENOTFOUND)", "Login expired · Please run /login" or "You've hit
+// your ... limit"). It is the turn's last record: no `end_turn` follows it.
+fn claude_record_is_api_error(entry: &serde_json::Value) -> bool {
+    if entry.get("type").and_then(|v| v.as_str()) != Some("assistant") {
+        return false;
+    }
+    if entry.get("isApiErrorMessage").and_then(|v| v.as_bool()) == Some(true) {
+        return true;
+    }
+    let msg = entry.get("message");
+    msg.and_then(|m| m.get("model")).and_then(|v| v.as_str()) == Some("<synthetic>")
+        && claude_record_text(entry).starts_with("API Error")
+}
+
+// The text blocks of an assistant record, joined.
+fn claude_record_text(entry: &serde_json::Value) -> String {
+    entry
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+        .map(|blocks| {
+            blocks
+                .iter()
+                .filter_map(|b| b.get("text").and_then(|t| t.as_str()))
+                .collect::<Vec<_>>()
+                .join("\n")
+        })
+        .unwrap_or_default()
+}
+
+// The text of the API-error record that ends the turn in `content`, with the
+// timestamp of the user record that opened that turn; None when the turn did
+// not end that way. Only the LAST assistant record counts.
+fn claude_api_error_ending(content: &str) -> Option<(String, i64)> {
+    let user_ts_ms = compute_claude_turn_stats(content.as_bytes())?.user_ts_ms;
+    for line in content.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if entry.get("type").and_then(|v| v.as_str()) != Some("assistant") {
+            continue;
+        }
+        if !claude_record_is_api_error(&entry) {
+            return None;
+        }
+        let text = claude_record_text(&entry).trim().to_string();
+        return Some((text, user_ts_ms));
+    }
+    None
+}
+
 fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
     // Parse JSONL lines newest-first. Looking for: the most recent real
     // user message (turn boundary), stop_reason of latest assistant
@@ -13963,7 +14017,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
     let text = std::str::from_utf8(tail).ok()?;
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
     let mut user_ts_ms: Option<i64> = None;
-    let mut latest_assistant_stop: Option<String> = None;
+    let mut latest_assistant_ended: Option<bool> = None;
     let mut saw_assistant_after_user = false;
     let mut notifications_skipped: u32 = 0;
     let mut boundary_is_notification = false;
@@ -14051,12 +14105,16 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
                 break;
             }
             "assistant" => {
-                if latest_assistant_stop.is_none() {
-                    latest_assistant_stop = rec
-                        .get("message")
-                        .and_then(|m| m.get("stop_reason"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string());
+                if latest_assistant_ended.is_none() {
+                    // issue-519: Claude Code's synthetic API-error record ends
+                    // the turn though its stop_reason is `stop_sequence`.
+                    latest_assistant_ended = Some(
+                        rec.get("message")
+                            .and_then(|m| m.get("stop_reason"))
+                            .and_then(|v| v.as_str())
+                            == Some("end_turn")
+                            || claude_record_is_api_error(&rec),
+                    );
                 }
                 saw_assistant_after_user = true;
             }
@@ -14068,7 +14126,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
     // "working" unless the most recent assistant record explicitly
     // ended the turn. If no assistant has spoken yet, also working
     // (turn started, agent hasn't yielded).
-    let ended = latest_assistant_stop.as_deref() == Some("end_turn");
+    let ended = latest_assistant_ended == Some(true);
     let is_working = !ended || !saw_assistant_after_user;
     Some(ClaudeTurnStats {
         user_ts_ms,
@@ -14093,7 +14151,8 @@ fn claude_jsonl_turn_ended_before(lines: &[&str], idx: usize) -> bool {
                     .get("message")
                     .and_then(|m| m.get("stop_reason"))
                     .and_then(|v| v.as_str())
-                    == Some("end_turn");
+                    == Some("end_turn")
+                    || claude_record_is_api_error(&rec);
             }
             "user" => {
                 if claude_jsonl_record_is_notification(&rec) {
@@ -14194,6 +14253,7 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
         Err(_) => None,
     };
     let Some(stats) = stats else { return };
+    claude_clear_api_error_for_new_turn(app, stats.user_ts_ms);
     let cleared_at = last_cleared_at_cell().lock().map(|g| *g).unwrap_or(0);
     let since_clear = unix_now_ms() - cleared_at;
     // Suppress only during the brief race window after a clear-to-idle
@@ -15197,8 +15257,29 @@ fn latest_fresh_grid_status_for(provider: &str) -> Option<(String, String, Optio
         .map(|(_, verb, elapsed, substate, ts)| (verb, elapsed, substate, ts))
 }
 
+// issue-519: the "API Error · Retrying in Ns (attempt k/10)" line main.js read
+// from the grid. `kind` is "connect" when the line names a connection failure,
+// else "api".
+#[derive(serde::Deserialize)]
+struct GridRetry {
+    attempt: u32,
+    max: u32,
+    #[serde(default)]
+    kind: String,
+}
+
+// The status substate while Claude retries a failing API call.
+fn grid_retry_substate(retry: &GridRetry) -> String {
+    let what = if retry.kind == "connect" {
+        "Can't reach the API"
+    } else {
+        "API error"
+    };
+    format!("{}, retrying ({}/{})", what, retry.attempt, retry.max)
+}
+
 #[tauri::command]
-fn report_grid_status(payload: serde_json::Value) {
+fn report_grid_status(app: AppHandle, payload: serde_json::Value) {
     let provider = payload
         .get("provider")
         .and_then(|v| v.as_str())
@@ -15213,10 +15294,31 @@ fn report_grid_status(payload: serde_json::Value) {
         .get("elapsed")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
-    let substate = payload
+    let mut substate = payload
         .get("substate")
         .and_then(|v| v.as_str())
         .map(|s| s.to_string());
+    let retry = payload
+        .get("retry")
+        .and_then(|v| serde_json::from_value::<GridRetry>(v.clone()).ok());
+    if let Some(retry) = &retry {
+        substate = Some(grid_retry_substate(retry));
+    }
+    // Trace the retry state on change, not on every grid read.
+    static LAST_RETRY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let now_retry = retry.as_ref().map(grid_retry_substate);
+    if let Ok(mut last) = LAST_RETRY.get_or_init(|| Mutex::new(None)).lock() {
+        if *last != now_retry {
+            if bram_trace_enabled() {
+                let line = match &now_retry {
+                    Some(text) => format!("op=retry provider={} substate=\"{}\"", provider, text),
+                    None => format!("op=retry-clear provider={}", provider),
+                };
+                append_bram_trace_line(&app, "agent-status", &line);
+            }
+            *last = now_retry;
+        }
+    }
     if let (Some(verb), Some(elapsed)) = (verb, elapsed) {
         if let Ok(mut cell) = latest_grid_status_cell().lock() {
             *cell = Some((provider, verb, elapsed, substate, unix_now_ms()));
@@ -78762,6 +78864,17 @@ fn claude_jsonl_completion_decision_at(content: &str) -> (JsonlCompletionDecisio
             .and_then(|m| m.get("stop_reason"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        // issue-519: Claude Code gave up on the API; its synthetic record is
+        // the turn's last word, with `stop_reason: stop_sequence`.
+        if stop_reason != "end_turn" && claude_record_is_api_error(&entry) {
+            return (
+                JsonlCompletionDecision {
+                    detected: true,
+                    reason: "api-error",
+                },
+                deciding_ts_ms,
+            );
+        }
         return (
             JsonlCompletionDecision {
                 detected: stop_reason == "end_turn",
@@ -78997,6 +79110,99 @@ fn claude_end_is_stale_in(content: &str, cached_user_ts_ms: Option<i64>) -> bool
         (a, b) => a.or(b),
     };
     !claude_turn_is_done(content, user_ts)
+}
+
+#[cfg(test)]
+mod claude_api_error_tests {
+    use super::{
+        claude_api_error_ending, claude_jsonl_completion_decision, claude_jsonl_turn_ended_before,
+        compute_claude_turn_stats,
+    };
+
+    // The record Claude Code writes when it gives up on the API, as observed in
+    // local transcripts (2.1.328): synthetic model, stop_sequence, error text.
+    const PROMPT: &str = r#"{"type":"user","timestamp":"2026-11-19T06:14:00.000Z","message":{"role":"user","content":"hello"}}"#;
+    const API_ERROR: &str = r#"{"type":"assistant","timestamp":"2026-11-19T06:14:32.463Z","message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","stop_sequence":"","type":"message","content":[{"type":"text","text":"API Error: Unable to connect to API (ConnectionRefused)"}]},"isApiErrorMessage":true}"#;
+
+    fn tail(records: &[&str]) -> String {
+        records.join("\n")
+    }
+
+    #[test]
+    fn an_api_error_record_ends_the_turn() {
+        let content = tail(&[PROMPT, API_ERROR]);
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(!stats.is_working);
+        let decision = claude_jsonl_completion_decision(&content);
+        assert!(decision.detected);
+        assert_eq!(decision.reason, "api-error");
+    }
+
+    #[test]
+    fn the_synthetic_model_with_api_error_text_counts_without_the_flag() {
+        let no_flag = API_ERROR.replace(r#","isApiErrorMessage":true"#, "");
+        let content = tail(&[PROMPT, &no_flag]);
+        assert!(
+            !compute_claude_turn_stats(content.as_bytes())
+                .unwrap()
+                .is_working
+        );
+    }
+
+    #[test]
+    fn a_turn_without_the_error_record_is_still_working() {
+        let working = r#"{"type":"assistant","timestamp":"2026-11-19T06:14:05.000Z","message":{"model":"claude-x","stop_reason":"tool_use","content":[{"type":"text","text":"on it"}]}}"#;
+        let content = tail(&[PROMPT, working]);
+        assert!(
+            compute_claude_turn_stats(content.as_bytes())
+                .unwrap()
+                .is_working
+        );
+        assert!(!claude_jsonl_completion_decision(&content).detected);
+    }
+
+    #[test]
+    fn a_notification_after_an_api_error_sees_the_turn_as_ended() {
+        let lines = [PROMPT, API_ERROR];
+        assert!(claude_jsonl_turn_ended_before(&lines, 2));
+    }
+
+    #[test]
+    fn the_error_text_and_its_turn_are_read_from_the_last_record() {
+        let content = tail(&[PROMPT, API_ERROR]);
+        let (text, turn) = claude_api_error_ending(&content).expect("api error ending");
+        assert_eq!(
+            text,
+            "API Error: Unable to connect to API (ConnectionRefused)"
+        );
+        assert_eq!(
+            turn,
+            super::parse_iso_to_ms("2026-11-19T06:14:00.000Z").unwrap()
+        );
+        // A later ordinary end replaces it.
+        let done = r#"{"type":"assistant","timestamp":"2026-11-19T06:20:00.000Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}}"#;
+        let next = r#"{"type":"user","timestamp":"2026-11-19T06:19:00.000Z","message":{"role":"user","content":"again"}}"#;
+        assert!(claude_api_error_ending(&tail(&[PROMPT, API_ERROR, next, done])).is_none());
+    }
+
+    #[test]
+    fn grid_retry_reads_as_a_substate() {
+        let r = super::GridRetry {
+            attempt: 3,
+            max: 10,
+            kind: "connect".to_string(),
+        };
+        assert_eq!(
+            super::grid_retry_substate(&r),
+            "Can't reach the API, retrying (3/10)"
+        );
+        let r = super::GridRetry {
+            attempt: 1,
+            max: 10,
+            kind: String::new(),
+        };
+        assert_eq!(super::grid_retry_substate(&r), "API error, retrying (1/10)");
+    }
 }
 
 #[cfg(test)]
@@ -80210,6 +80416,13 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                         );
                     }
                 } else {
+                    // issue-519: the turn ended because Claude gave up on the
+                    // API, not because it finished; say so in the footer.
+                    if decision.reason == "api-error" {
+                        if let Some((text, turn_ts_ms)) = claude_api_error_ending(&content) {
+                            claude_note_api_error(app, &text, turn_ts_ms);
+                        }
+                    }
                     kill_current_claude_turn_with_finished(app, verb, elapsed);
                     token_accounting::sample_turn_end(app, "claude", path);
                     emit_session_context_changed(app);
@@ -111056,9 +111269,15 @@ fn antigravity_turn_cell() -> &'static Mutex<Option<i64>> {
 // transcript record of a send agy had in fact taken, called it stranded. The
 // decoded message is kept here until the next turn starts: the pane's notice
 // and the ledger's verdict both read it.
+//
+// issue-519: the same cell carries Claude's, filled from the synthetic
+// API-error record that ends its turn (`provider` says which; `turn_ts_ms` is
+// the opening user record's time, 0 for Antigravity).
 struct AntigravityError {
     text: String,
     at_ms: i64,
+    provider: &'static str,
+    turn_ts_ms: i64,
 }
 
 fn antigravity_error_cell() -> &'static Mutex<Option<AntigravityError>> {
@@ -111083,6 +111302,77 @@ fn antigravity_error_at_ms() -> i64 {
 fn antigravity_clear_error() {
     if let Ok(mut g) = antigravity_error_cell().lock() {
         *g = None;
+    }
+}
+
+// issue-519: Claude's turn ended on the API-error record `text`. Fills the
+// shared error cell once per turn (the transcript scan runs many times) and
+// tells the pane.
+fn claude_note_api_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str, turn_ts_ms: i64) {
+    let now = unix_now_ms();
+    if let Ok(mut g) = antigravity_error_cell().lock() {
+        if g.as_ref().map_or(false, |e| {
+            e.provider == "claude" && e.turn_ts_ms == turn_ts_ms
+        }) {
+            return;
+        }
+        *g = Some(AntigravityError {
+            text: text.to_string(),
+            at_ms: now,
+            provider: "claude",
+            turn_ts_ms,
+        });
+    }
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "agent-status",
+            &format!(
+                "op=api-error-notice provider=claude turn={} msg=\"{}\"",
+                turn_ts_ms,
+                antigravity_trace_quoted(text, 300)
+            ),
+        );
+    }
+    let status = agent_status_cell().lock().ok().map(|cur| (*cur).clone());
+    if let Some(status) = status {
+        maybe_emit_agent_status(app, &status);
+    }
+    emit_replayable_signal(app, "send-ledger-changed");
+}
+
+// issue-519: a user prompt newer than the turn that ended on an API error
+// starts the next turn, which retires Claude's notice.
+fn claude_clear_api_error_for_new_turn<R: tauri::Runtime>(app: &AppHandle<R>, user_ts_ms: i64) {
+    let cleared = match antigravity_error_cell().lock() {
+        Ok(mut g) => {
+            if g.as_ref().map_or(false, |e| {
+                e.provider == "claude" && user_ts_ms > e.turn_ts_ms
+            }) {
+                *g = None;
+                true
+            } else {
+                false
+            }
+        }
+        Err(_) => false,
+    };
+    if cleared {
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "agent-status",
+                &format!(
+                    "op=api-error-notice-clear provider=claude turn={}",
+                    user_ts_ms
+                ),
+            );
+        }
+        let status = agent_status_cell().lock().ok().map(|cur| (*cur).clone());
+        if let Some(status) = status {
+            maybe_emit_agent_status(app, &status);
+        }
+        emit_replayable_signal(app, "send-ledger-changed");
     }
 }
 
@@ -111155,7 +111445,9 @@ fn antigravity_trace_quoted(text: &str, cap: usize) -> String {
 fn antigravity_error_json() -> serde_json::Value {
     match antigravity_error_cell().lock() {
         Ok(g) => match g.as_ref() {
-            Some(e) => serde_json::json!({ "text": e.text, "atMs": e.at_ms }),
+            Some(e) => {
+                serde_json::json!({ "text": e.text, "atMs": e.at_ms, "provider": e.provider })
+            }
             None => serde_json::Value::Null,
         },
         Err(_) => serde_json::Value::Null,
@@ -111192,7 +111484,12 @@ fn antigravity_note_error<R: tauri::Runtime>(app: &AppHandle<R>, body: &str, now
         );
     }
     if let Ok(mut g) = antigravity_error_cell().lock() {
-        *g = Some(AntigravityError { text, at_ms: now });
+        *g = Some(AntigravityError {
+            text,
+            at_ms: now,
+            provider: "antigravity",
+            turn_ts_ms: 0,
+        });
     }
     let status = agent_status_cell().lock().ok().map(|cur| (*cur).clone());
     if let Some(status) = status {

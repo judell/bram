@@ -4182,6 +4182,13 @@ window.headerWorkingLabel = function (mainAgentStatus, enhanceStatusValue) {
     ": " +
     verb +
     "…";
+  // issue-519: while Claude retries a failing API call the substate says so
+  // ("Can't reach the API, retrying (3/10)"); it takes the verb's place.
+  var retrying = /, retrying \(\d+\/\d+\)$/.test(s.substate || "");
+  if (retrying) {
+    var rlabel = window.providerDisplayName(mainAgentStatus, enhanceStatusValue) + ": " + s.substate;
+    return s.elapsedText ? rlabel + " (" + s.elapsedText + ")" : rlabel;
+  }
   var detail = [s.elapsedText, s.substate].filter(Boolean).join(" · ");
   return detail ? label + " (" + detail + ")" : label;
 };
@@ -18341,10 +18348,42 @@ function __bramAgentErrorToShow(payload) {
 window.__bramAgentErrorNotice = function (err) {
   var text = String((err && err.text) || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
+  if (err.provider === "claude") return window.__bramClaudeApiErrorNotice(text);
   if (/quota/i.test(text)) {
     return "Antigravity reports its quota is used up; its reply didn’t start: " + text;
   }
   return "Antigravity reported an error: " + text;
+};
+
+// issue-519: the notice for the synthetic record Claude Code writes when it
+// gives up on its API. Each wording names what to do next. Pure: reads only
+// its argument.
+window.__bramClaudeApiErrorNotice = function (rawText) {
+  var text = String(rawText || "").replace(/\s+/g, " ").trim();
+  if (/login expired|\/login|\b401\b|unauthorized|invalid api key|authentication/i.test(text)) {
+    return "Claude\u2019s login has expired. Run /login in the terminal, then send your message again.";
+  }
+  var short = text.replace(/^API Error:?\s*/i, "");
+  var isCert = /certificate|_CERT\b/i.test(text);
+  if (
+    !isCert &&
+    /ConnectionRefused|ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|timed? ?out|can.t reach|unable to connect|connection lost|stopped arriving/i.test(text)
+  ) {
+    var m = text.match(/\(([A-Za-z_]+)\)\s*$/) || text.match(/\(([A-Z][A-Za-z_]+)\)/);
+    var reason = m ? m[1] : short.replace(/\.\s.*$/, "").slice(0, 80);
+    return (
+      "Claude couldn\u2019t reach its API (" + reason + "). " +
+      "Check your internet connection, then send your message again."
+    );
+  }
+  if (/usage credits|hit your .*limit|rate.?limit|out of usage/i.test(text)) {
+    return "Claude says: " + short.slice(0, 160).replace(/[.\s]+$/, "") + ". Wait for the limit to reset or pick another model with /model, then send your message again.";
+  }
+  if (short.length > 140) short = short.slice(0, 140) + "\u2026";
+  return (
+    "Claude stopped with an API error: " + short.replace(/[.\s]+$/, "") + ". " +
+    "Send your message again; if it keeps happening, check Claude\u2019s status page."
+  );
 };
 
 // Key identifying the current notice for dismissal: the producing

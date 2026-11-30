@@ -1737,6 +1737,27 @@ function __gridReadStatus() {
         break;
       }
     }
+    // issue-519: while Claude retries a failing API call the screen carries a
+    // line like "API Error · Retrying in 4s (attempt 3/10)". Matched loosely:
+    // a row that says "retry" and "attempt k/n". Reported with the status so
+    // the host can show it as the substate.
+    let retry = null;
+    for (let r = rows.length - 1; r >= 0; r--) {
+      const rm = rows[r].match(/attempt\s+(\d+)\s*\/\s*(\d+)/i);
+      if (rm && /retry/i.test(rows[r])) {
+        retry = {
+          attempt: Number(rm[1]),
+          max: Number(rm[2]),
+          kind: /ConnectionRefused|ECONN|ENOTFOUND|ETIMEDOUT|time ?out|can.?t reach|unable to connect/i.test(
+            rows[r],
+          )
+            ? "connect"
+            : "api",
+        };
+        break;
+      }
+    }
+    let reportedClaudeStatus = false;
     // Rotating status line: "<Verb>… (<elapsed> · <tokens> · <substate>)".
     // Parse to {verb, elapsed, substate} and report it structured so the host
     // can drive the agent-status row from the grid (clean, full-fidelity, no
@@ -1782,8 +1803,9 @@ function __gridReadStatus() {
           ) || null;
         if (verb && elapsed) {
           invoke("report_grid_status", {
-            payload: { provider: "claude", verb, elapsed, substate },
+            payload: { provider: "claude", verb, elapsed, substate, retry },
           }).catch(() => {});
+          reportedClaudeStatus = true;
           const verbKey = "claude|" + verb + "|" + (substate || "");
           if (verbKey !== __gridStatusVerbKey) {
             __gridStatusVerbKey = verbKey;
@@ -1798,6 +1820,13 @@ function __gridReadStatus() {
         }
         break;
       }
+    }
+    // The retry line can be on screen with no spinner row beside it; report
+    // the retry alone (no verb or elapsed known) so the banner still says so.
+    if (retry && !reportedClaudeStatus) {
+      invoke("report_grid_status", {
+        payload: { provider: "claude", verb: "working", elapsed: "", substate: null, retry },
+      }).catch(() => {});
     }
   } catch (e) {}
 }

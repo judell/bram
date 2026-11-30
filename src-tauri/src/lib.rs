@@ -79206,6 +79206,71 @@ mod claude_api_error_tests {
 }
 
 #[cfg(test)]
+mod opencode_api_error_tests {
+    use super::opencode_failure_text_in;
+
+    // Rows as OpenCode 2.2.6 stored them for a turn against a dead endpoint
+    // (ECONNREFUSED after its retries) and for a 401 and a 429.
+    fn store(rows: &[(&str, i64, &str)]) -> rusqlite::Connection {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT, type TEXT, seq INTEGER, data TEXT)",
+        )
+        .unwrap();
+        for (i, (ty, seq, data)) in rows.iter().enumerate() {
+            c.execute(
+                "INSERT INTO session_message VALUES (?1, 'ses_1', ?2, ?3, ?4)",
+                rusqlite::params![format!("m{i}"), ty, seq, data],
+            )
+            .unwrap();
+        }
+        c
+    }
+
+    const USER: &str = r#"{"time":{"created":1796064149141},"text":"say hi","files":[]}"#;
+    const TRANSPORT_ASSISTANT: &str = r#"{"time":{"created":1796064233272,"completed":1796064233297},"agent":"build","model":{"id":"m","providerID":"dead","variant":"default"},"content":[],"finish":"error","error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}"#;
+    const TRANSPORT_IDLE: &str = r#"{"time":{"created":1796064233301},"outcome":"failed","error":{"type":"provider.transport","message":"ECONNREFUSED: Unable to connect. Is the computer able to access the url?"}}"#;
+
+    #[test]
+    fn a_failed_turn_reads_its_error_from_the_idle_row() {
+        let c = store(&[
+            ("user", 1, USER),
+            ("assistant", 2, TRANSPORT_ASSISTANT),
+            ("idle", 3, TRANSPORT_IDLE),
+        ]);
+        assert_eq!(
+            opencode_failure_text_in(&c, "ses_1").as_deref(),
+            Some("provider.transport: ECONNREFUSED: Unable to connect. Is the computer able to access the url?")
+        );
+    }
+
+    #[test]
+    fn the_assistant_row_serves_when_the_idle_row_is_not_there_yet() {
+        let c = store(&[("user", 1, USER), ("assistant", 2, TRANSPORT_ASSISTANT)]);
+        assert!(opencode_failure_text_in(&c, "ses_1")
+            .unwrap()
+            .starts_with("provider.transport: ECONNREFUSED"));
+    }
+
+    #[test]
+    fn auth_and_quota_errors_keep_their_type() {
+        let idle = r#"{"time":{"created":1},"outcome":"failed","error":{"type":"provider.auth","message":"Incorrect API key provided","status":401}}"#;
+        let c = store(&[("user", 1, USER), ("idle", 2, idle)]);
+        assert_eq!(
+            opencode_failure_text_in(&c, "ses_1").as_deref(),
+            Some("provider.auth: Incorrect API key provided")
+        );
+    }
+
+    #[test]
+    fn a_turn_with_no_error_row_reads_nothing() {
+        let idle = r#"{"time":{"created":1},"outcome":"succeeded"}"#;
+        let c = store(&[("user", 1, USER), ("idle", 2, idle)]);
+        assert_eq!(opencode_failure_text_in(&c, "ses_1"), None);
+    }
+}
+
+#[cfg(test)]
 mod claude_stale_end_tests {
     use super::claude_end_is_stale_in;
 
@@ -110989,6 +111054,7 @@ mod opencode_turn_tests {
 }
 
 fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
+    agent_clear_api_error_for_new_turn(app, "opencode", at_ms);
     if let Ok(mut g) = opencode_turn_cell().lock() {
         // Delivery and start can arrive in either order; keep the later input.
         let input = g
@@ -111054,6 +111120,51 @@ fn opencode_newest_user_text_in(conn: &rusqlite::Connection, sid: &str) -> Optio
         .ok()?;
     let d: serde_json::Value = serde_json::from_str(&data).ok()?;
     d.get("text").and_then(|v| v.as_str()).map(String::from)
+}
+
+// opencode-api-error-notice: why OpenCode's last turn failed. A failed turn
+// leaves an `idle` row `{"outcome":"failed","error":{"type","message"}}` in
+// the session's messages (type `provider.transport`, `provider.auth` with
+// `status` 401, `provider.quota` with 429; see
+// docs/agent-specimens/opencode/README.md), and its assistant row says
+// `finish: "error"` with the same error. Returned as "<type>: <message>".
+fn opencode_failure_text_in(conn: &rusqlite::Connection, sid: &str) -> Option<String> {
+    for kind in ["idle", "assistant"] {
+        let Ok(data) = conn.query_row(
+            "SELECT data FROM session_message WHERE session_id = ?1 AND type = ?2 ORDER BY seq DESC LIMIT 1",
+            rusqlite::params![sid, kind],
+            |r| r.get::<_, String>(0),
+        ) else {
+            continue;
+        };
+        let Ok(d) = serde_json::from_str::<serde_json::Value>(&data) else {
+            continue;
+        };
+        let Some(err) = d.get("error") else { continue };
+        let message = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if message.is_empty() {
+            continue;
+        }
+        let ty = err
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown");
+        return Some(format!("{}: {}", ty, message));
+    }
+    None
+}
+
+// `session.execution.failed`: the turn ended on an error, not a reply. The
+// plugin forwards no error text, so it is read from OpenCode's store.
+fn opencode_note_failure<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
+    let text = opencode_open_db()
+        .and_then(|c| opencode_failure_text_in(&c, sid))
+        .unwrap_or_else(|| "unknown: the model call failed".to_string());
+    agent_note_api_error(app, "opencode", &text, at_ms);
 }
 
 fn opencode_note_delivered_prompt<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str) {
@@ -111309,17 +111420,29 @@ fn antigravity_clear_error() {
 // shared error cell once per turn (the transcript scan runs many times) and
 // tells the pane.
 fn claude_note_api_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str, turn_ts_ms: i64) {
+    agent_note_api_error(app, "claude", text, turn_ts_ms);
+}
+
+// A provider's turn ended on an API failure described by `text`. Fills the
+// shared error cell once per turn (a transcript scan runs many times) and
+// tells the pane.
+fn agent_note_api_error<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider: &'static str,
+    text: &str,
+    turn_ts_ms: i64,
+) {
     let now = unix_now_ms();
     if let Ok(mut g) = antigravity_error_cell().lock() {
         if g.as_ref().map_or(false, |e| {
-            e.provider == "claude" && e.turn_ts_ms == turn_ts_ms
+            e.provider == provider && e.turn_ts_ms == turn_ts_ms
         }) {
             return;
         }
         *g = Some(AntigravityError {
             text: text.to_string(),
             at_ms: now,
-            provider: "claude",
+            provider,
             turn_ts_ms,
         });
     }
@@ -111328,7 +111451,8 @@ fn claude_note_api_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str, turn
             app,
             "agent-status",
             &format!(
-                "op=api-error-notice provider=claude turn={} msg=\"{}\"",
+                "op=api-error-notice provider={} turn={} msg=\"{}\"",
+                provider,
                 turn_ts_ms,
                 antigravity_trace_quoted(text, 300)
             ),
@@ -111344,10 +111468,18 @@ fn claude_note_api_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str, turn
 // issue-519: a user prompt newer than the turn that ended on an API error
 // starts the next turn, which retires Claude's notice.
 fn claude_clear_api_error_for_new_turn<R: tauri::Runtime>(app: &AppHandle<R>, user_ts_ms: i64) {
+    agent_clear_api_error_for_new_turn(app, "claude", user_ts_ms);
+}
+
+fn agent_clear_api_error_for_new_turn<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider: &'static str,
+    user_ts_ms: i64,
+) {
     let cleared = match antigravity_error_cell().lock() {
         Ok(mut g) => {
             if g.as_ref().map_or(false, |e| {
-                e.provider == "claude" && user_ts_ms > e.turn_ts_ms
+                e.provider == provider && user_ts_ms > e.turn_ts_ms
             }) {
                 *g = None;
                 true
@@ -111363,8 +111495,8 @@ fn claude_clear_api_error_for_new_turn<R: tauri::Runtime>(app: &AppHandle<R>, us
                 app,
                 "agent-status",
                 &format!(
-                    "op=api-error-notice-clear provider=claude turn={}",
-                    user_ts_ms
+                    "op=api-error-notice-clear provider={} turn={}",
+                    provider, user_ts_ms
                 ),
             );
         }
@@ -114425,7 +114557,9 @@ fn handle_opencode_event<R: tauri::Runtime>(
             opencode_input_delivered(&sid, at_ms);
             opencode_note_delivered_prompt(app, &sid);
         }
-        "session.execution.succeeded" | "session.execution.failed" => {
+        "session.execution.succeeded" => opencode_turn_ended(app, &sid, at_ms),
+        "session.execution.failed" => {
+            opencode_note_failure(app, &sid, at_ms);
             opencode_turn_ended(app, &sid, at_ms)
         }
         "session.execution.interrupted" => {

@@ -18349,6 +18349,7 @@ window.__bramAgentErrorNotice = function (err) {
   var text = String((err && err.text) || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
   if (err.provider === "claude") return window.__bramClaudeApiErrorNotice(text);
+  if (err.provider === "opencode") return window.__bramOpencodeApiErrorNotice(text);
   if (/quota/i.test(text)) {
     return "Antigravity reports its quota is used up; its reply didn’t start: " + text;
   }
@@ -18384,6 +18385,31 @@ window.__bramClaudeApiErrorNotice = function (rawText) {
     "Claude stopped with an API error: " + short.replace(/[.\s]+$/, "") + ". " +
     "Send your message again; if it keeps happening, check Claude\u2019s status page."
   );
+};
+
+// opencode-api-error-notice: the notice for a failed OpenCode turn. `rawText`
+// is "<type>: <message>" (types seen: provider.transport, provider.auth,
+// provider.quota). Pure: reads only its argument.
+window.__bramOpencodeApiErrorNotice = function (rawText) {
+  var text = String(rawText || "").replace(/\s+/g, " ").trim();
+  var m = text.match(/^([a-z]+(?:\.[a-z]+)*):\s*(.*)$/);
+  var type = m ? m[1] : "";
+  var msg = m ? m[2] : text;
+  if (type === "provider.auth" || /\b401\b|unauthorized|invalid api key|incorrect api key/i.test(msg)) {
+    return "OpenCode\u2019s login has expired or its key was refused. Run /connect in OpenCode to sign in again, then send your message again.";
+  }
+  if (type === "provider.transport" || /ECONNREFUSED|ENOTFOUND|ECONNRESET|ETIMEDOUT|unable to connect/i.test(msg)) {
+    var r = msg.match(/^([A-Z_]{4,})\b/);
+    return (
+      "OpenCode couldn\u2019t reach its model" + (r ? " (" + r[1] + ")" : "") + ". " +
+      "Check your internet connection, then send your message again."
+    );
+  }
+  if (type === "provider.quota" || /quota|rate.?limit|usage limit/i.test(msg)) {
+    return "OpenCode says: " + msg.slice(0, 160).replace(/[.\s]+$/, "") + ". Wait for the limit to reset or pick another model with /models, then send your message again.";
+  }
+  var short = msg.length > 140 ? msg.slice(0, 140) + "\u2026" : msg;
+  return "OpenCode stopped with an error: " + short.replace(/[.\s]+$/, "") + ". Send your message again.";
 };
 
 // Key identifying the current notice for dismissal: the producing

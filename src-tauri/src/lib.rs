@@ -11211,7 +11211,7 @@ fn apply_menu_turn_state(
     if let Some(phase) = if menu.is_some() {
         Some("waiting-for-permission")
     } else if source == "antigravity-permission" && !antigravity_turn_open {
-        // agy-menu-clear-keeps-turn-closed: note_antigravity_state_markers runs
+        // agy-menu-clear-keeps-turn-closed: note_antigravity_state_bodies runs
         // before antigravity_permission_menu_update on the same chunk. When Esc
         // (permission-escape.raw) or shutdown ends the turn on `idle`, the turn
         // is already closed (`finished`); clearing the menu must not put phase
@@ -14719,6 +14719,21 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
     if !matches!(current_provider(app), Some(SessionProvider::Codex)) {
         return;
     }
+    // codex-false-working-on-launch: no turn exists before the first message,
+    // and Codex's own OSC 7501 reports cover the boot (note_codex_state_bodies).
+    if matches!(source, "pty-spinner" | "pty-status-text") && codex_spinner_precedes_any_turn() {
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "agent-status",
+                &format!(
+                    "op=skip-codex-working source={} reason=no-input-since-launch",
+                    source
+                ),
+            );
+        }
+        return;
+    }
     if matches!(source, "pty-spinner" | "pty-status-text") && !codex_composer_seen_since_launch() {
         if bram_trace_enabled() {
             append_bram_trace_line(
@@ -14809,6 +14824,209 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
                 s.pending_menu = None;
             },
         );
+    }
+}
+
+// codex-false-working-on-launch: Codex reports its own state over OSC 7501
+// (`state=<s>:app=codex`). Every launch reports `idle`, `working`, `idle` with
+// nothing sent (docs/agent-specimens/codex/idle-composer.raw), and a resume
+// reports `working`, `idle` (resume-by-id.raw). Live on 0.172.0 at
+// 2026-11-30 19:06:42Z the resume's spinner frames set the banner working, and
+// nothing ended it for 1.5 minutes. After a message, one `working` runs to
+// `done`, or to `blocked:kind=permission` (turn-with-*.raw). So until a
+// message goes in, `idle` means idle; after one, only `done` ends a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexMark {
+    Working,
+    Idle,
+    Done,
+    Other,
+}
+
+fn codex_mark(body: &str) -> Option<CodexMark> {
+    let mut fields = body.split(':');
+    let state = fields.next()?;
+    if !fields.any(|f| f == "app=codex") {
+        return None;
+    }
+    Some(match state {
+        "working" => CodexMark::Working,
+        "idle" => CodexMark::Idle,
+        "done" => CodexMark::Done,
+        _ => CodexMark::Other,
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CodexMarkAction {
+    None,
+    // No message since the launch: the working state was the boot paint.
+    ClearBootWorking,
+    // The turn Codex was running has finished.
+    EndTurn,
+}
+
+fn codex_mark_action(
+    mark: CodexMark,
+    submitted_since_launch: bool,
+    phase_working: bool,
+) -> CodexMarkAction {
+    if !phase_working {
+        return CodexMarkAction::None;
+    }
+    match mark {
+        CodexMark::Idle if !submitted_since_launch => CodexMarkAction::ClearBootWorking,
+        CodexMark::Done => CodexMarkAction::EndTurn,
+        _ => CodexMarkAction::None,
+    }
+}
+
+// Whether a PTY spinner reading for Codex comes before any turn could exist:
+// nothing has been sent since the launch, and this Codex reports its state
+// over OSC 7501 (so its `idle` will be heard). Older or silent builds fall
+// back to the composer gate alone.
+fn codex_spinner_precedes_any_turn() -> bool {
+    !AGENT_INPUT_SUBMITTED_SINCE_LAUNCH.load(std::sync::atomic::Ordering::SeqCst)
+        && agent_state_marker_since_launch(SessionProvider::Codex)
+}
+
+fn note_codex_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: &[String]) {
+    let marks: Vec<CodexMark> = bodies.iter().filter_map(|b| codex_mark(b)).collect();
+    if marks.is_empty() || current_provider(app) != Some(SessionProvider::Codex) {
+        return;
+    }
+    for mark in marks {
+        let submitted =
+            AGENT_INPUT_SUBMITTED_SINCE_LAUNCH.load(std::sync::atomic::Ordering::SeqCst);
+        let phase_working = turn_state_cell()
+            .lock()
+            .map(|s| s.phase == "working")
+            .unwrap_or(false);
+        let action = codex_mark_action(mark, submitted, phase_working);
+        if action == CodexMarkAction::None {
+            continue;
+        }
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "agent-status",
+                &format!(
+                    "op=codex-osc7501 mark={:?} action={:?} submitted={}",
+                    mark, action, submitted
+                ),
+            );
+        }
+        match action {
+            CodexMarkAction::ClearBootWorking => {
+                reset_turn_to_idle(app, "osc7501", "codex-boot-idle");
+            }
+            // The clear the idle recheck uses: it defers to the session
+            // file at fire time, so a turn still running isn't ended.
+            CodexMarkAction::EndTurn => kill_current_claude_turn(app),
+            CodexMarkAction::None => {}
+        }
+    }
+}
+
+// Return the banner and the turn state to idle with no "finished" cue, for a
+// working state no turn stood behind (a launch, or Codex's boot paint).
+fn reset_turn_to_idle<R: tauri::Runtime>(app: &AppHandle<R>, source: &str, reason: &str) {
+    if let Ok(mut s) = agent_turn_state_cell().lock() {
+        s.is_active = false;
+        s.active_since = None;
+    }
+    reset_agent_status(app);
+    update_turn_state(app, source, reason, |s| {
+        s.phase = "idle".to_string();
+        s.pending_menu = None;
+    });
+}
+
+#[cfg(test)]
+mod codex_osc7501_tests {
+    use super::{codex_mark, codex_mark_action, osc7501_state_bodies, CodexMark, CodexMarkAction};
+
+    fn marks(path: &str) -> Vec<CodexMark> {
+        let raw = std::fs::read(format!(
+            "{}/../docs/agent-specimens/codex/{}",
+            env!("CARGO_MANIFEST_DIR"),
+            path
+        ))
+        .unwrap();
+        let (bodies, _) = osc7501_state_bodies(&raw);
+        bodies.iter().filter_map(|b| codex_mark(b)).collect()
+    }
+
+    // Replays a specimen's marks against a banner that some other reading
+    // (the spinner glyph) has already set working, and reports whether it is
+    // still working at the end.
+    fn still_working_after(path: &str, submitted: bool) -> bool {
+        let mut working = true;
+        for m in marks(path) {
+            match codex_mark_action(m, submitted, working) {
+                CodexMarkAction::None => {
+                    if m == CodexMark::Working {
+                        working = true;
+                    }
+                }
+                _ => working = false,
+            }
+        }
+        working
+    }
+
+    #[test]
+    fn reads_only_codex_markers() {
+        assert_eq!(codex_mark("idle:app=codex"), Some(CodexMark::Idle));
+        assert_eq!(codex_mark("working:app=codex"), Some(CodexMark::Working));
+        assert_eq!(codex_mark("done:app=codex"), Some(CodexMark::Done));
+        assert_eq!(
+            codex_mark("blocked:app=codex:kind=permission"),
+            Some(CodexMark::Other)
+        );
+        assert_eq!(codex_mark("idle:app=antigravity"), None);
+        assert_eq!(codex_mark("clear"), None);
+    }
+
+    #[test]
+    fn a_resume_with_nothing_sent_ends_idle() {
+        // 0.165.0 resume: `working`, `idle`. The 2026-11-30 false working.
+        assert_eq!(
+            marks("resume-by-id.raw"),
+            [CodexMark::Working, CodexMark::Idle]
+        );
+        assert!(!still_working_after("resume-by-id.raw", false));
+    }
+
+    #[test]
+    fn a_launch_with_nothing_sent_ends_idle() {
+        assert!(!still_working_after("idle-composer.raw", false));
+    }
+
+    #[test]
+    fn idle_after_a_message_does_not_end_the_turn() {
+        assert_eq!(
+            codex_mark_action(CodexMark::Idle, true, true),
+            CodexMarkAction::None
+        );
+    }
+
+    #[test]
+    fn done_ends_a_turn_and_nothing_acts_when_not_working() {
+        assert!(!still_working_after("turn-with-subagent.raw", true));
+        assert_eq!(
+            codex_mark_action(CodexMark::Done, true, true),
+            CodexMarkAction::EndTurn
+        );
+        for m in [CodexMark::Idle, CodexMark::Done, CodexMark::Working] {
+            assert_eq!(codex_mark_action(m, false, false), CodexMarkAction::None);
+        }
+    }
+
+    #[test]
+    fn a_permission_prompt_leaves_the_turn_alone() {
+        // Ends on `blocked:kind=permission`, which the menu path owns.
+        assert!(still_working_after("turn-with-shell-approval.raw", true));
     }
 }
 
@@ -15979,7 +16197,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
         }
     }
     note_agent_state_marker(chunk);
-    note_antigravity_state_markers(app, chunk);
+    note_osc7501_state_markers(app, chunk);
     let tail_cell = pty_tail_cell();
     let mut tail = match tail_cell.lock() {
         Ok(g) => g,
@@ -16019,7 +16237,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     }
     // antigravity-permission-menu: two in-memory checks first, because this
     // runs for every chunk of every provider. The latest-state cell is only
-    // written while Antigravity is current (note_antigravity_state_markers),
+    // written while Antigravity is current (note_antigravity_state_bodies),
     // and the update reads the provider itself (a file read) and clears a
     // shown menu once Antigravity isn't current.
     let state_is_permission = antigravity_latest_state_cell()
@@ -23052,7 +23270,7 @@ fn pty_spawn(
     }
     command.env("TERM", "xterm-256color");
     // antigravity-turn-lifecycle: agy reports its turn state over OSC 7501
-    // (note_antigravity_state_markers) only in a terminal that answers its
+    // (note_antigravity_state_bodies) only in a terminal that answers its
     // `ESC ] 7501 ; ?` check, and xterm.js doesn't. agy 1.4.0's release note:
     // "Set AGY_CLI_OSC7501=on for a terminal that supports it but doesn't
     // answer the check." Set at spawn rather than typed into the launch
@@ -24458,12 +24676,65 @@ fn menu_echo_turn_observe<R: tauri::Runtime>(app: &AppHandle<R>, data: &str, cal
 // pipeline as direct callers. `caller_hint` flows into the `[pty-out]`
 // trace so we can distinguish direct writes from `pty-intent-*` drains
 // at investigation time.
+// codex-false-working-on-launch: whether a message has gone into the agent
+// since the newest launch began (begin_agent_launch resets it). A message is a
+// PTY write carrying Enter from anything but the launch command itself, which
+// every launch writes through launch_agent_command as `agent-autostart` or
+// `agent-<source>-launch`. An Enter that isn't a message (at the shell, or in
+// a trust dialog) only makes the launch fall back to the older checks.
+static AGENT_INPUT_SUBMITTED_SINCE_LAUNCH: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+fn pty_write_submits_input(data: &str, caller_hint: &str) -> bool {
+    let launch_command = caller_hint == "agent-autostart"
+        || (caller_hint.starts_with("agent-") && caller_hint.ends_with("-launch"));
+    data.contains('\r') && !launch_command && !is_terminal_query_reply(data)
+}
+
+#[cfg(test)]
+mod pty_write_submits_input_tests {
+    use super::pty_write_submits_input as submits;
+
+    #[test]
+    fn launch_commands_are_not_messages() {
+        for hint in [
+            "agent-autostart",
+            "agent-switch-launch",
+            "agent-new-launch",
+            "agent-reload-launch",
+            "agent-fresh-launch",
+        ] {
+            assert!(!submits("\x15codex resume --last\r", hint), "{hint}");
+        }
+    }
+
+    #[test]
+    fn an_enter_from_anything_else_is() {
+        assert!(submits("\r", "unknown"));
+        assert!(submits("\r", "agent-first-command-submit"));
+        assert!(submits("\r", "send-ledger-submit-nudge"));
+        assert!(submits("1\r", "pty-intent-toTurn"));
+        assert!(!submits("hello", "unknown"));
+        assert!(!submits("\x1b", "agent-switch-escape"));
+    }
+}
+
 fn pty_write_internal<R: tauri::Runtime>(
     app: &AppHandle<R>,
     state: &State<'_, AppState>,
     data: &str,
     caller_hint: &str,
 ) -> Result<(), String> {
+    if pty_write_submits_input(data, caller_hint)
+        && !AGENT_INPUT_SUBMITTED_SINCE_LAUNCH.swap(true, std::sync::atomic::Ordering::SeqCst)
+        && bram_trace_enabled()
+    {
+        append_bram_trace_line(
+            app,
+            "agent-status",
+            &format!("op=input-since-launch caller_hint={}", caller_hint),
+        );
+    }
     if bram_trace_enabled() && !data.is_empty() {
         append_bram_trace_line(
             app,
@@ -26938,6 +27209,8 @@ fn begin_agent_launch() -> u64 {
     AGENT_LAUNCH_BEGAN_MS.store(unix_now_ms(), std::sync::atomic::Ordering::SeqCst);
     // codex-resume-false-working: a fresh launch hasn't shown its composer.
     CODEX_COMPOSER_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
+    // codex-false-working-on-launch: nor has anything been sent to it.
+    AGENT_INPUT_SUBMITTED_SINCE_LAUNCH.store(false, std::sync::atomic::Ordering::SeqCst);
     AGENT_LAUNCH_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1
 }
 
@@ -27337,6 +27610,16 @@ fn run_agent_launch<R: tauri::Runtime>(l: AgentLaunch<R>) {
         return;
     }
     (l.hook)(app, LaunchPhase::BeforeWrite);
+    // codex-false-working-on-launch: a launch starts with no turn. On
+    // 2026-11-30 a new Codex session kept the previous launch's false
+    // "working" until the next switch.
+    let open = turn_state_cell()
+        .lock()
+        .map(|s| turn_phase_open(&s.phase))
+        .unwrap_or(false);
+    if open {
+        reset_turn_to_idle(app, "launch", "launch");
+    }
     // Held pane sends wait for this to drop: after an exit they are then
     // refused (the shell is at its prompt) and handed back; after a confirm,
     // the first command is typed first and they flush behind it.
@@ -111805,8 +112088,9 @@ fn antigravity_note_error<R: tauri::Runtime>(app: &AppHandle<R>, body: &str, now
     emit_replayable_signal(app, "send-ledger-changed");
 }
 
-// The start of a marker split across PTY chunks, held for the next chunk.
-fn antigravity_osc_carry_cell() -> &'static Mutex<Vec<u8>> {
+// The start of an OSC 7501 marker split across PTY chunks, held for the next
+// chunk. Shared by every provider's reader (note_osc7501_state_markers).
+fn osc7501_carry_cell() -> &'static Mutex<Vec<u8>> {
     static CELL: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(Vec::new()))
 }
@@ -112409,11 +112693,12 @@ fn antigravity_enrich_file_dialog<R: tauri::Runtime>(app: &AppHandle<R>, menu: &
     }
 }
 
-// Called with every PTY chunk (pty_menu_update). Acts only while Antigravity
-// is the current provider.
-fn note_antigravity_state_markers<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
+// Called with every PTY chunk (pty_menu_update). One buffered parse of the
+// OSC 7501 state markers feeds each provider that reports over it; each
+// handler acts only while its provider is current.
+fn note_osc7501_state_markers<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     let bodies = {
-        let Ok(mut carry) = antigravity_osc_carry_cell().lock() else {
+        let Ok(mut carry) = osc7501_carry_cell().lock() else {
             return;
         };
         let joined;
@@ -112434,6 +112719,14 @@ fn note_antigravity_state_markers<R: tauri::Runtime>(app: &AppHandle<R>, chunk: 
         };
         bodies
     };
+    if bodies.is_empty() {
+        return;
+    }
+    note_antigravity_state_bodies(app, &bodies);
+    note_codex_state_bodies(app, &bodies);
+}
+
+fn note_antigravity_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: &[String]) {
     let marks: Vec<(AntigravityMark, String)> = bodies
         .iter()
         .filter_map(|b| antigravity_mark(b).map(|m| (m, b.clone())))

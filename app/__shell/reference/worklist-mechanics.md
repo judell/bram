@@ -1036,7 +1036,7 @@ agent's verdict — that resolves after this session ends. Chat dies with
 the session; the reminder carries it across.
 
 - **Name.** A reminder's id **begins with `reminder-`**
-  (`reminder-revendor-after-xmlui-release`); after the prefix the
+  (`reminder-bump-after-upstream-release`); after the prefix the
   ordinary id rules apply. When the gate is a **date**, put it at the
   end of the id (`reminder-rerun-census-after-2026-09-19`). The rule is
   mechanical on purpose: surfaces such as the Alerts inbox key on
@@ -1054,6 +1054,8 @@ the session; the reminder carries it across.
   expected, honorable ending, not a failure.
 - **Boundary.** Not a door back to investigation items: a reminder
   records a *decided future action*; an open question is chat's job.
+  Not for a workaround waiting on an XMLUI fix (see the conventions'
+  workaround rule).
 
 ## Flagging feedback that drifts from its item
 

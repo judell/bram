@@ -690,8 +690,10 @@ instead of a fix; for a plain change, just make it. Log-line shape →
 - **When a hard stretch ends**, ask what documentation would have
   short-circuited it and what feature would have obviated the
   workaround, and file each where it belongs. A workaround you land
-  carries the issue number it's waiting on, and its retirement is its
-  own worklist item.
+  carries the issue number it's waiting on. Its retirement is its own
+  worklist item (a reminder), except for a fix to XMLUI itself: the
+  XMLUI team moves xmlui main, so the issue number in the code is
+  enough.
 - **When a stretch of related commits ends**, or one item restructures a
   mechanism the earlier ones fed, ask what the later work obviated. List
   the stretch's commits and sort each earlier piece: removed by the later

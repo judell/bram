@@ -25698,6 +25698,9 @@ window.__bramStackBlockHeader = function (block, provider) {
 };
 window.__bramStackBlockBody = function (block, payload) {
   if (!block || !payload) return "";
+  // A "you" block sent as a pointer or a one-line Worklist message shows
+  // what the user said, as the Transcript does (context-you-block-transcludes-turn).
+  if (typeof block.shown === "string" && block.shown) return block.shown;
   var text = typeof payload.text === "string" ? payload.text : "";
   if (block.label === "Pasted image" || (block.onDisk && /\.(png|jpe?g|gif|webp|bmp)$/i.test(block.onDisk))) {
     return "(image data, " + window.__bramStackBytes(block.bytes) + ")";
@@ -25710,4 +25713,25 @@ window.__bramStackBlockBody = function (block, payload) {
     return text.trim() ? text + "\n\n" + encrypted : encrypted;
   }
   return text;
+};
+// Under a "you" block that shows what the user said: how it was really
+// sent, so the size above it makes sense. Says where the words went only
+// as "where the agent read the file", since that block differs by
+// provider (before the note under Claude, a tool result after it under Codex).
+window.__bramStackShownNote = function (block) {
+  var from = block && block.shownFrom;
+  if (!from) return "";
+  if (from === "gate-line") {
+    return "Sent as the one-line message your click or feedback on the Worklist sent the agent, shown here as the Transcript shows it. The size above is that line's.";
+  }
+  return "Sent to the agent as a one-line note telling it to read your message from a file. The size above is that note's; your words are counted where the agent read the file.";
+};
+// The turn file a "you" block's note pointed to, or "" when there is none.
+window.__bramStackShownPath = function (block) {
+  var from = block && block.shownFrom;
+  return from && from !== "gate-line" && from !== "draft" ? from : "";
+};
+window.__bramStackOpenShown = function (block) {
+  var path = window.__bramStackShownPath(block);
+  if (path) window.__bramOpenLocalLinkPreview({ path: path });
 };

@@ -91,6 +91,20 @@
           fontSize="$fontSize-sm"
           whiteSpace="pre-wrap"
           value="{window.__bramStackBlockBody(selectedBlock, blockText.value)}" />
+        <!-- A "you" block that shows what you said: how it was really sent,
+             and the turn file it pointed to (context-you-block-transcludes-turn).
+             https://www.xmlui.org/docs/reference/components/Link -->
+        <Text
+          when="{!!selectedBlock.shownFrom}"
+          fontSize="$fontSize-xs"
+          color="$textColor-secondary"
+          value="{window.__bramStackShownNote(selectedBlock)}" />
+        <Link
+          when="{!!window.__bramStackShownPath(selectedBlock)}"
+          noIndicator="true"
+          onClick="window.__bramStackOpenShown(selectedBlock)">
+          <Text variant="code" fontSize="$fontSize-xs" value="{window.__bramStackShownPath(selectedBlock)}" />
+        </Link>
       </VStack>
       <!-- A file the memory selector opened here (the composer's memory
            widget calls registerContextMemorySelector). -->

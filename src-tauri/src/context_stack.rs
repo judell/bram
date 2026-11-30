@@ -133,6 +133,16 @@ pub struct Block {
     /// in the stack body.
     #[serde(skip)]
     pub text: String,
+    /// A user block as the user wrote it, when `text` is a pointer to a
+    /// turn file or a one-line Worklist message: the same projection the
+    /// Transcript shows. Set by the host after `build`; the sizes above
+    /// stay those of `text`, which is what the model was sent here.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
+    /// Where `shown` came from: the turn file's path as the frame wrote
+    /// it, `"draft"` for a legacy message-draft frame, or `"gate-line"`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shown_from: Option<String>,
 }
 
 #[derive(Serialize, Debug, Default)]
@@ -1225,6 +1235,8 @@ fn new_block(
         images: 0,
         opaque_bytes: 0,
         text,
+        shown: None,
+        shown_from: None,
     }
 }
 

@@ -61526,6 +61526,92 @@ fn project_user_text<R: tauri::Runtime>(
     })
 }
 
+// context-you-block-transcludes-turn: the Context tab's "you" blocks get the
+// same projection as the Transcript, so a pointer or a one-line Worklist
+// message reads as what the user said. One pass after the provider's reader,
+// so every provider with a stack reader gets it. Sizes and `text` stay the
+// block's own: that is what the model was sent in that block.
+fn project_stack_user_blocks<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    stack: &mut context_stack::Stack,
+) {
+    for b in stack.blocks.iter_mut() {
+        if b.kind != context_stack::BlockKind::User {
+            continue;
+        }
+        let Some((display, _)) = project_user_text(app, &b.text) else {
+            continue;
+        };
+        if display.trim().is_empty() || display == b.text {
+            continue;
+        }
+        b.shown_from = Some(stack_user_shown_from(&b.text));
+        b.label = context_stack::first_line(&display);
+        b.shown = Some(display);
+    }
+}
+
+// Where a resolved user block's words came from: the turn file's path as
+// the frame wrote it, a legacy message-draft frame, or an inline Worklist
+// message (`approved:` / `iterate:` / `drop:`).
+fn stack_user_shown_from(text: &str) -> String {
+    let t = text.trim_start();
+    let t = t
+        .strip_prefix("skip-worklist:")
+        .map(|rest| rest.trim_start())
+        .unwrap_or(t);
+    if let Some(rest) = t.strip_prefix(OUTBOUND_TURN_FRAME_PREFIX) {
+        if let Some(path) = rest.split_whitespace().next() {
+            return path.trim_start_matches('@').to_string();
+        }
+    }
+    if outbound_turn_id_from_frame(text).is_none()
+        && ["approved:", "iterate:", "drop:"]
+            .iter()
+            .any(|p| t.starts_with(p))
+    {
+        return "gate-line".to_string();
+    }
+    "draft".to_string()
+}
+
+#[cfg(test)]
+mod stack_user_shown_from_tests {
+    use super::stack_user_shown_from;
+
+    #[test]
+    fn pointer_gives_the_turn_file_path() {
+        let t = "Read and follow this Bram turn: @.bram/outbound-turns/1795722775297-turn.json (end of Bram turn)";
+        assert_eq!(
+            stack_user_shown_from(t),
+            ".bram/outbound-turns/1795722775297-turn.json"
+        );
+    }
+
+    #[test]
+    fn pointer_with_images_and_skip_prefix_gives_the_turn_file_path() {
+        let t = "skip-worklist: Read and follow this Bram turn: @.bram/outbound-turns/1-turn.json @/tmp/a.png (end of Bram turn)";
+        assert_eq!(stack_user_shown_from(t), ".bram/outbound-turns/1-turn.json");
+    }
+
+    #[test]
+    fn worklist_messages_are_gate_lines() {
+        assert_eq!(
+            stack_user_shown_from(r#"approved: {"items":[]}"#),
+            "gate-line"
+        );
+        assert_eq!(
+            stack_user_shown_from(r#"iterate: {"items":[]}"#),
+            "gate-line"
+        );
+    }
+
+    #[test]
+    fn anything_else_is_a_legacy_draft() {
+        assert_eq!(stack_user_shown_from("[Bram draft: x.md]"), "draft");
+    }
+}
+
 // The projection's user-turn pass. Assistant turns pass through untouched.
 fn project_user_turns<R: tauri::Runtime>(app: &AppHandle<R>, turns: &mut [serde_json::Value]) {
     for turn in turns.iter_mut() {
@@ -65428,7 +65514,8 @@ fn context_stack_response<R: tauri::Runtime>(
         Err(e) => return Err(e),
     };
     let root = project_root(Some(app));
-    let stack = context_stack::build(label, &text, &sid, root.as_deref());
+    let mut stack = context_stack::build(label, &text, &sid, root.as_deref());
+    project_stack_user_blocks(app, &mut stack);
     match block {
         Some(i) => match stack
             .blocks
@@ -65444,6 +65531,8 @@ fn context_stack_response<R: tauri::Runtime>(
                 "bytes": b.bytes,
                 "tokens": b.tokens,
                 "text": b.text,
+                "shown": b.shown,
+                "shownFrom": b.shown_from,
             }))
             .map(|body| (200u16, JSON, body))
             .map_err(|e| e.to_string()),

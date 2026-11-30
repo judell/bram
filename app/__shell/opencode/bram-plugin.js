@@ -204,6 +204,11 @@ const FORWARDED = new Set([
   "session.execution.succeeded",
   "session.execution.failed",
   "session.execution.interrupted",
+  // retry-banner-codex-opencode: a model call that failed is scheduled to be
+  // retried (attempt, error), and the next step starting means it went
+  // through; the banner shows the one and clears on the other.
+  "session.retry.scheduled",
+  "session.step.started",
   // opencode-permission-menu: the request (sent whole, as Bram builds the
   // pane's menu from it) and its answer, which clears that menu.
   "permission.asked",
@@ -269,6 +274,13 @@ async function forwardTurns(api) {
     // terminal started it, while serving every OpenCode, so it never sends one.
     if (process.env.BRAM_MENU_TOKEN && process.ppid !== 1) {
       body.bram_token = process.env.BRAM_MENU_TOKEN;
+    }
+    if (evt.type === "session.retry.scheduled") {
+      const err = data.error;
+      body.retry = {
+        attempt: data.attempt,
+        errorType: err && typeof err === "object" ? err.type : undefined,
+      };
     }
     if (evt.type.startsWith("permission.")) body.permission = data;
     if (evt.type.startsWith("form.")) body.form = data;

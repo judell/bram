@@ -1757,6 +1757,17 @@ function __gridReadStatus() {
         break;
       }
     }
+    // retry-banner-codex-opencode: Codex's "ERROR: Reconnecting... waiting for
+    // network" row, repeated with no attempt counts. Matched loosely; the host
+    // ignores it unless the session is Codex.
+    let reconnect = null;
+    for (let r = rows.length - 1; r >= 0; r--) {
+      if (/reconnecting/i.test(rows[r]) && /network/i.test(rows[r])) {
+        reconnect = { attempt: null, max: null, kind: "reconnect" };
+        break;
+      }
+    }
+    let reportedCodexStatus = false;
     let reportedClaudeStatus = false;
     // Rotating status line: "<Verb>… (<elapsed> · <tokens> · <substate>)".
     // Parse to {verb, elapsed, substate} and report it structured so the host
@@ -1770,8 +1781,9 @@ function __gridReadStatus() {
           segs.find((x) => /\d+\s*[hms]\b/.test(x) && !/token/i.test(x)) || null;
         if (elapsed) {
           invoke("report_grid_status", {
-            payload: { provider: "codex", verb: "Working", elapsed, substate: null },
+            payload: { provider: "codex", verb: "Working", elapsed, substate: null, retry: reconnect },
           }).catch(() => {});
+          reportedCodexStatus = true;
           const verbKey = "codex|Working|";
           if (verbKey !== __gridStatusVerbKey) {
             __gridStatusVerbKey = verbKey;
@@ -1826,6 +1838,12 @@ function __gridReadStatus() {
     if (retry && !reportedClaudeStatus) {
       invoke("report_grid_status", {
         payload: { provider: "claude", verb: "working", elapsed: "", substate: null, retry },
+      }).catch(() => {});
+    }
+    // The reconnect row can be up with no "Working" row beside it.
+    if (reconnect && !reportedCodexStatus) {
+      invoke("report_grid_status", {
+        payload: { provider: "codex", verb: "Working", elapsed: "", substate: null, retry: reconnect },
       }).catch(() => {});
     }
   } catch (e) {}

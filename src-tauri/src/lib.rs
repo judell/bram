@@ -13992,6 +13992,80 @@ fn claude_record_text(entry: &serde_json::Value) -> String {
 // The text of the API-error record that ends the turn in `content`, with the
 // timestamp of the user record that opened that turn; None when the turn did
 // not end that way. Only the LAST assistant record counts.
+// retry-banner-codex-opencode: Codex ends a turn whose model call failed
+// with an HTTP error (a 401, a quota refusal) with an `event_msg` /
+// `task_complete` whose payload carries `error: {message}` and
+// `last_agent_message: null` (demo 2026-11-30, codex-cli 0.172.0:
+// "unexpected status 401 Unauthorized: Missing bearer or basic
+// authentication in header, url: https://api.openai.com/v1/responses, …").
+// Returns the message and the record's time, which keys the notice to its
+// turn, when the latest terminal record is such a failure. A refused
+// connection never gets here: Codex reconnects indefinitely (the grid
+// reader's `reconnect` retry covers that).
+fn codex_task_complete_error(content: &str) -> Option<(String, i64)> {
+    for line in content.lines().rev() {
+        let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
+            continue;
+        };
+        if entry.get("type").and_then(|v| v.as_str()) != Some("event_msg") {
+            continue;
+        }
+        let payload = entry.get("payload")?;
+        match payload.get("type").and_then(|v| v.as_str()) {
+            Some("task_complete") => {
+                let message = payload
+                    .get("error")
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .and_then(|m| m.as_str())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty())?;
+                let at_ms = entry
+                    .get("timestamp")
+                    .and_then(|v| v.as_str())
+                    .and_then(parse_iso_to_ms)
+                    .or_else(|| {
+                        payload
+                            .get("completed_at")
+                            .and_then(|v| v.as_i64())
+                            .map(|s| s * 1000)
+                    })
+                    .unwrap_or(0);
+                return Some((message.to_string(), at_ms));
+            }
+            Some("turn_aborted") | Some("task_started") => return None,
+            _ => continue,
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod codex_task_error_tests {
+    use super::*;
+
+    const FAILED: &str = r#"{"timestamp":"2026-11-30T19:03:20.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t1"}}
+{"timestamp":"2026-11-30T19:03:35.500Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":null,"error":{"message":"unexpected status 401 Unauthorized: Missing bearer or basic authentication in header, url: https://api.openai.com/v1/responses"},"started_at":1796065400,"completed_at":1796065415,"duration_ms":15785}}"#;
+
+    #[test]
+    fn a_failed_task_complete_yields_its_message_and_time() {
+        let (msg, at) = codex_task_complete_error(FAILED).unwrap();
+        assert!(msg.starts_with("unexpected status 401 Unauthorized"));
+        assert_eq!(at, parse_iso_to_ms("2026-11-30T19:03:35.500Z").unwrap());
+    }
+
+    #[test]
+    fn a_clean_task_complete_or_a_newer_task_yields_nothing() {
+        let clean = r#"{"timestamp":"2026-11-30T19:03:35.500Z","type":"event_msg","payload":{"type":"task_complete","turn_id":"t1","last_agent_message":"hi"}}"#;
+        assert_eq!(codex_task_complete_error(clean), None);
+        let newer = format!(
+            "{}\n{}",
+            FAILED,
+            r#"{"timestamp":"2026-11-30T19:04:00.000Z","type":"event_msg","payload":{"type":"task_started","turn_id":"t2"}}"#
+        );
+        assert_eq!(codex_task_complete_error(&newer), None);
+    }
+}
+
 fn claude_api_error_ending(content: &str) -> Option<(String, i64)> {
     let user_ts_ms = compute_claude_turn_stats(content.as_bytes())?.user_ts_ms;
     for line in content.lines().rev() {
@@ -15259,23 +15333,82 @@ fn latest_fresh_grid_status_for(provider: &str) -> Option<(String, String, Optio
 
 // issue-519: the "API Error · Retrying in Ns (attempt k/10)" line main.js read
 // from the grid. `kind` is "connect" when the line names a connection failure,
-// else "api".
+// "reconnect" for Codex's "Reconnecting... waiting for network" row (which has
+// no counts), else "api".
 #[derive(serde::Deserialize)]
 struct GridRetry {
-    attempt: u32,
-    max: u32,
+    #[serde(default)]
+    attempt: Option<u32>,
+    #[serde(default)]
+    max: Option<u32>,
     #[serde(default)]
     kind: String,
 }
 
-// The status substate while Claude retries a failing API call.
+// The status substate while an agent retries a failing API call.
 fn grid_retry_substate(retry: &GridRetry) -> String {
+    if retry.kind == "reconnect" {
+        return "Can't reach the network, reconnecting\u{2026}".to_string();
+    }
     let what = if retry.kind == "connect" {
         "Can't reach the API"
     } else {
         "API error"
     };
-    format!("{}, retrying ({}/{})", what, retry.attempt, retry.max)
+    match (retry.attempt, retry.max) {
+        (Some(a), Some(m)) => format!("{}, retrying ({}/{})", what, a, m),
+        _ => format!("{}, retrying", what),
+    }
+}
+
+// retry-banner-codex-opencode: OpenCode's `session.retry.scheduled` event
+// (attempt number and the error's type; no maximum). A transport error is a
+// network or server that can't be reached; any other error type is named
+// generically.
+fn opencode_retry_substate(attempt: u32, error_type: &str) -> String {
+    let what = if error_type == "provider.transport" {
+        "Can't reach the model"
+    } else {
+        "Model error"
+    };
+    format!("{}, retrying ({})", what, attempt)
+}
+
+// Set (Some) or clear (None) the OpenCode retry substate on the working
+// status, tracing on change only.
+fn opencode_set_retry<R: tauri::Runtime>(app: &AppHandle<R>, substate: Option<String>) {
+    static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    let mut changed = false;
+    if let Ok(mut last) = LAST.get_or_init(|| Mutex::new(None)).lock() {
+        if *last != substate {
+            if bram_trace_enabled() {
+                let line = match &substate {
+                    Some(text) => format!("op=retry provider=opencode substate=\"{}\"", text),
+                    None => "op=retry-clear provider=opencode".to_string(),
+                };
+                append_bram_trace_line(app, "agent-status", &line);
+            }
+            *last = substate.clone();
+            changed = true;
+        }
+    }
+    if !changed {
+        return;
+    }
+    let mut emit_payload: Option<AgentStatus> = None;
+    if let Ok(mut cur) = agent_status_cell().lock() {
+        if cur.provider.as_deref() == Some("opencode")
+            && cur.state == "working"
+            && cur.substate != substate
+        {
+            cur.substate = substate;
+            cur.updated_at_ms = unix_now_ms();
+            emit_payload = Some(cur.clone());
+        }
+    }
+    if let Some(payload) = emit_payload {
+        maybe_emit_agent_status(app, &payload);
+    }
 }
 
 #[tauri::command]
@@ -15300,7 +15433,12 @@ fn report_grid_status(app: AppHandle, payload: serde_json::Value) {
         .map(|s| s.to_string());
     let retry = payload
         .get("retry")
-        .and_then(|v| serde_json::from_value::<GridRetry>(v.clone()).ok());
+        .and_then(|v| serde_json::from_value::<GridRetry>(v.clone()).ok())
+        // Codex's reconnect row means nothing in another agent's session (a
+        // reply may quote it): only Codex's own screen counts.
+        .filter(|r| {
+            r.kind != "reconnect" || current_provider(&app) == Some(SessionProvider::Codex)
+        });
     if let Some(retry) = &retry {
         substate = Some(grid_retry_substate(retry));
     }
@@ -79188,8 +79326,8 @@ mod claude_api_error_tests {
     #[test]
     fn grid_retry_reads_as_a_substate() {
         let r = super::GridRetry {
-            attempt: 3,
-            max: 10,
+            attempt: Some(3),
+            max: Some(10),
             kind: "connect".to_string(),
         };
         assert_eq!(
@@ -79197,11 +79335,35 @@ mod claude_api_error_tests {
             "Can't reach the API, retrying (3/10)"
         );
         let r = super::GridRetry {
-            attempt: 1,
-            max: 10,
+            attempt: Some(1),
+            max: Some(10),
             kind: String::new(),
         };
         assert_eq!(super::grid_retry_substate(&r), "API error, retrying (1/10)");
+    }
+
+    #[test]
+    fn a_codex_reconnect_has_no_counts() {
+        let r: super::GridRetry =
+            serde_json::from_str(r#"{"attempt":null,"max":null,"kind":"reconnect"}"#).unwrap();
+        assert_eq!(
+            super::grid_retry_substate(&r),
+            "Can't reach the network, reconnecting\u{2026}"
+        );
+        let r: super::GridRetry = serde_json::from_str(r#"{"kind":"api"}"#).unwrap();
+        assert_eq!(super::grid_retry_substate(&r), "API error, retrying");
+    }
+
+    #[test]
+    fn opencode_retry_names_the_attempt_and_the_kind_of_error() {
+        assert_eq!(
+            super::opencode_retry_substate(3, "provider.transport"),
+            "Can't reach the model, retrying (3)"
+        );
+        assert_eq!(
+            super::opencode_retry_substate(2, "provider.server"),
+            "Model error, retrying (2)"
+        );
     }
 }
 
@@ -80417,6 +80579,11 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
             }
         }
         if provider == JsonlCompletionProvider::Codex && should_set_codex_jsonl_working(&decision) {
+            // retry-banner-codex-opencode: a new Codex task retires the
+            // notice a failed one left.
+            if decision.reason == "next-task-started" {
+                agent_clear_api_error_for_new_turn(app, "codex", file_mtime_ms);
+            }
             agent_status_set_codex_jsonl_working(
                 app,
                 file_mtime_ms,
@@ -80506,6 +80673,12 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                         "finished-cue",
                         "source=jsonl provider=codex verb=(none) elapsed=(none)",
                     );
+                }
+                // retry-banner-codex-opencode: the turn ended because the
+                // model call failed (a 401, a quota refusal); say so in the
+                // footer.
+                if let Some((text, at_ms)) = codex_task_complete_error(&content) {
+                    agent_note_api_error(app, "codex", &text, at_ms);
                 }
                 agent_status_emit_finished(app, provider_label, None, None, "jsonl-end-turn");
                 token_accounting::sample_turn_end(app, "codex", path);
@@ -111055,6 +111228,7 @@ mod opencode_turn_tests {
 
 fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
     agent_clear_api_error_for_new_turn(app, "opencode", at_ms);
+    opencode_set_retry(app, None);
     if let Ok(mut g) = opencode_turn_cell().lock() {
         // Delivery and start can arrive in either order; keep the later input.
         let input = g
@@ -111228,6 +111402,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
         .and_then(|mut g| g.take())
         .filter(|(s, _, _)| s == sid)
         .map(|(_, _, input)| input);
+    opencode_set_retry(app, None);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
     token_accounting::sample_opencode_turn_end(app, sid);
     emit_session_context_changed(app);
@@ -114558,6 +114733,26 @@ fn handle_opencode_event<R: tauri::Runtime>(
             opencode_note_delivered_prompt(app, &sid);
         }
         "session.execution.succeeded" => opencode_turn_ended(app, &sid, at_ms),
+        // retry-banner-codex-opencode: a failed model call is scheduled to be
+        // retried; the next step starting means it went through.
+        "session.retry.scheduled" => {
+            let attempt = v
+                .get("retry")
+                .and_then(|r| r.get("attempt"))
+                .and_then(|a| a.as_u64())
+                .unwrap_or(0) as u32;
+            let error_type = v
+                .get("retry")
+                .and_then(|r| r.get("errorType"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("");
+            opencode_set_retry(app, Some(opencode_retry_substate(attempt, error_type)));
+            return (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec());
+        }
+        "session.step.started" => {
+            opencode_set_retry(app, None);
+            return (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec());
+        }
         "session.execution.failed" => {
             opencode_note_failure(app, &sid, at_ms);
             opencode_turn_ended(app, &sid, at_ms)

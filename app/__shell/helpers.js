@@ -4184,7 +4184,9 @@ window.headerWorkingLabel = function (mainAgentStatus, enhanceStatusValue) {
     "…";
   // issue-519: while Claude retries a failing API call the substate says so
   // ("Can't reach the API, retrying (3/10)"); it takes the verb's place.
-  var retrying = /, retrying \(\d+\/\d+\)$/.test(s.substate || "");
+  // retry-banner-codex-opencode: OpenCode's retries have no maximum
+  // ("retrying (3)") and Codex's reconnect has no counts ("…, reconnecting…").
+  var retrying = /(, retrying( \(\d+(\/\d+)?\))?|, reconnecting…)$/.test(s.substate || "");
   if (retrying) {
     var rlabel = window.providerDisplayName(mainAgentStatus, enhanceStatusValue) + ": " + s.substate;
     return s.elapsedText ? rlabel + " (" + s.elapsedText + ")" : rlabel;
@@ -18350,6 +18352,7 @@ window.__bramAgentErrorNotice = function (err) {
   if (!text) return "";
   if (err.provider === "claude") return window.__bramClaudeApiErrorNotice(text);
   if (err.provider === "opencode") return window.__bramOpencodeApiErrorNotice(text);
+  if (err.provider === "codex") return window.__bramCodexApiErrorNotice(text);
   if (/quota/i.test(text)) {
     return "Antigravity reports its quota is used up; its reply didn’t start: " + text;
   }
@@ -18410,6 +18413,28 @@ window.__bramOpencodeApiErrorNotice = function (rawText) {
   }
   var short = msg.length > 140 ? msg.slice(0, 140) + "\u2026" : msg;
   return "OpenCode stopped with an error: " + short.replace(/[.\s]+$/, "") + ". Send your message again.";
+};
+
+// retry-banner-codex-opencode: the notice for a Codex turn that ended with
+// an `error` on its task_complete (an HTTP failure: "unexpected status 401
+// Unauthorized: \u2026, url: \u2026, request id: \u2026"). A refused connection never ends
+// a Codex turn, so it has no branch here. Pure: reads only its argument.
+window.__bramCodexApiErrorNotice = function (rawText) {
+  var text = String(rawText || "").replace(/\s+/g, " ").trim();
+  var status = text.match(/\bstatus (\d{3})\b/i);
+  var code = status ? status[1] : "";
+  // The detail before Codex's ", url: \u2026" / ", cf-ray: \u2026" tail.
+  var detail = text.replace(/^unexpected status \d{3}\s*/i, "").split(/,\s*(?:url|cf-ray|request id):/i)[0].trim();
+  if (code === "401" || code === "403" || /unauthori[sz]ed|invalid api key|authentication/i.test(text)) {
+    // Codex has no /login inside its TUI; `codex login` is a shell command
+    // (demo 2026-11-30: "/login" answered "Unrecognized command").
+    return "Codex\u2019s login was refused" + (code ? " (" + code + ")" : "") + ". Quit Codex (Ctrl+C twice), run codex login at the shell prompt, then start Codex again and resend your message.";
+  }
+  if (code === "429" || /quota|rate.?limit|usage limit/i.test(text)) {
+    return "Codex hit a usage or rate limit" + (code ? " (" + code + ")" : "") + ". Wait for the limit to reset or pick another model with /model, then send your message again.";
+  }
+  var short = detail.length > 140 ? detail.slice(0, 140) + "\u2026" : detail;
+  return "Codex stopped with an API error" + (code ? " (" + code + ")" : "") + (short ? ": " + short.replace(/[.\s]+$/, "") : "") + ". Send your message again.";
 };
 
 // Key identifying the current notice for dismissal: the producing

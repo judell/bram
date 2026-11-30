@@ -8507,7 +8507,7 @@ fn provider_slot(provider: SessionProvider) -> Option<usize> {
 }
 
 fn installed_agent_flags() -> [bool; 4] {
-    STARTUP_AGENTS.map(|provider| agent_cli_on_path(provider_cli_name(provider)))
+    STARTUP_AGENTS.map(|provider| agent_cli_installed(provider_cli_name(provider)))
 }
 
 fn installed_agent_labels() -> Vec<&'static str> {
@@ -44791,28 +44791,156 @@ fn append_auto_setup_announcement(text: &str) {
 // switch providers only when the configured CLI is missing AND the other is
 // found; never suppress work because neither was found.
 fn agent_cli_on_path(name: &str) -> bool {
+    agent_cli_find(name).is_some()
+}
+
+// The first PATH hit for a provider CLI, as agent_cli_on_path probes it.
+fn agent_cli_find(name: &str) -> Option<PathBuf> {
     // windows-pty-path-from-registry: on Windows, probe the same PATH the PTY
     // gets, so a CLI installed after Bram launched is seen here too.
     #[cfg(windows)]
     let paths = Some(windows_probe_path());
     #[cfg(not(windows))]
     let paths = std::env::var_os("PATH");
-    let Some(paths) = paths else {
-        return false;
-    };
+    let paths = paths?;
     for dir in std::env::split_paths(&paths) {
-        if dir.join(name).is_file() {
-            return true;
+        let hit = dir.join(name);
+        if hit.is_file() {
+            return Some(hit);
         }
         if cfg!(windows) {
             for ext in ["exe", "cmd", "bat"] {
-                if dir.join(format!("{}.{}", name, ext)).is_file() {
-                    return true;
+                let hit = dir.join(format!("{}.{}", name, ext));
+                if hit.is_file() {
+                    return Some(hit);
                 }
             }
         }
     }
-    false
+    None
+}
+
+// issue-513-mise-shim-not-installed: whether Setup should treat a provider CLI
+// as installed. Omarchy installs mise "lazy shims" for its default tools
+// (`~/.local/share/mise/shims/codex` and others, links to the mise binary),
+// which install the tool the first time they run. agent_cli_on_path answers
+// yes for every one of them, so Setup wrote ~/.codex/config.toml and seeded
+// .opencode/ on a machine with neither (#513, Walt, 2026-11-27). For Setup, a
+// CLI that would install on first run is not installed. Provider switching
+// keeps agent_cli_on_path: there a shim is a usable CLI.
+//
+// A hit that resolves to a binary named `mise` is asked `mise which <name>`:
+// a non-zero exit means nothing is installed behind the shim. If mise can't
+// be run or doesn't answer in time, count the CLI as installed (fail open, the
+// behavior before this check).
+fn agent_cli_installed(name: &str) -> bool {
+    let Some(hit) = agent_cli_find(name) else {
+        return false;
+    };
+    let Some(mise) = mise_shim_target(&hit) else {
+        return true;
+    };
+    !matches!(mise_which(&mise, name), MiseWhich::NotInstalled)
+}
+
+// The mise binary a PATH hit resolves to, when the hit is a mise shim.
+fn mise_shim_target(hit: &Path) -> Option<PathBuf> {
+    let target = std::fs::canonicalize(hit).ok()?;
+    let stem = target.file_stem()?.to_str()?;
+    stem.eq_ignore_ascii_case("mise").then_some(target)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MiseWhich {
+    Installed,
+    NotInstalled,
+    Unknown,
+}
+
+const MISE_WHICH_TIMEOUT_MS: u64 = 2_000;
+
+fn mise_which(mise: &Path, name: &str) -> MiseWhich {
+    let mut child = match std::process::Command::new(mise)
+        .arg("which")
+        .arg(name)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return MiseWhich::Unknown,
+    };
+    let started = std::time::Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => return MiseWhich::Installed,
+            Ok(Some(_)) => return MiseWhich::NotInstalled,
+            Ok(None) => {
+                if started.elapsed() >= std::time::Duration::from_millis(MISE_WHICH_TIMEOUT_MS) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return MiseWhich::Unknown;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(_) => return MiseWhich::Unknown,
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod mise_shim_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "bram-mise-shim-{}-{}-{}",
+            name,
+            std::process::id(),
+            unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    // A fake mise: `mise which <name>` exits with `code`.
+    fn fake_mise(dir: &Path, code: i32) -> PathBuf {
+        let mise = dir.join("mise");
+        std::fs::write(&mise, format!("#!/bin/sh\nexit {}\n", code)).unwrap();
+        std::fs::set_permissions(&mise, std::fs::Permissions::from_mode(0o755)).unwrap();
+        mise
+    }
+
+    #[test]
+    fn a_link_to_mise_is_a_shim_and_a_plain_file_is_not() {
+        let dir = scratch("classify");
+        let mise = fake_mise(&dir, 1);
+        let shim = dir.join("codex");
+        std::os::unix::fs::symlink(&mise, &shim).unwrap();
+        assert_eq!(
+            mise_shim_target(&shim),
+            Some(std::fs::canonicalize(&mise).unwrap())
+        );
+        let plain = dir.join("opencode");
+        std::fs::write(&plain, "#!/bin/sh\n").unwrap();
+        assert_eq!(mise_shim_target(&plain), None);
+        assert_eq!(mise_shim_target(&dir.join("missing")), None);
+    }
+
+    #[test]
+    fn mise_which_reads_the_exit_status() {
+        let dir = scratch("which");
+        let absent = fake_mise(&scratch("which-absent"), 1);
+        let present = fake_mise(&dir, 0);
+        assert_eq!(mise_which(&absent, "codex"), MiseWhich::NotInstalled);
+        assert_eq!(mise_which(&present, "codex"), MiseWhich::Installed);
+        assert_eq!(
+            mise_which(&dir.join("no-such-mise"), "codex"),
+            MiseWhich::Unknown
+        );
+    }
 }
 
 // windows-pty-path-from-registry: a Windows process's PATH is a snapshot taken
@@ -67280,7 +67408,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // writes its home config, so that config can't count as missing, or
     // Setup would re-run (and the banner show) on every launch.
     let codex_home_ok = !codex_home_wanted(
-        agent_cli_on_path(provider_cli_name(SessionProvider::Codex)),
+        agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
         current_provider(app),
         codex_config_path
             .as_ref()
@@ -69563,9 +69691,9 @@ struct ProviderPresence {
 impl ProviderPresence {
     fn detect() -> Self {
         Self {
-            codex: agent_cli_on_path(provider_cli_name(SessionProvider::Codex)),
-            opencode: agent_cli_on_path(provider_cli_name(SessionProvider::Opencode)),
-            antigravity: agent_cli_on_path(provider_cli_name(SessionProvider::Antigravity)),
+            codex: agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
+            opencode: agent_cli_installed(provider_cli_name(SessionProvider::Opencode)),
+            antigravity: agent_cli_installed(provider_cli_name(SessionProvider::Antigravity)),
         }
     }
 }
@@ -69599,7 +69727,7 @@ fn codex_home_gate(wanted: bool, skipped: &mut Vec<String>) -> bool {
 fn opencode_plugin_wanted<R: tauri::Runtime>(app: &AppHandle<R>, proj: &Path) -> bool {
     proj.join(ENHANCE_OPENCODE_PLUGIN_REL).exists()
         || current_provider(app) == Some(SessionProvider::Opencode)
-        || agent_cli_on_path("opencode")
+        || agent_cli_installed("opencode")
 }
 
 fn opencode_plugin_bundle<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Vec<u8>> {
@@ -70106,7 +70234,7 @@ fn antigravity_hooks_wanted<R: tauri::Runtime>(app: &AppHandle<R>, proj: &Path) 
     matches!(
         antigravity_hooks_state(proj),
         AntigravityHooksState::Current | AntigravityHooksState::Stale
-    ) || agent_cli_on_path("agy")
+    ) || agent_cli_installed("agy")
         || current_provider(app) == Some(SessionProvider::Antigravity)
 }
 

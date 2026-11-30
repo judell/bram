@@ -47,6 +47,14 @@ $state = '.bram'
 $bramOwned = (Test-Path '.bram/.migrated-from') -or
     ((Test-Path '.bram/.gitignore' -PathType Leaf) -and ((Get-Content -Raw '.bram/.gitignore').Trim() -eq '*'))
 if (-not ((Test-Path '.bram' -PathType Container) -and $bramOwned -and ((Get-Location).Path -ne $HOME))) {
+    # judell/bram#522: Bram's own folder from an older version has no marker
+    # yet; the host holds the start until the user clicks "Mark it as Bram's".
+    # Approximate mirror of is_unmarked_bram_dir (guard_policy.rs): the board
+    # is there and nothing says otherwise. The host's check is authoritative.
+    if ((Test-Path '.bram/worklist.json' -PathType Leaf) -and -not (Test-Path '.bram/.gitignore')) {
+        Write-Error ".bram\ in $PWD looks like Bram's own but is missing its marker - click 'Mark it as Bram's' in Bram's banner, then run this again"
+        exit 1
+    }
     Write-Error "No Bram .bram\ in $PWD - run from a Bram project directory"
     exit 1
 }

@@ -889,6 +889,36 @@ scenario_foreign_dot_bram_damaged() {
   shutdown_bram
 }
 
+# judell/bram#522: Bram's own `.bram/` from an older version, no marker: a live
+# board and its drafts, no resources/. The start holds with its own obstacle
+# (unmarked-bram, not foreign-dot-bram), nothing is written into `.bram/`, and
+# the state-dir plan says unmarkedBram, not foreignDotBram. The banner's
+# "Mark it as Bram's" (migrate-relaunch under this hold) relaunches Bram, so
+# the harness leaves that click to the demo starter.
+scenario_unmarked_bram() {
+  local dir="$WORK_ROOT/unmarked_bram"; mkdir -p "$dir/.bram/worklist-drafts"
+  git -C "$dir" init -q
+  printf '# scratch\n' > "$dir/README.md"
+  printf '.bram/\n' > "$dir/.gitignore"
+  printf '{"description":"live","items":[{"id":"live-item","status":"proposed","files":["README.md"]}],"version":3}\n' > "$dir/.bram/worklist.json"
+  printf '# Before\n\nx\n\n# After\n\ny\n' > "$dir/.bram/worklist-drafts/live-item.md"
+  printf '{}\n' > "$dir/.bram/.worklist-authorization.json"
+  git -C "$dir" add -A
+  git -C "$dir" -c user.email=h@h -c user.name=harness commit -qm init
+  local before; before="$(tree_sum "$dir/.bram")"
+  launch_refused "$dir" || return
+  snap held "Bram's own .bram/ with no marker: the start holds (unmarked-bram) and offers Mark it as Bram's; nothing is written."
+  assert_held "$dir" unmarked-bram "$(tree_sum "$dir/resources")"
+  check "no resources/ created" test ! -e "$dir/resources"
+  check "no .gitignore or .migrated-from written into .bram/" bash -c "test ! -e '$dir/.bram/.gitignore' && test ! -e '$dir/.bram/.migrated-from'"
+  if [ "$before" = "$(tree_sum "$dir/.bram")" ]; then ok ".bram/ contents unchanged"; else bad ".bram/ contents unchanged" "before/after differ"; fi
+  local u f
+  u="$(api __state-dir/plan | jq -r '.unmarkedBram')"
+  f="$(api __state-dir/plan | jq -r '.foreignDotBram')"
+  if [ "$u" = "true" ] && [ "$f" = "false" ]; then ok "state-dir plan reports unmarkedBram, not foreignDotBram"; else bad "state-dir plan reports unmarkedBram, not foreignDotBram" "got: $u / $f"; fi
+  shutdown_bram
+}
+
 scenario_stale_instructions() {
   # #465: a set-up project whose conventions copy no longer matches. The
   # status used to say only claudeNeedsSetup=true; setupReasons must name the
@@ -1012,7 +1042,7 @@ require_bin
 command -v jq >/dev/null || { echo "jq required"; exit 127; }
 printf 'workdir: %s\n' "$WORK_ROOT"
 
-SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons legacy_hooks nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged)
+SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons legacy_hooks nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
 [ $# -gt 0 ] && SCENARIOS=("$@")
 
 for s in "${SCENARIOS[@]}"; do

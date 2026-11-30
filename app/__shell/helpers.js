@@ -7868,6 +7868,12 @@ window.__bramStateHeld = function (status, part) {
       command: "mv .bram .bram-othertool",
       then: "Use a name that says which tool it belongs to, and tell that tool its new name. Then click Retry.",
     },
+    // judell/bram#522: Bram's own folder from an older version, no marker.
+    "unmarked-bram": {
+      text: "It looks like Bram's own folder from an older version, but it doesn't carry the marker that says so. " +
+        "Bram won't use it until you confirm.",
+      then: "",
+    },
     mixed: {
       text: lead + " without asking: resources/ also holds files that aren't Bram's. " +
         "Bram will move only its own files and leave yours where they are.",
@@ -7887,11 +7893,18 @@ window.__bramStateHeld = function (status, part) {
     text: lead + " (" + (ob || "unknown reason") + ").",
     then: "Click Retry.",
   };
-  if (part === "heading") return "Bram hasn't started: its files need to move first";
+  if (part === "heading") {
+    return ob === "unmarked-bram"
+      ? "This project's .bram folder is missing its marker"
+      : "Bram hasn't started: its files need to move first";
+  }
   if (part === "text") return c.text;
   if (part === "command") return c.command || "";
   if (part === "then") return c.then;
-  if (part === "button") return ob === "mixed" ? "Move Bram's files and relaunch" : "Retry";
+  if (part === "button") {
+    if (ob === "unmarked-bram") return "Mark it as Bram's";
+    return ob === "mixed" ? "Move Bram's files and relaunch" : "Retry";
+  }
   return "";
 };
 
@@ -20459,6 +20472,14 @@ window.__bramStateDirPlanMoved = function (p, part) {
 // can finish it. Reads the host's structured p.startupMove / p.retry only.
 window.__bramStateDirLeftover = function (p, part) {
   var r = (p && p.retry) || {};
+  if (p && p.unmarkedBram) {
+    // judell/bram#522: the banner at the top holds the button.
+    if (part === "show" || part === "warn") return true;
+    if (part === "line") {
+      return "This project's .bram folder looks like Bram's own but is missing its marker, so Bram hasn't started on this project. Click Mark it as Bram's in the banner at the top.";
+    }
+    return part === "offer" ? false : "";
+  }
   if (p && p.foreignDotBram) {
     // Warning color is earned here: plain words and a clear action.
     if (part === "show" || part === "warn") return true;

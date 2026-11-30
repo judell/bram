@@ -46,6 +46,74 @@ def is_bram_state_dir(root: Path | str) -> bool:
         return False
 
 
+# judell/bram#522: Bram's own state entries (BRAM_OWNED_ENTRIES in
+# src-tauri/src/lib.rs, the non-dotfile ones; every dotfile also counts).
+_BRAM_FILES = (
+    "worklist.json", "audit-ledger.jsonl", "bram-port.lock", "build-log.jsonl",
+    "codex-permission-hook-capture.jsonl", "settings.json",
+)
+_BRAM_DIRS = (
+    "worklist-drafts", "worklist-history", "feedback-drafts", "feedback-history",
+    "session-digests", "handoffs", "outbound-turns", "bram-traces",
+    "message-drafts", "queue-drafts", "startup-traces",
+)
+_REAL_STATE = ("worklist.json", ".worklist-authorization.json", "worklist-drafts")
+
+
+# The dotfiles Bram writes by name (not "any dotfile": another tool's
+# `.someothertool` must keep the folder foreign).
+_BRAM_DOTFILES = (
+    ".settings-note", ".bram-port", ".bram-port.json", ".bram-guard-target",
+    ".bram-queue.json", ".bram-message-draft.json", ".inflight-claim.json",
+    ".delegated-bindings.json", ".subagent-starts.json", ".claim-intervals.json",
+    ".pty-intent.jsonl", ".worklist-authorization.json", ".worklist-intent.json",
+    ".worklist-result.json", ".worklist-push-mirror.json",
+    ".worklist-issue-close.json", ".worklist-plan.json",
+    ".worklist-direct-edit.json", ".codex-reload-target.json",
+    ".pending-session-title.json", ".host-notes.json", ".needs-you-dismissed.json",
+    ".turn-context.json", ".worklist-wait.json", ".target-server-pid", ".state-move",
+)
+
+
+def _is_bram_entry(name: str) -> bool:
+    if name.startswith("."):
+        return any(name == f or name.startswith(f + ".") for f in _BRAM_DOTFILES)
+    if name in _BRAM_DIRS:
+        return True
+    # A file entry also covers its temp and backup siblings (name.tmp.N).
+    return any(name == f or name.startswith(f + ".") for f in _BRAM_FILES)
+
+
+def _is_os_junk(name: str) -> bool:
+    return (
+        name == ".DS_Store"
+        or name.startswith("._")
+        or name.lower() in ("thumbs.db", "desktop.ini")
+    )
+
+
+def is_unmarked_bram_dir(root: Path | str) -> bool:
+    """Is `<root>/.bram` Bram's own folder that lost its marker (#522)? No
+    marker, but every entry is one of Bram's and at least one is real state
+    (the board, its drafts, the approval record). Any other entry, or a
+    `.gitignore` that isn't the marker, keeps it foreign. Mirror of
+    `is_unmarked_bram_dir` in guard_policy.rs."""
+    dot = Path(root) / STATE_DIR_NEW
+    if not dot.is_dir() or is_bram_state_dir(root) or (dot / ".gitignore").exists():
+        return False
+    try:
+        names = [e.name for e in dot.iterdir()]
+    except OSError:
+        return False
+    # OS-written junk is neutral: neither Bram's nor foreign, no proof of state.
+    names = [n for n in names if not _is_os_junk(n)]
+    return (
+        bool(names)
+        and all(_is_bram_entry(n) for n in names)
+        and any(n in _REAL_STATE for n in names)
+    )
+
+
 def state_dir_name(root: Path | str) -> str:
     return _HOME_STATE_DIR if _is_home(Path(root)) else STATE_DIR_NEW
 

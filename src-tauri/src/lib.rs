@@ -71321,6 +71321,15 @@ fn foreign_dot_bram(root: &Path) -> bool {
     root.join(BRAM_STATE_DIR_NEW).is_dir()
         && !home_dir().is_some_and(|home| path_is_home_dir(root, &home))
         && !is_bram_state_dir(root)
+        && !is_unmarked_bram_dir(root)
+}
+
+// judell/bram#522: a `.bram/` with no marker whose every entry is Bram's and
+// some of it real state: Bram's own folder from an older version. Held like a
+// foreign one, but the pane offers "Mark it as Bram's" instead of a rename.
+fn is_unmarked_bram_dir(root: &Path) -> bool {
+    !home_dir().is_some_and(|home| path_is_home_dir(root, &home))
+        && guard_policy::is_unmarked_bram_dir(root)
 }
 
 // Bram's `.bram/` is on disk at `root` (and `root` isn't the home folder).
@@ -72080,6 +72089,8 @@ fn state_dir_plan(root: &Path) -> serde_json::Value {
         // judell/bram#469: a `.bram/` that isn't Bram's is in the way; Status
         // says so and Bram keeps using resources/.
         "foreignDotBram": foreign_dot_bram(root),
+        // judell/bram#522: Bram's own `.bram/`, minus its marker.
+        "unmarkedBram": is_unmarked_bram_dir(root),
         "wouldMove": would_move,
         "foreign": foreign,
         "tracked": {
@@ -72154,6 +72165,7 @@ enum StateHoldObstacle {
     TrackedUnknown,
     TrackedBramFiles,
     ForeignDotBram,
+    UnmarkedBram,
     Mixed,
     LiveClaim,
     RollbackFailed,
@@ -72170,6 +72182,7 @@ impl StateHoldObstacle {
             Self::TrackedUnknown => "tracked-unknown",
             Self::TrackedBramFiles => "tracked-bram-files",
             Self::ForeignDotBram => "foreign-dot-bram",
+            Self::UnmarkedBram => "unmarked-bram",
             Self::Mixed => "mixed",
             Self::LiveClaim => "live-claim",
             Self::RollbackFailed => "rollback-failed",
@@ -72187,6 +72200,7 @@ impl StateHoldObstacle {
             "tracked-unknown" => Self::TrackedUnknown,
             "tracked-bram-files" => Self::TrackedBramFiles,
             "foreign-dot-bram" => Self::ForeignDotBram,
+            "unmarked-bram" => Self::UnmarkedBram,
             "mixed" => Self::Mixed,
             "live-claim" => Self::LiveClaim,
             "rollback-failed" => Self::RollbackFailed,
@@ -72277,14 +72291,14 @@ fn state_hold_reason(reason: &'static str, f: &StateHoldFacts) -> Option<StateHo
             StateHoldObstacle::Mixed
         }),
         "staging-exists" => Some(StateHoldObstacle::StagingLeft),
-        // foreign-dot-bram, tracked-unknown, live-claim, blocked,
+        // foreign-dot-bram, unmarked-bram, tracked-unknown, live-claim, blocked,
         // ignore-unreadable, ignore-write-failed, and any reason added later.
         other => Some(StateHoldObstacle::from_code(other)),
     }
 }
 
 // The hold decision, pure. Obstacle codes: blocked, tracked-unknown,
-// tracked-bram-files, foreign-dot-bram, mixed (unanswered or "not-now":
+// tracked-bram-files, foreign-dot-bram, unmarked-bram, mixed (unanswered or "not-now":
 // "not-now" no longer suppresses anything), live-claim (only reached when
 // another Bram is live here: call (c)), rollback-failed, staging-left, and the
 // mover's own ignore-unreadable / ignore-write-failed.
@@ -72303,6 +72317,9 @@ fn state_hold_obstacle(
         StateMigrateOutcome::Skipped("already-moved" | "not-repo") => return None,
         StateMigrateOutcome::Skipped("foreign-dot-bram") => {
             return Some(StateHoldObstacle::ForeignDotBram)
+        }
+        StateMigrateOutcome::Skipped("unmarked-bram") => {
+            return Some(StateHoldObstacle::UnmarkedBram)
         }
         StateMigrateOutcome::SelectiveFailed {
             rolled_back: false, ..
@@ -72740,6 +72757,30 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
     // A mixed hold's button is "Move Bram's files": record the answer even
     // when the runtime check withholds the offer (a leftover claim reads as
     // live here; the next startup weighs it by call (c)).
+    // judell/bram#522: the banner's "Mark it as Bram's" is this route under
+    // an unmarked-bram hold. Re-checked here; a foreign folder is never marked.
+    if held == Some(StateHoldObstacle::UnmarkedBram) {
+        let marked = guard_policy::mark_unmarked_bram_dir(root);
+        let line = format!(
+            "op=mark-bram result={}",
+            match &marked {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("failed error={}", e),
+            }
+        );
+        // A held start has no trace file: stderr instead.
+        eprintln!("[state-migrate] {}", line);
+        if let Err(e) = marked {
+            trace(409);
+            return (
+                409,
+                JSON,
+                serde_json::json!({ "ok": false, "error": e })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    }
     let record_move = (offered && needs_choice) || held == Some(StateHoldObstacle::Mixed);
     if record_move {
         if let Err(e) = write_state_move_decision(root, "move", now) {
@@ -72976,8 +73017,12 @@ fn state_migrate_eligibility_with(
 ) -> Result<StateDirPlan, &'static str> {
     if root.join(BRAM_STATE_DIR_NEW).exists() {
         // judell/bram#469: only Bram's own `.bram/` means the move is done.
+        // judell/bram#522: Bram's own folder without its marker is held
+        // too, but as its own obstacle (the user marks it, not renames it).
         return Err(if is_bram_state_dir(root) {
             "already-moved"
+        } else if is_unmarked_bram_dir(root) {
+            "unmarked-bram"
         } else {
             "foreign-dot-bram"
         });
@@ -107316,6 +107361,60 @@ mod worklist_authorization_tests {
         assert!(!root.join(super::BRAM_STATE_DIR_LEGACY).exists());
         assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unmarked_bram_dot_dir_is_held_as_its_own_obstacle() {
+        // judell/bram#522: Bram's own `.bram/` from an older version.
+        let root = state_dir_plan_temp_root();
+        let dot = root.join(super::BRAM_STATE_DIR_NEW);
+        std::fs::create_dir_all(dot.join("worklist-drafts")).unwrap();
+        std::fs::write(dot.join("worklist.json"), r#"{"items":[]}"#).unwrap();
+        assert!(!super::foreign_dot_bram(&root));
+        assert!(super::is_unmarked_bram_dir(&root));
+        assert!(!super::bram_state_dir_exists(&root));
+        assert_eq!(
+            super::state_migrate_eligibility(&root, 0).err(),
+            Some("unmarked-bram")
+        );
+        let plan = super::state_dir_plan(&root);
+        assert_eq!(plan["foreignDotBram"], false);
+        assert_eq!(plan["unmarkedBram"], true);
+        let facts = super::StateHoldFacts {
+            project_ok: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::state_hold_obstacle(
+                &super::StateMigrateOutcome::Skipped("unmarked-bram"),
+                &facts
+            ),
+            Some(super::StateHoldObstacle::UnmarkedBram)
+        );
+        assert_eq!(
+            serde_json::to_value(super::StateHoldObstacle::UnmarkedBram).unwrap(),
+            "unmarked-bram"
+        );
+        // Nothing is written until the user marks it.
+        assert!(!dot.join(".gitignore").exists());
+        assert!(super::guard_policy::mark_unmarked_bram_dir(&root).is_ok());
+        assert_eq!(
+            super::state_migrate_eligibility(&root, 0).err(),
+            Some("already-moved")
+        );
+        // A foreign entry makes it foreign again.
+        let other = state_dir_plan_temp_root();
+        let odot = other.join(super::BRAM_STATE_DIR_NEW);
+        std::fs::create_dir_all(&odot).unwrap();
+        std::fs::write(odot.join("worklist.json"), "{}").unwrap();
+        std::fs::write(odot.join("index-1.json"), "{}").unwrap();
+        assert!(super::foreign_dot_bram(&other));
+        assert_eq!(
+            super::state_migrate_eligibility(&other, 0).err(),
+            Some("foreign-dot-bram")
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[test]

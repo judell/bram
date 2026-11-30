@@ -96,6 +96,44 @@ class StateDirTests(unittest.TestCase):
         self.assertFalse(bram_state.is_bram_state_dir(self.root))
         self.assert_resolves(".bram")
 
+    def _dot(self, files=(), dirs=()) -> Path:
+        dot = self.root / ".bram"
+        dot.mkdir()
+        for f in files:
+            (dot / f).write_text("{}\n")
+        for d in dirs:
+            (dot / d).mkdir()
+        return dot
+
+    def test_unmarked_bram_is_told_from_foreign(self) -> None:
+        # #522: Bram's own entries with real state, no marker.
+        dot = self._dot(["worklist.json", ".bram-port"], ["worklist-drafts"])
+        self.assertTrue(bram_state.is_unmarked_bram_dir(self.root))
+        self.assertFalse(bram_state.is_bram_state_dir(self.root))
+        (dot / "index-1.json").write_text("{}\n")
+        self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
+
+    def test_unmarked_bram_needs_real_state(self) -> None:
+        self._dot([".bram-port"], ["bram-traces"])
+        self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
+
+    def test_unmarked_bram_refuses_a_foreign_gitignore_or_dotfile(self) -> None:
+        dot = self._dot(["worklist.json"])
+        self.assertTrue(bram_state.is_unmarked_bram_dir(self.root))
+        (dot / ".someothertool").write_text("x")
+        self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
+        (dot / ".someothertool").unlink()
+        (dot / ".gitignore").write_text("node_modules\n")
+        self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
+
+    def test_unmarked_bram_ignores_os_junk(self) -> None:
+        dot = self._dot(["worklist.json", ".DS_Store", "Thumbs.db", "._worklist.json"])
+        self.assertTrue(bram_state.is_unmarked_bram_dir(self.root))
+        for f in dot.iterdir():
+            if f.name != ".DS_Store":
+                f.unlink()
+        self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
+
     def test_neither_names_bram(self) -> None:
         self.assert_resolves(".bram")
 

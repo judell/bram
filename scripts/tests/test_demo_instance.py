@@ -159,6 +159,22 @@ class DemoInstanceTests(unittest.TestCase):
                 any(item["id"].startswith(starter) for item in board), starter
             )
 
+    def test_unmarked_bram_starter_hydrates_an_unmarked_dot_bram(self) -> None:
+        # #522: the board in `.bram/`, no marker, no resources/.
+        for layout in (demo.LAYOUT_NEW, demo.LAYOUT_LEGACY):
+            self.new("unmarked", ["unmarked-bram"])
+            demo.use_scenario(self.repo, "unmarked", layout)
+            dot = self.repo / ".bram"
+            self.assertFalse((self.repo / "resources").exists())
+            self.assertFalse((dot / ".gitignore").exists())
+            self.assertFalse((dot / ".migrated-from").exists())
+            board = json.loads((dot / "worklist.json").read_text())["items"]
+            self.assertEqual([i["status"] for i in board], ["proposed"])
+            self.assertTrue((dot / "worklist-drafts" / f"{board[0]['id']}.md").is_file())
+            self.assertTrue(demo.bram_state.is_unmarked_bram_dir(self.repo))
+            self.temp.cleanup()
+            self.setUp()
+
     def test_new_file_left_out_has_untracked_file_and_shared_neighbour(self) -> None:
         self.new("left-out", ["new-file-left-out"])
         new = "demo/new-file-left-out-new.txt"

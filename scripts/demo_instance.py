@@ -71,6 +71,8 @@ LAYOUT_LEGACY = "legacy"
 UNCAPTURED_STATE = {".gitignore", ".migrated-from", ".state-move", "settings.json"}
 RUNTIME_DIR = "bram-demo"
 FORMAT_VERSION = 1
+# Starters whose state folder holds the start (#469, #522): asked for by name.
+HELD_STARTERS = ("foreign-dot-bram", "unmarked-bram")
 # Bare starters are files-only: no board, no git, never part of `--from all`.
 BARE_STARTERS = ("freestyle-survey",)
 FIXTURES_DIR = SOURCE_ROOT / "scripts" / "fixtures"
@@ -107,6 +109,7 @@ STARTERS = (
     "entangled-with-unowned",
     "membership-unanswerable",
     "foreign-dot-bram",
+    "unmarked-bram",
 )
 
 # What membership should answer for each starter, checked by
@@ -220,6 +223,9 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
         "paths": {"demo/{p}.txt": {"owners": ["{p}-board"], "single": (1, 1)}},
         "will_commit": {"{p}-board": (1, 1)},
     },
+    # #522: Bram's own `.bram/` without its marker holds the start, so there is
+    # no membership answer to check.
+    "unmarked-bram": {},
     # #437: a declared file not yet created and an ignored declared file must
     # not stop the compute; the planner owns its edit.
     "membership-unanswerable": {
@@ -386,6 +392,7 @@ def starter_seed(starter: str, prefix: str) -> tuple[str, str]:
         ),
         "entangled-with-unowned": (f"demo/{prefix}.txt", _entangled_unowned(False, False, False)),
         "foreign-dot-bram": (f"demo/{prefix}.txt", "board: base\n"),
+        "unmarked-bram": (f"demo/{prefix}.txt", "board: base\n"),
     }
     try:
         return seeds[starter]
@@ -646,7 +653,7 @@ def live_state_dir(repo: Path) -> Path:
     out there, and a --legacy-layout board (the held start's fixture) stays
     there until the real mover takes it. Nothing else here reads
     `resources/` as live state."""
-    if bram_state.is_bram_state_dir(repo):
+    if bram_state.is_bram_state_dir(repo) or bram_state.is_unmarked_bram_dir(repo):
         return repo / bram_state.STATE_DIR_NEW
     return repo / SCENARIO_STATE
 
@@ -954,6 +961,22 @@ class StarterBuilder:
         self.boundary([item_id])
         self.file(path, "board: changed\n")
         self.boundary([])
+
+    def starter_unmarked_bram(self, prefix: str) -> None:
+        # judell/bram#522: Bram's own `.bram/` from an older version, with its
+        # board (one proposed item and its draft) but neither marker: no
+        # `.gitignore` of `*`, no `.migrated-from`, and no resources/. Bram
+        # must hold the start as `state-held obstacle=unmarked-bram` and offer
+        # "Mark it as Bram's". The hydrate (_settle_state_folder) moves the
+        # board into `.bram/` and writes no marker, whichever layout was asked
+        # for. Not part of `--from all`: it is asked for by name.
+        self.item(
+            f"{prefix}-board",
+            f"demo/{prefix}.txt",
+            "The board line is at baseline.",
+            "Change the board line.",
+            status="proposed",
+        )
 
     def starter_membership_unanswerable(self, prefix: str) -> None:
         # judell/bram#437: two ordinary board shapes that made the membership
@@ -1271,6 +1294,14 @@ def _merge_move(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
+def _asks_unmarked_bram(repo: Path) -> bool:
+    try:
+        meta = read_json(repo / SCENARIO_META)
+    except (OSError, json.JSONDecodeError):
+        return False
+    return "unmarked-bram" in (meta.get("starters") or [])
+
+
 def _settle_state_folder(repo: Path, layout: str) -> None:
     """Put the hydrated board (always checked out under `resources/`) and the
     live port and traces into the layout's state folder.
@@ -1294,6 +1325,20 @@ def _settle_state_folder(repo: Path, layout: str) -> None:
         return
     if run_git(repo, "ls-files", "--", f"{SCENARIO_STATE}/", f"{bram_state.STATE_DIR_NEW}/"):
         raise DemoError("refusing to move a state folder with tracked files")
+    # judell/bram#522: the unmarked-bram starter keeps its board in `.bram/`
+    # with no marker and no resources/, whichever layout was asked for.
+    if _asks_unmarked_bram(repo):
+        new.mkdir(exist_ok=True)
+        if legacy.is_dir():
+            for entry in sorted(legacy.iterdir()):
+                if entry.name in (".gitignore", ".migrated-from"):
+                    entry.unlink()
+                else:
+                    _merge_move(entry, new / entry.name)
+            legacy.rmdir()
+        for marker in (".gitignore", ".migrated-from"):
+            (new / marker).unlink(missing_ok=True)
+        return
     if layout == LAYOUT_LEGACY:
         if new.is_dir():
             # A previous `.bram/` hydrate: carry the live port and traces back.
@@ -1639,12 +1684,13 @@ def new_scenario(
     _clear_claim_refs(repo)
     expanded = list(starters)
     if not expanded:
-        expanded = [s for s in STARTERS if s != "foreign-dot-bram"]
+        expanded = [s for s in STARTERS if s not in HELD_STARTERS]
     elif "all" in expanded:
         if expanded != ["all"]:
             raise DemoError("use --from all by itself, or list individual starters")
-        # foreign-dot-bram pins the board to resources/, so it is asked for by name.
-        expanded = [s for s in STARTERS if s != "foreign-dot-bram"]
+        # foreign-dot-bram pins the board to resources/ and unmarked-bram to an
+        # unmarked .bram/, so each is asked for by name.
+        expanded = [s for s in STARTERS if s not in HELD_STARTERS]
     occurrences: dict[str, int] = {}
     for starter in expanded:
         if starter not in STARTERS:

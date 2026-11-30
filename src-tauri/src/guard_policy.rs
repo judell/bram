@@ -362,6 +362,71 @@ pub fn is_bram_state_dir(root: &Path) -> bool {
         || std::fs::read_to_string(dir.join(".gitignore")).is_ok_and(|s| s.trim() == "*")
 }
 
+/// judell/bram#522: the pure half of `is_unmarked_bram_dir`. `names` are the
+/// top-level entries of an unmarked `.bram/`; `is_bram_entry` says whether a
+/// name is one of Bram's own state entries (the host's `state_dir_entry_for`).
+/// True when every name is Bram's and at least one is real state: the board
+/// (`worklist.json`), its drafts, or the approval record. Any foreign entry
+/// (a CodeExam `index-1.json`) keeps the folder foreign; so does a folder of
+/// only incidental Bram-shaped files (a lone trace or port file).
+pub fn names_are_unmarked_bram(names: &[String], is_bram_entry: &dyn Fn(&str) -> bool) -> bool {
+    const REAL_STATE: [&str; 3] = [
+        "worklist.json",
+        ".worklist-authorization.json",
+        "worklist-drafts",
+    ];
+    // OS-written junk (Finder's `.DS_Store`, Explorer's `Thumbs.db`) is
+    // neutral: neither Bram's nor foreign, and no proof of state.
+    let names: Vec<&String> = names.iter().filter(|n| !is_os_junk(n)).collect();
+    !names.is_empty()
+        && names.iter().all(|n| is_bram_entry(n))
+        && names.iter().any(|n| REAL_STATE.contains(&n.as_str()))
+}
+
+/// Files an operating system drops into any folder it shows.
+fn is_os_junk(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    name == ".DS_Store" || name.starts_with("._") || lower == "thumbs.db" || lower == "desktop.ini"
+}
+
+/// Whether `dir/.bram` is Bram's own folder that lost its marker (an older
+/// Bram adopted a bare `.bram/`): no marker, but everything in it is Bram's
+/// and some of it is real state. `is_bram_state_dir` stays false for it, so
+/// Bram still never adopts it unasked; the user confirms with "Mark it as
+/// Bram's". A `.gitignore` that isn't exactly `*` counts as foreign (Bram
+/// never wrote it). Not for `~/.bram`; callers check the home folder.
+pub fn is_unmarked_bram_dir(root: &Path) -> bool {
+    let dir = root.join(STATE_DIR_NEW);
+    if !dir.is_dir() || is_bram_state_dir(root) || dir.join(".gitignore").exists() {
+        return false;
+    }
+    let Ok(read) = std::fs::read_dir(&dir) else {
+        return false;
+    };
+    let mut names = Vec::new();
+    for entry in read.flatten() {
+        match entry.file_name().into_string() {
+            Ok(name) => names.push(name),
+            Err(_) => return false,
+        }
+    }
+    names_are_unmarked_bram(&names, &|n| {
+        // Only entries Bram names: the catch-all "any dotfile" entry would let
+        // another tool's `.someothertool` pass as Bram's.
+        crate::state_dir_entry_for(n)
+            .is_some_and(|e| e.kind != crate::OwnedKind::DotfilesUnderStateRoot)
+    })
+}
+
+/// Write the marker an unmarked Bram folder lacks: `.gitignore` of exactly
+/// `*\n`. Re-checks the predicate, so a foreign folder is never touched.
+pub fn mark_unmarked_bram_dir(root: &Path) -> Result<(), String> {
+    if !is_unmarked_bram_dir(root) {
+        return Err("not-unmarked-bram".to_string());
+    }
+    std::fs::write(root.join(STATE_DIR_NEW).join(".gitignore"), "*\n").map_err(|e| e.to_string())
+}
+
 /// Whether `dir/.bram` is a project state folder (it is Bram's, and isn't
 /// `~/.bram`).
 fn has_project_bram_dir(dir: &Path, home: Option<&Path>) -> bool {
@@ -381,6 +446,9 @@ fn foreign_dot_bram_hint(root: &Path) -> Option<String> {
     let dot = root.join(STATE_DIR_NEW);
     if !dot.is_dir() || is_bram_state_dir(root) || is_home(root, home_dir().as_deref()) {
         return None;
+    }
+    if is_unmarked_bram_dir(root) {
+        return Some("\n  - This project's .bram/ folder looks like Bram's own but is missing its marker, so Bram hasn't started on this project and there is no worklist to cover this. The user can click \"Mark it as Bram's\" in the banner (judell/bram#522).".to_string());
     }
     Some("\n  - A folder named .bram/ that isn't Bram's is in the way, so Bram hasn't started on this project and there is no worklist to cover this. The user can rename that folder and relaunch Bram (judell/bram#469).".to_string())
 }
@@ -10685,6 +10753,122 @@ mod state_dir_tests {
             .contains("isn't Bram's"));
         mark_dot_bram(&root.join(".bram"));
         assert!(foreign_dot_bram_hint(&root).is_none());
+    }
+
+    fn unmarked_fixture(name: &str, files: &[&str], dirs: &[&str]) -> PathBuf {
+        let root = scratch(name);
+        let dot = root.join(".bram");
+        std::fs::create_dir_all(&dot).unwrap();
+        for f in files {
+            std::fs::write(dot.join(f), "{}").unwrap();
+        }
+        for d in dirs {
+            std::fs::create_dir_all(dot.join(d)).unwrap();
+        }
+        root
+    }
+
+    #[test]
+    fn unmarked_bram_dir_is_told_from_a_foreign_one() {
+        // judell/bram#522: Bram's own entries with real state, no marker.
+        let root = unmarked_fixture(
+            "unmarked-bram",
+            &[
+                "worklist.json",
+                ".worklist-authorization.json",
+                ".bram-port",
+            ],
+            &["worklist-drafts", "bram-traces"],
+        );
+        assert!(is_unmarked_bram_dir(&root));
+        // Still not adopted, and the hint doesn't call it foreign.
+        assert!(!is_bram_state_dir(&root));
+        assert!(!has_state_dir(&root));
+        let hint = foreign_dot_bram_hint(&root).unwrap();
+        assert!(!hint.contains("isn't Bram's"));
+        assert!(hint.contains("Mark it as Bram's"));
+        // A foreign entry (the CodeExam case) keeps it foreign.
+        std::fs::write(root.join(".bram/index-1.json"), "{}").unwrap();
+        assert!(!is_unmarked_bram_dir(&root));
+        assert!(foreign_dot_bram_hint(&root)
+            .unwrap()
+            .contains("isn't Bram's"));
+        // Marking refuses a foreign folder and writes nothing.
+        assert!(mark_unmarked_bram_dir(&root).is_err());
+        assert!(!root.join(".bram/.gitignore").exists());
+    }
+
+    #[test]
+    fn unmarked_bram_dir_needs_real_state_and_no_foreign_gitignore() {
+        // Bram-shaped files but no board, drafts or approval record: foreign.
+        let root = unmarked_fixture("unmarked-no-state", &[".bram-port"], &["bram-traces"]);
+        assert!(!is_unmarked_bram_dir(&root));
+        // An empty folder is foreign too.
+        let empty = unmarked_fixture("unmarked-empty", &[], &[]);
+        assert!(!is_unmarked_bram_dir(&empty));
+        // A .gitignore that isn't the marker was not Bram's doing.
+        let other = unmarked_fixture("unmarked-gitignore", &["worklist.json"], &[]);
+        std::fs::write(other.join(".bram/.gitignore"), "node_modules\n").unwrap();
+        assert!(!is_unmarked_bram_dir(&other));
+        // The pure rule, with Windows-looking names left out of play: only
+        // top-level names are classified.
+        let bram = |n: &str| n.starts_with("worklist") || n == ".bram-port";
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(names_are_unmarked_bram(&names(&["worklist.json"]), &bram));
+        assert!(!names_are_unmarked_bram(&names(&[".bram-port"]), &bram));
+        assert!(!names_are_unmarked_bram(
+            &names(&["worklist.json", "index-1.json"]),
+            &bram
+        ));
+        assert!(!names_are_unmarked_bram(&[], &bram));
+    }
+
+    #[test]
+    fn another_tools_dotfile_keeps_the_folder_foreign() {
+        let root = unmarked_fixture("unmarked-dotfile", &["worklist.json"], &[]);
+        assert!(is_unmarked_bram_dir(&root));
+        std::fs::write(root.join(".bram/.someothertool"), "x").unwrap();
+        assert!(!is_unmarked_bram_dir(&root));
+        // Dotfiles Bram writes by name still count.
+        let ok = unmarked_fixture(
+            "unmarked-bram-dotfiles",
+            &[
+                "worklist.json",
+                ".bram-port",
+                ".inflight-claim.json",
+                ".worklist-authorization.json",
+                ".host-notes.json",
+            ],
+            &[],
+        );
+        assert!(is_unmarked_bram_dir(&ok));
+    }
+
+    #[test]
+    fn os_junk_is_neutral_in_the_unmarked_rule() {
+        let root = unmarked_fixture(
+            "unmarked-junk",
+            &["worklist.json", ".DS_Store", "Thumbs.db", "._worklist.json"],
+            &[],
+        );
+        assert!(is_unmarked_bram_dir(&root));
+        let alone = unmarked_fixture("unmarked-junk-alone", &[".DS_Store", "DESKTOP.INI"], &[]);
+        assert!(!is_unmarked_bram_dir(&alone));
+    }
+
+    #[test]
+    fn marking_an_unmarked_bram_dir_writes_the_marker_and_changes_nothing_else() {
+        let root = unmarked_fixture("unmarked-mark", &["worklist.json"], &["worklist-drafts"]);
+        assert!(mark_unmarked_bram_dir(&root).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(root.join(".bram/.gitignore")).unwrap(),
+            "*\n"
+        );
+        assert!(is_bram_state_dir(&root));
+        assert!(!is_unmarked_bram_dir(&root));
+        assert!(root.join(".bram/worklist.json").exists());
+        // Already marked: nothing more to mark.
+        assert!(mark_unmarked_bram_dir(&root).is_err());
     }
 
     fn managed(name: &str, folder: &str) -> PathBuf {

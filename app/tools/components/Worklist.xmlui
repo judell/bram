@@ -433,6 +433,17 @@
       padding="$space-3"
       border="1px solid $color-surface-200"
       borderRadius="$borderRadius">
+      <IsolatedDraftEditor
+        id="w2NewItemEditor"
+        placeholder="Describe what the item should change"
+        minRows="2"
+        maxRows="16"
+        width="100%"
+        autoFocus="true"
+        voiceTarget="new-item"
+        pasteTarget="new-item"
+        inlineImagePreview="true"
+        voiceTooltip="Dictate worklist item" />
       <Select
         when="{!!w2OpenIssues.value}"
         placeholder="Optional: cite an open issue"
@@ -448,16 +459,6 @@
           <Text width="100%" textAlign="start" value="{$item.label}" />
         </property>
       </Select>
-      <IsolatedDraftEditor
-        id="w2NewItemEditor"
-        placeholder="Describe what the item should change"
-        minRows="2"
-        maxRows="16"
-        width="100%"
-        voiceTarget="new-item"
-        pasteTarget="new-item"
-        inlineImagePreview="true"
-        voiceTooltip="Dictate worklist item" />
       <HStack gap="$space-2">
         <Button
           label="Propose item"

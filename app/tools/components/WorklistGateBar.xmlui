@@ -1,4 +1,4 @@
-<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}">
+<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}">
   <!-- issue-278: the Worklist gate, in the Footer.
        The gate row cannot be pinned where it lived - `position: sticky` cannot
        escape its containing block, and `dock` needs a bounded parent height
@@ -362,19 +362,35 @@
       width="fit-content"
       textAlign="left"
       fontSize="$fontSize-sm"
-      color="$textColor-secondary"
-      value="{window.__bramGateDelegatedLine(gateClaim.value, gateSel.value, gateWorklist.value.items)}" />
-    <!-- delegated-release-warns-while-subagent-runs: while the roster says
-         the bound subagent is still running, Release asks first, inline (no
-         browser dialog). gateReleaseAsk holds the agent ids asked about.
-         https://www.xmlui.org/docs/howto/communicate-between-sibling-components -->
-    <Button
-      when="{window.__bramDelegatedReleasable(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
-      size="xs"
-      variant="outlined"
-      label="Release"
-      tooltip="Use when the subagent was cancelled or has finished but its stop never arrived. Releasing now means anything it still writes won't count toward this item."
-      onClick="gateReleaseAsk = window.__bramDelegatedReleaseClick(gateClaim.value, gateSel.value, gateAgents.value)" />
+      color="{window.__bramGateDelegatedColor(gateClaim.value, gateSel.value)}"
+      value="{window.__bramGateDelegatedLine(gateClaim.value, gateSel.value, gateWorklist.value.items, gateAgents.value)}" />
+    <HStack gap="$space-2">
+      <!-- delegated-release-after-deferred-stop: Stop asks Claude to TaskStop
+           a subagent whose leftover command looks stuck. Shown only while the
+           deferral is stalled and the subagent's session is the live one.
+           gateStopAsked holds the agent ids already asked about, so a second
+           click can't send a second message.
+           https://www.xmlui.org/docs/reference/components/Button -->
+      <Button
+        when="{window.__bramDelegatedStopShown(gateClaim.value, gateSel.value, gateAgents.value)}"
+        size="xs"
+        variant="outlined"
+        label="{window.__bramDelegatedStopLabel(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)}"
+        enabled="{!window.__bramDelegatedStopPending(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)}"
+        tooltip="Asks Claude to stop the subagent with TaskStop, which ends its command. The item unlocks by itself when it does."
+        onClick="gateStopAsked = window.__bramDelegatedStopClick(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)" />
+      <!-- delegated-release-warns-while-subagent-runs: while the roster says
+           the bound subagent is still running, Release asks first, inline (no
+           browser dialog). gateReleaseAsk holds the agent ids asked about.
+           https://www.xmlui.org/docs/howto/communicate-between-sibling-components -->
+      <Button
+        when="{window.__bramDelegatedReleasable(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
+        size="xs"
+        variant="outlined"
+        label="Release"
+        tooltip="{window.__bramDelegatedReleaseTip(gateClaim.value, gateSel.value, gateAgents.value)}"
+        onClick="gateReleaseAsk = window.__bramDelegatedReleaseClick(gateClaim.value, gateSel.value, gateAgents.value)" />
+    </HStack>
     <VStack
       when="{window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
       horizontalAlignment="center"

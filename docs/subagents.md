@@ -107,6 +107,69 @@ false completion. Keep that rule for the new providers:
   2026-11-20 23:05 on Claude Code 2.1.330, agent `a1b736f62e6664483`, five
   seconds after the interim notice and three minutes before its resume), so
   for that shape the flag means "stopped", not "done".
+- **Claude's TaskStop of the agent is a finish** (`st_parent_task_stopped_after`,
+  `finished_via: task-stopped`). The parent records it as a tool result whose
+  `toolUseResult` holds the agent's id as `task_id`, `task_type: "local_agent"`
+  and "Successfully stopped task". It fires no hook and no task-notification
+  (Claude Code 2.1.332, 2026-11-30 19:14:21Z), so this record is the only
+  evidence. A TaskStop of a shell (`local_bash`) doesn't count.
+- **A quiet, unbound, stopped agent finishes even while "paused".** The stop
+  rule (stop newer than the latest start, then 30 minutes with no write or
+  stop) is checked before the interim-notice pause, since the stop rule
+  exists for exactly that agent.
+
+## A deferred stop and how it ends
+
+A bound subagent that stops while background tasks of its own are still
+running is paused, not done: the host keeps its binding and records a
+`deferral` on it in `.delegated-bindings.json` (`sinceMs`, the task ids it
+waits on, and Claude Code's task output folder once the parent's interim
+notice names it). Before 2026-11-30, the only way out was a later
+`SubagentStop` after the subagent resumed, or a hand **Release**. That day the
+task (`strings` reading stdin, backgrounded by the harness after 120 s) could
+never finish, and the orchestrator's TaskStop fired no hook.
+
+The deferral now ends when:
+
+- **The subagent resumes** (`SubagentStart`): the deferral clears, and its
+  next stop decides again.
+- **The parent's TaskStop names it** (`op=release reason=task-stopped`).
+- A final `SubagentStop`, as before (`reason=stop`).
+
+A command that dies on its own, with no TaskStop and no resume, ends nothing:
+it writes no more output, so the line turns stalled and **Stop** or
+**Release** ends the deferral. A rule that released when every deferred
+task's output file ended `[killed]` was built and cut before commit
+(2026-11-30): never seen live, and Stop covers the case in one click.
+
+No timer releases a bound agent. Instead the gate line says what it waits on,
+and once the work looks stuck it names **Release** in warning color:
+
+- **Output basis** (preferred): the deferred tasks' output files
+  (`<output folder>/<task-id>.output`) haven't changed for 10 minutes.
+- **Age basis** (fallback, when no output file is found): the deferral is 20
+  minutes old.
+
+`/__inflight`'s `delegated` rows carry the host's view as `deferral:
+{sinceMs, quietMs, stalled, basis}`, so the pane reads no clock. The spine
+tick re-checks every 5 s and signals `inflight-claim-changed` when a deferral
+turns stalled, and again each time its minutes of quiet move, so the line's
+"in N minutes" keeps up. The row's status says the same thing ("Subagent
+waiting on a command", then "Subagent's command looks stuck") instead of
+"Subagent working". `BRAM_DEFERRAL_STALL_OUTPUT_MS` and
+`BRAM_DEFERRAL_STALL_AGE_MS` shorten the thresholds for a demo run.
+
+Once stalled, a **Stop** button sits beside Release when the subagent's
+parent session is the live one (the row's `sessionId` equals `/__agents`'
+`sessionId`): only that Claude can TaskStop the agent. A click sends Claude
+a plain chat message naming the item, the subagent and its agent id and
+asking for TaskStop, then reads "Stopping…" until the host releases the
+binding through `reason=task-stopped`. In any other session the line names
+Release alone. Release leaves the command running; Stop ends it.
+
+Only Claude defers: its `SubagentStop` is the only hook that reports
+`background_tasks`, and only its `SubagentStart` creates bindings. Codex,
+OpenCode and Antigravity have no deferral to end.
 
 ## Failure classes to design against
 

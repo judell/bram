@@ -54797,9 +54797,10 @@ fn st_subagent_state(
     if parent_finished {
         return "finished";
     }
-    if st_subagent_paused_now(paused_at_ms, updated_at_ms) {
-        return "waiting";
-    }
+    // Before the pause rule: the stop rule exists for exactly the agent that
+    // stopped on its own background work (443a4ec8), and the pause rule added
+    // after it (9093ddbe) kept that agent `waiting` for good (2026-11-30,
+    // af0a0bcc852797b4b after a hand release).
     if !bound {
         if let Some(stop) = last_stop_ms {
             if stop > last_start_ms.unwrap_or(0)
@@ -54808,6 +54809,9 @@ fn st_subagent_state(
                 return "finished";
             }
         }
+    }
+    if st_subagent_paused_now(paused_at_ms, updated_at_ms) {
+        return "waiting";
     }
     st_subagent_state_str(false, updated_at_ms, now_ms)
 }
@@ -54905,6 +54909,49 @@ mod subagent_pause_rule_tests {
             NOW,
         );
         assert_eq!(s, "running");
+    }
+
+    // delegated-release-after-deferred-stop: an unbound agent that stopped on
+    // its own background work and stayed quiet past the stop window is
+    // finished, though the interim notice still reads as a pause.
+    #[test]
+    fn a_quiet_unbound_paused_agent_finishes_after_the_stop_window() {
+        use super::SUBAGENT_STOPPED_IDLE_MS as IDLE;
+        let stop = NOW - IDLE - 1;
+        let last_write = stop - 1_000;
+        let paused = Some(stop + 500);
+        let s = st_subagent_state(
+            false,
+            false,
+            Some(stop - 60_000),
+            Some(stop),
+            paused,
+            last_write,
+            NOW,
+        );
+        assert_eq!(s, "finished");
+        // Bound: still waits (the deferral ends it, or Release).
+        let s = st_subagent_state(
+            false,
+            true,
+            Some(stop - 60_000),
+            Some(stop),
+            paused,
+            last_write,
+            NOW,
+        );
+        assert_eq!(s, "waiting");
+        // Inside the window: still paused.
+        let s = st_subagent_state(
+            false,
+            false,
+            Some(stop - 60_000),
+            Some(stop),
+            paused,
+            last_write,
+            stop + 60_000,
+        );
+        assert_eq!(s, "waiting");
     }
 
     #[test]
@@ -55616,6 +55663,9 @@ struct ParentScan {
     key: Option<(PathBuf, u64, i64)>,
     text: String,
     per_agent: std::collections::HashMap<(String, Option<i64>), (bool, Option<i64>)>,
+    // delegated-release-after-deferred-stop: (TaskStop time, task output
+    // folder) per (agent, latest start).
+    stops: std::collections::HashMap<(String, Option<i64>), (Option<i64>, Option<String>)>,
     // Reads performed; tests pin that an unchanged file is not re-read.
     reads: u64,
 }
@@ -55637,6 +55687,7 @@ impl ParentScan {
             // pushes a row toward waiting, never toward a false finish.
             self.text = std::fs::read_to_string(path).unwrap_or_default();
             self.per_agent.clear();
+            self.stops.clear();
             self.key = key;
             self.reads += 1;
         }
@@ -55654,6 +55705,25 @@ impl ParentScan {
             st_parent_interim_pause_after(&self.text, agent_id, last_start_ms),
         );
         self.per_agent.insert(key, v);
+        v
+    }
+
+    // (when the parent's TaskStop stopped the agent since its latest start,
+    // the folder its task output files live in).
+    fn stop_lookup(
+        &mut self,
+        agent_id: &str,
+        last_start_ms: Option<i64>,
+    ) -> (Option<i64>, Option<String>) {
+        let key = (agent_id.to_string(), last_start_ms);
+        if let Some(v) = self.stops.get(&key) {
+            return v.clone();
+        }
+        let v = (
+            st_parent_task_stopped_after(&self.text, agent_id, last_start_ms),
+            st_parent_task_output_dir(&self.text, agent_id),
+        );
+        self.stops.insert(key, v.clone());
         v
     }
 }
@@ -55760,6 +55830,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
     session_path: &Path,
     scan: &mut ParentScan,
     now_ms: i64,
+    evidence: &mut Vec<DeferralEvidence>,
 ) -> Vec<SubagentState> {
     let to_ms = |t: std::time::SystemTime| -> i64 { system_time_ms(t).unwrap_or(0) };
     let mut agents: Vec<SubagentState> = Vec::new();
@@ -55806,11 +55877,27 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         let last_start = start_rec.map(|r| r.last_start_ms);
         let bound = bindings.bindings.contains_key(&sf.agent_id);
         let (notice_finished, paused_at_ms) = scan.lookup(&sf.agent_id, last_start);
+        // delegated-release-after-deferred-stop: the parent's TaskStop ended
+        // it. A bound agent's binding is released right after this refresh
+        // (delegated_settle_deferrals), so the live binding doesn't veto.
+        let (stopped_at_ms, output_dir) = scan.stop_lookup(&sf.agent_id, last_start);
+        if bindings
+            .bindings
+            .get(&sf.agent_id)
+            .is_some_and(|b| b.deferral.is_some())
+        {
+            evidence.push(DeferralEvidence {
+                agent: sf.agent_id.clone(),
+                stopped_at_ms,
+                output_dir,
+            });
+        }
         // issue-505: the parent's notice, or (foreground shape only) the
         // sidecar's own flag — see st_sidecar_finished. A live binding
         // still vetoes either.
         let sidecar_finished = st_sidecar_finished(&meta.request_shape, meta.finished);
-        let parent_finished = st_roster_parent_finished(bound, notice_finished || sidecar_finished);
+        let parent_finished = stopped_at_ms.is_some()
+            || st_roster_parent_finished(bound, notice_finished || sidecar_finished);
         let state = st_subagent_state(
             parent_finished,
             bound,
@@ -55822,6 +55909,8 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         );
         let finished_via = if state != "finished" {
             ""
+        } else if stopped_at_ms.is_some() {
+            "task-stopped"
         } else if parent_finished && notice_finished {
             "notice"
         } else if parent_finished {
@@ -55866,10 +55955,11 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
     let now_ms = unix_now_ms();
     let mut spine = state.0.lock().unwrap_or_else(|e| e.into_inner());
     let session_changed = session_path != spine.session_path;
+    let mut evidence = Vec::new();
     let next = match session_path.as_ref() {
         Some(p) => {
             let mut scan = std::mem::take(&mut spine.scan);
-            let rows = st_gather_subagent_rows(app, p, &mut scan, now_ms);
+            let rows = st_gather_subagent_rows(app, p, &mut scan, now_ms, &mut evidence);
             spine.scan = scan;
             rows
         }
@@ -55881,6 +55971,10 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
     drop(spine);
     for t in &transitions {
         app.trace("subagents", t);
+    }
+    // After the lock: a release signals, and its listeners refresh the spine.
+    if !evidence.is_empty() {
+        delegated_settle_deferrals(app, evidence);
     }
     if transitions.is_empty() && !session_changed {
         return false;
@@ -81294,6 +81388,31 @@ struct DelegatedBinding {
         skip_serializing_if = "Vec::is_empty"
     )]
     narrowed_from: Vec<String>,
+    // delegated-release-after-deferred-stop: set when the subagent stopped
+    // with its own background tasks still running (the stop was deferred),
+    // cleared when it resumes. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    deferral: Option<DelegatedDeferral>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DelegatedDeferral {
+    // When the deferred stop arrived.
+    #[serde(rename = "sinceMs", default)]
+    since_ms: i64,
+    // The background task ids the stop waited on (its own, per
+    // own_pending_task_ids).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tasks: Vec<String>,
+    // Claude Code's folder of task output files (`…/tasks/`), learned from
+    // the parent's interim notice once it lands. Empty until then, and for
+    // good when it can't be found: the stalled check then falls back to age.
+    #[serde(
+        rename = "outputDir",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    output_dir: String,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -82112,6 +82231,173 @@ fn delegated_release<R: tauri::Runtime>(
     release_locked(&g, &files, app, scope, reason, false)
 }
 
+// delegated-release-after-deferred-stop: change one bound agent's deferral
+// (set at a deferred stop, cleared at a resume, its output folder filled in
+// once known). A no-op for an agent with no binding. Signals the gate when the
+// row it reads changed.
+fn delegated_update_deferral<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    agent: &str,
+    update: impl FnOnce(&mut Option<DelegatedDeferral>),
+) -> bool {
+    let Some(files) = claim_files(app) else {
+        return false;
+    };
+    let _g = claim_lock();
+    let mut b = read_delegated_bindings_at(&files.bindings);
+    let Some(binding) = b.bindings.get_mut(agent) else {
+        return false;
+    };
+    let before = binding.deferral.clone();
+    update(&mut binding.deferral);
+    if binding.deferral == before || !write_delegated_bindings_at(&files.bindings, &b) {
+        return false;
+    }
+    emit_replayable_signal(app, "inflight-claim-changed");
+    true
+}
+
+fn deferral_task_output_path(d: &DelegatedDeferral, task: &str) -> Option<PathBuf> {
+    if d.output_dir.is_empty() || task.is_empty() || task.contains(['/', '\\', '.']) {
+        return None;
+    }
+    Some(PathBuf::from(&d.output_dir).join(format!("{}.output", task)))
+}
+
+// The newest mtime among the deferred tasks' output files, if any was found.
+fn deferral_last_output_ms(d: &DelegatedDeferral) -> Option<i64> {
+    d.tasks
+        .iter()
+        .filter_map(|t| deferral_task_output_path(d, t))
+        .filter_map(|p| std::fs::metadata(p).ok()?.modified().ok())
+        .filter_map(system_time_ms)
+        .max()
+}
+
+fn deferral_view_now(d: &DelegatedDeferral, now_ms: i64) -> DeferralView {
+    deferral_view(
+        d.since_ms,
+        deferral_last_output_ms(d),
+        now_ms,
+        deferral_stall_threshold_ms("BRAM_DEFERRAL_STALL_OUTPUT_MS", DEFERRAL_STALL_OUTPUT_MS),
+        deferral_stall_threshold_ms("BRAM_DEFERRAL_STALL_AGE_MS", DEFERRAL_STALL_AGE_MS),
+    )
+}
+
+// What the spine learned about a bound agent's deferral from the parent
+// transcript, acted on after the spine lock drops (a release refreshes it).
+struct DeferralEvidence {
+    agent: String,
+    stopped_at_ms: Option<i64>,
+    output_dir: Option<String>,
+}
+
+// Agents whose deferral currently reads stalled, with the whole minutes of
+// quiet the gate line last showed. A flip is traced once; a flip or a new
+// minute signals the gate, so its "in N minutes" keeps up (the pane reads no
+// clock).
+fn deferral_stalled_cell() -> &'static Mutex<std::collections::BTreeMap<String, i64>> {
+    static CELL: OnceLock<Mutex<std::collections::BTreeMap<String, i64>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(std::collections::BTreeMap::new()))
+}
+
+// Run after each spine refresh: end deferrals the evidence ends, fill in the
+// output folder, and signal the gate when a deferral turns stalled (or stops
+// being so).
+fn delegated_settle_deferrals<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    evidence: Vec<DeferralEvidence>,
+) {
+    let now = unix_now_ms();
+    for e in &evidence {
+        if let Some(dir) = e.output_dir.as_ref() {
+            delegated_update_deferral(app, &e.agent, |d| {
+                if let Some(d) = d.as_mut() {
+                    if d.output_dir.is_empty() {
+                        d.output_dir = dir.clone();
+                    }
+                }
+            });
+        }
+    }
+    let bindings = read_delegated_bindings(app);
+    let mut stalled_now = std::collections::BTreeMap::new();
+    for e in &evidence {
+        let Some(d) = bindings
+            .bindings
+            .get(&e.agent)
+            .and_then(|b| b.deferral.as_ref())
+        else {
+            continue;
+        };
+        // The parent's TaskStop of the agent ends the deferral. Nothing else
+        // does short of a resume and its final stop: a command that dies on
+        // its own reads stuck, and the gate's Stop or Release ends it.
+        if e.stopped_at_ms.is_some() {
+            delegated_release(
+                app,
+                ReleaseScope::Agents(&[e.agent.clone()]),
+                "task-stopped",
+            );
+            continue;
+        }
+        let view = deferral_view_now(d, now);
+        if view.stalled {
+            stalled_now.insert(e.agent.clone(), view.quiet_ms / 60_000);
+        }
+    }
+    let (flipped, minute_moved): (Vec<(String, bool)>, bool) = {
+        let Ok(mut prev) = deferral_stalled_cell().lock() else {
+            return;
+        };
+        let mut out: Vec<(String, bool)> = stalled_now
+            .keys()
+            .filter(|a| !prev.contains_key(*a))
+            .map(|a| (a.clone(), true))
+            .collect();
+        out.extend(
+            prev.keys()
+                .filter(|a| !stalled_now.contains_key(*a))
+                .map(|a| (a.clone(), false)),
+        );
+        let moved = stalled_now
+            .iter()
+            .any(|(a, m)| prev.get(a).is_some_and(|p| p != m));
+        *prev = stalled_now;
+        (out, moved)
+    };
+    if flipped.is_empty() {
+        if minute_moved {
+            emit_replayable_signal(app, "inflight-claim-changed");
+        }
+        return;
+    }
+    for (agent, stalled) in &flipped {
+        if *stalled {
+            if let Some(d) = bindings
+                .bindings
+                .get(agent)
+                .and_then(|b| b.deferral.as_ref())
+            {
+                let v = deferral_view_now(d, now);
+                app.trace(
+                    "delegated",
+                    &format!(
+                        "op=deferral-stalled agent={} basis={} quiet_ms={}",
+                        agent, v.basis, v.quiet_ms
+                    ),
+                );
+            }
+        } else {
+            app.trace(
+                "delegated",
+                &format!("op=deferral-unstalled agent={}", agent),
+            );
+        }
+    }
+    emit_replayable_signal(app, "inflight-claim-changed");
+}
+
 // The force variant: release every binding and clear the claim. Only for
 // evidence the spawning session is gone.
 fn delegated_release_all_and_clear<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
@@ -82465,12 +82751,22 @@ fn delegated_inflight_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
             } else {
                 b.agent_type.clone()
             };
+            // delegated-release-after-deferred-stop: computed here, so the
+            // pane's line reads no clock.
+            let deferral = b
+                .deferral
+                .as_ref()
+                .map(|d| deferral_view_now(d, unix_now_ms()));
             serde_json::json!({
                 "agentId": agent,
                 "ids": b.ids,
                 "agentType": agent_type,
                 "description": description,
                 "boundAtMs": b.bound_at_ms,
+                // The parent session, so the pane offers Stop only where the
+                // Claude that can TaskStop this agent is the live one.
+                "sessionId": b.session_id,
+                "deferral": deferral,
             })
         })
         .collect()
@@ -82560,6 +82856,260 @@ fn background_status_finished(status: &str) -> bool {
             | "canceled"
             | "exited"
     )
+}
+
+// --- delegated-release-after-deferred-stop ---------------------------------
+//
+// A deferred stop waited for the subagent to resume and stop again. That
+// never came on 2026-11-30: its own task (`strings` reading stdin, moved to
+// the background after 120 s as b1vp5egyo) could not finish, and the
+// orchestrator's TaskStop at 19:14:21 killed both without firing a hook. So a
+// deferral now also ends on evidence the host can read, and says when the
+// work it waits on looks stuck.
+
+// The ids `pending_own_background_tasks` counts: unfinished, not a subagent,
+// and named in the subagent's own transcript.
+fn own_pending_task_ids(tasks: Option<&serde_json::Value>, transcript: &str) -> Vec<String> {
+    tasks
+        .and_then(|v| v.as_array())
+        .into_iter()
+        .flatten()
+        .filter(|t| {
+            let kind = t.get("type").and_then(|v| v.as_str()).unwrap_or("?");
+            let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
+            kind != "subagent" && !background_status_finished(status)
+        })
+        .filter_map(|t| t.get("id").and_then(|v| v.as_str()))
+        .filter(|id| !id.is_empty() && transcript.contains(id))
+        .map(String::from)
+        .collect()
+}
+
+// When the parent's TaskStop stopped this agent, after its latest start: a
+// record whose `toolUseResult` names the agent as `task_id`, with
+// `task_type: "local_agent"` and a "Successfully stopped task" message
+// (Claude Code 2.1.332, 2026-11-30 19:14:21Z). A TaskStop of a shell
+// (`local_bash`) doesn't count.
+fn st_parent_task_stopped_after(
+    session_text: &str,
+    agent_id: &str,
+    last_start_ms: Option<i64>,
+) -> Option<i64> {
+    if agent_id.is_empty() {
+        return None;
+    }
+    let needle = format!("Successfully stopped task: {}", agent_id);
+    let mut latest: Option<i64> = None;
+    for line in session_text.lines() {
+        if !line.contains(needle.as_str()) {
+            continue;
+        }
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(result) = rec.get("toolUseResult") else {
+            continue;
+        };
+        let field = |k: &str| result.get(k).and_then(|v| v.as_str()).unwrap_or("");
+        if field("task_id") != agent_id
+            || field("task_type") != "local_agent"
+            || !field("message").starts_with("Successfully stopped task")
+        {
+            continue;
+        }
+        let Some(t) = rec
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_to_epoch_ms)
+        else {
+            continue;
+        };
+        if last_start_ms.is_some_and(|s| t < s) {
+            continue;
+        }
+        latest = Some(latest.map_or(t, |l| l.max(t)));
+    }
+    latest
+}
+
+// The folder holding Claude Code's task output files, from the
+// `<output-file>…/tasks/<agent>.output</output-file>` the parent's
+// notifications carry for this agent. The agent's own background tasks
+// write beside it, as `<task-id>.output`.
+fn st_parent_task_output_dir(session_text: &str, agent_id: &str) -> Option<String> {
+    if agent_id.is_empty() {
+        return None;
+    }
+    let tail = format!("{}.output</output-file>", agent_id);
+    let end = session_text.find(tail.as_str())?;
+    let open = session_text[..end].rfind("<output-file>")? + "<output-file>".len();
+    // JSON escapes a Windows path's backslashes.
+    let dir = session_text[open..end].replace("\\\\", "\\");
+    let dir = dir.trim_end_matches(['/', '\\']);
+    (!dir.is_empty()).then(|| dir.to_string())
+}
+
+// How quiet the deferred work must be before the gate line calls it stuck.
+// Output basis: the deferred tasks' output files haven't changed. Age basis
+// (no output file found): the deferral itself is this old. Env overrides
+// (milliseconds) shorten them for a demo run.
+const DEFERRAL_STALL_OUTPUT_MS: i64 = 10 * 60_000;
+const DEFERRAL_STALL_AGE_MS: i64 = 20 * 60_000;
+
+fn deferral_stall_threshold_ms(var: &str, default_ms: i64) -> i64 {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(default_ms)
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+struct DeferralView {
+    #[serde(rename = "sinceMs")]
+    since_ms: i64,
+    #[serde(rename = "quietMs")]
+    quiet_ms: i64,
+    stalled: bool,
+    // "output" | "age"
+    basis: &'static str,
+}
+
+// `last_output_ms`: the newest mtime among the deferred tasks' output files,
+// when any was found.
+fn deferral_view(
+    since_ms: i64,
+    last_output_ms: Option<i64>,
+    now_ms: i64,
+    output_threshold_ms: i64,
+    age_threshold_ms: i64,
+) -> DeferralView {
+    match last_output_ms {
+        Some(out) => {
+            let quiet = now_ms.saturating_sub(out.max(since_ms)).max(0);
+            DeferralView {
+                since_ms,
+                quiet_ms: quiet,
+                stalled: quiet >= output_threshold_ms,
+                basis: "output",
+            }
+        }
+        None => {
+            let quiet = now_ms.saturating_sub(since_ms).max(0);
+            DeferralView {
+                since_ms,
+                quiet_ms: quiet,
+                stalled: quiet >= age_threshold_ms,
+                basis: "age",
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod deferral_tests {
+    use super::*;
+
+    // The parent's TaskStop result as Claude Code 2.1.332 wrote it.
+    fn task_stop(agent: &str, kind: &str, iso: &str) -> String {
+        format!(
+            "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[]}},\"timestamp\":\"{iso}\",\"toolUseResult\":{{\"message\":\"Successfully stopped task: {agent} (work)\",\"task_id\":\"{agent}\",\"task_type\":\"{kind}\",\"command\":\"work\"}}}}\n"
+        )
+    }
+
+    #[test]
+    fn task_stop_of_the_agent_after_its_start_counts() {
+        let text = task_stop(
+            "af0a0bcc852797b4b",
+            "local_agent",
+            "2026-11-30T19:14:21.859Z",
+        ) + &task_stop("b1vp5egyo", "local_bash", "2026-11-30T19:15:00Z");
+        let at = parse_iso_to_epoch_ms("2026-11-30T19:14:21.859Z").unwrap();
+        assert_eq!(
+            st_parent_task_stopped_after(&text, "af0a0bcc852797b4b", None),
+            Some(at)
+        );
+        assert_eq!(
+            st_parent_task_stopped_after(&text, "af0a0bcc852797b4b", Some(at - 1)),
+            Some(at)
+        );
+        // Stopped before a later start (a resume): not this round's stop.
+        assert_eq!(
+            st_parent_task_stopped_after(&text, "af0a0bcc852797b4b", Some(at + 1)),
+            None
+        );
+        // A shell's TaskStop doesn't stop an agent.
+        assert_eq!(st_parent_task_stopped_after(&text, "b1vp5egyo", None), None);
+        assert_eq!(st_parent_task_stopped_after(&text, "other", None), None);
+    }
+
+    #[test]
+    fn output_dir_comes_from_the_agents_notification() {
+        let text = "\"content\":\"<task-notification>\\n<task-id>af0a</task-id>\\n<output-file>/private/tmp/claude-501/p/s/tasks/af0a.output</output-file>\\n\"";
+        assert_eq!(
+            st_parent_task_output_dir(text, "af0a").as_deref(),
+            Some("/private/tmp/claude-501/p/s/tasks")
+        );
+        let win = "<output-file>C:\\\\Users\\\\j\\\\AppData\\\\Local\\\\Temp\\\\claude\\\\tasks\\\\af0a.output</output-file>";
+        assert_eq!(
+            st_parent_task_output_dir(win, "af0a").as_deref(),
+            Some("C:\\Users\\j\\AppData\\Local\\Temp\\claude\\tasks")
+        );
+        assert_eq!(st_parent_task_output_dir(text, "other"), None);
+    }
+
+    #[test]
+    fn own_ids_are_the_unfinished_ones_the_transcript_names() {
+        let tasks = serde_json::json!([
+            { "id": "b1vp5egyo", "type": "shell", "status": "running" },
+            { "id": "bother", "type": "shell", "status": "running" },
+            { "id": "bdone", "type": "shell", "status": "completed" },
+            { "id": "af0a", "type": "subagent", "status": "running" }
+        ]);
+        let transcript = "moved to the background (ID: b1vp5egyo) bdone af0a";
+        assert_eq!(
+            own_pending_task_ids(Some(&tasks), transcript),
+            ["b1vp5egyo"]
+        );
+        assert!(own_pending_task_ids(None, transcript).is_empty());
+    }
+
+    #[test]
+    fn stalled_by_output_when_found_else_by_age() {
+        const MIN: i64 = 60_000;
+        let since = 1_000_000;
+        // Output written 3 minutes in, now 15 minutes in: quiet 12, stalled.
+        let v = deferral_view(
+            since,
+            Some(since + 3 * MIN),
+            since + 15 * MIN,
+            10 * MIN,
+            20 * MIN,
+        );
+        assert_eq!((v.quiet_ms, v.stalled, v.basis), (12 * MIN, true, "output"));
+        let v = deferral_view(
+            since,
+            Some(since + 8 * MIN),
+            since + 15 * MIN,
+            10 * MIN,
+            20 * MIN,
+        );
+        assert!(!v.stalled);
+        // Output older than the deferral counts from the deferral.
+        let v = deferral_view(
+            since,
+            Some(since - 5 * MIN),
+            since + 5 * MIN,
+            10 * MIN,
+            20 * MIN,
+        );
+        assert_eq!(v.quiet_ms, 5 * MIN);
+        // No output file: age decides, with the longer threshold.
+        let v = deferral_view(since, None, since + 15 * MIN, 10 * MIN, 20 * MIN);
+        assert_eq!((v.stalled, v.basis), (false, "age"));
+        let v = deferral_view(since, None, since + 25 * MIN, 10 * MIN, 20 * MIN);
+        assert!(v.stalled);
+    }
 }
 
 // roster-resumed-subagent-reads-finished: every SubagentStart, bound or not,
@@ -82699,6 +83249,8 @@ fn handle_agent_subagent<R: tauri::Runtime>(
     let session = field("session_id");
     match event.as_str() {
         "SubagentStart" => {
+            // delegated-release-after-deferred-stop: a resume ends the pause.
+            delegated_update_deferral(app, &agent, |d| *d = None);
             record_subagent_start(app, &agent);
             let turn_start_bound = turn_start_bound_cell()
                 .lock()
@@ -82779,6 +83331,20 @@ fn handle_agent_subagent<R: tauri::Runtime>(
                 // Only a bound agent's pause is a deferral; another agent's
                 // (one spawned with no claim) is traced as the miss it is.
                 let bound = read_delegated_bindings(app).bindings.contains_key(&agent);
+                if bound {
+                    // delegated-release-after-deferred-stop: remember what it
+                    // waits on, so the deferral can end on evidence and the
+                    // gate can say when that work looks stuck.
+                    let ids = own_pending_task_ids(tasks, transcript.as_deref().unwrap_or(""));
+                    let now = unix_now_ms();
+                    delegated_update_deferral(app, &agent, |d| {
+                        *d = Some(DelegatedDeferral {
+                            since_ms: now,
+                            tasks: ids,
+                            output_dir: String::new(),
+                        });
+                    });
+                }
                 if bram_trace_enabled() {
                     let line = if bound {
                         format!("op=stop-deferred agent={} tasks={}", agent, pending)

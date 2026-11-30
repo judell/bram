@@ -4602,7 +4602,14 @@ window.__bramFooterDelegationNote = function (claim, sel) {
   var away = window.__bramFooterBoundIds(claim).filter(function (id) {
     return selection.indexOf(id) < 0;
   });
-  return away.length ? "Subagent working on " + away.join(", ") : "";
+  if (!away.length) return "";
+  // delegated-release-after-deferred-stop: say "waiting" when every binding
+  // holding them stopped with a command still running.
+  var holders = window.__bramDelegatedBindings(claim).filter(function (b) {
+    return (b.ids || []).some(function (id) { return away.indexOf(id) >= 0; });
+  });
+  var allDeferred = holders.length && holders.every(function (b) { return !!b.deferral; });
+  return (allDeferred ? "Subagent waiting on a command for " : "Subagent working on ") + away.join(", ");
 };
 
 // Every item id a subagent is bound to, from /__inflight's `delegated`.
@@ -4731,16 +4738,25 @@ window.__bramDelegatedLabel = function (b) {
 // issue-478: once bindings narrow, different selected items can be held by
 // different subagents, so each holding subagent is named with the selected
 // items it holds. One subagent keeps the original sentence.
-window.__bramDelegatedWhy = function (claim, sel) {
+// `roster` (/__agents) is passed only by the gate-bar line, where a Stop
+// button can sit beside Release; without it the line names Release alone.
+window.__bramDelegatedWhy = function (claim, sel, roster) {
   var id = window.__bramDelegatedBlocker(claim, sel);
   if (!id) return "";
   var chosen = sel || [];
   var bs = window.__bramDelegatedBindingsFor(claim, chosen);
   if (bs.length <= 1) {
     var label = bs.length ? window.__bramDelegatedLabel(bs[0]) : "subagent";
+    // delegated-release-after-deferred-stop: the subagent stopped, but a
+    // command it left running holds the item.
+    var deferral = bs.length
+      ? window.__bramDelegatedDeferralLine(bs[0].deferral, label, id, window.__bramDelegatedStoppableIn(bs[0], roster))
+      : "";
+    if (deferral) return deferral;
     return "A subagent (" + label + ") is still working on " + id +
       "; it unlocks when the subagent stops.";
   }
+  var stuck = bs.some(function (b) { return b.deferral && b.deferral.stalled; });
   var parts = bs.map(function (b) {
     var held = (b.ids || []).filter(function (x) { return chosen.indexOf(x) !== -1; });
     var label = window.__bramDelegatedLabel(b);
@@ -4751,8 +4767,109 @@ window.__bramDelegatedWhy = function (claim, sel) {
     });
     return held.join(", ") + " (" + label + ")";
   });
+  var stoppable = bs.some(function (b) { return window.__bramDelegatedStoppableIn(b, roster); });
   return bs.length + " subagents are still working: " + parts.join("; ") +
-    ". Each item unlocks when its subagent stops.";
+    ". Each item unlocks when its subagent stops." +
+    (stuck
+      ? " One is waiting on a command it left running that hasn't moved in a while. " +
+        (stoppable
+          ? "Click Stop to have Claude stop it and its command, or Release to unlock the items and leave the command running."
+          : "Release if you don't expect it to finish.")
+      : "");
+};
+
+// delegated-release-after-deferred-stop: the line for a subagent that stopped
+// while a command it started was still running. `d` is the host's deferral
+// view ({sinceMs, quietMs, stalled, basis}); the host does the clock.
+// `stoppable`: the Stop button is showing for this binding.
+window.__bramDelegatedDeferralLine = function (d, label, id, stoppable) {
+  if (!d) return "";
+  if (!d.stalled) {
+    return "A subagent (" + (label || "subagent") + ") stopped and is waiting on a command it left running; " +
+      (id || "the item") + " unlocks when that command finishes.";
+  }
+  var span = window.__bramDelegatedQuietSpan(d);
+  var action = stoppable
+    ? "Click Stop to have Claude stop the subagent and its command, or Release to unlock the item and leave the command running."
+    : "Release if you don't expect it to finish.";
+  if (d.basis === "output") {
+    return "Waiting on a command its subagent left running. It hasn't written anything in " +
+      span + ". " + action;
+  }
+  return "Waiting on a command its subagent left running, for " + span + " now. " + action;
+};
+
+window.__bramDelegatedQuietSpan = function (d) {
+  var min = Math.max(1, Math.floor(((d && d.quietMs) || 0) / 60000));
+  return min + (min === 1 ? " minute" : " minutes");
+};
+
+// delegated-release-after-deferred-stop, the Stop button: a stalled binding
+// whose parent session is the live one (the roster's). Only the Claude that
+// started a subagent can TaskStop it, so in any other session Stop isn't
+// offered and Release is the way out.
+window.__bramDelegatedStoppableIn = function (b, roster) {
+  return !!(b && b.deferral && b.deferral.stalled && b.sessionId &&
+    roster && roster.sessionId === b.sessionId);
+};
+
+window.__bramDelegatedStoppable = function (claim, sel, roster) {
+  return window.__bramDelegatedBindingsFor(claim, sel).filter(function (b) {
+    return window.__bramDelegatedStoppableIn(b, roster);
+  });
+};
+
+window.__bramDelegatedStopShown = function (claim, sel, roster) {
+  return window.__bramDelegatedStoppable(claim, sel, roster).length > 0;
+};
+
+// Asked already: every stoppable binding's agent is in `asked` (the gate
+// bar's gateStopAsked). Stays true until the host releases the binding,
+// which removes the button with the line.
+window.__bramDelegatedStopPending = function (asked, claim, sel, roster) {
+  var bs = window.__bramDelegatedStoppable(claim, sel, roster);
+  if (!bs.length) return false;
+  return bs.every(function (b) { return (asked || []).indexOf(b.agentId) !== -1; });
+};
+
+window.__bramDelegatedStopLabel = function (asked, claim, sel, roster) {
+  return window.__bramDelegatedStopPending(asked, claim, sel, roster) ? "Stopping…" : "Stop";
+};
+
+// Stop's click: one plain chat message to Claude per click, naming each
+// stuck subagent; Claude's TaskStop releases the item through the host's
+// task-stopped evidence. Returns the new gateStopAsked.
+window.__bramDelegatedStopClick = function (asked, claim, sel, roster) {
+  var bs = window.__bramDelegatedStoppable(claim, sel, roster).filter(function (b) {
+    return (asked || []).indexOf(b.agentId) === -1;
+  });
+  if (!bs.length) return asked || [];
+  var lines = bs.map(function (b) {
+    var held = (b.ids || []).filter(function (x) { return (sel || []).indexOf(x) !== -1; });
+    return "Stop the subagent \"" + window.__bramDelegatedLabel(b) + "\" (" + b.agentId +
+      ") with TaskStop. It's holding " + held.join(", ") +
+      " while it waits on a command it left running, which has been quiet for " +
+      window.__bramDelegatedQuietSpan(b.deferral) + ".";
+  });
+  var agentIds = bs.map(function (b) { return b.agentId; });
+  window.__bramIframeTrace("delegated-stop", { op: "click", agentIds: agentIds, ids: (sel || []).slice() });
+  window.toTurn("I clicked Stop in the Worklist. " + lines.join(" "));
+  return (asked || []).concat(agentIds);
+};
+
+window.__bramDelegatedReleaseTip = function (claim, sel, roster) {
+  if (window.__bramDelegatedStopShown(claim, sel, roster)) {
+    return "Unlocks the item and leaves the subagent's command running. Anything the subagent still writes won't count toward this item. Use Stop to end the command too.";
+  }
+  return "Use when the subagent was cancelled or has finished but its stop never arrived. Releasing now means anything it still writes won't count toward this item.";
+};
+
+// The gate line's color: warning only when it names an action the person can
+// take (a stalled deferral: Release).
+window.__bramGateDelegatedColor = function (claim, sel) {
+  var bs = window.__bramDelegatedBindingsFor(claim, sel || []);
+  var stuck = bs.some(function (b) { return b.deferral && b.deferral.stalled; });
+  return stuck ? "$color-warn-700" : "$textColor-secondary";
 };
 
 // start-waits-while-a-subagent-holds-shared-files: Start and Start & commit
@@ -4842,8 +4959,8 @@ window.__bramSharedFilesWhy = function (claim, sel, items) {
 };
 
 // The gate-bar line: the same-item reason first, else the shared-files one.
-window.__bramGateDelegatedLine = function (claim, sel, items) {
-  return window.__bramDelegatedWhy(claim, sel) || window.__bramSharedFilesWhy(claim, sel, items);
+window.__bramGateDelegatedLine = function (claim, sel, items, roster) {
+  return window.__bramDelegatedWhy(claim, sel, roster) || window.__bramSharedFilesWhy(claim, sel, items);
 };
 
 // Release applies only where a binding covers the selection. For the
@@ -6235,7 +6352,14 @@ window.__bramWorklist2Strip = function (item, claim, items, attribution, agentSt
   // and replaces "Start again, or Drop" / any "stopped" reading.
   if (!kind) {
     var delegatedTo = window.__bramDelegatedForItem(claim, item.id);
-    if (delegatedTo) return withCloses("Subagent working: " + window.__bramDelegatedLabel(delegatedTo), true);
+    // delegated-release-after-deferred-stop: a subagent that stopped with a
+    // command still running isn't working.
+    if (delegatedTo) {
+      var verb = delegatedTo.deferral
+        ? (delegatedTo.deferral.stalled ? "Subagent's command looks stuck: " : "Subagent waiting on a command: ")
+        : "Subagent working: ";
+      return withCloses(verb + window.__bramDelegatedLabel(delegatedTo), true);
+    }
   }
   // issue-430-dependent-commit-offer: a refused commit used to reach only the
   // agent's HTTP response, and the row kept offering it ("bram does not tell

@@ -159,6 +159,25 @@ already pinned as a fixture (Jon, 2026-11-25). A passing unit test is not a
 substitute for seeing the change work, and a draft's verification plan says
 which demo steps show it.
 
+### Justify the line count
+
+After applying any item whose diff adds more than 100 lines, and before
+asking for its commit, measure what those lines are made of and account for
+them (Jon, 2026-11-30). Count, don't estimate:
+
+- **Split each file's additions** into code, comments and blank lines, and
+  the code into tests and mechanism.
+- **Group the mechanism by what each piece is for,** with its line count,
+  and say why each group is needed.
+- **Name what could be cut,** with its count and what cutting it would cost
+  the user, and recommend.
+- **Record the measurement in the item's draft,** then report it in chat.
+
+Rules the item grew during its demo count too. The first case was
+`delegated-release-after-deferred-stop` (+903): a release rule never seen
+live, made redundant by the Stop button added after it, was cut before
+commit.
+
 ### Peer-pattern check before designing
 
 Before introducing a new mechanism in the pane, grep 2–3 peer components for the same problem and run `xmlui_search_howto`. If peers share one pattern and the misbehaving component hand-rolls another, the outlier is where the bug lives: refit to the canonical pattern before adding instrumentation.

@@ -5920,6 +5920,75 @@ fn notify_event_kind_label(kind: &notify::EventKind) -> &'static str {
     }
 }
 
+// #511 remainder: the watcher skips inotify Access events without a trace
+// line each, and writes one `op=access-skipped count=N` summary at most once
+// a window. No timer: a quiet stretch carries its count into the next
+// summary. The first skip is summarized at once, so the line shows up early.
+const WATCHER_ACCESS_SUMMARY_MS: i64 = 60_000;
+
+#[derive(Debug, Default)]
+struct AccessSkipTally {
+    count: u64,
+    last_summary_ms: Option<i64>,
+}
+
+impl AccessSkipTally {
+    /// Count one skipped Access event at `now_ms`; returns the count to
+    /// summarize when a summary is due, and starts a new window.
+    fn note(&mut self, now_ms: i64) -> Option<u64> {
+        self.count += 1;
+        let due = self.last_summary_ms.map_or(true, |last| {
+            now_ms.saturating_sub(last) >= WATCHER_ACCESS_SUMMARY_MS
+        });
+        if !due {
+            return None;
+        }
+        let count = self.count;
+        self.count = 0;
+        self.last_summary_ms = Some(now_ms);
+        Some(count)
+    }
+}
+
+fn watcher_access_skip_tally() -> &'static Mutex<AccessSkipTally> {
+    static TALLY: OnceLock<Mutex<AccessSkipTally>> = OnceLock::new();
+    TALLY.get_or_init(|| Mutex::new(AccessSkipTally::default()))
+}
+
+#[cfg(test)]
+mod access_skip_tally_tests {
+    use super::*;
+
+    #[test]
+    fn first_skip_is_summarized_at_once_then_once_a_window() {
+        let mut t = AccessSkipTally::default();
+        assert_eq!(t.note(1_000), Some(1));
+        for i in 0..1_299 {
+            assert_eq!(t.note(1_001 + i), None);
+        }
+        // A window later, the next skip carries the whole count.
+        assert_eq!(t.note(61_000), Some(1_300));
+        assert_eq!(t.note(61_001), None);
+    }
+
+    #[test]
+    fn a_quiet_stretch_carries_its_count_into_the_next_summary() {
+        let mut t = AccessSkipTally::default();
+        assert_eq!(t.note(0), Some(1));
+        assert_eq!(t.note(10), None);
+        assert_eq!(t.note(20), None);
+        // Nothing for ten minutes, then one more skip: 3 since the last line.
+        assert_eq!(t.note(600_000), Some(3));
+    }
+
+    #[test]
+    fn a_clock_step_backwards_waits_rather_than_flooding() {
+        let mut t = AccessSkipTally::default();
+        assert_eq!(t.note(100_000), Some(1));
+        assert_eq!(t.note(50_000), None);
+    }
+}
+
 // Trace an HTTP route exit. Logged just before the response is written
 // back to the socket so `duration_ms` is the full host-side handling
 // time. `body_size` is the response body's byte length, not the wire
@@ -117479,6 +117548,35 @@ pub fn run() {
                         append_bram_trace_line(&app_handle, "watcher", &parts.join(" "));
                     };
 
+                    // On Linux, inotify reports every open and read as an Access event; FSEvents
+                    // (macOS) and ReadDirectoryChangesW (Windows) never do. Dispatching on Access
+                    // loops: a status refresh reads a file, the read is an event, the event
+                    // triggers a refresh. #511. A write that ends in Access(Close(Write)) has
+                    // already produced its Modify event, so nothing real is lost. Skipped before
+                    // the per-event trace too: two lines per read was ~1,300 lines a minute on
+                    // an idle Linux Bram (#511, Walt, 2026-11-27). One summary line a minute
+                    // keeps the evidence that the skip is working.
+                    if matches!(event.kind, EventKind::Access(_)) {
+                        let summary = watcher_access_skip_tally()
+                            .lock()
+                            .ok()
+                            .and_then(|mut t| t.note(unix_now_ms()));
+                        if let Some(count) = summary {
+                            if bram_trace_enabled() {
+                                append_bram_trace_line(
+                                    &app_handle,
+                                    "watcher",
+                                    &format!(
+                                        "op=access-skipped count={} window_s={}",
+                                        count,
+                                        WATCHER_ACCESS_SUMMARY_MS / 1000
+                                    ),
+                                );
+                            }
+                        }
+                        continue;
+                    }
+
                     // [watcher] trace: one record per path per notify
                     // event, before any dispatch. Logs project-relative
                     // paths; absolute / outside-project paths fall back
@@ -117519,16 +117617,6 @@ pub fn run() {
                                 &format!("path={} change={} dedup=false", rel, change),
                             );
                         }
-                    }
-
-                    // On Linux, inotify reports every open and read as an Access event; FSEvents
-                    // (macOS) and ReadDirectoryChangesW (Windows) never do. Dispatching on Access
-                    // loops: a status refresh reads a file, the read is an event, the event
-                    // triggers a refresh. #511. A write that ends in Access(Close(Write)) has
-                    // already produced its Modify event, so nothing real is lost.
-                    if matches!(event.kind, EventKind::Access(_)) {
-                        trace_dispatch("skip", &[("reason", "access".to_string())]);
-                        continue;
                     }
 
                     if bram_trace_enabled() {

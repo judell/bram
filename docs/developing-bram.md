@@ -197,6 +197,10 @@ bare term.
 A tooltip or dialog counts as its own surface. Don't send the reader to a
 separate glossary for a word the sentence needs.
 
+Terms for developers and agents (pointer, gate, claim, send ledger) are
+defined in [`glossary.md`](glossary.md); a new internal term gets its entry
+in the commit that brings it in.
+
 ## Open what needs acting on
 
 When a pane surface (the inline Worklist, a dialog, a panel, a tab)

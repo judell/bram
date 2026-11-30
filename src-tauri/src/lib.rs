@@ -15040,6 +15040,19 @@ fn pty_agent_turn_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                 );
                 clear_active_sentinel(app);
             }
+            // issue-521: a screen-detected finish clears the claim above but
+            // used to leave the addressed-turn context, which holds Commit
+            // for 30 minutes when the transcript turn end is missed. Same
+            // 2 s freshness guard as the transcript path, so a finish seen
+            // right after a new turn is submitted can't wipe that turn's
+            // context. Runs even when the claim was fresh: the context's own
+            // age decides. Not while a permission menu is up or just after
+            // an Esc: the spinner is gone but the turn resumes editing once
+            // the user answers, and this context is what keeps Commit off
+            // while the turn may still edit the item (#368).
+            if !menu_pending && !post_escape {
+                end_turn_context_unless_fresh(app, "grid-turn-end");
+            }
         }
     }
 }
@@ -25210,6 +25223,107 @@ fn emit_turn_context<R: tauri::Runtime>(app: &AppHandle<R>, ids: &[String], kind
             "turn-context",
             &format!("op=set kind={} ids={}", kind, ids.len()),
         );
+    }
+}
+
+/// issue-521: what remains of a turn context's addressed ids once `ended`
+/// ids are released. `None` when nothing changes (no overlap), so callers
+/// leave the file and its `atMs` alone.
+fn turn_context_after_end(ctx: &TurnContextFile, ended: &[String]) -> Option<Vec<String>> {
+    if !ctx.addressed_ids.iter().any(|id| ended.contains(id)) {
+        return None;
+    }
+    Some(
+        ctx.addressed_ids
+            .iter()
+            .filter(|id| !ended.contains(id))
+            .cloned()
+            .collect(),
+    )
+}
+
+/// issue-521: `/__worklist/end` releases the claim; it must release the
+/// Commit hold on the same ids too, or a turn whose end was never detected
+/// leaves Commit off for the 30-minute floor.
+fn remove_ids_from_turn_context<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    ended: &[String],
+    source: &str,
+) {
+    let Some(root) = project_root(Some(app)) else {
+        return;
+    };
+    let Some(ctx) = std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL))
+        .ok()
+        .and_then(|s| serde_json::from_str::<TurnContextFile>(&s).ok())
+    else {
+        return;
+    };
+    let Some(remaining) = turn_context_after_end(&ctx, ended) else {
+        return;
+    };
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "turn-context",
+            &format!(
+                "op=end-ids source={} ended={} remaining={}",
+                source,
+                ended.len(),
+                remaining.len()
+            ),
+        );
+    }
+    let kind = if remaining.is_empty() {
+        "turn-end"
+    } else {
+        ctx.kind.as_str()
+    };
+    emit_turn_context(app, &remaining, kind);
+}
+
+#[cfg(test)]
+mod turn_context_end_ids_tests {
+    use super::*;
+
+    fn ctx(ids: &[&str]) -> TurnContextFile {
+        TurnContextFile {
+            addressed_ids: ids.iter().map(|s| s.to_string()).collect(),
+            kind: "approved".into(),
+        }
+    }
+
+    #[test]
+    fn ended_ids_leave_the_context() {
+        let ended = vec!["a".to_string()];
+        assert_eq!(
+            turn_context_after_end(&ctx(&["a", "b"]), &ended),
+            Some(vec!["b".to_string()])
+        );
+    }
+
+    #[test]
+    fn all_ids_ended_empties_the_context() {
+        let ended = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(
+            turn_context_after_end(&ctx(&["a", "b"]), &ended),
+            Some(vec![])
+        );
+    }
+
+    #[test]
+    fn no_overlap_changes_nothing() {
+        let ended = vec!["z".to_string()];
+        assert_eq!(turn_context_after_end(&ctx(&["a"]), &ended), None);
+    }
+
+    #[test]
+    fn sidecar_wire_shape_parses() {
+        let c: TurnContextFile =
+            serde_json::from_str(r#"{"schema":1,"addressedIds":["a"],"kind":"iterate","atMs":5}"#)
+                .unwrap();
+        assert_eq!(c.addressed_ids, vec!["a".to_string()]);
+        assert_eq!(c.kind, "iterate");
     }
 }
 
@@ -100724,7 +100838,7 @@ fn misaddressed_turn_ref_ok(turn_ref: &str) -> bool {
 
 // The running turn's addressing, as emit_turn_context writes it. The file is
 // absent for a chat turn (no ids), so absence reads as chat.
-#[derive(serde::Deserialize, Default)]
+#[derive(serde::Deserialize, Default, Clone, Debug, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct TurnContextFile {
     kind: String,
@@ -101795,6 +101909,8 @@ fn handle_iterate_end<R: tauri::Runtime>(
     // or not anything was cleared, so a caller ending one id of a two-id claim
     // got success, a still-live claim, and a spinner it could not explain.
     // Ids a live subagent binding holds stay in `remaining` (op=retain).
+    // issue-521: ending an item also releases its Commit hold.
+    remove_ids_from_turn_context(app, &ids, "end");
     let body = match shrink_inflight_claim_sentinel(app, &ids, "end") {
         ClaimShrink::Cleared => serde_json::json!({ "ok": true, "cleared": true }),
         ClaimShrink::Shrunk { remaining } => serde_json::json!({

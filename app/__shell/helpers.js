@@ -5303,6 +5303,21 @@ window.__bramItemTakeableUnowned = function (item, items, claim, coSelected) {
 // unowned-lines-postmortem-fixes: the Commit button's tooltip names the
 // failing check when it is withheld. With only the scope listed, a disabled
 // Commit left the user (and the agent) guessing (2026-10-09).
+// issue-521: trace Commit withheld by the addressed-turn hold, once per
+// change of the blocked ids (the why-not is a bound helper, evaluated on every
+// render). The last-traced key is write-then-compare module state used only to
+// dedupe the trace; it never feeds the returned text.
+var __bramLastCommitWithholdKey = "";
+window.__bramTraceCommitWithhold = function (chosen, ctx) {
+  var held = ((ctx && ctx.addressedIds) || []);
+  var ids = (chosen || []).filter(function (id) { return held.indexOf(id) !== -1; });
+  if (!ids.length) ids = (chosen || []).slice();
+  var key = ids.join(",");
+  if (key === __bramLastCommitWithholdKey) return;
+  __bramLastCommitWithholdKey = key;
+  if (!key) return;
+  window.__bramIframeTrace("gate-commit", { op: "withhold", reason: "addressed", ids: key });
+};
 window.__bramGateCommitWhyNot = function (items, sel, claim, ctx) {
   var chosen = sel || [];
   if (!chosen.length) return "";
@@ -5311,7 +5326,11 @@ window.__bramGateCommitWhyNot = function (items, sel, claim, ctx) {
   var delegatedWhy = window.__bramDelegatedWhy(claim, chosen);
   if (delegatedWhy) return delegatedWhy;
   var addressed = window.__bramAddressedBlockMessage ? window.__bramAddressedBlockMessage(chosen, ctx) : "";
-  if (addressed) return addressed;
+  if (addressed) {
+    window.__bramTraceCommitWithhold(chosen, ctx);
+    return addressed;
+  }
+  window.__bramTraceCommitWithhold([], null);
   if (window.__bramSelectionAllCommittable(items, chosen, claim)) return "";
   var missing = window.__bramSelectionJointMissing(items, chosen, claim) || [];
   if (missing.length) return "It commits only together with " + missing.join(", ") + "; tick both and commit once.";

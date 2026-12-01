@@ -3055,7 +3055,10 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
   // listener below) sends a direct request, whatever is ticked.
   if (window.__bramComposerTakeDirectEnter()) {
     window.__bramIframeTrace("composer-send", { to: "just-do-it", selected: (window.__bramW2Selection || []).length });
-    return window.__bramSubmitMessageAgentComposer(box, "just-do-it");
+    // The return value is `multiAsk` (below), not whether it sent: a sent
+    // ⌘Enter returning true showed "Feedback to 0 items" (2026-12-01).
+    window.__bramSubmitMessageAgentComposer(box, "just-do-it");
+    return false;
   }
   var sel = window.__bramW2Selection || [];
   var feedback = sel.length > 0 && !toChat;

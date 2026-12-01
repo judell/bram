@@ -4384,7 +4384,13 @@ window.headerWorkingLabel = function (mainAgentStatus, enhanceStatusValue) {
     return s.elapsedText ? rlabel + " (" + s.elapsedText + ")" : rlabel;
   }
   var detail = [s.elapsedText, s.substate].filter(Boolean).join(" · ");
-  return detail ? label + " (" + detail + ")" : label;
+  var base = detail ? label + " (" + detail + ")" : label;
+  // footer-shows-running-command: Claude's screen shows a foreground command
+  // ("Running… (4m 52s · timeout 10m)"); name it and its limit.
+  if (s.running && s.running.elapsed) {
+    base += " · Bash running " + s.running.elapsed + (s.running.timeout ? " of " + s.running.timeout : "");
+  }
+  return base;
 };
 
 // "<provider> <verb> · <elapsed>[ · N subagent(s) working]" for the finished

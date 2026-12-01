@@ -10875,6 +10875,10 @@ struct AgentStatus {
     updated_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
     source: Option<String>,
+    // footer-shows-running-command: the foreground command Claude's screen
+    // is showing ("Running… (4m 52s · timeout 10m)"), from a fresh grid read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    running: Option<GridRunning>,
 }
 
 impl AgentStatus {
@@ -10888,6 +10892,7 @@ impl AgentStatus {
             output_tokens_text: None,
             updated_at_ms: 0,
             source: None,
+            running: None,
         }
     }
 }
@@ -13692,6 +13697,7 @@ fn agent_status_emit_finished<R: tauri::Runtime>(
         output_tokens_text: None,
         updated_at_ms: unix_now_ms(),
         source: Some(source.to_string()),
+        running: None,
     };
     // Idempotency: if the cached state already matches the proposed
     // finished payload, skip the side effects. Without this, the same
@@ -14387,7 +14393,10 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
     // xterm-grid: the working row is driven entirely by the grid status read
     // clean from xterm.js (full-fidelity verb/elapsed/substate, no flicker).
     let grid_status = latest_fresh_grid_status_for("claude");
-    let next = if let Some((verb, elapsed, substate, _)) = grid_status {
+    // Claude only, because the per-command `Running… (… · timeout …)` line is
+    // Claude Code's screen, and no provider's transcript carries a running
+    // command's elapsed time while it runs.
+    let next = if let Some((verb, elapsed, substate, _, running)) = grid_status {
         AgentStatus {
             provider: Some("claude".to_string()),
             state: "working".to_string(),
@@ -14397,6 +14406,7 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("grid-status".to_string()),
+            running,
         }
     } else {
         // No fresh grid status — the early-turn window before Claude has
@@ -14412,6 +14422,7 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("working-fallback".to_string()),
+            running: None,
         }
     };
 
@@ -14421,7 +14432,8 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
             || cur.elapsed_text != next.elapsed_text
             || cur.substate != next.substate
             || cur.state != next.state
-            || cur.provider != next.provider;
+            || cur.provider != next.provider
+            || cur.running != next.running;
         if changed {
             *cur = next.clone();
             emit_payload = Some(next);
@@ -14775,7 +14787,7 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
         .as_millis()
         .min(i64::MAX as u128) as i64;
     let grid_status = latest_fresh_grid_status_for("codex");
-    let next = if let Some((verb, elapsed, substate, _)) = grid_status {
+    let next = if let Some((verb, elapsed, substate, _, _)) = grid_status {
         AgentStatus {
             provider: Some("codex".to_string()),
             state: "working".to_string(),
@@ -14785,6 +14797,7 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("grid-status".to_string()),
+            running: None,
         }
     } else {
         AgentStatus {
@@ -14796,6 +14809,7 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some(source.to_string()),
+            running: None,
         }
     };
     let mut emit_payload: Option<AgentStatus> = None;
@@ -15059,7 +15073,7 @@ fn agent_status_set_codex_jsonl_working<R: tauri::Runtime>(
     }
     let elapsed_ms = unix_now_ms().saturating_sub(started_at_ms);
     let grid_status = latest_fresh_grid_status_for("codex");
-    let next = if let Some((verb, elapsed, substate, _)) = grid_status {
+    let next = if let Some((verb, elapsed, substate, _, _)) = grid_status {
         AgentStatus {
             provider: Some("codex".to_string()),
             state: "working".to_string(),
@@ -15069,6 +15083,7 @@ fn agent_status_set_codex_jsonl_working<R: tauri::Runtime>(
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("grid-status".to_string()),
+            running: None,
         }
     } else {
         AgentStatus {
@@ -15080,6 +15095,7 @@ fn agent_status_set_codex_jsonl_working<R: tauri::Runtime>(
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("jsonl-non-final".to_string()),
+            running: None,
         }
     };
     let mut emit_payload: Option<AgentStatus> = None;
@@ -15198,6 +15214,7 @@ fn agent_status_set_claude_jsonl_working<R: tauri::Runtime>(
             output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("jsonl-non-final".to_string()),
+            running: None,
         };
         let mut emit_payload: Option<AgentStatus> = None;
         if let Ok(mut cur) = agent_status_cell().lock() {
@@ -15533,20 +15550,41 @@ fn gap_tracker_cell() -> &'static Mutex<Option<(String, i64, bool)>> {
 
 // (provider, verb, elapsed_text, substate, ts) read clean from xterm's grid —
 // drives the working agent-status row in place of strip_ansi / spinner fallback.
-type GridStatusSnapshot = (String, String, String, Option<String>, i64);
+type GridStatusSnapshot = (
+    String,
+    String,
+    String,
+    Option<String>,
+    i64,
+    Option<GridRunning>,
+);
+
+// footer-shows-running-command: a foreground command's `Running… (<elapsed>
+// [· timeout <limit>])` row main.js read from Claude's grid.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct GridRunning {
+    elapsed: String,
+    #[serde(default)]
+    timeout: Option<String>,
+    #[serde(default)]
+    backgroundable: bool,
+}
 
 fn latest_grid_status_cell() -> &'static Mutex<Option<GridStatusSnapshot>> {
     static LATEST_GRID_STATUS: OnceLock<Mutex<Option<GridStatusSnapshot>>> = OnceLock::new();
     LATEST_GRID_STATUS.get_or_init(|| Mutex::new(None))
 }
 
-fn latest_fresh_grid_status_for(provider: &str) -> Option<(String, String, Option<String>, i64)> {
+fn latest_fresh_grid_status_for(
+    provider: &str,
+) -> Option<(String, String, Option<String>, i64, Option<GridRunning>)> {
     latest_grid_status_cell()
         .lock()
         .ok()
         .and_then(|c| c.clone())
-        .filter(|(p, _, _, _, ts)| p == provider && (unix_now_ms() - *ts) < 2000)
-        .map(|(_, verb, elapsed, substate, ts)| (verb, elapsed, substate, ts))
+        .filter(|(p, _, _, _, ts, _)| p == provider && (unix_now_ms() - *ts) < 2000)
+        .map(|(_, verb, elapsed, substate, ts, running)| (verb, elapsed, substate, ts, running))
 }
 
 // issue-519: the "API Error · Retrying in Ns (attempt k/10)" line main.js read
@@ -15660,6 +15698,11 @@ fn report_grid_status(app: AppHandle, payload: serde_json::Value) {
     if let Some(retry) = &retry {
         substate = Some(grid_retry_substate(retry));
     }
+    // Claude only: the Running… row is Claude Code's screen.
+    let running = payload
+        .get("running")
+        .and_then(|v| serde_json::from_value::<GridRunning>(v.clone()).ok())
+        .filter(|_| provider == "claude");
     // Trace the retry state on change, not on every grid read.
     static LAST_RETRY: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     let now_retry = retry.as_ref().map(grid_retry_substate);
@@ -15677,7 +15720,7 @@ fn report_grid_status(app: AppHandle, payload: serde_json::Value) {
     }
     if let (Some(verb), Some(elapsed)) = (verb, elapsed) {
         if let Ok(mut cell) = latest_grid_status_cell().lock() {
-            *cell = Some((provider, verb, elapsed, substate, unix_now_ms()));
+            *cell = Some((provider, verb, elapsed, substate, unix_now_ms(), running));
         }
     }
 }
@@ -79758,6 +79801,33 @@ mod claude_api_error_tests {
     }
 
     #[test]
+    fn grid_running_reads_with_and_without_a_limit_and_serializes_only_when_set() {
+        let r: super::GridRunning =
+            serde_json::from_str(r#"{"elapsed":"4m 52s","timeout":"10m","backgroundable":true}"#)
+                .unwrap();
+        assert_eq!(r.elapsed, "4m 52s");
+        assert_eq!(r.timeout.as_deref(), Some("10m"));
+        assert!(r.backgroundable);
+        let r: super::GridRunning = serde_json::from_str(r#"{"elapsed":"4s"}"#).unwrap();
+        assert_eq!(r.timeout, None);
+        assert!(!r.backgroundable);
+        // A report payload without `running` yields none.
+        let payload = serde_json::json!({"provider": "claude", "verb": "Working"});
+        assert!(payload
+            .get("running")
+            .and_then(|v| serde_json::from_value::<super::GridRunning>(v.clone()).ok())
+            .is_none());
+        // The wire shape gains `running` only when it is Some.
+        let mut st = super::AgentStatus::idle();
+        let v = serde_json::to_value(&st).unwrap();
+        assert!(v.get("running").is_none());
+        st.running = Some(r);
+        let v = serde_json::to_value(&st).unwrap();
+        assert_eq!(v["running"]["elapsed"], "4s");
+        assert_eq!(v["running"]["backgroundable"], false);
+    }
+
+    #[test]
     fn opencode_retry_names_the_attempt_and_the_kind_of_error() {
         assert_eq!(
             super::opencode_retry_substate(3, "provider.transport"),
@@ -112239,6 +112309,7 @@ fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms
         output_tokens_text: None,
         updated_at_ms: unix_now_ms(),
         source: Some("opencode-event".to_string()),
+        running: None,
     };
     let mut emit_payload: Option<AgentStatus> = None;
     if let Ok(mut cur) = agent_status_cell().lock() {
@@ -114881,6 +114952,7 @@ fn antigravity_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, at_ms: i64) {
         output_tokens_text: None,
         updated_at_ms: unix_now_ms(),
         source: Some("osc7501".to_string()),
+        running: None,
     };
     let mut emit_payload: Option<AgentStatus> = None;
     if let Ok(mut cur) = agent_status_cell().lock() {

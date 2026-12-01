@@ -1704,6 +1704,9 @@ setInterval(() => {
 // them intact. Shadow-log for now to compare against the host's parse.
 let __gridBannerKey = null;
 let __gridStatusVerbKey = null;
+// Whether the last grid read saw a foreground command's "Running…" row, so
+// grid-running traces fire on start/stop only, not per tick.
+let __gridRunningOn = false;
 function __gridReadStatus() {
   try {
     const buf = term.buffer && term.buffer.active;
@@ -1769,6 +1772,34 @@ function __gridReadStatus() {
     }
     let reportedCodexStatus = false;
     let reportedClaudeStatus = false;
+    // A foreground command's row: "⎿  Running… (4m 52s · timeout 10m)",
+    // optionally followed by "(ctrl+b to run in background)". Claude Code's
+    // screen only; reported with the Claude status below.
+    let running = null;
+    for (let r = rows.length - 1; r >= 0; r--) {
+      const rm = rows[r].match(/⎿\s*Running…\s*\(([^)]*)\)/);
+      if (!rm) continue;
+      const segs = rm[1].split("·").map((x) => x.trim());
+      const elapsed = segs.find((x) => /\d+\s*[hms]\b/.test(x) && !/^timeout /.test(x)) || null;
+      const tseg = segs.find((x) => /^timeout /.test(x));
+      const timeout = tseg ? tseg.slice("timeout ".length).trim() : null;
+      const backgroundable = rows
+        .slice(r + 1, r + 3)
+        .some((x) => x.includes("ctrl+b to run in background"));
+      if (elapsed) running = { elapsed, timeout, backgroundable };
+      break;
+    }
+    if (!!running !== __gridRunningOn) {
+      __gridRunningOn = !!running;
+      invoke("log_from_right_pane", {
+        payload: {
+          kind: "iframe-trace",
+          subkind: "grid-running",
+          op: running ? "start" : "stop",
+          timeout: running && running.timeout ? running.timeout : "",
+        },
+      }).catch(() => {});
+    }
     // Rotating status line: "<Verb>… (<elapsed> · <tokens> · <substate>)".
     // Parse to {verb, elapsed, substate} and report it structured so the host
     // can drive the agent-status row from the grid (clean, full-fidelity, no
@@ -1803,6 +1834,8 @@ function __gridReadStatus() {
       // the fully-painted ones. The verb char class includes '-' so hyphenated
       // verbs ("Razzle-dazzling") are captured whole; the first char is a
       // letter so a stray leading hyphen can't sneak in.
+      // A "⎿" row is a tool result (the Running… row), never the verb row.
+      if (rows[r].includes("⎿")) continue;
       const sm = rows[r].match(/([A-Za-zé'][A-Za-zé'-]{2,})…\s*\(([^)]*)\)/);
       if (sm && /\d+\s*[hms]\b/.test(sm[2])) {
         const verb = sm[1];
@@ -1815,7 +1848,7 @@ function __gridReadStatus() {
           ) || null;
         if (verb && elapsed) {
           invoke("report_grid_status", {
-            payload: { provider: "claude", verb, elapsed, substate, retry },
+            payload: { provider: "claude", verb, elapsed, substate, retry, running },
           }).catch(() => {});
           reportedClaudeStatus = true;
           const verbKey = "claude|" + verb + "|" + (substate || "");
@@ -1837,7 +1870,7 @@ function __gridReadStatus() {
     // the retry alone (no verb or elapsed known) so the banner still says so.
     if (retry && !reportedClaudeStatus) {
       invoke("report_grid_status", {
-        payload: { provider: "claude", verb: "working", elapsed: "", substate: null, retry },
+        payload: { provider: "claude", verb: "working", elapsed: "", substate: null, retry, running },
       }).catch(() => {});
     }
     // The reconnect row can be up with no "Working" row beside it.

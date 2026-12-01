@@ -2,7 +2,8 @@
   name="MessageAgentComposer"
   var.voiceRecording="{false}"
   var.skillsRequestTick="{0}"
-  var.toChat="{false}">
+  var.toChat="{false}"
+  var.multiAsk="{false}">
   <!-- A user-defined component is the deliberate performance boundary: the
        TextArea's high-frequency internal state cannot invalidate Main.xmlui's
        App-scope footer sources, listeners, pages, or status bindings. See
@@ -26,6 +27,11 @@
   <ChangeListener
     listenTo="{(w2Sel.value || []).join(',')}"
     onDidChange="toChat = false" />
+  <!-- multi-item-feedback-addressing: the send-time choice belongs to the
+       selection it was asked for; a changed selection withdraws it. -->
+  <ChangeListener
+    listenTo="{(w2Sel.value || []).join(',')}"
+    onDidChange="multiAsk = false" />
   <PushSource
     id="composerClear"
     initial="{0}"
@@ -101,9 +107,12 @@
 
   <!-- Form is retained only for TextArea.enterSubmits. Draft persistence is
        debounced in helpers.js; blur and submit flush/clear explicitly. -->
+  <!-- multi-item-feedback-addressing: Enter with two or more items ticked
+       returns true without sending and the choice row below shows; a pick
+       (__bramComposerMultiSend) sends and returns false. -->
   <Form
     width="100%"
-    onSubmit="window.__bramComposerEnterSubmit(composerBox, toChat)">
+    onSubmit="multiAsk = window.__bramComposerEnterSubmit(composerBox, toChat)">
     <property name="buttonRowTemplate"><Fragment/></property>
     <!-- composer-addressee-line: where Enter will send, shown BEFORE sending.
          Replaces the Chat button: with items ticked, "Send as chat instead"
@@ -129,6 +138,28 @@
       <Button label="×" variant="ghost" size="xs"
         tooltip="Dismiss: keep it where it was sent"
         onClick="window.__bramMisaddressedDismissClick(misaddressed)" />
+    </HStack>
+    <!-- multi-item-feedback-addressing: the send-time cue 74e59848 called
+         for. A message to two or more ticked items is where misaddressed
+         feedback concentrates (19% of such sends flagged, against 3.9%), so
+         Enter shows this choice instead of sending; one item sends as
+         before. Same row shape as the misaddressed offer above
+         (https://www.xmlui.org/docs/reference/components/HStack). -->
+    <HStack when="{multiAsk}"
+      automationId="composer-multi-ask" width="100%" gap="$space-2"
+      verticalAlignment="center" paddingLeft="3rem">
+      <Text fontSize="$fontSize-sm" color="$textColor-secondary"
+        value="{window.__bramComposerMultiAskLabel(w2Sel.value || [])}" />
+      <Button label="{window.__bramComposerMultiFeedbackLabel(w2Sel.value || [])}"
+        variant="outlined" size="xs"
+        tooltip="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], false)}"
+        onClick="multiAsk = window.__bramComposerMultiSend(composerBox, 'feedback')" />
+      <Button label="Send as chat" variant="outlined" size="xs"
+        tooltip="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], true)}"
+        onClick="multiAsk = window.__bramComposerMultiSend(composerBox, 'chat')" />
+      <Button label="×" variant="ghost" size="xs"
+        tooltip="Don't send yet; the message stays in the box"
+        onClick="multiAsk = false" />
     </HStack>
     <!-- composer-addressee-in-placeholder: the placeholder always names the
          addressee (composer-addressee-always-in-box, Jon: the "To: Claude"

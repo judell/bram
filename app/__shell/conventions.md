@@ -201,10 +201,10 @@ re-verified before you ask for commit approval.
    instruct on raw `approved:` / `drop:` / `iterate:` payloads — the
    buttons generate them.
 2. **User triages** — ticks rows, optionally types one message, clicks a
-   button. The message fans out to every selected item: treat each
-   item's feedback on its own terms, but answer identical fanned-out
-   feedback **once** in chat, never per item. Never parse these turn
-   lines for content yourself.
+   button. A message to several ticked items arrives as **one** message:
+   every item's entry carries the same `feedbackRef`, one draft file.
+   Read it once, act on it per item, and answer it **once** in chat,
+   never per item. Never parse these turn lines for content yourself.
 3. **Mechanical transitions** — `POST /__worklist/mutate` is the only
    channel for approval-driven state changes:
    `{"op":"advance","ids":[...],"status":"applied"}` after an approved
@@ -245,7 +245,8 @@ no project file edits; `proposed` but begun, or `applied` → edit
 on-disk files per the feedback. Either way the item keeps its status.
 Feedback items arrive as `{id, feedbackRef}`: read the user's full text
 from `<state>/feedback-drafts/<feedbackRef>.md`; that is their
-submission for this turn.
+submission for this turn. One message sent to several items shares one
+`feedbackRef` (`<ms>-<a>+<b>`) across their entries: one file, read once.
 
 **Edit only the authorized items' files, with Edit / Write.** Addressed
 feedback establishes the relevant claim. **Chat edits with no claim

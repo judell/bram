@@ -74194,8 +74194,34 @@ fn feedback_draft_path(drafts_dir: &Path, feedback_id: &str) -> Option<PathBuf> 
     draft_markdown_path(drafts_dir, feedback_id)
 }
 
+// multi-item-feedback-addressing: the item ids a feedback ref names. A ref
+// is "<unix_ms>-<itemId>" for one item, or "<unix_ms>-<a>+<b>+<c>" when one
+// message went to several ticked items: one draft file, recorded against
+// each of them. `+` can't appear in a kebab-case item id, so the split is
+// unambiguous. Accepts a bare ref or a "<ref>.md" filename; empty for
+// anything that isn't ref-shaped (no digit prefix, path-shaped, empty id).
+fn feedback_ref_item_ids(ref_or_file: &str) -> Vec<String> {
+    let stem = ref_or_file.strip_suffix(".md").unwrap_or(ref_or_file);
+    if stem.contains('/') || stem.contains('\\') || stem.contains("..") {
+        return Vec::new();
+    }
+    let Some((ms, rest)) = stem.split_once('-') else {
+        return Vec::new();
+    };
+    if ms.is_empty() || !ms.chars().all(|c| c.is_ascii_digit()) {
+        return Vec::new();
+    }
+    rest.split('+')
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
 fn feedback_draft_belongs_to_item(file_name: &str, item_id: &str) -> bool {
-    file_name == format!("{}.md", item_id) || file_name.ends_with(&format!("-{}.md", item_id))
+    file_name == format!("{}.md", item_id)
+        || feedback_ref_item_ids(file_name)
+            .iter()
+            .any(|id| id == item_id)
 }
 
 // Resolve one feedbackRef ("<unix_ms>-<itemId>") to its .md body, checking
@@ -95971,25 +95997,29 @@ fn mirror_worklist_iteration_feedback_to_issues<R: tauri::Runtime>(
     if feedback.trim().is_empty() {
         return;
     }
-    let Some(item_id) = worklist_feedback_ref_item_id(feedback_ref) else {
-        return;
-    };
-    let doc = worklist_doc(app);
-    let Some(item) = worklist_history_item_state(&doc, &item_id) else {
-        return;
-    };
-    let issues = worklist_lifecycle_item_issue_numbers(&item);
-    if issues.is_empty() {
+    if worklist_feedback_ref_item_id(feedback_ref).is_none() {
         return;
     }
+    let doc = worklist_doc(app);
     let signature = worklist_mirror_signature(app);
-    let body = worklist_iteration_comment_body(&signature, &item_id, feedback_ref, feedback);
-    for issue in issues {
-        if let Err(e) = gh_issue_comment(app, issue, &body) {
-            eprintln!(
-                "[worklist-lifecycle-mirror] issue #{} item={} state=iterated failed: {}",
-                issue, item_id, e
-            );
+    // multi-item-feedback-addressing: a shared ref names several items; the
+    // message is mirrored to each item's issues once per item.
+    for item_id in feedback_ref_item_ids(feedback_ref) {
+        let Some(item) = worklist_history_item_state(&doc, &item_id) else {
+            continue;
+        };
+        let issues = worklist_lifecycle_item_issue_numbers(&item);
+        if issues.is_empty() {
+            continue;
+        }
+        let body = worklist_iteration_comment_body(&signature, &item_id, feedback_ref, feedback);
+        for issue in issues {
+            if let Err(e) = gh_issue_comment(app, issue, &body) {
+                eprintln!(
+                    "[worklist-lifecycle-mirror] issue #{} item={} state=iterated failed: {}",
+                    issue, item_id, e
+                );
+            }
         }
     }
 }
@@ -96186,20 +96216,21 @@ fn feedback_history_by_item<R: tauri::Runtime>(
                 Some(s) => s,
                 None => continue,
             };
-            let (ts_str, item_id) = match stem.split_once('-') {
-                Some(p) => p,
+            let ts: i64 = match stem.split_once('-').and_then(|(t, _)| t.parse().ok()) {
+                Some(n) => n,
                 None => continue,
             };
-            let ts: i64 = match ts_str.parse() {
-                Ok(n) => n,
-                Err(_) => continue,
-            };
+            // multi-item-feedback-addressing: a shared ref ("<ms>-<a>+<b>")
+            // is one file recorded against each item it names.
+            let item_ids = feedback_ref_item_ids(stem);
+            if item_ids.is_empty() {
+                continue;
+            }
             let body =
                 cap_feedback_body(&std::fs::read_to_string(entry.path()).unwrap_or_default());
-            by_item
-                .entry(item_id.to_string())
-                .or_default()
-                .push((ts, body));
+            for item_id in item_ids {
+                by_item.entry(item_id).or_default().push((ts, body.clone()));
+            }
         }
     }
     for entries in by_item.values_mut() {
@@ -98638,22 +98669,26 @@ fn route_request<R: tauri::Runtime>(
                         continue;
                     };
                     let Some(dash) = stem.find('-') else { continue };
-                    let (ms_str, rest) = stem.split_at(dash);
+                    let (ms_str, _) = stem.split_at(dash);
                     let Ok(ms) = ms_str.parse::<i64>() else {
                         continue;
                     };
-                    let item_id = rest.trim_start_matches('-').to_string();
-                    if item_id.is_empty() {
+                    // multi-item-feedback-addressing: a shared ref
+                    // ("<ms>-<a>+<b>") shows under each item it names.
+                    let item_ids = feedback_ref_item_ids(stem);
+                    if item_ids.is_empty() {
                         continue;
                     }
                     let text = std::fs::read_to_string(entry.path()).unwrap_or_default();
                     if text.trim().is_empty() {
                         continue;
                     }
-                    feedback_by_item
-                        .entry(item_id)
-                        .or_default()
-                        .push((ms, text));
+                    for item_id in item_ids {
+                        feedback_by_item
+                            .entry(item_id)
+                            .or_default()
+                            .push((ms, text.clone()));
+                    }
                 }
             }
         }
@@ -102322,9 +102357,12 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
 // covers it. One pending flag at a time, in memory: it describes the turn
 // being answered, so a relaunch forgetting it is right.
 //
-// GET  -> {"pending": {"feedbackRef","itemId","atMs"} | null}
+// GET  -> {"pending": {"feedbackRef","itemId","itemIds","atMs"} | null}
 // POST {"op":"flag","feedbackRef"}    the agent; only a live draft whose item
-//                                     the running iterate turn is addressed to
+//                                     the running iterate turn is addressed to.
+//                                     multi-item-feedback-addressing: a shared
+//                                     ref (<ms>-<a>+<b>) flags the whole send;
+//                                     itemIds names every item, item_id "a+b"
 // POST {"op":"resend","feedbackRef"}  the pane's button; must be the pending
 //                                     ref; appends the note, returns the text
 // POST {"op":"dismiss"}               the pane, on the next send
@@ -102365,6 +102403,10 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
 struct MisaddressedFeedback {
     fref: String,
     item_id: String,
+    // multi-item-feedback-addressing: every item a "feedback" flag's shared
+    // ref names (one entry for a single-item ref), so the offer unticks and
+    // names them all. Empty for the "chat" and "item" kinds.
+    item_ids: Vec<String>,
     at_ms: i64,
     kind: &'static str,
 }
@@ -102581,14 +102623,26 @@ fn misaddressed_cell() -> &'static Mutex<Option<MisaddressedFeedback>> {
 // A feedbackRef is "<unix_ms>-<itemId>". Returns the item id, or None for
 // anything else, including path-shaped input.
 fn misaddressed_ref_item(fref: &str) -> Option<String> {
-    let (ms, item) = fref.split_once('-')?;
-    if ms.is_empty() || !ms.chars().all(|c| c.is_ascii_digit()) {
+    misaddressed_ref_items(fref).and_then(|ids| ids.into_iter().next())
+}
+
+// multi-item-feedback-addressing: every item the ref names ("<ms>-<a>+<b>"
+// is one message sent to a and b). None for anything not ref-shaped.
+fn misaddressed_ref_items(fref: &str) -> Option<Vec<String>> {
+    if fref.contains("..") {
         return None;
     }
-    if item.is_empty() || item.contains('/') || item.contains('\\') || item.contains("..") {
-        return None;
+    let ids = feedback_ref_item_ids(fref);
+    if ids.is_empty() {
+        None
+    } else {
+        Some(ids)
     }
-    Some(item.to_string())
+}
+
+// How a flag's items read in a trace line or a note: "a" or "a+b+c".
+fn misaddressed_items_label(ids: &[String]) -> String {
+    ids.join("+")
 }
 
 // The note appended to a resent feedback record. The original text stays
@@ -102619,22 +102673,27 @@ fn misaddressed_flag_item_verdict(
     iterate_addressed: &[String],
     board_ids: &[String],
 ) -> Result<String, (u16, &'static str)> {
-    let Some(from_id) = misaddressed_ref_item(fref) else {
+    // multi-item-feedback-addressing: a shared ref's X is every item it
+    // names; the target must be none of them, and the note names them all.
+    let Some(from_ids) = misaddressed_ref_items(fref) else {
         return Err((400, "bad-ref"));
     };
     if !draft_live {
         return Err((409, "no-live-draft"));
     }
-    if !iterate_addressed.iter().any(|a| a == &from_id) {
+    if !from_ids
+        .iter()
+        .all(|f| iterate_addressed.iter().any(|a| a == f))
+    {
         return Err((409, "not-this-turn"));
     }
     if target.is_empty() || !board_ids.iter().any(|b| b == target) {
         return Err((409, "not-on-board"));
     }
-    if target == from_id {
+    if from_ids.iter().any(|f| f == target) {
         return Err((409, "same-item"));
     }
-    Ok(from_id)
+    Ok(misaddressed_items_label(&from_ids))
 }
 
 fn misaddressed_json(status: u16, v: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
@@ -102671,7 +102730,8 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 })
             } else {
                 serde_json::json!({
-                    "kind": "feedback", "feedbackRef": p.fref, "itemId": p.item_id, "atMs": p.at_ms,
+                    "kind": "feedback", "feedbackRef": p.fref, "itemId": p.item_id,
+                    "itemIds": p.item_ids, "atMs": p.at_ms,
                 })
             }) }),
         );
@@ -102696,10 +102756,14 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
         .to_string();
     match op {
         "flag" => {
-            let Some(item_id) = misaddressed_ref_item(&fref) else {
+            // multi-item-feedback-addressing: a shared ref flags the whole
+            // send at once; every item it names must be one this turn is
+            // addressed to.
+            let Some(item_ids) = misaddressed_ref_items(&fref) else {
                 trace("op=flag-refused reason=bad-ref".to_string());
                 return misaddressed_json(400, serde_json::json!({ "error": "bad feedbackRef" }));
             };
+            let item_id = misaddressed_items_label(&item_ids);
             let draft_live = feedback_drafts_dir(app)
                 .map(|d| d.join(format!("{}.md", fref)).is_file())
                 .unwrap_or(false);
@@ -102720,7 +102784,11 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 && ctx
                     .get("addressedIds")
                     .and_then(|a| a.as_array())
-                    .map(|a| a.iter().any(|v| v.as_str() == Some(item_id.as_str())))
+                    .map(|a| {
+                        item_ids
+                            .iter()
+                            .all(|id| a.iter().any(|v| v.as_str() == Some(id.as_str())))
+                    })
                     .unwrap_or(false);
             if !addressed {
                 trace(format!(
@@ -102736,13 +102804,17 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 *g = Some(MisaddressedFeedback {
                     fref: fref.clone(),
                     item_id: item_id.clone(),
+                    item_ids: item_ids.clone(),
                     at_ms: unix_now_ms(),
                     kind: "feedback",
                 });
             }
             trace(format!("op=flag ref={} item={}", fref, item_id));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(200, serde_json::json!({ "ok": true, "itemId": item_id }))
+            misaddressed_json(
+                200,
+                serde_json::json!({ "ok": true, "itemId": item_id, "itemIds": item_ids }),
+            )
         }
         "resend" => {
             let pending = misaddressed_cell().lock().ok().and_then(|g| g.clone());
@@ -102768,11 +102840,14 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 );
             };
             let at_iso = format_iso_utc(unix_now_ms());
-            let noted = format!(
-                "{}{}",
-                text.trim_end(),
-                misaddressed_note(&p.item_id, &at_iso)
-            );
+            // multi-item-feedback-addressing: the note names every item the
+            // shared send went to.
+            let about = if p.item_ids.len() > 1 {
+                p.item_ids.join("`, `")
+            } else {
+                p.item_id.clone()
+            };
+            let noted = format!("{}{}", text.trim_end(), misaddressed_note(&about, &at_iso));
             if let Err(e) = std::fs::write(&path, noted) {
                 trace(format!(
                     "op=resend-refused reason=write-failed ref={} error={}",
@@ -102787,7 +102862,9 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             emit_replayable_signal(app, "feedback-misaddressed-changed");
             misaddressed_json(
                 200,
-                serde_json::json!({ "ok": true, "itemId": p.item_id, "text": text.trim() }),
+                serde_json::json!({
+                    "ok": true, "itemId": p.item_id, "itemIds": p.item_ids, "text": text.trim(),
+                }),
             )
         }
         "flag-chat" => {
@@ -102908,6 +102985,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 *g = Some(MisaddressedFeedback {
                     fref: turn_ref.clone(),
                     item_id: item_id.clone(),
+                    item_ids: Vec::new(),
                     at_ms: unix_now_ms(),
                     kind: "chat",
                 });
@@ -103051,6 +103129,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 *g = Some(MisaddressedFeedback {
                     fref: fref.clone(),
                     item_id: target.clone(),
+                    item_ids: Vec::new(),
                     at_ms: unix_now_ms(),
                     kind: "item",
                 });
@@ -103127,8 +103206,9 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
 #[cfg(test)]
 mod misaddressed_feedback_tests {
     use super::{
-        misaddressed_chat_note, misaddressed_flag_item_verdict, misaddressed_item_note,
-        misaddressed_note, misaddressed_ref_item, misaddressed_turn_ref_ok,
+        feedback_draft_belongs_to_item, feedback_ref_item_ids, misaddressed_chat_note,
+        misaddressed_flag_item_verdict, misaddressed_item_note, misaddressed_note,
+        misaddressed_ref_item, misaddressed_ref_items, misaddressed_turn_ref_ok,
     };
 
     fn ids(v: &[&str]) -> Vec<String> {
@@ -103396,6 +103476,70 @@ mod misaddressed_feedback_tests {
         assert_eq!(misaddressed_ref_item("123-../../etc"), None);
         assert_eq!(misaddressed_ref_item("123-a/b"), None);
         assert_eq!(misaddressed_ref_item("nodash"), None);
+    }
+
+    // multi-item-feedback-addressing: one message to several ticked items
+    // is one draft whose ref names them all.
+    #[test]
+    fn shared_ref_names_every_item_it_went_to() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            feedback_ref_item_ids("1793976481800-item-a+item-b+item-c"),
+            ids(&["item-a", "item-b", "item-c"])
+        );
+        assert_eq!(
+            feedback_ref_item_ids("1793976481800-item-a+item-b.md"),
+            ids(&["item-a", "item-b"])
+        );
+        assert_eq!(feedback_ref_item_ids("1793976481800-only"), ids(&["only"]));
+        assert_eq!(
+            feedback_ref_item_ids("1793976481800-a++b"),
+            ids(&["a", "b"])
+        );
+        assert!(feedback_ref_item_ids("abc-item").is_empty());
+        assert!(feedback_ref_item_ids("123-").is_empty());
+        assert!(feedback_ref_item_ids("123-../x").is_empty());
+        assert!(feedback_draft_belongs_to_item(
+            "1-item-a+item-b.md",
+            "item-b"
+        ));
+        assert!(feedback_draft_belongs_to_item(
+            "1-item-a+item-b.md",
+            "item-a"
+        ));
+        assert!(!feedback_draft_belongs_to_item(
+            "1-item-a+item-b.md",
+            "item"
+        ));
+        assert!(!feedback_draft_belongs_to_item("1-item-a+item-b.md", "b"));
+        assert_eq!(misaddressed_ref_items("5-x+y"), Some(ids(&["x", "y"])));
+        assert_eq!(misaddressed_ref_item("5-x+y").as_deref(), Some("x"));
+        assert_eq!(misaddressed_ref_items("5-../x"), None);
+    }
+
+    #[test]
+    fn flag_item_on_a_shared_ref_treats_every_named_item_as_the_source() {
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let board = ids(&["item-x", "item-y", "item-z"]);
+        let addressed = ids(&["item-x", "item-y"]);
+        assert_eq!(
+            misaddressed_flag_item_verdict("1-item-x+item-y", "item-z", true, &addressed, &board),
+            Ok("item-x+item-y".to_string())
+        );
+        assert_eq!(
+            misaddressed_flag_item_verdict("1-item-x+item-y", "item-y", true, &addressed, &board),
+            Err((409, "same-item"))
+        );
+        assert_eq!(
+            misaddressed_flag_item_verdict(
+                "1-item-x+item-y",
+                "item-z",
+                true,
+                &ids(&["item-x"]),
+                &board
+            ),
+            Err((409, "not-this-turn"))
+        );
     }
 
     #[test]

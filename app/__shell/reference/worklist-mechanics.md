@@ -86,6 +86,11 @@ as an `iterate:` turn.
   feedback text. Read that file directly: `toTurn`'s `\s+ → " "`
   collapse and the receiving TUI's bracketed-paste limits don't apply,
   because the text never rode the PTY paste channel.
+- A ref is `<ms>-<itemId>` for one item. One message sent to several
+  ticked items is **one** draft with a shared ref `<ms>-<a>+<b>+<c>`,
+  carried by each item's entry; the host records it against every item
+  it names (its feedback section, its history, its issue mirror). Read it
+  once; answer it once.
 - Inline `{id, feedback}` on a feedback item is the **degradation
   fallback only**, taken per item when its draft write failed so the
   iterate still lands rather than blocking the send. Its text rode the
@@ -1083,11 +1088,14 @@ Otherwise:
    ```
 
    with `{"op":"flag","feedbackRef":"<ref>"}`. The host accepts only a
-   live draft whose item this turn is addressed to.
+   live draft whose items this turn is addressed to. A message sent to
+   several items has one shared ref (`<ms>-<a>+<b>`): **one flag covers
+   the whole send**; never flag per item.
 2. Reply with one line: "That looks like chat, not feedback on
-   `<item-id>`." The message box now offers **Resend as chat**, which
-   unticks the item, sends the same text as chat, and notes on the
-   record that it was resent. Don't tell the user to retype it.
+   `<item-id>`." (or "on these N items"). The message box now offers
+   **Resend as chat**, which unticks the item, or every item of a shared
+   send, sends the same text as chat, and notes on the record that it
+   was resent. Don't tell the user to retype it.
 3. **Stop.** Don't do the work in this turn: it would land in the
    item's context.
 

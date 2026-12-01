@@ -2920,16 +2920,51 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
   }
   var sel = window.__bramW2Selection || [];
   var feedback = sel.length > 0 && !toChat;
-  try {
-    var text = box && typeof box.value === "string" ? box.value : "";
-    if (String(text).trim()) {
-      window.__bramIframeTrace("composer-send", { to: feedback ? "feedback" : "chat", override: !!(toChat && sel.length > 0), selected: sel.length });
-    }
-  } catch (e) {}
-  if (feedback) {
-    return window.__bramSubmitFeedbackForSelection(box);
+  var text = "";
+  try { text = box && typeof box.value === "string" ? box.value : ""; } catch (e) {}
+  if (!String(text).trim()) return false;
+  // multi-item-feedback-addressing: a message to two or more ticked items
+  // asks where it goes before it goes. Multi-item sends were flagged as
+  // misaddressed about five times as often as single-item ones (19% against
+  // 3.9%, this repo's traces 2026-11-04..30), and one 11-item send in
+  // ~/xmlui went out as eleven identical feedback files. The box shows the
+  // choice (MessageAgentComposer.xmlui, composer-multi-ask); the pick comes
+  // back through __bramComposerMultiSend. Returns true while the choice is
+  // showing, false once the message went, so the Form's handler can keep
+  // `multiAsk` in XMLUI state.
+  if (feedback && sel.length > 1) {
+    window.__bramIframeTrace("composer-send", { to: "ask", selected: sel.length });
+    return true;
   }
-  return window.__bramSubmitMessageAgentComposer(box, "");
+  window.__bramIframeTrace("composer-send", { to: feedback ? "feedback" : "chat", override: !!(toChat && sel.length > 0), selected: sel.length });
+  if (feedback) {
+    window.__bramSubmitFeedbackForSelection(box);
+    return false;
+  }
+  window.__bramSubmitMessageAgentComposer(box, "");
+  return false;
+};
+// multi-item-feedback-addressing: the pick on the send-time choice.
+// `choice` is "feedback" (to every ticked item, one shared draft) or "chat"
+// (this one message as chat; the items stay ticked, as after Send as chat
+// instead). Returns false so the handler clears `multiAsk`.
+window.__bramComposerMultiSend = function (box, choice) {
+  var sel = window.__bramW2Selection || [];
+  var asFeedback = choice === "feedback";
+  window.__bramIframeTrace("composer-send", { to: asFeedback ? "feedback" : "chat", override: !asFeedback, multi: true, selected: sel.length });
+  if (asFeedback) window.__bramSubmitFeedbackForSelection(box);
+  else window.__bramSubmitMessageAgentComposer(box, "");
+  return false;
+};
+// The choice's line: names the items, so the user sees what "N items" means
+// before choosing. Reads only its argument (check-bound-helpers).
+window.__bramComposerMultiAskLabel = function (sel) {
+  var ids = Array.isArray(sel) ? sel : [];
+  return "Send to " + ids.length + " items (" + ids.join(", ") + ") as feedback, or as chat?";
+};
+window.__bramComposerMultiFeedbackLabel = function (sel) {
+  var ids = Array.isArray(sel) ? sel : [];
+  return "Feedback to " + ids.length + " items";
 };
 // composer-cmd-enter-just-do-it: the OS's modifier for "just do it and
 // commit" -- ⌘ on macOS, Ctrl elsewhere.
@@ -3120,10 +3155,18 @@ window.__bramMisaddressedAccept = function (d) {
 // misaddressed-chat-resends-as-feedback: a flag now carries its direction.
 // kind "chat" is a message sent as chat that was feedback on an item; the
 // offer reads "About <item>?" and resends it as feedback to that item.
+// multi-item-feedback-addressing: a flag on a shared send (one message to
+// several ticked items) carries `itemIds`; the offer names the count and
+// Resend as chat unticks them all.
+window.__bramMisaddressedCount = function (p) {
+  return p && Array.isArray(p.itemIds) && p.itemIds.length > 1 ? p.itemIds.length : 0;
+};
 window.__bramMisaddressedLabel = function (v) {
   var p = v && v.pending;
   if (!p || !p.itemId) return "";
-  return p.kind === "chat" || p.kind === "item" ? "About " + p.itemId + "?" : "Not about " + p.itemId + "?";
+  if (p.kind === "chat" || p.kind === "item") return "About " + p.itemId + "?";
+  var n = window.__bramMisaddressedCount(p);
+  return n ? "Not about these " + n + " items?" : "Not about " + p.itemId + "?";
 };
 window.__bramMisaddressedButton = function (v) {
   var p = v && v.pending;
@@ -3135,8 +3178,12 @@ window.__bramMisaddressedTooltip = function (v) {
   if (p && p.kind === "item") {
     return "Untick " + String(p.fromId || "the first item") + ", tick " + p.itemId + " alone, and send the same message to it as feedback, noting it was first sent to " + String(p.fromId || "the other item");
   }
-  return p && p.kind === "chat"
-    ? "Tick the item, send the same message and its images to it as feedback, and note that it was first sent as chat"
+  if (p && p.kind === "chat") {
+    return "Tick the item, send the same message and its images to it as feedback, and note that it was first sent as chat";
+  }
+  var n = window.__bramMisaddressedCount(p);
+  return n
+    ? "Untick the " + n + " items (" + p.itemIds.join(", ") + "), send the same message as chat, and note on their feedback record that it was resent"
     : "Untick the item, send the same message as chat, and note on the item's feedback record that it was resent";
 };
 function __bramMisaddressedPost(body) {
@@ -3167,7 +3214,10 @@ window.__bramMisaddressedResend = function (ds) {
       window.__bramIframeTrace("click", { target: "resend-as-chat", op: "refused", reason: String((res && res.error) || "no-response") });
       return;
     }
-    var sel = (window.__bramW2Selection || []).filter(function (id) { return id !== res.itemId; });
+    // multi-item-feedback-addressing: a shared send's flag unticks every
+    // item it went to.
+    var gone = Array.isArray(res.itemIds) && res.itemIds.length ? res.itemIds : [res.itemId];
+    var sel = (window.__bramW2Selection || []).filter(function (id) { return gone.indexOf(id) < 0; });
     if (typeof window.__bramW2SetSelection === "function") window.__bramW2SetSelection(sel);
     window.__bramPrepareWorklistMessageSubmission({ text: window.__bramWithBoxWords(res.text, words), mode: "", voiceTarget: "message-agent" });
     if (words) window.__bramClearComposer();
@@ -8949,20 +8999,26 @@ window.__bramWorklist2BatchIterate = function (ids, text) {
   // sendIterateWithFeedbackDraft has carried all along. Draft writes
   // complete before toTurn fires, so the host-side opt-out matcher (and
   // the agent) read files that exist.
+  // multi-item-feedback-addressing: one message to N items is ONE draft,
+  // ref `<unix-ms>-<a>+<b>+…`, shared by every item's payload entry, so the
+  // agent reads it once and answers once, and the host records it against
+  // each item (feedback_ref_item_ids in lib.rs). Before, the fan-out wrote N
+  // byte-identical copies and an 11-item send drew 11 identical files.
   var list = ids || [];
   var body = text || "";
   window.__bramIframeTrace("gate-click", { stage: "prep-begin", scope: "iterate", count: list.length });
   var now = Date.now();
-  var writes = list.map(function (id) {
-    var ref = now + "-" + id;
-    return window.queueFeedbackDraft(ref, body).then(function (wroteDraft) {
+  var ref = now + "-" + list.join("+");
+  var write = list.length
+    ? window.queueFeedbackDraft(ref, body)
+    : Promise.resolve(false);
+  return write.then(function (wroteDraft) {
+    var items = list.map(function (id) {
       return wroteDraft
         ? { id: id, feedbackRef: ref }
         : { id: id, feedback: body };
     });
-  });
-  return Promise.all(writes).then(function (items) {
-    window.__bramIframeTrace("gate-click", { stage: "prep-end", scope: "iterate" });
+    window.__bramIframeTrace("gate-click", { stage: "prep-end", scope: "iterate", shared: list.length > 1, draft: !!wroteDraft });
     var r = {
       turnText: "iterate: " + JSON.stringify({ items: items }),
       authorizationPayload: null,

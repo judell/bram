@@ -1152,7 +1152,120 @@ window.__bramWithAgentCommandTimeout = function (promise, label) {
   });
   return Promise.race([promise, timeout]);
 };
+// warn-before-ending-running-subagents: a new session, a resumed session and
+// a provider switch all end the running agent CLI, and the subagents inside
+// it die mid-work: the items they hold unlock and their half-made edits stay
+// on disk. One guard in the three helpers below (__bramCreateNewSession,
+// __bramReloadAgentSession, __bramSwitchAgent), so every surface that calls
+// them asks, including ones added later. At click time it reads the live
+// session's roster; with a subagent running or waiting it parks the action
+// and publishes the question to the footer (Main.xmlui, end-work-confirm),
+// else the action runs at once. Fails open: a roster it can't read asks
+// nothing. The roster is provider-neutral, so each provider is covered as
+// soon as the roster lists its subagents (docs/subagents.md §The provider seam).
+var __bramEndWorkPending = null;
+var __bramEndWorkSubscribers = new Set();
+function __bramEndWorkValue() {
+  var p = __bramEndWorkPending;
+  return p ? { action: p.action, agents: p.agents, at: p.at } : null;
+}
+function __bramEndWorkPublish() {
+  var v = __bramEndWorkValue();
+  __bramEndWorkSubscribers.forEach(function (fn) {
+    try { fn(v); } catch (e) { console.error("[bramSubscribeEndWork] subscriber threw:", e); }
+  });
+}
+window.bramSubscribeEndWork = (function () {
+  var factory = function (emit) {
+    __bramEndWorkSubscribers.add(emit);
+    emit(__bramEndWorkValue());
+    return function () { __bramEndWorkSubscribers.delete(emit); };
+  };
+  return function () { return factory; };
+})();
+// The live session's subagents that are still working: running, or paused
+// on their own background work (waiting). Same session match as the footer
+// chips (__bramRosterForSession), so a previous session's stale roster,
+// served while a new session is pending, doesn't ask.
+function __bramEndWorkLiveAgents() {
+  if (typeof window.fetch !== "function") return Promise.resolve([]);
+  var get = function (url) {
+    return window.fetch(url).then(function (r) { return r.ok ? r.json() : null; });
+  };
+  return Promise.all([get("/__agents"), get("/__sessions/list?limit=20")]).then(function (res) {
+    var roster = window.__bramRosterForSession(res[0], res[1], null);
+    var agents = (roster && roster.agents) || [];
+    return agents.filter(function (a) {
+      var s = a && !a.finished ? __bramAgentState(a) : "";
+      return s === "running" || s === "waiting";
+    }).map(function (a) {
+      return { id: String(a.agentId || ""), label: String(a.description || a.agentType || a.agentId || "a subagent") };
+    });
+  }).catch(function (e) {
+    window.__bramIframeTrace("end-work-confirm", { op: "roster-unread", error: String((e && e.message) || e) });
+    return [];
+  });
+}
+window.__bramIsEndWorkCancel = function (e) {
+  return !!(e && e.bramEndWorkCancelled);
+};
+// `action` is "new-session" | "reload" | "switch"; `run` performs it and
+// returns its promise; `onGo` (optional) runs just before it, for the
+// caller's "Starting…" toast and its move to the Transcript, so neither
+// fires while the question is open. Resolves or rejects as `run` does;
+// Wait rejects with an error __bramIsEndWorkCancel recognizes.
+window.__bramEndWorkGuard = function (action, run, onGo) {
+  var go = function () {
+    if (typeof onGo === "function") { try { onGo(); } catch (e) {} }
+    return run();
+  };
+  return __bramEndWorkLiveAgents().then(function (agents) {
+    if (!agents.length) return go();
+    // A second ask replaces the first, which counts as Wait.
+    if (__bramEndWorkPending) window.__bramEndWorkWait();
+    window.__bramIframeTrace("end-work-confirm", { op: "shown", action: action, agents: agents.length });
+    return new Promise(function (resolve, reject) {
+      __bramEndWorkPending = { action: action, agents: agents, at: Date.now(), go: go, resolve: resolve, reject: reject };
+      __bramEndWorkPublish();
+    });
+  });
+};
+window.__bramEndWorkWait = function () {
+  var p = __bramEndWorkPending;
+  if (!p) return;
+  __bramEndWorkPending = null;
+  window.__bramIframeTrace("end-work-confirm", { op: "wait", action: p.action, agents: p.agents.length });
+  __bramEndWorkPublish();
+  var err = new Error("Kept the subagents running");
+  err.bramEndWorkCancelled = true;
+  p.reject(err);
+};
+window.__bramEndWorkProceed = function () {
+  var p = __bramEndWorkPending;
+  if (!p) return;
+  __bramEndWorkPending = null;
+  window.__bramIframeTrace("end-work-confirm", { op: "proceed", action: p.action, agents: p.agents.length });
+  __bramEndWorkPublish();
+  p.go().then(p.resolve, p.reject);
+};
+// The confirmation's words, from the published value alone.
+window.__bramEndWorkText = function (v) {
+  if (!v || !v.agents || !v.agents.length) return "";
+  var n = v.agents.length;
+  var names = v.agents.map(function (a) { return a.label; }).join(", ");
+  var doing = v.action === "switch" ? "Switching agents" : v.action === "reload" ? "Resuming that session" : "Starting a new session";
+  return (n === 1 ? "A subagent is" : n + " subagents are") + " still working: " + names + ". " +
+    doing + " ends " + (n === 1 ? "it" : "them") + ". The items " + (n === 1 ? "it holds" : "they hold") +
+    " unlock, and " + (n === 1 ? "its" : "their") + " unfinished edits stay on disk.";
+};
+window.__bramEndWorkProceedLabel = function (v) {
+  var a = v && v.action;
+  return a === "switch" ? "Switch anyway" : a === "reload" ? "Resume anyway" : "Start anyway";
+};
 window.__bramSwitchAgent = function (provider) {
+  return window.__bramEndWorkGuard("switch", function () { return __bramSwitchAgentNow(provider); });
+};
+function __bramSwitchAgentNow(provider) {
   var key = window.__bramProviderKey(provider) || "claude";
   var invoke = getTauriInvoke();
   if (!invoke) return Promise.reject(new Error("Tauri IPC unavailable"));
@@ -1292,6 +1405,7 @@ window.__bramSwitchAgent = function (provider) {
         })()
       : window.__bramSwitchAgent(value.provider);
     done.catch(function (e) {
+      if (window.__bramIsEndWorkCancel(e)) return;
       if (toastApi && typeof toastApi.error === "function") {
         toastApi.error("Could not start " + providerName(value.provider) + ": " + String((e && e.message) || e));
       }
@@ -1819,6 +1933,8 @@ window.__bramHandleAgentSwitcherChange = function (next, previous, select, toast
     });
     if (select && typeof select.setValue === "function") select.setValue(prev);
     __bramPublishAgentSwitcherBusy(false);
+    // warn-before-ending-running-subagents: Wait is the user's choice, not a failure.
+    if (window.__bramIsEndWorkCancel(e)) return;
     try {
       if (toastApi && typeof toastApi.error === "function") {
         toastApi.error("Could not switch agent: " + String((e && e.message) || e));
@@ -1826,7 +1942,14 @@ window.__bramHandleAgentSwitcherChange = function (next, previous, select, toast
     } catch (le) {}
   });
 };
-window.__bramReloadAgentSession = function (provider, sessionId) {
+// warn-before-ending-running-subagents: `onGo` runs only once the action
+// goes (after the guard's question, when it asks).
+window.__bramReloadAgentSession = function (provider, sessionId, onGo) {
+  return window.__bramEndWorkGuard("reload", function () {
+    return __bramReloadAgentSessionNow(provider, sessionId);
+  }, onGo);
+};
+function __bramReloadAgentSessionNow(provider, sessionId) {
   var key = window.__bramProviderKey(provider) || "claude";
   var id = String(sessionId || "");
   var invoke = getTauriInvoke();
@@ -1865,7 +1988,12 @@ window.__bramReloadAgentSession = function (provider, sessionId) {
 // sessions-new-named-session: start a fresh session for the current provider,
 // optionally naming it. The host kills+relaunches the agent without --continue
 // and applies the name when the new session's JSONL surfaces.
-window.__bramCreateNewSession = function (provider, title, pairWith) {
+window.__bramCreateNewSession = function (provider, title, pairWith, onGo) {
+  return window.__bramEndWorkGuard("new-session", function () {
+    return __bramCreateNewSessionNow(provider, title, pairWith);
+  }, onGo);
+};
+function __bramCreateNewSessionNow(provider, title, pairWith) {
   var key = window.__bramProviderKey(provider) || "claude";
   var invoke = getTauriInvoke();
   // dismiss-click-evidence-before-guard audit: __bramCreateNewSessionClick
@@ -1931,8 +2059,16 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
       digest: "session-digests/" + offer.provider + "-" + offer.id + ".md",
     };
   }
-  if (typeof toastApi === "function") toastApi("Starting a new session…");
-  window.__bramCreateNewSession(provider, name, offer).then(function () {
+  // warn-before-ending-running-subagents: the toast and the move to the
+  // Transcript wait for the action to go, so neither fires while the footer
+  // asks about running subagents.
+  var onGo = function () {
+    if (typeof toastApi === "function") toastApi("Starting a new session…");
+    // sessions-switch-icon-and-land-on-transcript: creating a session is a switch too; land on the Transcript.
+    try { if (typeof window.__bramSetVisibleRange === "function") window.__bramSetVisibleRange(null); } catch (e) {}
+    try { if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript(); } catch (e) {}
+  };
+  window.__bramCreateNewSession(provider, name, offer, onGo).then(function () {
     if (!said) return;
     var brief = window.__bramNewSessionBrief(said, predecessor);
     window.__bramIframeTrace("new-session-client", {
@@ -1944,13 +2080,11 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
     });
     window.toTurn(brief);
   }).catch(function (e) {
+    if (window.__bramIsEndWorkCancel(e)) return;
     if (toastApi && typeof toastApi.error === "function") {
       toastApi.error("Could not create session: " + String((e && e.message) || e));
     }
   });
-  // sessions-switch-icon-and-land-on-transcript: creating a session is a switch too; land on the Transcript.
-  try { if (typeof window.__bramSetVisibleRange === "function") window.__bramSetVisibleRange(null); } catch (e) {}
-  try { if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript(); } catch (e) {}
 };
 // remove-last-session-switch-offer (Jon, 2026-11-25: "has not proven useful,
 // is confusing, yank for now"): the gate bar's "Last worked on in another
@@ -1966,19 +2100,24 @@ window.__bramReloadAgentSessionClick = function (provider, sessionId, toastApi) 
       at: new Date().toISOString(),
     });
   } catch (e) {}
-  window.__bramReloadAgentSession(key, id).catch(function (e) {
+  // warn-before-ending-running-subagents: toast and navigate only once the
+  // reload goes, not while the footer asks about running subagents.
+  var onGo = function () {
+    try {
+      if (typeof toastApi === "function") toastApi("Reloading session - killing the running agent and resuming.");
+    } catch (e) {}
+    // sessions-switch-icon-and-land-on-transcript: land on the Transcript after a switch starts.
+    try { if (typeof window.__bramSetVisibleRange === "function") window.__bramSetVisibleRange(null); } catch (e) {}
+    try { if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript(); } catch (e) {}
+  };
+  window.__bramReloadAgentSession(key, id, onGo).catch(function (e) {
+    if (window.__bramIsEndWorkCancel(e)) return;
     try {
       if (toastApi && typeof toastApi.error === "function") {
         toastApi.error("Could not reload session: " + String((e && e.message) || e));
       }
     } catch (le) {}
   });
-  try {
-    if (typeof toastApi === "function") toastApi("Reloading session - killing the running agent and resuming.");
-  } catch (e) {}
-  // sessions-switch-icon-and-land-on-transcript: land on the Transcript after a switch starts.
-  try { if (typeof window.__bramSetVisibleRange === "function") window.__bramSetVisibleRange(null); } catch (e) {}
-  try { if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript(); } catch (e) {}
 };
 // Pick the live session from a /__sessions/list payload: the entry flagged
 // current, else the first returned. Shared by the Transcript header and the
@@ -11569,6 +11708,7 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     var to = value && value.switchTo;
     if (!to) return;
     window.__bramSwitchAgent(to).catch(function (e) {
+      if (window.__bramIsEndWorkCancel(e)) return;
       if (toastApi && typeof toastApi.error === "function") {
         toastApi.error(String((e && e.message) || e));
       }

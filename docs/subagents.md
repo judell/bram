@@ -171,6 +171,19 @@ Only Claude defers: its `SubagentStop` is the only hook that reports
 `background_tasks`, and only its `SubagentStart` creates bindings. Codex,
 OpenCode and Antigravity have no deferral to end.
 
+## Ending the session ends its subagents
+
+Subagents run inside the agent CLI's process. A new session, a resumed
+session and a provider switch all end that process, so every subagent dies
+mid-work, the session end releases the items they held
+(`[delegated] op=release reason=session-end`), and their unfinished edits
+stay on disk. So the pane asks first: one guard in the three helpers that do
+it (`__bramEndWorkGuard` in `helpers.js`) reads the live session's roster at
+click time, and with a subagent running or waiting it parks the action and
+shows a confirmation in the footer (**Wait**, or **Start / Resume / Switch
+anyway**). Every provider whose subagents the roster lists is covered, with
+no branch.
+
 ## Failure classes to design against
 
 Each has already happened in Bram. Codex's are from the trace of session

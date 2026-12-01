@@ -1679,6 +1679,30 @@
            (composer-addressee-hugs-box, Jon; the chip used to come first).
            SpaceFiller is the sanctioned ends-alignment idiom
            (xmlui.org/docs/howto/align-items-to-row-ends-with-spacefiller). -->
+      <!-- warn-before-ending-running-subagents: a new session, a resume or a
+           provider switch would end subagents still working. The one guard
+           in helpers.js (__bramEndWorkGuard) parks the action and publishes
+           the question here, by the subagent chips, whatever surface asked.
+           Warning color: it names an action. Same inline shape as Release's
+           confirmation (WorklistGateBar.xmlui, db23f47a); no browser dialog.
+           https://www.xmlui.org/docs/reference/components/PushSource -->
+      <PushSource id="endWorkAsk" initial="{null}" subscribe="{window.bramSubscribeEndWork()}" />
+      <HStack
+        when="{endWorkAsk.value}"
+        automationId="end-work-confirm"
+        width="100%"
+        gap="$space-2"
+        wrapContent="true"
+        verticalAlignment="center"
+        paddingHorizontal="$space-1">
+        <Text fontSize="$fontSize-sm" color="$color-warn-700"
+          value="{window.__bramEndWorkText(endWorkAsk.value)}" />
+        <Button label="Wait" variant="outlined" size="xs"
+          tooltip="Don't end them; nothing changes"
+          onClick="window.__bramEndWorkWait()" />
+        <Button label="{window.__bramEndWorkProceedLabel(endWorkAsk.value)}" variant="outlined" size="xs"
+          onClick="window.__bramEndWorkProceed()" />
+      </HStack>
       <HStack
         when="{window.__bramSessionMetaLine(window.__bramCurrentSessionOf(footerSessions.value))}"
         width="100%"

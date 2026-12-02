@@ -55,6 +55,27 @@ Antigravity), the entry says so.
   shows a spinner on the item. See `app/__shell/reference/worklist-mechanics.md`
   §The claim and the authorization.
 
+**claim interval**
+: The stretch between two claim boundaries. Each time an item starts or stops
+  being worked on, the host captures the whole project as one tree through a
+  temporary index, without touching the real index or working files
+  (`capture_claim_tree` in `lib.rs`, refs under `refs/bram/claims/*`, ordering
+  in `.bram/.claim-intervals.json`). A line that differs from `HEAD` is
+  credited to the interval that last wrote it (a removed line, to the interval
+  that removed it). That interval's item owns the line only if it is a live,
+  begun item that declares the path; otherwise the line is one of the unowned
+  lines. See `docs/attribution-model.md` §The line rule and
+  `docs/git-as-infrastructure.md` §Claim intervals. Not named in the pane.
+
+**coverage**
+: Whether an edit's path falls under a begun item's declared `files`: the test
+  the guard applies before letting an edit through. Denials carry reasons
+  beginning `no-coverage` or `bash-write-no-coverage` (`guard_policy.rs`); an
+  edit in a managed agent worktree is mapped back to its project path first
+  (`worktree_coverage_target`). Coverage is not approval: it says an item
+  declares the path, not that the user authorized this edit (`authorization.md`).
+  Not user-facing.
+
 **demo instance**
 : A disposable second Bram, run against a synthetic project, for developing and
   testing a pane change by driving it by hand and reading its trace.
@@ -64,6 +85,13 @@ Antigravity), the entry says so.
   `[demo-instance]` lines to the source checkout's trace. See
   `docs/developing-bram-reference.md` §The synthetic-testbed method. Developer
   tooling, not shown to users.
+
+**forge**
+: The repository host and its CLI: GitHub (`gh`) or GitLab (`glab`), detected
+  from the remote or set with `"forge"` in `.bram.json` (`Forge`,
+  `ForgeAdapter`, `bram_config_forge` in `lib.rs`). Issue closes, pushes and
+  agent posts go through it. No other forge is supported. The pane names the
+  specific host.
 
 **gate** (gate bar, gate line)
 : The Worklist's lifecycle buttons, **Start / Start & commit / Commit / Drop**,
@@ -75,6 +103,33 @@ Antigravity), the entry says so.
   (`outbound_turn_envelope_reason` in `lib.rs`). Not user-facing: the pane names
   the buttons.
 
+**grant**
+: One authorization, keyed by item and verb (`apply`, `commit` or `drop`),
+  recording `confirmedBy` (`click` or `phrase`), the plan version it confirmed
+  if any, `issuedAtMs`, its state and its receipt (`Grant`, `GrantKey`,
+  `GrantBook` in `grant_lifecycle.rs`). The states are `live`, `uncertain`,
+  `completed` and `ended(reason)`. A successful execution completes a `live`
+  grant; a known failure leaves it `live` for a retry; an unobserved outcome
+  makes it `uncertain`, which must be reconciled to `completed` or back to
+  `live`. Only a `live` grant can end (cancelled, expired, stale, replaced);
+  `completed` and `ended` are terminal. Every transition appends one entry to
+  the **receipt**, the grant's record of how it was authorized and what
+  happened to it. Evidence that work landed retires a row under a separate
+  `EvidenceRetirementReceipt` and is never an authorization. See
+  `docs/authorization.md` §The grant, §States, §Transitions. Not user-facing.
+
+**guard**
+: The check every provider's agent passes through before a tool runs:
+  `guard.rs` dispatches, `guard_policy.rs` decides. It is registered as
+  Claude's `PreToolUse` hook in `.claude/settings.local.json`, in Codex's
+  `~/.codex/config.toml`, as OpenCode's seeded plugin and in Antigravity's
+  `.agents/hooks.json`; OpenCode's and Antigravity's tool calls are translated
+  into Claude's or Codex's shapes first. It enforces coverage, the Worklist
+  file rules and forge signatures. An edit outside the project is allowed
+  (`no-trace:outside-project`) and leaves no record, except the user's mode
+  record, which every agent write is refused. In a freestyle folder no guard
+  is installed. Not user-facing.
+
 **host note**
 : A one-line correction the host queues for the agent about a change only the
   pane could see, such as a queued issue close the user withdrew
@@ -84,6 +139,13 @@ Antigravity), the entry says so.
   terminal write succeeds. The agent's conventions tell it a `[bram: ...]` line
   is the host's, not the user's. The user sees it in the transcript but the pane
   has no name for it.
+
+**item**
+: One proposed repository change on the Worklist: metadata in
+  `.bram/worklist.json` (id, `status` of `proposed` or `applied`, declared
+  `files`, optional `closesIssues`) and its prose in
+  `.bram/worklist-drafts/<id>.md` (`# Before`, `# After`). An item is begun
+  once started. The pane says "item".
 
 **pointer**
 : The one-line text Bram types into the agent's terminal instead of a message
@@ -96,6 +158,16 @@ Antigravity), the entry says so.
   reach the model separately. Claude Code expands the `@` into Read-tool blocks
   placed just before the pointer; Codex reads the file with its own tool call
   afterward. Not user-facing: the transcript shows the original message.
+
+**queued close**
+: An issue close recorded against a commit when `worklist-commit` lands it with
+  the user's close ticks, and fired only after the user pushes, once the commit
+  is an ancestor of the remote default branch. A rebase changes the SHA, so
+  Bram also matches by `git patch-id --stable` to re-anchor it before that
+  final ancestry check (`flush_pending_issue_closes` in `lib.rs`;
+  `docs/git-as-infrastructure.md` §Remotes). Closing never pushes. Withdrawing
+  a queued close from the Commits tab reaches the agent as a host note. The
+  pane shows queued closes on commit rows.
 
 **scenario**
 : A saved, named state of a demo instance: a `scenario/<name>` branch in the demo
@@ -116,6 +188,16 @@ Antigravity), the entry says so.
   export, so by record identity rather than byte offset). The pane says "send"
   and "did not reach the agent".
 
+**signature** (forge signature)
+: The `<details>` block that heads every agent-authored forge post (issue,
+  comment, PR description, review, gist), naming the speaker in its summary and
+  the provenance inside: Bram version, model, subagent, OS, machine, and
+  optionally commit, item and agent CLI. It is attribution, not cryptography.
+  The guard parses it (`parse_agent_signature`, `parse_body_signature` in
+  `guard_policy.rs`) and denies unsigned forge writes. Field rules are in
+  `app/__shell/reference/environment.md` §Signature fields. Users see it on the
+  forge, not in the pane.
+
 **stack reader**
 : The per-provider code in `context_stack.rs` that turns a session's records
   into the stack of blocks (`Reader`, `reader_for`, `build`). One each for
@@ -123,6 +205,23 @@ Antigravity), the entry says so.
   OpenCode's database and Antigravity's `transcript_full.jsonl`. A provider with
   no reader answers `supported: false` and the Context tab says so. Not named
   in the pane.
+
+**turn**
+: One user message and the agent's work and reply to it, ending when the agent
+  stops. What Bram sends to start one is a plain message, a gate line or a
+  pointer; host notes ride only plain message turns. Claims are written while a
+  turn runs and retired when it ends, and the turn-state spine tracks its phase.
+
+**turn-state spine**
+: The host's single arbitrated record of where the current turn stands, so pane
+  surfaces stop inferring it each on their own. It merges PTY activity (fast,
+  noisy), provider session records (structured, delayed) and hook-posted
+  permission menus (`TurnState` in `lib.rs`, served at `/__turn-state`,
+  emitted as `turn-state-changed`). The key fields are `provider`, `phase`
+  (`working`, `waiting-for-permission`, `finished`, `idle`), `turnStamp` and
+  `pendingMenu`. What each provider contributes differs: Claude's
+  `stop_reason: "end_turn"`, Codex's `task_complete` and `final_answer`; see
+  `docs/spine.md` §Inputs. The pane shows the phase, not the word.
 
 **unowned lines**
 : Lines on a file a commit takes whole that no item wrote: chat-turn edits,
@@ -132,6 +231,17 @@ Antigravity), the entry says so.
   `GET /__worklist/will-commit` reports them beforehand as `unowned`. Not
   user-facing as a term; the pane says the commit includes edits made outside
   any item.
+
+**workflow / freestyle**
+: The two modes a folder can run in, chosen at Bram's first wake there.
+  Workflow runs Setup, which seeds the conventions and installs the guard, and
+  routes changes through the Worklist. Freestyle writes nothing into the folder
+  and installs no hooks; the user commits ticked files from the Git tab. The
+  choice is kept in the user's mode record (`~/.bram/folders.json`, or under
+  `$BRAM_USER_STATE_DIR`; `is_user_mode_record` in `guard_policy.rs`), which
+  only the host writes. A freestyle folder can switch to workflow; there is no
+  switch back yet. See `README.md` §Workflow or Freestyle. The pane uses both
+  words.
 
 ## Transport terms
 

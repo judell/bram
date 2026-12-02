@@ -305,4 +305,4 @@ deliberately does not close.
 
 | Kind | Writer | Fields | Meaning |
 | --- | --- | --- | --- |
-| `limits` | `limits::claude_post` and Antigravity `/__limits` refresh | `op=claude-post provider=claude session=`; `op=agy-run\|agy-fail provider=antigravity` | Claude's latest in-memory statusLine reading changed, or an on-demand Antigravity usage read completed or failed. No provider payloads or credentials are written to the trace. |
+| `limits` | `launch_agent_command`, `limits::claude_post` and Antigravity `/__limits` refresh | `op=launch-flag provider=claude chained=<yes\|no>`; `op=claude-post provider=claude session=`; `op=agy-run\|agy-fail provider=antigravity` | A Claude launch received Bram's inline statusLine relay; `chained=yes` means the user's configured statusLine command will receive the same input. Claude's latest in-memory statusLine reading changed, or an on-demand Antigravity usage read completed or failed. No provider payloads or credentials are written to the trace. |

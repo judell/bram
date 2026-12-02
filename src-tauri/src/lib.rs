@@ -27517,6 +27517,26 @@ fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
             launch.command =
                 opencode_instance_launch_command(&launch.command, opencode_supports_standalone());
         }
+        if launch.provider == "claude" {
+            let root = project_root(Some(&launch.app));
+            let user_statusline = root.as_deref().and_then(claude_user_statusline_command);
+            launch.command =
+                claude_limits_launch_command(&launch.command, user_statusline.as_deref());
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    &launch.app,
+                    "limits",
+                    &format!(
+                        "op=launch-flag provider=claude chained={}",
+                        if user_statusline.is_some() {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ),
+                );
+            }
+        }
         run_agent_launch(launch)
     });
 }
@@ -32423,6 +32443,47 @@ fn new_session_launch_command(provider: &str, title: &str, session_id: Option<&s
     }
 }
 
+// Read the user's active Claude statusLine command without changing any of
+// their settings files. A command-line statusLine is needed to receive
+// rate_limits on stdin, so Bram wraps it and forwards the same input after
+// posting the quota snapshot to this shell's Limits route.
+fn claude_user_statusline_command(project: &Path) -> Option<String> {
+    let mut paths = vec![
+        project.join(".claude").join("settings.local.json"),
+        project.join(".claude").join("settings.json"),
+    ];
+    if let Some(home) = home_dir() {
+        paths.push(home.join(".claude").join("settings.json"));
+    }
+    paths.into_iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let command = settings.pointer("/statusLine/command")?.as_str()?;
+        (!command.trim().is_empty()).then(|| command.to_string())
+    })
+}
+
+fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) -> String {
+    let mut statusline_command = String::from(
+        "input=$(cat); (printf '%s' \"$input\" | curl -4 -s -m 2 -X POST --data-binary @- \"http://127.0.0.1:${BRAM_PORT}/__limits/claude\") >/dev/null 2>&1 &",
+    );
+    if let Some(user_command) = user_statusline {
+        statusline_command.push_str("; printf '%s' \"$input\" | ");
+        statusline_command.push_str(user_command);
+    }
+    let settings = serde_json::json!({
+        "statusLine": {
+            "type": "command",
+            "command": statusline_command,
+        }
+    });
+    format!(
+        "{} --settings {}",
+        command,
+        shell_single_quote(&settings.to_string())
+    )
+}
+
 // Resume a specific past session for `provider`, using each CLI's own
 // resume syntax. An empty id falls back to the provider's "continue most
 // recent" form. Session ids are uuid/hex-shaped, so no shell quoting.
@@ -32604,9 +32665,10 @@ fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider 
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
-        merge_settings_into_config, new_session_launch_command, provider_identity_for_policy_none,
-        resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
-        startup_policy_from_shell, AgentStartupPolicy, ProjectConfig, SessionProvider, ShellConfig,
+        claude_limits_launch_command, merge_settings_into_config, new_session_launch_command,
+        provider_identity_for_policy_none, resolve_agent_startup_launch, settings_view_from_config,
+        startup_policy_for_repo, startup_policy_from_shell, AgentStartupPolicy, ProjectConfig,
+        SessionProvider, ShellConfig,
     };
 
     #[test]
@@ -32776,6 +32838,26 @@ mod agent_startup_policy_tests {
             new_session_launch_command("claude", "R&D's plan", None),
             "claude --name 'R&D'\\''s plan'"
         );
+    }
+
+    #[test]
+    fn claude_limits_statusline_is_inline_and_chains_the_users_command() {
+        let launch = claude_limits_launch_command(
+            "claude --resume session-id",
+            Some("my-statusline --color blue"),
+        );
+        assert!(launch.starts_with("claude --resume session-id --settings '{"));
+        assert!(launch.contains("/__limits/claude"));
+        assert!(launch.contains("my-statusline --color blue"));
+        assert!(launch.contains("printf '%s' \\\"$input\\\" | my-statusline"));
+    }
+
+    #[test]
+    fn claude_limits_statusline_without_user_command_emits_no_status_output() {
+        let launch = claude_limits_launch_command("claude --continue", None);
+        assert!(launch.starts_with("claude --continue --settings '{"));
+        assert!(launch.contains("/__limits/claude"));
+        assert!(!launch.contains(" | my-statusline"));
     }
 
     #[test]

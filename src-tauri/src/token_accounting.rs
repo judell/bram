@@ -7608,8 +7608,21 @@ pub struct Sample {
     /// (session-context-host).
     pub floor: u64,
     pub agents: usize,
-    pub five_hour_pct: Option<f64>,
-    pub weekly_pct: Option<f64>,
+    pub quota_windows: Vec<(Option<u64>, Option<f64>)>,
+}
+
+fn quota_window_label(window_minutes: u64) -> String {
+    // Provider window lengths can vary slightly; classify within 5% of
+    // the familiar windows, then preserve any other duration verbatim.
+    if (285..=315).contains(&window_minutes) {
+        "5h".into()
+    } else if (9_576..=10_584).contains(&window_minutes) {
+        "weekly".into()
+    } else if (41_040..=45_360).contains(&window_minutes) {
+        "monthly".into()
+    } else {
+        format!("{}m", window_minutes)
+    }
 }
 
 pub fn format_sample(s: &Sample) -> String {
@@ -7635,11 +7648,15 @@ pub fn format_sample(s: &Sample) -> String {
     } else {
         line.push_str(&format!(" compactions={} floor={}", s.compactions, s.floor));
     }
-    if let Some(p) = s.five_hour_pct {
-        line.push_str(&format!(" fiveHourPct={}", p));
-    }
-    if let Some(p) = s.weekly_pct {
-        line.push_str(&format!(" weeklyPct={}", p));
+    for (minutes, pct) in &s.quota_windows {
+        if let (Some(minutes), Some(pct)) = (minutes, pct) {
+            let label = quota_window_label(*minutes);
+            line.push_str(&format!(
+                " quota{}Pct={}",
+                label[..1].to_uppercase() + &label[1..],
+                pct
+            ));
+        }
     }
     line
 }
@@ -8000,16 +8017,17 @@ fn main_sample(label: &'static str, lc: &LiveCalls) -> Option<Sample> {
         compactions: lc.compactions,
         floor: lc.calls.first().map(|c| c.context).unwrap_or(0),
         agents: 0,
-        five_hour_pct: lc
+        quota_windows: lc
             .quota
             .as_ref()
-            .and_then(|q| q.primary.as_ref())
-            .and_then(|w| w.used_percent),
-        weekly_pct: lc
-            .quota
-            .as_ref()
-            .and_then(|q| q.secondary.as_ref())
-            .and_then(|w| w.used_percent),
+            .map(|q| {
+                [&q.primary, &q.secondary]
+                    .into_iter()
+                    .flatten()
+                    .map(|w| (w.window_minutes, w.used_percent))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 

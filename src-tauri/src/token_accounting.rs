@@ -7611,7 +7611,7 @@ pub struct Sample {
     pub quota_windows: Vec<(Option<u64>, Option<f64>)>,
 }
 
-fn quota_window_label(window_minutes: u64) -> String {
+pub fn quota_window_label(window_minutes: u64) -> String {
     // Provider window lengths can vary slightly; classify within 5% of
     // the familiar windows, then preserve any other duration verbatim.
     if (285..=315).contains(&window_minutes) {

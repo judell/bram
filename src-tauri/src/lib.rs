@@ -18,6 +18,7 @@ mod worklist_state;
 
 // issue-486-token-accounting-instrument: per-call token accounting, its own
 // module so the instrument for #487 does not grow lib.rs.
+mod limits;
 mod token_accounting;
 // context-stack-viewer: the sending view of a Claude session, block by block.
 mod context_stack;
@@ -99551,6 +99552,14 @@ fn route_request<R: tauri::Runtime>(
         );
     }
 
+    if path == "__limits" {
+        return (
+            200,
+            "application/json; charset=utf-8",
+            limits::get_route(app, query),
+        );
+    }
+
     // /__token-accounting[?since=<ISO>&session=<provider>:<id>&calls=1] —
     // issue-486-token-accounting-instrument: per-call token readings from the
     // agents' transcripts, joined to the claim ledger. `bram
@@ -116932,6 +116941,15 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);
         handle_settings_post(app, &buf)
+    } else if path == "__limits/claude" {
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().take(64 * 1024).read_to_end(&mut buf);
+            let (status, body) = limits::claude_post(app, &buf);
+            (status, "application/json; charset=utf-8", body)
+        }
     } else if path == "__diff/annotate" && method == "POST" {
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);

@@ -766,6 +766,13 @@ The Inbox tab's data: what is waiting on the user, in four lanes.
 | `/__needs-you` | HTTP GET | — | `{ verifiedAtMs, checking, lanes: { needsYouNow, yourDecision, othersHands, looseEnds }, notes }`. Forge rows carry `excerpt`: the first line of real content in the thread's latest comment (a Bram forge signature line, blank lines and leading `#`/`>` marks skipped; whitespace collapsed; capped at 160 chars with an ellipsis; empty when the comment is only a signature). It comes from the existing latest-comment fetch, with no extra `gh` call. Untrusted text: render as plain text, never Markdown. | agent pane iframe (Inbox tab) |
 | `/__needs-you/dismiss` | HTTP POST | `{ id, activityMarker }` (both required; 400 otherwise) | `{ ok: true }` — hides a forge item until new activity changes its marker; emits `needs-you-changed`. | agent pane iframe |
 
+## 16. Provider limits
+
+| Surface | Kind | Query / params | Response | Consumer |
+| --- | --- | --- | --- | --- |
+| `/__limits` | HTTP GET | `refresh=antigravity` reruns `agy /usage`; otherwise uses the in-memory Antigravity result | `{ providers: [{ provider, plan?, source, asOfMs?, windows: [{ label, group?, windowMinutes?, usedPercent, resetsAtMs?, resetPassed }], limited?, unavailable? }] }`. Codex is last-seen from rollout files, Claude is last-seen from an in-memory statusLine POST, Antigravity is on-demand, and OpenCode is limit-hit only. | agent pane iframe (Limits tab) |
+| `/__limits/claude` | HTTP POST | Claude Code statusLine JSON (`session_id`, `rate_limits`) | `{ provider, source, asOfMs, windows }`; stores the latest reading in memory only and emits `limits-changed`. Invalid JSON returns 400. **Authorization:** no grant; common loopback gate applies. A same-user process can post a display-only false reading; it cannot approve, commit or drop. | Claude statusLine command |
+
 ## Drift policy
 
 Code under `src-tauri/src/lib.rs` is authoritative. This catalog is the

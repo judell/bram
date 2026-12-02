@@ -300,3 +300,9 @@ open interval's base, which is never retirable. An **empty** store is the honest
 state of a project that has never captured a boundary, and is indistinguishable
 from one whose sweep never ran — the residual ambiguity `op=prune-noop`
 deliberately does not close.
+
+## Limits route traces
+
+| Kind | Writer | Fields | Meaning |
+| --- | --- | --- | --- |
+| `limits` | `limits::claude_post` and Antigravity `/__limits` refresh | `op=claude-post provider=claude session=`; `op=agy-run\|agy-fail provider=antigravity` | Claude's latest in-memory statusLine reading changed, or an on-demand Antigravity usage read completed or failed. No provider payloads or credentials are written to the trace. |

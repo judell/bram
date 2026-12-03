@@ -734,6 +734,7 @@
     <!-- promote-accounting-to-nav (Jon, 2026-11-23): Token accounting leaves
          the Status tab for its own page, between Files and Settings. -->
     <NavLink label="Cost" to="/accounting" tooltip="What the agents&apos; model calls used, this session and every session, and what a fresh session would have saved" />
+    <NavLink label="Limits" to="/limits" tooltip="When each agent&apos;s usage limits reset" />
     <!-- alerts-pulse-and-startup-check: a dot beside the label pulses, like
          the transcript's new chip, while Needs-you-now holds something unseen
          this session. The first cut pulsed the whole link, and `fadein`
@@ -1348,6 +1349,7 @@
       <Page height="*" minHeight="0" url="/queue"><AgentMessageQueue /></Page>
       <Page height="*" minHeight="0" url="/status"><Status /></Page>
       <Page height="*" minHeight="0" url="/accounting"><Accounting /></Page>
+      <Page height="*" minHeight="0" url="/limits"><Limits /></Page>
       <Page height="*" minHeight="0" url="/log"><Log /></Page>
       <Page height="*" minHeight="0" url="/tasks"><Tasks /></Page>
       <Page height="*" minHeight="0" url="/settings"><Settings /></Page>

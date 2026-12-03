@@ -32468,8 +32468,10 @@ fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) ->
         "input=$(cat); (printf '%s' \"$input\" | curl -4 -s -m 2 -X POST --data-binary @- \"http://127.0.0.1:${BRAM_PORT}/__limits/claude\") >/dev/null 2>&1 &",
     );
     if let Some(user_command) = user_statusline {
-        statusline_command.push_str("; printf '%s' \"$input\" | ");
-        statusline_command.push_str(user_command);
+        // Through `sh -c`, so a command with `;`, `&&` or `|` gets the
+        // input as a whole, not only in its first part.
+        statusline_command.push_str("; printf '%s' \"$input\" | sh -c ");
+        statusline_command.push_str(&shell_single_quote(user_command));
     }
     let settings = serde_json::json!({
         "statusLine": {
@@ -32849,7 +32851,7 @@ mod agent_startup_policy_tests {
         assert!(launch.starts_with("claude --resume session-id --settings '{"));
         assert!(launch.contains("/__limits/claude"));
         assert!(launch.contains("my-statusline --color blue"));
-        assert!(launch.contains("printf '%s' \\\"$input\\\" | my-statusline"));
+        assert!(launch.contains("| sh -c '\\''my-statusline --color blue'\\''"));
     }
 
     #[test]
@@ -81238,6 +81240,8 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                 }
                 agent_status_emit_finished(app, provider_label, None, None, "jsonl-end-turn");
                 token_accounting::sample_turn_end(app, "codex", path);
+                // limits-tab: share Codex's fresh quota with every window.
+                limits::codex_turn_ended(app);
                 emit_session_context_changed(app);
                 clear_proposing_flag(app, "turn-finished");
                 // issue-368: the addressed-turn window ends with the turn.
@@ -118551,6 +118555,9 @@ pub fn run() {
             whisper_preflight,
         ])
         .setup(move |app| {
+            // limits-tab: quotas are per account, so every window watches
+            // the machine-wide readings folder.
+            limits::start_watcher(app.handle().clone());
             // switch-matrix-harness: test-drive routes, only on request.
             if test_drive_enabled() {
                 let _ = TEST_DRIVE_APP.set(app.handle().clone());

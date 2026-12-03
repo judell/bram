@@ -69,3 +69,88 @@ fn opencode_limit_errors_produce_retry_duration() {
         serde_json::json!({"error":{"type":"provider.error","status":500,"retryAfterMs":3600000}});
     assert_eq!(open_code_limit(&ordinary), None);
 }
+
+#[test]
+fn a_used_up_window_marks_the_provider_limited_until_its_last_reset() {
+    let now = 1_000_000;
+    let p = ProviderLimits {
+        provider: "claude".into(),
+        windows: vec![
+            LimitWindow {
+                label: "5h".into(),
+                used_percent: 100.0,
+                resets_at_ms: Some(now + 60_000),
+                ..Default::default()
+            },
+            LimitWindow {
+                label: "weekly".into(),
+                used_percent: 100.0,
+                resets_at_ms: Some(now + 600_000),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let limited = settle(p.clone(), now).limited.unwrap();
+    assert_eq!(limited.resets_at_ms, now + 600_000);
+    assert_eq!(limited.message, "weekly limit used up");
+    // After every used-up window resets, the provider is no longer limited.
+    let later = settle(p, now + 700_000);
+    assert!(later.limited.is_none());
+    assert!(later.windows.iter().all(|w| w.reset_passed));
+}
+
+#[test]
+fn an_expired_opencode_limit_is_not_shown_as_limited() {
+    let live = opencode_from_hit(Some((1_000, 3_600_000)), 2_000, None);
+    assert_eq!(live.limited.unwrap().resets_at_ms, 3_601_000);
+    let over = opencode_from_hit(Some((1_000, 3_600_000)), 3_601_000, None);
+    assert!(over.limited.is_none());
+    assert!(over.unavailable.is_some());
+}
+
+#[test]
+fn shared_readings_are_rewritten_on_change_or_once_a_minute() {
+    let dir = std::env::temp_dir().join(format!("bram-limits-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut r = ProviderLimits {
+        provider: "claude".into(),
+        as_of_ms: Some(1_000),
+        windows: vec![LimitWindow {
+            label: "5h".into(),
+            used_percent: 10.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(write_shared_in(&dir, &r, false).unwrap());
+    assert_eq!(read_shared_in(&dir, "claude").unwrap(), r);
+    r.as_of_ms = Some(30_000);
+    assert!(
+        !write_shared_in(&dir, &r, false).unwrap(),
+        "same content, fresh"
+    );
+    r.windows[0].used_percent = 11.0;
+    assert!(write_shared_in(&dir, &r, false).unwrap(), "content changed");
+    r.as_of_ms = Some(30_000 + SHARED_RESTAMP_MS);
+    assert!(write_shared_in(&dir, &r, false).unwrap(), "stale as-of");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_rollout_reading_takes_the_last_rate_limits_line() {
+    let text = concat!(
+        r#"{"timestamp":"2026-12-02T20:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":1798844574},"plan_type":"plus"}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-02T23:57:18.509Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":23.0,"window_minutes":43200,"resets_at":1798844574},"secondary":null,"plan_type":"free","rate_limit_reached_type":null}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-02T23:58:00Z","type":"response_item","payload":{"type":"message"}}"#,
+    );
+    let r = codex_reading_from_text(text).unwrap();
+    assert_eq!(r.plan.as_deref(), Some("free"));
+    assert_eq!(r.windows.len(), 1);
+    assert_eq!(r.windows[0].label, "monthly");
+    assert_eq!(r.windows[0].used_percent, 23.0);
+    assert_eq!(r.windows[0].resets_at_ms, Some(1_798_844_574_000));
+    assert!(r.as_of_ms.is_some());
+}

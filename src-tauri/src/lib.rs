@@ -32463,6 +32463,21 @@ fn claude_user_statusline_command(project: &Path) -> Option<String> {
     })
 }
 
+/// Put `--settings '…'` right after the `claude` program word, not at the end
+/// of the command. A configured `shell.args` is free text and can be compound
+/// (`--verbose; exec claude` or `… && echo done`), and a flag appended after
+/// that lands in the wrong command, so the relay never starts and no Claude
+/// reading is ever stored. Falls back to appending when the command doesn't
+/// start with a bare `claude` word (an env prefix or a wrapper script).
+fn with_claude_settings(command: &str, settings: &str) -> String {
+    let flag = format!("--settings {}", shell_single_quote(settings));
+    match command.trim_start().strip_prefix("claude") {
+        Some("") => format!("claude {flag}"),
+        Some(rest) if rest.starts_with(char::is_whitespace) => format!("claude {flag}{rest}"),
+        _ => format!("{command} {flag}"),
+    }
+}
+
 fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) -> String {
     let mut statusline_command = String::from(
         "input=$(cat); (printf '%s' \"$input\" | curl -4 -s -m 2 -X POST --data-binary @- \"http://127.0.0.1:${BRAM_PORT}/__limits/claude\") >/dev/null 2>&1 &",
@@ -32478,12 +32493,9 @@ fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) ->
             "type": "command",
             "command": statusline_command,
         }
-    });
-    format!(
-        "{} --settings {}",
-        command,
-        shell_single_quote(&settings.to_string())
-    )
+    })
+    .to_string();
+    with_claude_settings(command, &settings)
 }
 
 // Resume a specific past session for `provider`, using each CLI's own
@@ -32848,7 +32860,8 @@ mod agent_startup_policy_tests {
             "claude --resume session-id",
             Some("my-statusline --color blue"),
         );
-        assert!(launch.starts_with("claude --resume session-id --settings '{"));
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.ends_with("--resume session-id"));
         assert!(launch.contains("/__limits/claude"));
         assert!(launch.contains("my-statusline --color blue"));
         assert!(launch.contains("| sh -c '\\''my-statusline --color blue'\\''"));
@@ -32857,9 +32870,28 @@ mod agent_startup_policy_tests {
     #[test]
     fn claude_limits_statusline_without_user_command_emits_no_status_output() {
         let launch = claude_limits_launch_command("claude --continue", None);
-        assert!(launch.starts_with("claude --continue --settings '{"));
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.ends_with("--continue"));
         assert!(launch.contains("/__limits/claude"));
         assert!(!launch.contains(" | my-statusline"));
+    }
+
+    // `shell.args` is free text and can be compound: the flag must ride the
+    // `claude` word, or it lands in the trailing command and the relay never
+    // starts (limits-shared-store, step 4).
+    #[test]
+    fn claude_limits_flag_rides_the_claude_word_not_a_compound_tail() {
+        let launch = claude_limits_launch_command("claude --verbose; echo done", None);
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.contains("--verbose; echo done"));
+        assert_eq!(launch.matches("--settings").count(), 1);
+        assert!(launch.find("--settings").unwrap() < launch.find("echo done").unwrap());
+    }
+
+    #[test]
+    fn claude_limits_flag_appends_when_the_command_is_not_a_bare_claude_word() {
+        let launch = claude_limits_launch_command("env FOO=1 claude", None);
+        assert!(launch.starts_with("env FOO=1 claude --settings '{"));
     }
 
     #[test]

@@ -138,6 +138,146 @@ fn shared_readings_are_rewritten_on_change_or_once_a_minute() {
 }
 
 #[test]
+fn claude_statusline_accepts_the_documented_payload_shape() {
+    // The shape docs.claude.com documents, trimmed to the fields that matter
+    // here: `resets_at` is Unix epoch **seconds**, and the payload also
+    // carries model, workspace, cost, context_window, prompt_cache and an
+    // optional `spend_limit`, none of which may break parsing. Typed as a
+    // string, `resets_at` rejected this whole payload with a 400, which is
+    // why no claude.json ever appeared.
+    let input = br#"{"cwd":"/tmp/project","session_id":"s1","session_name":"Limits work","transcript_path":"/tmp/t.jsonl","version":"2.1.90","model":{"id":"claude-opus-5-5","display_name":"Opus"},"workspace":{"current_dir":"/tmp/project","project_dir":"/tmp/project","added_dirs":[]},"cost":{"total_cost_usd":0.01234,"total_duration_ms":45000,"total_api_duration_ms":2300,"total_lines_added":1,"total_lines_removed":0},"context_window":{"total_input_tokens":15500,"total_output_tokens":1200,"context_window_size":200000,"used_percentage":8,"remaining_percentage":92},"exceeds_200k_tokens":false,"prompt_cache":{"warm":true,"ttl":"5m","expires_at":1738429200,"hit_ratio":0.91},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},"seven_day":{"used_percentage":41.2,"resets_at":1738857600},"spend_limit":{"used_percentage":62.8,"resets_at":1740787200,"used_usd":314.12,"limit_usd":500,"period":"monthly"}},"vim":{"mode":"NORMAL"}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
+    let result = claude_reading(&data);
+    assert_eq!(result.windows.len(), 2);
+    assert_eq!(result.windows[0].label, "5h");
+    assert_eq!(result.windows[0].used_percent, 23.5);
+    assert_eq!(result.windows[0].resets_at_ms, Some(1_738_425_600_000));
+    assert_eq!(result.windows[1].label, "weekly");
+    assert_eq!(result.windows[1].resets_at_ms, Some(1_738_857_600_000));
+}
+
+#[test]
+fn claude_statusline_accepts_millisecond_and_decimal_epoch_resets() {
+    let millis =
+        br#"{"rate_limits":{"five_hour":{"used_percentage":1.0,"resets_at":1738425600000}}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(millis).unwrap();
+    assert_eq!(
+        claude_reading(&data).windows[0].resets_at_ms,
+        Some(1_738_425_600_000)
+    );
+    let decimal =
+        br#"{"rate_limits":{"five_hour":{"used_percentage":1.0,"resets_at":1738425600.5}}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(decimal).unwrap();
+    assert_eq!(
+        claude_reading(&data).windows[0].resets_at_ms,
+        Some(1_738_425_600_500)
+    );
+}
+
+#[test]
+fn concurrent_writers_leave_one_valid_reading() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("bram-limits-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("claude.json");
+    let torn = Arc::new(AtomicUsize::new(0));
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (torn_in, stopping_in, read_path) = (torn.clone(), stopping.clone(), path.clone());
+    let reader = std::thread::spawn(move || {
+        while !stopping_in.load(Ordering::SeqCst) {
+            if let Ok(bytes) = std::fs::read(&read_path) {
+                if serde_json::from_slice::<ProviderLimits>(&bytes).is_err() {
+                    torn_in.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let reading = ProviderLimits {
+                    provider: "claude".into(),
+                    as_of_ms: Some(i),
+                    windows: vec![LimitWindow {
+                        label: "5h".into(),
+                        used_percent: i as f64,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                for _ in 0..25 {
+                    write_shared_in(&dir, &reading, true).unwrap();
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    stopping.store(true, Ordering::SeqCst);
+    reader.join().unwrap();
+    assert!(read_shared_in(&dir, "claude").is_some());
+    assert_eq!(torn.load(Ordering::SeqCst), 0, "no reader saw torn bytes");
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files are renamed: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_settled_write_signals_the_watcher_once() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("bram-limits-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Attach before writing so the event can't be missed.
+    let (watcher, events) = attach_watcher(&dir).expect("watch the store folder");
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (stop_in, hits_in) = (stop.clone(), hits.clone());
+    let pump = std::thread::spawn(move || {
+        pump_settled(&events, &stop_in, || {
+            hits_in.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let reading = ProviderLimits {
+        provider: "claude".into(),
+        as_of_ms: Some(1_000),
+        windows: vec![LimitWindow {
+            label: "5h".into(),
+            used_percent: 10.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    write_shared_in(&dir, &reading, true).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while hits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // Well past the settle window: one write must not signal twice.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let seen = hits.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    let _ = pump.join();
+    drop(watcher);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(seen, 1, "one write, one limits-changed");
+}
+
+#[test]
 fn codex_rollout_reading_takes_the_last_rate_limits_line() {
     let text = concat!(
         r#"{"timestamp":"2026-12-02T20:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":1798844574},"plan_type":"plus"}}}"#,

@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -83,7 +83,37 @@ struct ClaudeWindow {
     #[serde(default)]
     used_percentage: Option<f64>,
     #[serde(default)]
-    resets_at: Option<String>,
+    resets_at: Option<ResetsAt>,
+}
+
+/// Claude Code's statusLine sends `rate_limits.*.resets_at` as Unix epoch
+/// **seconds** (docs.claude.com, "Customize your status line"), while the
+/// fixtures that shaped this code used RFC 3339. A typed `Option<String>`
+/// rejects the real payload with a 400 before any window is read, so accept
+/// either. Numbers arrive as `f64` so an integer or a decimal epoch both parse.
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+enum ResetsAt {
+    Iso(String),
+    Epoch(f64),
+}
+
+/// Epoch values under 10¹² are seconds (10¹² s is well past year 30000);
+/// larger ones are already milliseconds.
+fn epoch_to_ms(value: f64) -> i64 {
+    let ms = if value.abs() < 1e12 {
+        value * 1000.0
+    } else {
+        value
+    };
+    ms as i64
+}
+
+fn resets_at_ms(value: Option<&ResetsAt>) -> Option<i64> {
+    match value? {
+        ResetsAt::Iso(text) => parse_iso_ms(text),
+        ResetsAt::Epoch(number) => Some(epoch_to_ms(*number)),
+    }
 }
 
 /// A shared reading is rewritten when its content changes, or when the
@@ -187,6 +217,22 @@ fn shared_needs_write(stored: Option<&ProviderLimits>, next: &ProviderLimits) ->
         || next.as_of_ms.unwrap_or(0) - stored.as_of_ms.unwrap_or(0) >= SHARED_RESTAMP_MS
 }
 
+/// Publish one reading: write a temp file unique to this process and this
+/// write, then rename. `crate::atomic_write_text`'s fixed `<provider>.tmp`
+/// name is shared by every window, so two saving at the same moment could
+/// rename the other's half-written bytes into place. The watcher ignores
+/// non-`.json` files, so the temp never reads as a reading.
+fn write_shared_json(path: &Path, body: &str) -> Result<(), String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {}", tmp.display(), path.display(), e)
+    })
+}
+
 fn write_shared_in(dir: &Path, reading: &ProviderLimits, force: bool) -> Result<bool, String> {
     let stored = read_shared_in(dir, &reading.provider);
     if !force && !shared_needs_write(stored.as_ref(), reading) {
@@ -194,7 +240,7 @@ fn write_shared_in(dir: &Path, reading: &ProviderLimits, force: bool) -> Result<
     }
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
     let body = serde_json::to_string(reading).map_err(|e| e.to_string())?;
-    crate::atomic_write_text(&dir.join(format!("{}.json", reading.provider)), &body)?;
+    write_shared_json(&dir.join(format!("{}.json", reading.provider)), &body)?;
     Ok(true)
 }
 
@@ -230,50 +276,78 @@ fn publish<R: tauri::Runtime>(app: &AppHandle<R>, reading: &ProviderLimits, forc
 
 static WATCHING: AtomicBool = AtomicBool::new(false);
 
+/// The window's own watcher runs for the life of the process; only a test
+/// stops one.
+static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+
+type StoreEvents = std::sync::mpsc::Receiver<notify::Result<notify::Event>>;
+
+/// Attach a non-recursive watcher to the store folder, creating it first.
+/// `None` when the folder or the platform's watcher is unavailable.
+fn attach_watcher(dir: &Path) -> Option<(notify::RecommendedWatcher, StoreEvents)> {
+    use notify::{recommended_watcher, RecursiveMode, Watcher};
+    use std::sync::mpsc::channel;
+
+    std::fs::create_dir_all(dir).ok()?;
+    let (tx, events) = channel::<notify::Result<notify::Event>>();
+    let mut watcher = recommended_watcher(tx).ok()?;
+    watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+    Some((watcher, events))
+}
+
+/// Call `on_change` once per settled burst of `.json` writes, until `stop` is
+/// set or the watcher goes away. Split out of `start_watcher` so a test can
+/// drive it against a temp folder with no `AppHandle`.
+fn pump_settled(events: &StoreEvents, stop: &AtomicBool, mut on_change: impl FnMut()) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    // Poll so a test can stop a thread it started; a settle window absorbs
+    // the several file events one write produces.
+    const WATCH_POLL_MS: u64 = 250;
+    const SETTLE_MS: u64 = 300;
+    let is_reading = |ev: &notify::Event| {
+        ev.paths
+            .iter()
+            .any(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+    };
+    while !stop.load(Ordering::SeqCst) {
+        match events.recv_timeout(Duration::from_millis(WATCH_POLL_MS)) {
+            Ok(Ok(ev)) if is_reading(&ev) => {
+                // One write is several file events; settle, then emit once.
+                loop {
+                    match events.recv_timeout(Duration::from_millis(SETTLE_MS)) {
+                        Ok(_) => continue,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                on_change();
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
 /// Watch the shared folder and tell this window's pane when another window
 /// (or this one) stores a reading. Started once at launch.
 pub fn start_watcher<R: tauri::Runtime>(app: AppHandle<R>) {
     std::thread::spawn(move || {
-        use notify::{recommended_watcher, Event, RecursiveMode, Watcher};
-        use std::sync::mpsc::{channel, RecvTimeoutError};
-        use std::time::Duration;
-
         let Some(dir) = shared_dir() else {
             return;
         };
-        let (tx, rx) = channel::<notify::Result<Event>>();
-        let started = std::fs::create_dir_all(&dir).is_ok();
-        let watcher = recommended_watcher(tx)
-            .ok()
-            .and_then(|mut w| w.watch(&dir, RecursiveMode::NonRecursive).ok().map(|_| w));
-        let Some(_watcher) = watcher.filter(|_| started) else {
+        // `_watcher` stays bound: dropping it would stop the events.
+        let Some((_watcher, events)) = attach_watcher(&dir) else {
             crate::append_bram_trace_line(&app, "limits", "op=watch-fail");
             return;
         };
         WATCHING.store(true, Ordering::SeqCst);
         crate::append_bram_trace_line(&app, "limits", "op=watch");
-        let is_reading = |ev: &Event| {
-            ev.paths
-                .iter()
-                .any(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
-        };
-        loop {
-            match rx.recv() {
-                Ok(Ok(ev)) if is_reading(&ev) => {
-                    // One write is several file events; settle, then emit once.
-                    loop {
-                        match rx.recv_timeout(Duration::from_millis(300)) {
-                            Ok(_) => continue,
-                            Err(RecvTimeoutError::Timeout) => break,
-                            Err(RecvTimeoutError::Disconnected) => return,
-                        }
-                    }
-                    let _ = app.emit("limits-changed", ());
-                }
-                Ok(_) => {}
-                Err(_) => break,
-            }
-        }
+        pump_settled(&events, &WATCH_STOP, || {
+            let _ = app.emit("limits-changed", ());
+        });
         WATCHING.store(false, Ordering::SeqCst);
     });
 }
@@ -424,7 +498,7 @@ fn claude_reading(data: &ClaudeStatus) -> ProviderLimits {
         for (name, minutes, w) in [("5h", 300, &r.five_hour), ("weekly", 10080, &r.seven_day)] {
             if let Some(w) = w {
                 if let Some(used) = w.used_percentage {
-                    let reset = w.resets_at.as_deref().and_then(parse_iso_ms);
+                    let reset = resets_at_ms(w.resets_at.as_ref());
                     out.windows
                         .push(window(name.into(), None, Some(minutes), used, reset));
                 }
@@ -651,6 +725,11 @@ pub fn get_route<R: tauri::Runtime>(app: &AppHandle<R>, query: &str) -> Vec<u8> 
     serde_json::to_vec(&result).unwrap_or_else(|_| b"{\"providers\":[]}".to_vec())
 }
 
+/// One `claude.json` per machine, not per account. Claude Code's statusLine
+/// payload names no account or config dir (the documented schema has `cwd`,
+/// `session_id`, `version` and usage fields, nothing that identifies the
+/// login), so two Claude accounts on one machine overwrite each other's
+/// reading. Keying the file would need an identity the relay doesn't carry.
 pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, Vec<u8>) {
     let Ok(data) = serde_json::from_slice::<ClaudeStatus>(body) else {
         return (400, b"{\"error\":\"invalid statusLine JSON\"}".to_vec());

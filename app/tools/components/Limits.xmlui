@@ -53,58 +53,66 @@
         when="{!!limits.error}"
         color="$textColor-secondary"
         value="Could not load provider limits. Press Refresh to try again." />
-      <Items data="{providers}">
-        <Card>
-          <VStack padding="$space-4" gap="$space-3">
-            <HStack gap="$space-3" verticalAlignment="center" wrapContent="true">
-              <Heading level="h3" value="{window.__bramLimitsProviderName($item.provider)}" />
-              <Text
-                when="{!!$item.plan}"
-                fontSize="$fontSize-sm"
-                color="$textColor-secondary"
-                value="{window.__bramLimitsPlanName($item.plan)}" />
-              <SpaceFiller />
-              <Text
-                fontSize="$fontSize-sm"
-                color="$textColor-secondary"
-                value="{window.__bramLimitsAsOf($item.asOfMs, nowTick)}" />
-            </HStack>
-
-            <Text
-              when="{!!$item.limited}"
-              fontWeight="$fontWeight-bold"
-              value="{window.__bramLimitsLimitedLine($item.limited, nowTick)}" />
-            <Text
-              when="{!!$item.unavailable}"
-              color="$textColor-secondary"
-              value="{$item.unavailable}" />
-
-            <Items data="{$item.windows || []}">
-              <VStack gap="$space-1" paddingTop="$space-1">
-                <HStack gap="$space-2" verticalAlignment="center" wrapContent="true">
-                  <Text fontWeight="$fontWeight-bold" value="{window.__bramLimitsWindowName($item)}" />
-                  <SpaceFiller />
-                  <Text value="{window.__bramLimitsUsed($item.usedPercent)}" />
-                </HStack>
-                <ProgressBar
-                  when="{!window.__bramLimitsResetPassed($item.resetsAtMs, nowTick)}"
-                  value="{window.__bramLimitsProgress($item.usedPercent)}"
-                  withLiveRegion="false" />
+      <!-- limits-grid-layout: the four providers as a 2x2 grid, so every
+           card is in view at once. HStack wrapContent, not FlowLayout, which
+           upstream marks for deprecation ("Please use HStack with wrapContent
+           set to true"); each 50% card is one flow item, two to a row.
+           https://www.xmlui.org/docs/reference/components/HStack
+           https://www.xmlui.org/docs/reference/components/FlowLayout -->
+      <HStack wrapContent="true" gap="$space-4">
+        <Items data="{providers}">
+          <Card width="50%">
+            <VStack padding="$space-4" gap="$space-3">
+              <HStack gap="$space-3" verticalAlignment="center" wrapContent="true">
+                <Heading level="h3" value="{window.__bramLimitsProviderName($item.provider)}" />
+                <Text
+                  when="{!!$item.plan}"
+                  fontSize="$fontSize-sm"
+                  color="$textColor-secondary"
+                  value="{window.__bramLimitsPlanName($item.plan)}" />
+                <SpaceFiller />
                 <Text
                   fontSize="$fontSize-sm"
                   color="$textColor-secondary"
-                  value="{window.__bramLimitsResetLine($item.resetsAtMs, nowTick)}" />
-              </VStack>
-            </Items>
+                  value="{window.__bramLimitsAsOf($item.asOfMs, nowTick)}" />
+              </HStack>
 
-            <Text
-              when="{window.__bramLimitsNoWindows($item)}"
-              fontSize="$fontSize-sm"
-              color="$textColor-secondary"
-              value="No usage windows have been reported yet." />
-          </VStack>
-        </Card>
-      </Items>
+              <Text
+                when="{!!$item.limited}"
+                fontWeight="$fontWeight-bold"
+                value="{window.__bramLimitsLimitedLine($item.limited, nowTick)}" />
+              <Text
+                when="{!!$item.unavailable}"
+                color="$textColor-secondary"
+                value="{$item.unavailable}" />
+
+              <Items data="{$item.windows || []}">
+                <VStack gap="$space-1" paddingTop="$space-1">
+                  <HStack gap="$space-2" verticalAlignment="center" wrapContent="true">
+                    <Text fontWeight="$fontWeight-bold" value="{window.__bramLimitsWindowName($item)}" />
+                    <SpaceFiller />
+                    <Text value="{window.__bramLimitsUsed($item.usedPercent)}" />
+                  </HStack>
+                  <ProgressBar
+                    when="{!window.__bramLimitsResetPassed($item.resetsAtMs, nowTick)}"
+                    value="{window.__bramLimitsProgress($item.usedPercent)}"
+                    withLiveRegion="false" />
+                  <Text
+                    fontSize="$fontSize-sm"
+                    color="$textColor-secondary"
+                    value="{window.__bramLimitsResetLine($item.resetsAtMs, nowTick)}" />
+                </VStack>
+              </Items>
+
+              <Text
+                when="{window.__bramLimitsNoWindows($item)}"
+                fontSize="$fontSize-sm"
+                color="$textColor-secondary"
+                value="No usage windows have been reported yet." />
+            </VStack>
+          </Card>
+        </Items>
+      </HStack>
     </PinnedHeader>
   </VStack>
 </Component>

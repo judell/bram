@@ -8271,6 +8271,7 @@ window.__bramSetupReasonText = function (code) {
     "opencode-instructions-missing": "OpenCode isn't configured to load the Bram instructions",
     "antigravity-hook-missing": "Antigravity's Bram hooks are missing or out of date",
     "antigravity-rules-stale": "Antigravity's Bram rule files are missing or out of date",
+    "reference-docs-stale": "This project's Bram reference files are out of date",
   };
   return m[code] || code;
 };
@@ -8288,6 +8289,7 @@ window.__bramSetupReasonCost = function (code) {
     "opencode-instructions-missing": "Until then OpenCode works without Bram's instructions.",
     "antigravity-hook-missing": "Until then the Worklist isn't enforced for Antigravity.",
     "antigravity-rules-stale": "Until then Antigravity works without current Bram instructions.",
+    "reference-docs-stale": "Until then the agent works from older instructions.",
   };
   return m[code] || "";
 };

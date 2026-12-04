@@ -67225,11 +67225,10 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     // one. A stray sidecar that somehow appears (or drifts) is now
     // genuinely detected instead of hidden behind an unconditional `true`.
     let sidecar_exists = sidecar.exists() || sidecar_legacy.exists();
-    // conventions-core-and-reference-split: the core and its seeded
-    // reference files are one convention set; either stale means stale.
-    let claude_sidecar_current = sidecar.exists()
-        && sidecar_matches_seeded(app, &sidecar)
-        && reference_docs_current(app, proj);
+    // Claude's own seeded file only. The reference files every provider
+    // reads are checked once, provider-neutrally, in the needs-setup verdict
+    // (reference-staleness-every-provider).
+    let claude_sidecar_current = sidecar.exists() && sidecar_matches_seeded(app, &sidecar);
     // AGENTS.md: same genuine-shape reasoning as CLAUDE.md above -- the
     // source repo's AGENTS.md really does carry this hand-authored prose,
     // never a Setup-managed marker block.
@@ -67955,6 +67954,9 @@ struct SetupReasonInputs {
     antigravity_wanted: bool,
     antigravity_hooks_ok: bool,
     antigravity_rules_current: bool,
+    // reference-staleness-every-provider: the seeded .claude/bram-reference/
+    // copies match the bundle.
+    reference_docs_current: bool,
     is_source_repo: bool,
 }
 
@@ -67964,15 +67966,17 @@ fn setup_reasons(active: Option<SessionProvider>, i: SetupReasonInputs) -> Vec<&
     let opencode = matches!(active, None | Some(SessionProvider::Opencode));
     let antigravity = matches!(active, None | Some(SessionProvider::Antigravity));
     let mut out = Vec::new();
-    // core_installed gates every provider's verdict (OpenCode and Antigravity
-    // only where wanted).
-    if !i.core_installed
-        && (claude
-            || codex
-            || (opencode && i.opencode_wanted)
-            || (antigravity && i.antigravity_wanted))
-    {
+    // What Setup installs for every provider at once gates every provider's
+    // verdict (OpenCode and Antigravity only where wanted), so its reasons are
+    // named the same way for all of them.
+    let any_consulted =
+        claude || codex || (opencode && i.opencode_wanted) || (antigravity && i.antigravity_wanted);
+    if !i.core_installed && any_consulted {
         out.push("not-installed");
+    }
+    // reference-staleness-every-provider
+    if !i.reference_docs_current && !i.is_source_repo && any_consulted {
+        out.push("reference-docs-stale");
     }
     if claude {
         if !i.claude_hook_registered {
@@ -68166,7 +68170,16 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // / codex_docs_current still runs for real and reports its true result —
     // see the Status tab's "Source repo" section — this only decides whether
     // that result gates the banner.
-    let claude_needs_setup = !core_installed
+    // reference-staleness-every-provider: what Setup installs for every
+    // provider at once. The approval record, and the seeded
+    // .claude/bram-reference/ files that every provider's agent reads
+    // through the core's pointers. One term, used the same way in each
+    // provider's verdict below; only the provider-specific checks differ.
+    // The reference copies don't count in the source repo: build.rs syncs
+    // them on every cargo build, and the Status row says "Rebuild Bram".
+    let reference_current = is_source_repo || reference_docs_current(app, &proj);
+    let shared_ok = core_installed && reference_current;
+    let claude_needs_setup = !shared_ok
         || !hook_registered
         || !menu_hook_registered
         || (!is_source_repo && !claude_docs_current);
@@ -68182,7 +68195,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
             .unwrap_or(false),
     ) || (codex_hook_block_current && codex_instr_current);
     let codex_needs_setup =
-        !core_installed || !codex_home_ok || (!is_source_repo && !codex_docs_current);
+        !shared_ok || !codex_home_ok || (!is_source_repo && !codex_docs_current);
     // opencode-worklist-guard: OpenCode's install is the project plugin plus
     // the `instructions` entry in .opencode/opencode.json
     // (opencode-signature-and-conventions). Only where OpenCode can run;
@@ -68193,7 +68206,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     let opencode_plugin_custom = opencode_plugin_state == OpencodePluginState::Custom;
     let opencode_instructions_current = opencode_instructions_current(&proj, is_source_repo);
     let opencode_needs_setup = opencode_plugin_wanted(app, &proj)
-        && (!core_installed
+        && (!shared_ok
             || !(opencode_plugin_current || opencode_plugin_custom)
             || !opencode_instructions_current);
     // antigravity-worklist-guard: agy's install is Bram's group in
@@ -68212,8 +68225,8 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         antigravity_hooks,
         AntigravityHooksState::Missing | AntigravityHooksState::Stale
     );
-    let antigravity_needs_setup = antigravity_wanted
-        && (!core_installed || !antigravity_rules_current || !antigravity_hooks_ok);
+    let antigravity_needs_setup =
+        antigravity_wanted && (!shared_ok || !antigravity_rules_current || !antigravity_hooks_ok);
     let provider_needs_setup = provider_needs_setup_for(
         active_provider,
         claude_needs_setup,
@@ -68237,6 +68250,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
             antigravity_wanted,
             antigravity_hooks_ok,
             antigravity_rules_current,
+            reference_docs_current: reference_current,
             is_source_repo,
         },
     );
@@ -122446,6 +122460,7 @@ mod setup_reason_tests {
             antigravity_wanted: true,
             antigravity_hooks_ok: true,
             antigravity_rules_current: true,
+            reference_docs_current: true,
             is_source_repo: false,
         }
     }
@@ -122453,6 +122468,53 @@ mod setup_reason_tests {
     #[test]
     fn healthy_project_has_no_reasons() {
         assert!(setup_reasons(None, healthy()).is_empty());
+    }
+
+    // reference-staleness-every-provider
+    #[test]
+    fn stale_reference_is_named_the_same_for_every_provider() {
+        let i = SetupReasonInputs {
+            reference_docs_current: false,
+            ..healthy()
+        };
+        for p in [
+            SessionProvider::Claude,
+            SessionProvider::Codex,
+            SessionProvider::Opencode,
+            SessionProvider::Antigravity,
+        ] {
+            assert_eq!(setup_reasons(Some(p), i), vec!["reference-docs-stale"]);
+        }
+        assert_eq!(setup_reasons(None, i), vec!["reference-docs-stale"]);
+    }
+
+    #[test]
+    fn stale_reference_and_stale_claude_file_are_separate_reasons() {
+        let i = SetupReasonInputs {
+            reference_docs_current: false,
+            claude_docs_current: false,
+            ..healthy()
+        };
+        assert_eq!(
+            setup_reasons(Some(SessionProvider::Claude), i),
+            vec!["reference-docs-stale", "claude-instructions-stale"]
+        );
+    }
+
+    #[test]
+    fn stale_reference_is_not_a_reason_in_the_source_repo_or_where_unwanted() {
+        let source = SetupReasonInputs {
+            reference_docs_current: false,
+            is_source_repo: true,
+            ..healthy()
+        };
+        assert!(setup_reasons(Some(SessionProvider::Codex), source).is_empty());
+        let unwanted = SetupReasonInputs {
+            reference_docs_current: false,
+            opencode_wanted: false,
+            ..healthy()
+        };
+        assert!(setup_reasons(Some(SessionProvider::Opencode), unwanted).is_empty());
     }
 
     #[test]

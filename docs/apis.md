@@ -766,6 +766,13 @@ The Inbox tab's data: what is waiting on the user, in four lanes.
 | `/__needs-you` | HTTP GET | — | `{ verifiedAtMs, checking, lanes: { needsYouNow, yourDecision, othersHands, looseEnds }, notes }`. Forge rows carry `excerpt`: the first line of real content in the thread's latest comment (a Bram forge signature line, blank lines and leading `#`/`>` marks skipped; whitespace collapsed; capped at 160 chars with an ellipsis; empty when the comment is only a signature). It comes from the existing latest-comment fetch, with no extra `gh` call. Untrusted text: render as plain text, never Markdown. | agent pane iframe (Inbox tab) |
 | `/__needs-you/dismiss` | HTTP POST | `{ id, activityMarker }` (both required; 400 otherwise) | `{ ok: true }` — hides a forge item until new activity changes its marker; emits `needs-you-changed`. | agent pane iframe |
 
+## 16. Provider limits
+
+| Surface | Kind | Query / params | Response | Consumer |
+| --- | --- | --- | --- | --- |
+| `/__limits` | HTTP GET | `refresh=antigravity` runs `agy /usage` (up to 30 s) and stores the result; otherwise Antigravity is the stored reading, or "Not read yet" | `{ providers: [{ provider, plan?, source, asOfMs?, windows: [{ label, group?, windowMinutes?, usedPercent, resetsAtMs?, resetPassed }], limited?, unavailable?, rateLimitReachedType? }] }`. Codex is the newest rollout's last `rate_limits` (tail read, cached by file size and mtime); Claude is the stored statusLine reading; OpenCode is limit-hit only, and an expired hit reads as no limit. `limited` is set while any window is at 100% with its reset ahead (until the last such reset). Readings are shared by every Bram window on the machine through `<user state>/limits/<provider>.json` (`~/.bram/limits/`); each window watches that folder and emits `limits-changed`. | agent pane iframe (Limits tab) |
+| `/__limits/claude` | HTTP POST | Claude Code statusLine JSON (`session_id`, `rate_limits`) | `{ provider, source, asOfMs, windows }`; stores the reading in `~/.bram/limits/claude.json` when it changed or the stored one is a minute old, so every Bram window's Limits tab sees it. Invalid JSON returns 400. **Authorization:** no grant; common loopback gate applies. A same-user process can post a display-only false reading; it cannot approve, commit or drop. | Claude statusLine command |
+
 ## Drift policy
 
 Code under `src-tauri/src/lib.rs` is authoritative. This catalog is the

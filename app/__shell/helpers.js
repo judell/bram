@@ -13022,7 +13022,7 @@ window.__bramLocalLinkRequestFromHref = function (href) {
   // opens a "File unavailable" preview instead of the page (the /queue
   // launch bug, 2026-07-23).
   var routeMatch = raw.match(
-    /^\/(needs-you|worklist2?|transcript|search|issues|commits|queue|history|files|git|accounting|sessions|tips|settings|status|context|log|tasks)(\/.*)?$/
+    /^\/(needs-you|worklist2?|transcript|search|issues|commits|queue|history|files|git|accounting|limits|sessions|tips|settings|status|context|log|tasks)(\/.*)?$/
   );
   if (routeMatch) {
     var rest = routeMatch[2] ? routeMatch[2].slice(1) : "";
@@ -25144,6 +25144,94 @@ window.__bramCostSince = function (period) {
 };
 window.__bramCostUrl = function (since) {
   return "/__token-accounting" + (since ? "?since=" + encodeURIComponent(since) : "");
+};
+
+// The manual refresh is a separate conditional DataSource: ordinary
+// limits-changed pushes re-read the stored readings without rerunning agy.
+window.__bramLimitsRefreshUrl = function (tick) {
+  return "/__limits?refresh=antigravity&request=" + encodeURIComponent(String(tick));
+};
+window.__bramLimitsProviderName = function (provider) {
+  var names = { codex: "Codex", claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode" };
+  return names[provider] || String(provider || "Provider");
+};
+window.__bramLimitsPlanName = function (plan) {
+  var label = String(plan || "");
+  return label ? label.charAt(0).toUpperCase() + label.slice(1) : "";
+};
+window.__bramLimitsProviders = function (data) {
+  return data && Array.isArray(data.providers) ? data.providers : [];
+};
+window.__bramLimitsRefreshLabel = function (inProgress) {
+  return inProgress ? "Refreshing…" : "Refresh";
+};
+window.__bramLimitsNoWindows = function (item) {
+  if (!item || item.unavailable || item.limited) return false;
+  return !item.windows || !item.windows.length;
+};
+// A reset more than 20 hours off names its day ("Tue 5:40 PM"); one more
+// than six days off names its date ("Dec 9, 5:40 PM").
+window.__bramLimitsTime = function (timestamp, nowTick) {
+  if (typeof timestamp !== "number" || !isFinite(timestamp)) return "time unavailable";
+  var d = new Date(timestamp);
+  var time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  var away = Math.abs(timestamp - nowTick);
+  if (!(away > 20 * 3600000)) return time;
+  if (away > 6 * 86400000) {
+    return d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + time;
+  }
+  return d.toLocaleDateString([], { weekday: "short" }) + " " + time;
+};
+window.__bramLimitsAsOf = function (asOfMs, nowTick) {
+  if (typeof asOfMs !== "number" || !isFinite(asOfMs)) return "No reading time";
+  var elapsed = Math.max(0, nowTick - asOfMs);
+  if (elapsed < 60000) return "as of just now";
+  if (elapsed < 3600000) return "as of " + Math.floor(elapsed / 60000) + " min ago";
+  if (elapsed < 86400000) return "as of " + Math.floor(elapsed / 3600000) + " hr ago";
+  return "as of " + Math.floor(elapsed / 86400000) + " days ago";
+};
+window.__bramLimitsDuration = function (milliseconds) {
+  var minutes = Math.max(1, Math.ceil(milliseconds / 60000));
+  if (minutes < 60) return minutes + "m";
+  var hours = Math.floor(minutes / 60);
+  if (hours >= 24) {
+    var days = Math.floor(hours / 24);
+    var restHours = hours % 24;
+    return days + "d" + (restHours ? " " + restHours + "h" : "");
+  }
+  var rest = minutes % 60;
+  return hours + "h" + (rest ? " " + rest + "m" : "");
+};
+window.__bramLimitsResetLine = function (resetsAtMs, nowTick) {
+  if (typeof resetsAtMs !== "number" || !isFinite(resetsAtMs)) return "Reset time not reported";
+  var time = window.__bramLimitsTime(resetsAtMs, nowTick);
+  if (resetsAtMs <= nowTick) return "Has reset since " + time;
+  return "Resets " + time + " (in " + window.__bramLimitsDuration(resetsAtMs - nowTick) + ")";
+};
+window.__bramLimitsResetPassed = function (resetsAtMs, nowTick) {
+  return typeof resetsAtMs === "number" && isFinite(resetsAtMs) && resetsAtMs <= nowTick;
+};
+window.__bramLimitsLimitedLine = function (limited, nowTick) {
+  if (!limited) return "";
+  var reset = limited.resetsAtMs;
+  if (typeof reset !== "number" || !isFinite(reset)) return "Limited";
+  var time = window.__bramLimitsTime(reset, nowTick);
+  if (reset <= nowTick) return "Limited · reset time passed (" + time + ")";
+  return "Limited · resets " + time + " (in " + window.__bramLimitsDuration(reset - nowTick) + ")";
+};
+window.__bramLimitsWindowName = function (limitWindow) {
+  if (!limitWindow) return "Usage";
+  var label = String(limitWindow.label || "Usage");
+  label = label.charAt(0).toUpperCase() + label.slice(1);
+  return limitWindow.group ? label + " · " + limitWindow.group : label;
+};
+window.__bramLimitsUsed = function (usedPercent) {
+  if (typeof usedPercent !== "number" || !isFinite(usedPercent)) return "—";
+  return Math.round(Math.max(0, Math.min(100, usedPercent))) + "% used";
+};
+window.__bramLimitsProgress = function (usedPercent) {
+  if (typeof usedPercent !== "number" || !isFinite(usedPercent)) return 0;
+  return Math.max(0, Math.min(100, usedPercent)) / 100;
 };
 // Totals read in billions once they get there ("1.66B"), millions below.
 window.__bramCostTokens = function (n) {

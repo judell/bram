@@ -18,6 +18,7 @@ mod worklist_state;
 
 // issue-486-token-accounting-instrument: per-call token accounting, its own
 // module so the instrument for #487 does not grow lib.rs.
+mod limits;
 mod token_accounting;
 // context-stack-viewer: the sending view of a Claude session, block by block.
 mod context_stack;
@@ -27516,6 +27517,26 @@ fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
             launch.command =
                 opencode_instance_launch_command(&launch.command, opencode_supports_standalone());
         }
+        if launch.provider == "claude" {
+            let root = project_root(Some(&launch.app));
+            let user_statusline = root.as_deref().and_then(claude_user_statusline_command);
+            launch.command =
+                claude_limits_launch_command(&launch.command, user_statusline.as_deref());
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    &launch.app,
+                    "limits",
+                    &format!(
+                        "op=launch-flag provider=claude chained={}",
+                        if user_statusline.is_some() {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ),
+                );
+            }
+        }
         run_agent_launch(launch)
     });
 }
@@ -32422,6 +32443,61 @@ fn new_session_launch_command(provider: &str, title: &str, session_id: Option<&s
     }
 }
 
+// Read the user's active Claude statusLine command without changing any of
+// their settings files. A command-line statusLine is needed to receive
+// rate_limits on stdin, so Bram wraps it and forwards the same input after
+// posting the quota snapshot to this shell's Limits route.
+fn claude_user_statusline_command(project: &Path) -> Option<String> {
+    let mut paths = vec![
+        project.join(".claude").join("settings.local.json"),
+        project.join(".claude").join("settings.json"),
+    ];
+    if let Some(home) = home_dir() {
+        paths.push(home.join(".claude").join("settings.json"));
+    }
+    paths.into_iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let command = settings.pointer("/statusLine/command")?.as_str()?;
+        (!command.trim().is_empty()).then(|| command.to_string())
+    })
+}
+
+/// Put `--settings '…'` right after the `claude` program word, not at the end
+/// of the command. A configured `shell.args` is free text and can be compound
+/// (`--verbose; exec claude` or `… && echo done`), and a flag appended after
+/// that lands in the wrong command, so the relay never starts and no Claude
+/// reading is ever stored. Falls back to appending when the command doesn't
+/// start with a bare `claude` word (an env prefix or a wrapper script).
+fn with_claude_settings(command: &str, settings: &str) -> String {
+    let flag = format!("--settings {}", shell_single_quote(settings));
+    match command.trim_start().strip_prefix("claude") {
+        Some("") => format!("claude {flag}"),
+        Some(rest) if rest.starts_with(char::is_whitespace) => format!("claude {flag}{rest}"),
+        _ => format!("{command} {flag}"),
+    }
+}
+
+fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) -> String {
+    let mut statusline_command = String::from(
+        "input=$(cat); (printf '%s' \"$input\" | curl -4 -s -m 2 -X POST --data-binary @- \"http://127.0.0.1:${BRAM_PORT}/__limits/claude\") >/dev/null 2>&1 &",
+    );
+    if let Some(user_command) = user_statusline {
+        // Through `sh -c`, so a command with `;`, `&&` or `|` gets the
+        // input as a whole, not only in its first part.
+        statusline_command.push_str("; printf '%s' \"$input\" | sh -c ");
+        statusline_command.push_str(&shell_single_quote(user_command));
+    }
+    let settings = serde_json::json!({
+        "statusLine": {
+            "type": "command",
+            "command": statusline_command,
+        }
+    })
+    .to_string();
+    with_claude_settings(command, &settings)
+}
+
 // Resume a specific past session for `provider`, using each CLI's own
 // resume syntax. An empty id falls back to the provider's "continue most
 // recent" form. Session ids are uuid/hex-shaped, so no shell quoting.
@@ -32603,9 +32679,10 @@ fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider 
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
-        merge_settings_into_config, new_session_launch_command, provider_identity_for_policy_none,
-        resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
-        startup_policy_from_shell, AgentStartupPolicy, ProjectConfig, SessionProvider, ShellConfig,
+        claude_limits_launch_command, merge_settings_into_config, new_session_launch_command,
+        provider_identity_for_policy_none, resolve_agent_startup_launch, settings_view_from_config,
+        startup_policy_for_repo, startup_policy_from_shell, AgentStartupPolicy, ProjectConfig,
+        SessionProvider, ShellConfig,
     };
 
     #[test]
@@ -32775,6 +32852,46 @@ mod agent_startup_policy_tests {
             new_session_launch_command("claude", "R&D's plan", None),
             "claude --name 'R&D'\\''s plan'"
         );
+    }
+
+    #[test]
+    fn claude_limits_statusline_is_inline_and_chains_the_users_command() {
+        let launch = claude_limits_launch_command(
+            "claude --resume session-id",
+            Some("my-statusline --color blue"),
+        );
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.ends_with("--resume session-id"));
+        assert!(launch.contains("/__limits/claude"));
+        assert!(launch.contains("my-statusline --color blue"));
+        assert!(launch.contains("| sh -c '\\''my-statusline --color blue'\\''"));
+    }
+
+    #[test]
+    fn claude_limits_statusline_without_user_command_emits_no_status_output() {
+        let launch = claude_limits_launch_command("claude --continue", None);
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.ends_with("--continue"));
+        assert!(launch.contains("/__limits/claude"));
+        assert!(!launch.contains(" | my-statusline"));
+    }
+
+    // `shell.args` is free text and can be compound: the flag must ride the
+    // `claude` word, or it lands in the trailing command and the relay never
+    // starts (limits-shared-store, step 4).
+    #[test]
+    fn claude_limits_flag_rides_the_claude_word_not_a_compound_tail() {
+        let launch = claude_limits_launch_command("claude --verbose; echo done", None);
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.contains("--verbose; echo done"));
+        assert_eq!(launch.matches("--settings").count(), 1);
+        assert!(launch.find("--settings").unwrap() < launch.find("echo done").unwrap());
+    }
+
+    #[test]
+    fn claude_limits_flag_appends_when_the_command_is_not_a_bare_claude_word() {
+        let launch = claude_limits_launch_command("env FOO=1 claude", None);
+        assert!(launch.starts_with("env FOO=1 claude --settings '{"));
     }
 
     #[test]
@@ -81275,6 +81392,8 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                 }
                 agent_status_emit_finished(app, provider_label, None, None, "jsonl-end-turn");
                 token_accounting::sample_turn_end(app, "codex", path);
+                // limits-tab: share Codex's fresh quota with every window.
+                limits::codex_turn_ended(app);
                 emit_session_context_changed(app);
                 clear_proposing_flag(app, "turn-finished");
                 // issue-368: the addressed-turn window ends with the turn.
@@ -99671,6 +99790,14 @@ fn route_request<R: tauri::Runtime>(
         );
     }
 
+    if path == "__limits" {
+        return (
+            200,
+            "application/json; charset=utf-8",
+            limits::get_route(app, query),
+        );
+    }
+
     // /__token-accounting[?since=<ISO>&session=<provider>:<id>&calls=1] —
     // issue-486-token-accounting-instrument: per-call token readings from the
     // agents' transcripts, joined to the claim ledger. `bram
@@ -117052,6 +117179,15 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);
         handle_settings_post(app, &buf)
+    } else if path == "__limits/claude" {
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().take(64 * 1024).read_to_end(&mut buf);
+            let (status, body) = limits::claude_post(app, &buf);
+            (status, "application/json; charset=utf-8", body)
+        }
     } else if path == "__diff/annotate" && method == "POST" {
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);
@@ -118571,6 +118707,9 @@ pub fn run() {
             whisper_preflight,
         ])
         .setup(move |app| {
+            // limits-tab: quotas are per account, so every window watches
+            // the machine-wide readings folder.
+            limits::start_watcher(app.handle().clone());
             // switch-matrix-harness: test-drive routes, only on request.
             if test_drive_enabled() {
                 let _ = TEST_DRIVE_APP.set(app.handle().clone());

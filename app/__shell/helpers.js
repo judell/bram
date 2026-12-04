@@ -21420,6 +21420,32 @@ window.__bramSettingsOpenGroup = function (key, worklistGroup, uiGroup, aiGroup,
   try { if (group && typeof group.expand === "function") group.expand(); } catch (e) {}
 };
 
+// settings-expand-all-switch: the header's "Expand all" switch. DECISION,
+// per-user and unscoped (localStorage 'bram.settingsExpandAll', default off):
+// how Settings opens holds in any project. The switch calls expand() /
+// collapse() on each group ref
+// (https://www.xmlui.org/docs/reference/components/ExpandableItem#exposed-methods).
+window.__bramSettingsExpandAllInitial = function () {
+  return __bramReadLS('bram.settingsExpandAll', '0') === '1';
+};
+// A group's initiallyExpanded. Pure: reads only its arguments.
+window.__bramSettingsGroupInitiallyOpen = function (expandAll, highlightKey, key) {
+  return !!expandAll || (!!key && highlightKey === key);
+};
+// An event handler, not a binding.
+window.__bramSettingsExpandAll = function (on) {
+  __bramWriteLS('bram.settingsExpandAll', on ? '1' : '0');
+  for (var i = 1; i < arguments.length; i++) {
+    var g = arguments[i];
+    try {
+      if (g && typeof (on ? g.expand : g.collapse) === "function") {
+        if (on) g.expand(); else g.collapse();
+      }
+    } catch (e) {}
+  }
+  try { window.__bramIframeTrace("settings", { op: "expand-all", on: !!on }); } catch (e) {}
+};
+
 // "Propose a change…": the host stages the request in the message box
 // through the doorway's event (POST /__companion-app/propose).
 window.__bramCompanionPropose = function () {

@@ -2,7 +2,8 @@
   name="Settings"
   var.infoTitle="{''}"
   var.infoBody="{''}"
-  var.highlightKey="{$queryParams.highlight || ''}">
+  var.highlightKey="{$queryParams.highlight || ''}"
+  var.expandAll="{window.__bramSettingsExpandAllInitial()}">
 
   <APICall
     id="saveSettings"
@@ -62,16 +63,24 @@
     <BackLink when="{$queryParams.from === 'tip'}" />
     <!-- The page's blurb sits behind an info button, like each setting's
          (companion-app-settings, Jon 2026-11-17). -->
-    <HStack verticalAlignment="center" gap="$space-1">
+    <HStack verticalAlignment="center" gap="$space-1" width="100%">
       <Button icon="info" size="xs" variant="ghost" tooltip="About Settings"
         onClick="infoTitle = 'Settings'; infoBody = window.settingsInfoBodies.page; settingInfoDialog.open()" />
       <Heading level="h2">Settings</Heading>
+      <SpaceFiller />
+      <!-- settings-expand-all-switch: opens or closes the eight groups and
+           is remembered (https://www.xmlui.org/docs/reference/components/ExpandableItem#exposed-methods). -->
+      <Switch
+        label="Expand all"
+        labelPosition="end"
+        initialValue="{window.__bramSettingsExpandAllInitial()}"
+        onDidChange="(v) => window.__bramSettingsExpandAll(v, settingsGroupAgent, settingsGroupCompanion, settingsGroupSessions, settingsGroupWorklist, settingsGroupUi, settingsGroupAi, settingsGroupTraces, settingsGroupSearch)" />
     </HStack>
      </VStack>
     </property>
     <VStack when="{settingsValue}" gap="$space-5">
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupAgent" initiallyExpanded="{false}" iconPosition="start" summary="Agent · which agent, and how it starts">
+        <ExpandableItem id="settingsGroupAgent" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Agent · which agent, and how it starts">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -187,7 +196,7 @@
       <ChangeListener listenTo="{launchRunSettingsEvt.value &amp;&amp; launchRunSettingsEvt.value.tick}"
         onDidChange="window.__bramRefetchOnLiveEvent(launchRunSettingsEvt.value, launchRunSettings)" />
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupCompanion" initiallyExpanded="{false}" iconPosition="start" summary="Companion App · the app that comes with this repo">
+        <ExpandableItem id="settingsGroupCompanion" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Companion App · the app that comes with this repo">
       <VStack gap="$space-3">
         <HStack>
           <Button
@@ -336,7 +345,7 @@
            through window.__bramSuggestSetting so the defaults (true/true/false)
            live in one place. https://www.xmlui.org/docs/reference/components/Checkbox -->
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupSessions" initiallyExpanded="{highlightKey === 'suggestAtContextShare'}" iconPosition="start" summary="Suggest a fresh session · when the agent offers one">
+        <ExpandableItem id="settingsGroupSessions" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'suggestAtContextShare')}" iconPosition="start" summary="Suggest a fresh session · when the agent offers one">
       <VStack gap="$space-2">
         <HStack>
           <Button
@@ -446,7 +455,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupWorklist" initiallyExpanded="{highlightKey === 'worklistEnforcement'}" iconPosition="start" summary="Worklist · issue comments, enforcement">
+        <ExpandableItem id="settingsGroupWorklist" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'worklistEnforcement')}" iconPosition="start" summary="Worklist · issue comments, enforcement">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -493,7 +502,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupUi" initiallyExpanded="{highlightKey === 'tipsDismissInterval'}" iconPosition="start" summary="UI · terminal, reloads, tips, sounds">
+        <ExpandableItem id="settingsGroupUi" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'tipsDismissInterval')}" iconPosition="start" summary="UI · terminal, reloads, tips, sounds">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -583,7 +592,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupAi" initiallyExpanded="{highlightKey === 'describeCommands'}" iconPosition="start" summary="AI · describing what commands do">
+        <ExpandableItem id="settingsGroupAi" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'describeCommands')}" iconPosition="start" summary="AI · describing what commands do">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -612,7 +621,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupTraces" initiallyExpanded="{false}" iconPosition="start" summary="Traces · logging and retention">
+        <ExpandableItem id="settingsGroupTraces" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Traces · logging and retention">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -690,7 +699,7 @@
            `search`; the host clamps at read time and each indexing pass
            reads them fresh, so a change applies on the next pass. -->
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupSearch" initiallyExpanded="{false}" iconPosition="start" summary="Search · how much history is indexed">
+        <ExpandableItem id="settingsGroupSearch" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Search · how much history is indexed">
       <VStack gap="$space-4">
         <HStack>
           <Button

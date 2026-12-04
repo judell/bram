@@ -133,6 +133,27 @@ and the browser reproduction in the pinned-header worklist draft. Transcript
 retains its measured List height; Search retains a sticky heading in its
 bounded route scroller.
 
+### Rows wrap
+
+Text in a row wraps (Jon, 2026-12-04: "The candidate rows don't wrap.
+They should. And this needs to be a standing rule because I constantly
+need to make that correction.").
+
+- **Give the long text the row's remaining width.** In an `HStack`, the
+  text that can be long (a title, a description, a path) gets
+  `width="*"`, or sits in a `width="*"` column with its controls under
+  it. A `Text` without it takes its content's width and runs off the
+  edge, pushing the controls after it off screen. See
+  [layout](https://www.xmlui.org/docs/layout) and
+  [wrap long text](https://www.xmlui.org/docs/howto/wrap-long-text-in-a-link).
+- **Truncate only on purpose,** with `maxLines` and a way to see the
+  whole value
+  ([truncate with expand](https://www.xmlui.org/docs/howto/truncate-text-with-expand-on-demand)).
+- **Check it with a long value** before asking Jon to look.
+
+The case that prompted it: the New session dialog's decision candidates
+(`new-session-form-decision-candidates`).
+
 ### Back controls
 
 A page reached from somewhere else (a tip, a session link, a deep link)

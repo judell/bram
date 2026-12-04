@@ -62457,6 +62457,14 @@ fn project_user_text<R: tauri::Runtime>(
     app: &AppHandle<R>,
     text: &str,
 ) -> Option<(String, Option<Vec<String>>)> {
+    // transcript-unwrap-pasted-content: Claude Code 2.1.333+ records a long
+    // bracketed paste wrapped in <pasted_content id="N"> tags. Resolve the
+    // inner text so a wrapped gate line still formats. Shared projection and
+    // inert for Codex/OpenCode/Antigravity, which record pastes as plain text.
+    let unwrapped_text = unwrap_pasted_content(text);
+    let unwrapped = unwrapped_text.is_some();
+    let text = unwrapped_text.unwrap_or(text);
+    let inner = text;
     // 1) Outbound turn envelope frame (canonical, schema v1).
     if let Some(envelope) = read_outbound_turn_frame(app, text) {
         let source = outbound_turn_display_source(&envelope);
@@ -62485,16 +62493,114 @@ fn project_user_text<R: tauri::Runtime>(
         ));
     }
     // 3) Inline worklist payload (current send path).
-    format_worklist_payload_text(app, text).map(|(display, fb_images)| {
-        (
-            display,
-            if fb_images.is_empty() {
-                None
-            } else {
-                Some(fb_images)
-            },
-        )
-    })
+    format_worklist_payload_text(app, inner)
+        .map(|(display, fb_images)| {
+            (
+                display,
+                if fb_images.is_empty() {
+                    None
+                } else {
+                    Some(fb_images)
+                },
+            )
+        })
+        .or_else(|| unwrapped.then(|| (inner.to_string(), None)))
+}
+
+// transcript-unwrap-pasted-content: the inner text of a user turn that is
+// exactly one `<pasted_content id="N">…</pasted_content id="N">` block (ids
+// optional, but equal when both tags carry one). None for anything else.
+fn unwrap_pasted_content(text: &str) -> Option<&str> {
+    const OPEN: &str = "<pasted_content";
+    const CLOSE: &str = "</pasted_content";
+    let t = text.trim();
+    let after_open = t.strip_prefix(OPEN)?;
+    let open_end = after_open.find('>')?;
+    let open_attrs = &after_open[..open_end];
+    let body = &after_open[open_end + 1..];
+    let close_at = body.rfind(CLOSE)?;
+    let inner = &body[..close_at];
+    let close_rest = &body[close_at + CLOSE.len()..];
+    let close_end = close_rest.find('>')?;
+    if !close_rest[close_end + 1..].trim().is_empty() {
+        return None;
+    }
+    let close_attrs = &close_rest[..close_end];
+    let open_id = open_attrs.trim();
+    let close_id = close_attrs.trim();
+    // Attributes must be empty or an id="N"; a bare `<pasted_contentX>` is not ours.
+    let id_ok =
+        |a: &str| a.is_empty() || (a.starts_with("id=\"") && a.ends_with('"') && a.len() > 5);
+    if !open_attrs.is_empty() && !open_attrs.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !close_attrs.is_empty() && !close_attrs.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !id_ok(open_id) || !id_ok(close_id) {
+        return None;
+    }
+    if !open_id.is_empty() && !close_id.is_empty() && open_id != close_id {
+        return None;
+    }
+    if inner.contains(OPEN) {
+        return None;
+    }
+    Some(inner.trim())
+}
+
+#[cfg(test)]
+mod unwrap_pasted_content_tests {
+    use super::unwrap_pasted_content;
+
+    const GATE: &str = r#"approved: {"items":[{"id":"issue-3961-list-scroll-align","feedback":"1. Yes, not worried","gate":"to apply"}]}"#;
+
+    #[test]
+    fn real_shape_wrapped_gate_line_unwraps() {
+        let t =
+            format!("\n\n<pasted_content id=\"5086\">\n{GATE}\n</pasted_content id=\"5086\">\n");
+        assert_eq!(unwrap_pasted_content(&t), Some(GATE));
+    }
+
+    #[test]
+    fn wrapped_plain_text_unwraps() {
+        let t = "<pasted_content id=\"7\">\nhello\nworld\n</pasted_content id=\"7\">";
+        assert_eq!(unwrap_pasted_content(t), Some("hello\nworld"));
+        assert_eq!(
+            unwrap_pasted_content("<pasted_content>\nhi\n</pasted_content>"),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn mismatched_ids_are_none() {
+        let t = "<pasted_content id=\"1\">\nx\n</pasted_content id=\"2\">";
+        assert_eq!(unwrap_pasted_content(t), None);
+    }
+
+    #[test]
+    fn text_outside_the_block_is_none() {
+        let a = "before <pasted_content id=\"1\">x</pasted_content id=\"1\">";
+        let b = "<pasted_content id=\"1\">x</pasted_content id=\"1\"> after";
+        assert_eq!(unwrap_pasted_content(a), None);
+        assert_eq!(unwrap_pasted_content(b), None);
+    }
+
+    #[test]
+    fn tag_in_the_middle_or_a_second_block_is_none() {
+        assert_eq!(
+            unwrap_pasted_content("approved: x <pasted_content id=\"1\"> y"),
+            None
+        );
+        let two = "<pasted_content id=\"1\">a</pasted_content id=\"1\"> <pasted_content id=\"2\">b</pasted_content id=\"2\">";
+        assert_eq!(unwrap_pasted_content(two), None);
+    }
+
+    #[test]
+    fn unwrapped_text_is_none() {
+        assert_eq!(unwrap_pasted_content(GATE), None);
+        assert_eq!(unwrap_pasted_content(""), None);
+    }
 }
 
 // context-you-block-transcludes-turn: the Context tab's "you" blocks get the

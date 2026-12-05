@@ -258,6 +258,10 @@ const LIFECYCLE_LEAVES_PREFIXES: &[&str] = &[
     "feedback-drafts/",
     "feedback-history/",
     "bram-traces/",
+    // guard-allows-decision-candidates-list: the running list of what a
+    // session settled, which agents append to as it happens (conventions.md
+    // §Decision notes). It is state, not a repo change, so it needs no item.
+    "decision-candidates/",
 ];
 
 // --- state folder resolution (issue-469) -------------------------------------
@@ -10973,6 +10977,26 @@ mod state_dir_tests {
         mark_dot_bram(&sub.join(".bram"));
         std::fs::write(sub.join(".bram").join(AUTH_LEAF), "{}").unwrap();
         assert_eq!(find_project_root(&x.to_string_lossy()), Some(sub.clone()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn decision_candidates_list_needs_no_item() {
+        // guard-allows-decision-candidates-list: every provider's policy lets
+        // an agent keep its running list with no item and no opt-out.
+        // OpenCode and Antigravity run the claude-rs policy.
+        let root = managed("decision-candidates", ".bram");
+        let list = root.join(".bram/decision-candidates/c3e53d8b.md");
+        for provider in ["claude-rs", "codex-rs"] {
+            let v = write_payload(provider, &root, &list, "## A decision\n");
+            assert_eq!(v.decision, "allow", "{provider}: {}", v.message);
+        }
+        let v = write_payload("claude-rs", &root, &list, "## A decision\n");
+        assert_eq!(v.reason, "bram-lifecycle-channel");
+        // The prefix is a folder inside the state folder, not a name anywhere.
+        let elsewhere = root.join("decision-candidates/x.md");
+        let v = write_payload("claude-rs", &root, &elsewhere, "x");
+        assert_eq!(v.decision, "deny");
         let _ = std::fs::remove_dir_all(&root);
     }
 

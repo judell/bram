@@ -636,9 +636,13 @@
           <!-- worklist2-id-column (2026-09-03, Jon: "align the messages in a
                second column"): a fixed-width slot so every strip starts at the
                same x. This is the aligned-column fix the comments above (L426,
-               L449) always pointed to; the earlier attempt's two-line-id
-               regression is avoided by maxLines=1 + ellipsis truncation, with
-               the full id recoverable in the tooltip it already carries. -->
+               L449) always pointed to. It first truncated the id to one line
+               (maxLines=1 + ellipsis) to avoid two-line ids; reversed by
+               worklist-ids-wrap-not-truncate (Jon, 2026-12-05: "These names
+               should not truncate."): the id wraps inside the 17rem slot
+               (overflowMode=flow), strips stay aligned, long ids take two
+               lines, and the tooltip still carries the full id.
+               https://www.xmlui.org/docs/reference/components/Link -->
           <!-- The id reads as a link (Jon: "render the labels to look like
                links"), so the row invites the click that expands it. No
                onClick here: the enclosing HStack already flips expansion,
@@ -649,8 +653,7 @@
             label="{$item.id}"
             tooltip="{$item.id}"
             width="17rem"
-            maxLines="1"
-            overflowMode="ellipsis" />
+            overflowMode="flow" />
           <!-- Basenames in the line, full paths in the tooltip: the row is a
                scan line and repo-relative paths would swamp it.
 

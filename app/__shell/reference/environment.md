@@ -43,6 +43,23 @@ Use `toTurn` for one-shot form submissions (Approve, Confirm). Use
 > the static `__vendor/*` / `__shell/*` namespaces, and passes a POST to
 > the doorway's route through to Bram.
 
+### Making the app the main show (`launch.appFirst`)
+
+A repo whose app is what people come for (an editor, a tool) can say so in
+its committed `.bram.json`:
+
+```json
+"launch": { "appFirst": true, "openApp": "/" }
+```
+
+Then the app shows inside Bram's window at launch, and Bram's own pane
+starts hidden. The top bar's **bram** button brings Bram back, and Bram
+comes back by itself when something needs the user: a prompt the app
+stages (below), a plan to approve, a permission request, or the one-time
+question about the repo's launch command. Each computer's own **Show the
+app inside Bram** and **Open the app at launch** still win. Don't commit
+`ui.showTargetApp` for this: `ui` is a personal key.
+
 ### Handing the user to the agent from a page (the doorway)
 
 Whether the app is open in the user's browser or in Bram's own window

@@ -1186,6 +1186,11 @@
     subscribe="{window.bramSubscribeTauriEvent('launch-run-changed')}" />
   <ChangeListener listenTo="{launchRunEvt.value &amp;&amp; launchRunEvt.value.tick}"
     onDidChange="window.__bramRefetchOnLiveEvent(launchRunEvt.value, launchRun)" />
+  <!-- repo-declares-app-first: the launch-command banner needs the user;
+       show Bram if it's hidden when the banner appears.
+       https://www.xmlui.org/docs/reference/components/ChangeListener -->
+  <ChangeListener listenTo="{window.__bramLaunchRunText(launchRun.value, 'show')}"
+    onDidChange="(v) => window.__bramRevealWhen(v.newValue, 'launch-consent')" />
   <HStack
     when="{window.__bramLaunchRunText(launchRun.value, 'show')}"
     backgroundColor="$color-warn-100"

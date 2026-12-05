@@ -2456,20 +2456,38 @@ listen("pty-send-sent", (e) => {
   // the app appears when Bram starts; "Show the app inside Bram" decides
   // where. Off: start hidden, and the App button shows it. A failed read
   // keeps the app shown, so a fetch error never hides it.
-  const launchOpenMode = fetch("/__companion-app", { cache: "no-store" })
+  // repo-declares-app-first: a repo's launch.appFirst makes the app the
+  // main show. With no local "Open the app at launch" it counts as at
+  // launch, and when the app then shows inside, Bram starts hidden.
+  const launchState = fetch("/__companion-app", { cache: "no-store" })
     .then((r) => r.json())
-    .then((c) => (c && c.openApp && c.openApp.value && c.openApp.value.mode) || "off")
+    .then((c) => {
+      const open = (c && c.openApp) || {};
+      const mode = (open.value && open.value.mode) || "off";
+      const appFirst = !!(c && c.appFirst && c.appFirst.value);
+      const atLaunch = mode !== "off" || (appFirst && open.source === "default");
+      return { mode, appFirst, atLaunch };
+    })
     .catch(() => null);
   Promise.all([
     fetch("/__settings")
       .then((r) => r.json())
       .catch(() => null),
-    launchOpenMode,
-  ]).then(([v, mode]) => {
-    hiddenByUser = mode === "off";
+    launchState,
+  ]).then(([v, ls]) => {
+    hiddenByUser = ls ? !ls.atLaunch : false;
     set(v && v.ui && v.ui.showTargetApp);
+    if (ls && ls.appFirst && shown) {
+      bramHidden = true;
+      apply();
+    }
     started = true;
-    trace("launch-state", { shown, openApp: mode === null ? "unknown" : mode });
+    trace("launch-state", {
+      shown,
+      openApp: ls ? ls.mode : "unknown",
+      appFirst: !!(ls && ls.appFirst),
+      bramHidden,
+    });
   });
   listen("settings-changed", (e) => {
     const v = e && e.payload;

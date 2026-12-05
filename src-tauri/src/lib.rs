@@ -683,6 +683,21 @@ struct LaunchConfig {
     // in the browser: "left" or "right"; absent or false is off.
     #[serde(default)]
     placement: Option<serde_json::Value>,
+    // repo-declares-app-first: the repo's app is the main show. Defaults
+    // "Show the app inside Bram" on and, in the pane, starts Bram hidden with
+    // the app showing. Under the team key `launch` so the startup fold keeps
+    // it; this computer's own settings still win.
+    #[serde(default, rename = "appFirst")]
+    app_first: Option<bool>,
+}
+
+// repo-declares-app-first: whether the app shows inside Bram. This
+// computer's (or the repo's) ui.showTargetApp when set, else on when the
+// repo declares launch.appFirst, else off. The one place it's decided.
+fn effective_show_target_app(ui: Option<&UiConfig>, launch: Option<&LaunchConfig>) -> bool {
+    ui.and_then(|u| u.show_target_app)
+        .or_else(|| launch.and_then(|l| l.app_first).filter(|b| *b))
+        .unwrap_or(false)
 }
 
 // issue-499: the half of the screen Bram fills, leaving the other for the
@@ -886,8 +901,7 @@ fn stage_manager_splits_companion_now(root: Option<&Path>) -> bool {
     }
     let show_target_app = root
         .and_then(load_project_config)
-        .and_then(|c| c.ui)
-        .and_then(|u| u.show_target_app)
+        .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
         .unwrap_or(false);
     stage_manager_splits_companion(cfg!(target_os = "macos"), opened, opened, show_target_app)
 }
@@ -952,8 +966,7 @@ fn apply_launch_options<R: tauri::Runtime>(app: &AppHandle<R>, root: Option<&Pat
     let project = root.and_then(load_project_config);
     let show_target_app = project
         .as_ref()
-        .and_then(|c| c.ui.as_ref())
-        .and_then(|u| u.show_target_app)
+        .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
         .unwrap_or(false);
     let cfg = project.and_then(|c| c.launch).unwrap_or_default();
     let minimized = cli.minimized.or(cfg.minimized).unwrap_or(false);
@@ -33268,6 +33281,7 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
     ) = match config {
         Some(c) => {
             let traces = c.traces;
+            let show_target_app = effective_show_target_app(c.ui.as_ref(), c.launch.as_ref());
             let ui = c.ui;
             let menus = c.menus;
             let shell = c.shell;
@@ -33291,8 +33305,9 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
                 c.worklist
                     .and_then(|w| w.batch_commit_actions)
                     .unwrap_or(false),
-                // Default OFF — the embedded target app is opt-in.
-                ui.as_ref().and_then(|u| u.show_target_app).unwrap_or(false),
+                // Default OFF — the embedded target app is opt-in, or the
+                // repo's launch.appFirst (effective_show_target_app).
+                show_target_app,
                 // Default OFF — only explicit `true` enables.
                 ui.as_ref()
                     .and_then(|u| u.tools_pane_hot_reload)
@@ -46897,6 +46912,8 @@ struct CompanionAppView {
     open_app: CompanionField<OpenAppChoice>,
     placement: CompanionField<PlacementMode>,
     show_target_app: CompanionField<bool>,
+    // repo-declares-app-first: the repo's declaration, read-only in Settings.
+    app_first: CompanionField<bool>,
 }
 
 fn companion_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a serde_json::Value> {
@@ -47054,14 +47071,43 @@ fn companion_app_view_from(
             companion_placement,
             PlacementMode::Off,
         ),
-        show_target_app: companion_field(
+        show_target_app: companion_show_target_app(root, local),
+        app_first: companion_field(
             root,
             local,
-            "/ui/showTargetApp",
+            "/launch/appFirst",
             |v| v.as_bool().unwrap_or(false),
             false,
         ),
     }
+}
+
+// repo-declares-app-first: "Show the app inside Bram" as effective_show_target_app
+// decides it, labelled for Settings: an unset value under the repo's
+// launch.appFirst reads as on, from the repo.
+fn companion_show_target_app(
+    root: &serde_json::Value,
+    local: &serde_json::Value,
+) -> CompanionField<bool> {
+    let field = companion_field(
+        root,
+        local,
+        "/ui/showTargetApp",
+        |v| v.as_bool().unwrap_or(false),
+        false,
+    );
+    let app_first = companion_at(local, "/launch/appFirst")
+        .or_else(|| companion_at(root, "/launch/appFirst"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if field.source == ConfigSource::Default && app_first {
+        return CompanionField {
+            value: true,
+            source: ConfigSource::Repo,
+            repo: None,
+        };
+    }
+    field
 }
 
 // The two files, read apart: the committed root (.bram.json, or the legacy
@@ -47264,6 +47310,47 @@ mod companion_app_tests {
             json!({"name": "get-me-going", "file": "docs/get-me-going-prompt.md", "source": "repo"})
         );
         assert_eq!(w["stop"], json!({"value": null, "source": "default"}));
+        assert_eq!(w["appFirst"], json!({"value": false, "source": "default"}));
+    }
+
+    // repo-declares-app-first: launch.appFirst turns "Show the app inside
+    // Bram" on, from the repo, unless a ui.showTargetApp says otherwise.
+    #[test]
+    fn app_first_defaults_the_app_inside() {
+        let repo = json!({ "launch": { "appFirst": true, "openApp": "/" } });
+        let v = companion_app_view_from(&repo, &json!({}), "studio");
+        let w = serde_json::to_value(&v).unwrap();
+        assert_eq!(w["appFirst"], json!({"value": true, "source": "repo"}));
+        assert_eq!(w["showTargetApp"], json!({"value": true, "source": "repo"}));
+        let local_off = json!({ "ui": { "showTargetApp": false } });
+        let v = companion_app_view_from(&repo, &local_off, "studio");
+        let w = serde_json::to_value(&v).unwrap();
+        assert_eq!(w["showTargetApp"]["value"], json!(false));
+        assert_eq!(w["showTargetApp"]["source"], json!("local"));
+    }
+
+    #[test]
+    fn effective_show_target_app_cases() {
+        let ui = |b: Option<bool>| UiConfig {
+            show_target_app: b,
+            tools_pane_hot_reload: None,
+        };
+        let launch = |b: Option<bool>| LaunchConfig {
+            app_first: b,
+            ..Default::default()
+        };
+        assert!(!effective_show_target_app(None, None));
+        assert!(effective_show_target_app(None, Some(&launch(Some(true)))));
+        assert!(!effective_show_target_app(None, Some(&launch(Some(false)))));
+        assert!(!effective_show_target_app(
+            Some(&ui(Some(false))),
+            Some(&launch(Some(true)))
+        ));
+        assert!(effective_show_target_app(Some(&ui(Some(true))), None));
+        assert!(effective_show_target_app(
+            Some(&ui(None)),
+            Some(&launch(Some(true)))
+        ));
     }
 }
 
@@ -118905,8 +118992,7 @@ pub fn run() {
     // about a consequence that cannot occur.
     let target_pane_enabled = cfg
         .as_ref()
-        .and_then(|c| c.ui.as_ref())
-        .and_then(|u| u.show_target_app)
+        .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
         .unwrap_or(false);
     if target_pane_enabled && !initial_proj.join("index.html").exists() {
         eprintln!(

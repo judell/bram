@@ -22063,6 +22063,27 @@ window.__bramQueueRemove = function (entries, idx, suppressTrace) {
   __bramQueueScheduleSave(next, retained);
   return next;
 };
+// queue-voice-stops-on-leaving-entry (Jon, 2026-12-05): leaving a queue
+// note mid-dictation orphaned the recording. A pointer or focus landing
+// outside the recording note's whole entry (automationId queue-entry-<id>)
+// stops it through the same path as Send: the transcript still lands in
+// the note. The entry, not the TextArea: its own ⏹, Send as and Send sit
+// outside the TextArea, so a TextArea blur would stop before the ⏹ click
+// stopped again. A tab click is outside the entry, so leaving the Queue is
+// covered too. Clicks in the terminal (the parent window) don't reach this
+// document and don't stop it.
+function __bramQueueVoiceLeaveCheck(ev) {
+  var target = window._voiceSessionTarget || "";
+  if (!window._voiceSession || target.indexOf("queue-item:") !== 0) return;
+  var id = target.slice("queue-item:".length);
+  var el = ev.target && ev.target.closest ? ev.target : null;
+  var entry = el && el.closest('[data-automation-id="queue-entry-' + id + '"]');
+  if (entry) return;
+  try { window.__bramIframeTrace("voice-trace", { stage: "leave-entry-stop", target: target, via: ev.type }); } catch (e) {}
+  window.__bramVoiceStopOnSend(target);
+}
+document.addEventListener("pointerdown", __bramQueueVoiceLeaveCheck, true);
+document.addEventListener("focusin", __bramQueueVoiceLeaveCheck, true);
 // __bramQueueReorder: persist a drag-reordered entries array. newOrder comes
 // from DndItems' onReorder (the same entry objects, reordered), so we adopt it
 // as the new order and save it the same way every other queue mutation does.

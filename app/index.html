@@ -31,22 +31,24 @@
     <div class="split">
       <div id="terminal" class="pane pane-left"></div>
       <div id="splitter" class="splitter" role="separator" aria-orientation="vertical"></div>
+      <!-- The agent pane sits beside the target app, never above it
+           (Jon, 2026-12-04: "beside is always what's wanted"). -->
       <div class="right-column">
         <iframe
-          id="right-pane"
-          class="pane pane-project"
+          id="tools-pane"
+          class="pane pane-tools"
+          src="about:blank"
           allow="clipboard-write; clipboard-read"
         ></iframe>
         <div
           id="h-splitter"
           class="h-splitter"
           role="separator"
-          aria-orientation="horizontal"
+          aria-orientation="vertical"
         ></div>
         <iframe
-          id="tools-pane"
-          class="pane pane-tools"
-          src="about:blank"
+          id="right-pane"
+          class="pane pane-project"
           allow="clipboard-write; clipboard-read"
         ></iframe>
       </div>

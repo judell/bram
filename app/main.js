@@ -817,11 +817,22 @@ const LEFT_SPLITTER_KEY = "bram.splitter.left";
   });
 })();
 
-// Horizontal splitter resizes the tools drawer (only operative when drawer
-// is open; the splitter is `display: none` when the .hidden class is set).
-// Persists the chosen flexBasis percentage to localStorage as
-// `bram.splitter.shell` and rehydrates it on startup.
-const SHELL_SPLITTER_KEY = "bram.splitter.shell";
+// #h-splitter sits between the agent pane (left) and the target app
+// (right); it shows only while ui.showTargetApp is on. It persists the
+// agent pane's share of the column WIDTH, as a percentage, under
+// `bram.splitter.toolsWidth`; the showTargetApp driver below restores it
+// when the app is shown. (The stacked layout's key, `bram.splitter.shell`,
+// held a share of the column height; it is retired rather than read as a
+// width.)
+const SHELL_SPLITTER_KEY = "bram.splitter.toolsWidth";
+function savedToolsWidthPct() {
+  try {
+    const pct = parseFloat(localStorage.getItem(SHELL_SPLITTER_KEY));
+    return !isNaN(pct) && pct > 0 && pct < 100 ? pct : null;
+  } catch {
+    return null;
+  }
+}
 const TOOLS_ROUTE_KEY = "bram.tools.route";
 const LEGACY_TOOLS_ROUTE_KEY = "xmlui-desktop.tools.route";
 const TOOLS_ROUTE_POLL_MS = 500;
@@ -872,15 +883,6 @@ const tracePaneReload = (stage, fields = {}) => {
 };
 
 (() => {
-  const tools = document.getElementById("tools-pane");
-  if (!tools) return;
-  const raw = localStorage.getItem(SHELL_SPLITTER_KEY);
-  const pct = parseFloat(raw);
-  if (!isNaN(pct) && pct > 0 && pct < 100) {
-    tools.style.flexBasis = pct + "%";
-  }
-})();
-(() => {
   const hSplitter = document.getElementById("h-splitter");
   const column = document.querySelector(".right-column");
   if (!hSplitter || !column) return;
@@ -902,16 +904,17 @@ const tracePaneReload = (stage, fields = {}) => {
     let lastPct = null;
     const onMove = (ev) => {
       const rect = column.getBoundingClientRect();
-      // Drawer height = distance from pointer to bottom of column.
-      let h = rect.bottom - ev.clientY;
-      const max = rect.height - MIN_PX - hSplitter.offsetHeight;
-      if (h < MIN_PX) h = MIN_PX;
-      if (h > max) h = max;
-      // Store as percentage of the column height so window resizes
-      // preserve the user's chosen proportion. Absolute pixels (h +
-      // "px") locked the drawer to a fixed height and left a gap or
-      // overshoot when the Tauri window grew or shrank.
-      lastPct = (h / rect.height) * 100;
+      // Agent pane width = distance from the column's left edge to the
+      // pointer; at least MIN_PX is left for each side.
+      let w = ev.clientX - rect.left;
+      const max = rect.width - MIN_PX - hSplitter.offsetWidth;
+      if (w < MIN_PX) w = MIN_PX;
+      if (w > max) w = max;
+      // Store as percentage of the column width so window resizes
+      // preserve the user's chosen proportion. Absolute pixels locked
+      // the pane to a fixed size and left a gap or overshoot when the
+      // Tauri window grew or shrank.
+      lastPct = (w / rect.width) * 100;
       tools.style.flexBasis = lastPct + "%";
     };
     const onUp = (ev) => {
@@ -2362,7 +2365,8 @@ listen("pty-send-sent", (e) => {
 // browser — so Bram ships with the pane hidden. When showTargetApp is
 // absent or false, #right-pane and the h-splitter get display:none and
 // the agent-tools pane grows to fill the right column (overriding its
-// CSS `flex: 0 0 240px`). True restores the normal vertical split.
+// CSS `flex: 0 0 50%`). True restores the side-by-side split: agent pane
+// left, app right, at the width the user last dragged to.
 (() => {
   let shown = false;
   function apply() {
@@ -2373,11 +2377,13 @@ listen("pty-send-sent", (e) => {
     right.style.display = shown ? "" : "none";
     hSplitter.style.display = shown ? "" : "none";
     // Hidden: grow the tools pane to fill the column. Shown: clear the
-    // overrides so CSS (flex: 0 0 240px) and the h-splitter drag handler
-    // take over again.
+    // grow/shrink overrides and restore the saved width, falling back to
+    // the CSS default (flex: 0 0 50%) when none is saved. Clearing
+    // flexBasis outright used to discard the saved share at every launch.
+    const pct = shown ? savedToolsWidthPct() : null;
     tools.style.flexGrow = shown ? "" : "1";
     tools.style.flexShrink = shown ? "" : "1";
-    tools.style.flexBasis = shown ? "" : "0";
+    tools.style.flexBasis = shown ? (pct !== null ? pct + "%" : "") : "0";
   }
   function set(next) {
     shown = !!next;

@@ -2409,21 +2409,38 @@ listen("pty-send-sent", (e) => {
     tools.style.flexShrink = shown ? "" : "1";
     tools.style.flexBasis = shown ? (pct !== null ? pct + "%" : "") : "0";
   }
+  let started = false;
   function set(next) {
     const was = setting;
     setting = !!next;
-    // The setting turning on means "show it": clear a hide from the button.
-    if (setting && !was) hiddenByUser = false;
+    // The setting turning on in Settings means "show it": clear a hide
+    // from the button. Not at startup, where the launch state decides.
+    if (started && setting && !was) hiddenByUser = false;
     apply();
     // #275: display and load are separate concerns. Hiding the pane used to
     // leave it loading; showing it has to actually start it. Loading follows
     // the setting, not the button, so a hidden app keeps its state.
     if (window.__bramSetTargetPaneEnabled) window.__bramSetTargetPaneEnabled(setting);
   }
-  fetch("/__settings")
+  // open-at-launch-governs-both: "Open the app at launch" decides whether
+  // the app appears when Bram starts; "Show the app inside Bram" decides
+  // where. Off: start hidden, and the App button shows it. A failed read
+  // keeps the app shown, so a fetch error never hides it.
+  const launchOpenMode = fetch("/__companion-app", { cache: "no-store" })
     .then((r) => r.json())
-    .then((v) => set(v && v.ui && v.ui.showTargetApp))
-    .catch(() => {});
+    .then((c) => (c && c.openApp && c.openApp.value && c.openApp.value.mode) || "off")
+    .catch(() => null);
+  Promise.all([
+    fetch("/__settings")
+      .then((r) => r.json())
+      .catch(() => null),
+    launchOpenMode,
+  ]).then(([v, mode]) => {
+    hiddenByUser = mode === "off";
+    set(v && v.ui && v.ui.showTargetApp);
+    started = true;
+    trace("launch-state", { shown, openApp: mode === null ? "unknown" : mode });
+  });
   listen("settings-changed", (e) => {
     const v = e && e.payload;
     set(v && v.ui && v.ui.showTargetApp);

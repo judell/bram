@@ -502,6 +502,11 @@ writing into a field) is a host-neutral script, served to any page at
 `voice-edit-boundary` messages between them are Bram's own transport, not
 part of the script.
 
+A project page can dictate in the user's browser or in Bram's own window
+(the target pane). The pane's frame is allowed the microphone
+(`allow="microphone; …"` on `#right-pane` in `app/index.html`), and the
+page reaches the engine directly, needing no Bram host route.
+
 | Entry point | Takes | Gives | Caller |
 | --- | --- | --- | --- |
 | `BramDictation.createLoop(options)` | `engine`, `trace(stage, fields)`, `requestId`, `pauseMs`, `workletUrl`, `onPartial(partial)` | `start(mediaStream)`, `finish()` → `{ text, errors, parts }`, `abort()`, `setEditBoundary(fromSeq)` | parent shell (`app/main.js`) |

@@ -321,12 +321,18 @@ sentinel, and the auth checks are identical.
    ```
 
    `route` is one of `worklist-resolve`, `worklist-mutate`,
-   `worklist-commit`, or `worklist-end`. `body` matches the HTTP route:
+   `worklist-commit`, `worklist-end`, or `worklist-misaddressed`. `body`
+   matches the HTTP route:
    - `worklist-resolve` — omit, or `{ "ids": [...] }` to filter.
    - `worklist-mutate` — `{ "op": "advance", "ids": [...], "status": "applied" }`
      or `{ "op": "prune", "ids": [...] }`.
    - `worklist-commit` — `{ "ids": [...], "message": "..." }`.
    - `worklist-end` — `{ "ids": [...] }`, explicit early claim release.
+   - `worklist-misaddressed` — the flag bodies of `/__worklist/misaddressed`
+     only: `{ "op": "flag", ... }`, `{ "op": "flag-chat", ... }` or
+     `{ "op": "flag-item", ... }`, as in §Flagging feedback that drifts
+     from its item and §Chat that should have been feedback. The resends
+     and `dismiss` are the user's clicks and are refused here.
 
    There is no `issue-close` route: closing is fully automatic on the
    user's next Push. The agent never writes a close intent.
@@ -1099,8 +1105,8 @@ Otherwise:
 3. **Stop.** Don't do the work in this turn: it would land in the
    item's context.
 
-If the flag is refused, or you can't call the route (Codex, until its
-file transport gains it), fall back to asking, verbatim, "Did you mean
+Codex sends the flag through the intent file (route
+`worklist-misaddressed`, §Codex transport). If the flag is refused, fall back to asking, verbatim, "Did you mean
 to address `<item-id>` just now?", pointing at **Send as chat instead**,
 and wait. It is not a refusal — the answer is usually "that was meant as
 chat", after which you do the work — but it *is* blocking: proceeding
@@ -1146,9 +1152,9 @@ that is still on the board. If none fits (its item was already committed
 and pruned), don't flag; propose an item as for any change request.
 
 Fire on plain cases only, once per message. A question about the item, or
-chat that merely mentions it, is chat. If the flag is refused, or you can't
-call the route (Codex, until its file transport gains it), propose an item
-or ask, as before.
+chat that merely mentions it, is chat. Codex sends the flag through the
+intent file (route `worklist-misaddressed`, §Codex transport). If the flag
+is refused, propose an item or ask, as before.
 
 ## Feedback about another item's running work
 

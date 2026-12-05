@@ -100797,6 +100797,34 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
 //           iterate-begin | iterate-end | worklist-end
 // Result shape:  {"nonce": "...", "ok": <bool>, "status": <u16>,
 //                 "result"|"error": <json>, "completedAtMs": <ms>}
+// codex-misaddressed-file-transport: the ops the intent file may carry to
+// /__worklist/misaddressed. The agent flags; only the user resends or
+// dismisses, from the pane.
+const MISADDRESSED_INTENT_OPS: [&str; 3] = ["flag", "flag-chat", "flag-item"];
+
+#[derive(serde::Deserialize, Default)]
+struct MisaddressedIntentBody {
+    #[serde(default)]
+    op: String,
+}
+
+// None when the intent's op may pass to the handler; otherwise the error body.
+fn misaddressed_intent_refusal(body: &serde_json::Value) -> Option<String> {
+    let parsed: MisaddressedIntentBody = serde_json::from_value(body.clone()).unwrap_or_default();
+    if MISADDRESSED_INTENT_OPS.contains(&parsed.op.as_str()) {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "error": format!(
+                "op not allowed over the intent file: {:?} (only flag, flag-chat, flag-item)",
+                parsed.op
+            )
+        })
+        .to_string(),
+    )
+}
+
 fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(intent_path) = worklist_intent_file(app) else {
         return;
@@ -100848,6 +100876,17 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
                 let (s, _m, b) = handle_iterate_end(app, &body_bytes);
                 (s, b)
             }
+            // codex-misaddressed-file-transport: Codex's sandbox refuses
+            // loopback, so its flags come through this file. Only the agent's
+            // ops pass; the resends and dismiss are the user's clicks, which
+            // the pane sends over HTTP.
+            "worklist-misaddressed" => match misaddressed_intent_refusal(&body_val) {
+                Some(err) => (400, err.into_bytes()),
+                None => {
+                    let (s, _m, b) = handle_worklist_misaddressed(app, "POST", &body_bytes);
+                    (s, b)
+                }
+            },
             other => (
                 400,
                 format!("{{\"error\":\"unknown route: {}\"}}", other).into_bytes(),
@@ -103558,6 +103597,32 @@ mod misaddressed_feedback_tests {
         misaddressed_flag_item_verdict, misaddressed_item_note, misaddressed_note,
         misaddressed_ref_item, misaddressed_ref_items, misaddressed_turn_ref_ok,
     };
+
+    #[test]
+    fn intent_file_carries_only_the_agents_flags() {
+        use super::misaddressed_intent_refusal;
+        // codex-misaddressed-file-transport.
+        for op in ["flag", "flag-chat", "flag-item"] {
+            let body = serde_json::json!({"op": op, "turnRef": "1-turn", "id": "a"});
+            assert_eq!(misaddressed_intent_refusal(&body), None, "{op}");
+        }
+        for op in [
+            "resend",
+            "resend-as-feedback",
+            "resend-to-item",
+            "dismiss",
+            "",
+        ] {
+            let body = serde_json::json!({"op": op});
+            let err = misaddressed_intent_refusal(&body).expect(op);
+            assert!(
+                err.contains("op not allowed over the intent file"),
+                "{op}: {err}"
+            );
+        }
+        assert!(misaddressed_intent_refusal(&serde_json::json!({})).is_some());
+        assert!(misaddressed_intent_refusal(&serde_json::json!("flag")).is_some());
+    }
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()

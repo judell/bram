@@ -19589,24 +19589,39 @@ window.__bramDoorwaySayPending = function (evtValue) {
   return p && p.pending === true && p.text ? p : null;
 };
 
-// The Transcript's rows with the waiting message as the last one, shown as
+// The Transcript's rows with the waiting message among them, shown as
 // the agent's words (Jon, 2026-12-04: "in the transcript as a message from
 // the agent, not in the footer"). Added in the pane, never to the host's
 // projection, whose windows the pane splices by index. Not in a subagent's
 // view. Cached on its two inputs so an unchanged transcript keeps one array.
+// doorway-say-row-stays-where-it-arrived: the row sits where the message
+// arrived, before the first turn that began after `postedAtMs`, so turns
+// sent while it waits (Worklist sends don't deliver it) render below it.
+// No `postedAtMs` (an older host) or no later turn: the end, as before.
 var __bramDoorwaySayRowsCache = { all: null, say: null, out: null };
+window.__bramDoorwaySayIndex = function (events, postedAtMs) {
+  var list = events || [];
+  var at = Number(postedAtMs) || 0;
+  if (!at) return list.length;
+  for (var i = 0; i < list.length; i++) {
+    var ts = list[i] && list[i].turnTs;
+    if (ts && ts > at) return i;
+  }
+  return list.length;
+};
 window.__bramWithDoorwaySay = function (all, evtValue, agentId) {
   var src = all || [];
   var say = agentId ? null : window.__bramDoorwaySayPending(evtValue);
   if (!say) return src;
   var c = __bramDoorwaySayRowsCache;
   if (c.all === src && c.say === say) return c.out;
-  var out = src.concat([{
+  var idx = window.__bramDoorwaySayIndex(src, say.postedAtMs);
+  var out = src.slice(0, idx).concat([{
     kind: "doorway-say",
     id: "doorway-say-pending",
     app: say.app,
     text: say.text,
-  }]);
+  }], src.slice(idx));
   __bramDoorwaySayRowsCache = { all: src, say: say, out: out };
   return out;
 };

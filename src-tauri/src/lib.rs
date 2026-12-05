@@ -44975,6 +44975,8 @@ fn handle_doorway_say<R: tauri::Runtime>(
     let raised = raise_main_window(app);
     // Replayable, so a pane that mounts or reloads while the message waits
     // still shows it; delivery replaces it with {pending: false}.
+    // doorway-say-row-stays-where-it-arrived: `postedAtMs` anchors the row
+    // in the Transcript, so later turns render below it.
     emit_replayable_payload(
         app,
         "doorway-say",
@@ -44983,6 +44985,7 @@ fn handle_doorway_say<R: tauri::Runtime>(
             "message": name,
             "app": app_name,
             "text": folded,
+            "postedAtMs": unix_now_ms(),
         }),
     );
     append_bram_trace_line(

@@ -3125,11 +3125,10 @@ window.__bramSubmitFeedbackForSelection = function (box) {
 // sent with an item ticked, the sender unsure where it went — are why the
 // destination is shown before sending instead of inferred silently.
 window.__bramComposerEnterSubmit = function (box, toChat) {
-  // misaddressed-feedback-resends-as-chat: a new send answers the offer.
-  window.__bramMisaddressedDismiss();
   // composer-cmd-enter-just-do-it: ⌘Enter / Ctrl+Enter (noted by the keydown
   // listener below) sends a direct request, whatever is ticked.
   if (window.__bramComposerTakeDirectEnter()) {
+    window.__bramMisaddressedOnSend(false);
     window.__bramIframeTrace("composer-send", { to: "just-do-it", selected: (window.__bramW2Selection || []).length });
     // The return value is `multiAsk` (below), not whether it sent: a sent
     // ⌘Enter returning true showed "Feedback to 0 items" (2026-12-01).
@@ -3154,6 +3153,7 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
     window.__bramIframeTrace("composer-send", { to: "ask", selected: sel.length });
     return true;
   }
+  window.__bramMisaddressedOnSend(feedback);
   window.__bramIframeTrace("composer-send", { to: feedback ? "feedback" : "chat", override: !!(toChat && sel.length > 0), selected: sel.length });
   if (feedback) {
     window.__bramSubmitFeedbackForSelection(box);
@@ -3169,6 +3169,7 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
 window.__bramComposerMultiSend = function (box, choice) {
   var sel = window.__bramW2Selection || [];
   var asFeedback = choice === "feedback";
+  window.__bramMisaddressedOnSend(asFeedback);
   window.__bramIframeTrace("composer-send", { to: asFeedback ? "feedback" : "chat", override: !asFeedback, multi: true, selected: sel.length });
   if (asFeedback) window.__bramSubmitFeedbackForSelection(box);
   else window.__bramSubmitMessageAgentComposer(box, "");
@@ -3362,7 +3363,8 @@ window.__bramDismissForgeItem = function (ds, id, marker) {
 // op=flag), the composer shows "Not about <item>? Resend as chat". One click
 // unticks, sends the same text as chat through the composer's own chat path,
 // and the host notes on the feedback record that it was resent. Ignoring the
-// offer is fine: the next Enter send dismisses it.
+// offer is fine: the next send dismisses it (except a chat follow-up to a
+// "Resend as feedback" offer; see __bramMisaddressedOnSend).
 window.__bramMisaddressedPending = null;
 // The DataSource's transformResult: keeps a mirror for the Enter path.
 window.__bramMisaddressedAccept = function (d) {
@@ -3492,6 +3494,23 @@ window.__bramMisaddressedDismiss = function () {
   if (!window.__bramMisaddressedPending) return;
   window.__bramMisaddressedPending = null;
   __bramMisaddressedPost({ op: "dismiss" });
+};
+// resend-offer-survives-follow-up-chat: a send answers the offer, except a
+// follow-up sent as chat while the offer is "Resend as feedback". That reply
+// continues the same conversation, and nothing in it says where the flagged
+// message belongs, so the offer stays until the user acts on it (Jon,
+// 2026-12-04: "if i have to think about it we have lost the ui game";
+// docs/decisions/2026-12-04-pane-explains-itself.md). A feedback send still
+// clears it, and so does any send while a "Resend as chat" or "Resend to"
+// offer is showing.
+window.__bramMisaddressedOnSend = function (asFeedback) {
+  var p = window.__bramMisaddressedPending;
+  if (!p) return;
+  if (!asFeedback && p.kind === "chat") {
+    window.__bramIframeTrace("misaddressed", { op: "kept", cause: "follow-up-chat", item: String(p.itemId || "") });
+    return;
+  }
+  window.__bramMisaddressedDismiss();
 };
 // misaddressed-offer-dismissable (Jon, 2026-11-08: "should be dismissable"):
 // the offer's ×. Declines the resend and nothing else; the flag stays on

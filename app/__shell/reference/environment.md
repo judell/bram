@@ -31,21 +31,24 @@ Use `toTurn` for one-shot form submissions (Approve, Confirm). Use
 > **Target-pane origin isolation.** The target pane is served at a
 > distinct `bramapp://localhost` origin, so `getTauriInvoke()` returns
 > `null` there and `toShell` / `toTurn` / `sendKeys` / `openExternal`
-> **no-op** inside an embedded target app — the pane is display-only.
+> **no-op** inside an embedded target app — the pane is display-only,
+> with one exception: the doorway (below) works there as it does in a
+> browser.
 > `helpers.js` is still served (so XMLUI apps boot) but its host-driving
 > functions are inert; only Bram's own agent pane (Worklist/Sessions),
 > which stays same-origin, drives them. If an embedded app needs to talk
 > back to the agent, render the control in the agent pane instead. The
 > target scheme (`handle_target_scheme` in Bram's `lib.rs`) refuses the dynamic host routes (`__file`,
 > `__worklist/*`, `__settings`, …) and serves only project content plus
-> the static `__vendor/*` / `__shell/*` namespaces.
+> the static `__vendor/*` / `__shell/*` namespaces, and passes a POST to
+> the doorway's route through to Bram.
 
 ### Handing the user to the agent from a page (the doorway)
 
-When the app is open in the user's **browser** (the usual case) and
-something in it needs the agent (setup, an install, a question), a
-button can bring Bram's window forward with a prepared prompt in its
-message box. Nothing is sent: the user reads it and presses Enter.
+Whether the app is open in the user's browser or in Bram's own window
+(the target pane), when something in it needs the agent (setup, an
+install, a question), a button can bring Bram's window forward with a
+prepared prompt in its message box. Nothing is sent: the user reads it and presses Enter.
 
 1. Declare the prompt in the committed `.bram.json`, with its words in a
    repo file (repo-relative, 4 KB max):
@@ -69,8 +72,8 @@ message box. Nothing is sent: the user reads it and presses Enter.
 Bram isn't running, …); show a fallback then, such as copying the
 prompt's text. It works only from a page **Bram serves** (its built-in
 server, the project root's `index.html`): Bram admits the request only
-from its own address. Not yet from the embedded preview pane, or from
-an app served by its own dev server on another port. A page can only
+from its own address, or from its own target pane. Not from an app
+served by its own dev server on another port. A page can only
 name a prompt, never send words of its own, so the repo stays the only
 author of what lands in the box.
 

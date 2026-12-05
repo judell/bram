@@ -117465,6 +117465,12 @@ const READ_ONLY_POST_PATHS: &[&str] = &["query"];
 // doorway is: a request can only NAME a prompt the repo declared in
 // committed `.bram.json`, and the text is staged in the message box, never
 // sent. Hand-kept like its siblings above.
+//
+// pane-doorway-stage: the target pane's origin (TARGET_ORIGIN) counts as a
+// page this Bram serves too, so an app shown inside Bram's window can do
+// what the same app in a browser tab already can. Any app, any provider:
+// nothing here names one. The pane's scheme handler passes these paths, and
+// only these, through to the loopback (handle_target_scheme).
 const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage"];
 
 fn page_origin_allowed(request_origin: Option<&str>, port: Option<u16>) -> bool {
@@ -117472,7 +117478,16 @@ fn page_origin_allowed(request_origin: Option<&str>, port: Option<u16>) -> bool 
         return false;
     };
     let origin = origin.trim().to_ascii_lowercase();
-    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+    origin == format!("http://127.0.0.1:{port}")
+        || origin == format!("http://localhost:{port}")
+        || origin == TARGET_ORIGIN
+}
+
+// pane-doorway-stage: whether the target pane's scheme handler passes this
+// request through to the loopback rather than refusing it. POST only, and
+// only the page-origin routes the loopback gate admits from a page.
+fn target_scheme_passes_page_post(method: &str, rel: &str) -> bool {
+    method == "POST" && PAGE_ORIGIN_POST_PATHS.contains(&rel)
 }
 
 // issue-469-retire-resources step 2: the routes that may still change
@@ -118157,7 +118172,7 @@ mod file_serve_tests {
 mod cors_origin_tests {
     use super::{
         cors_allowed_origin, loopback_gate_refusal, loopback_host_allowed,
-        state_change_origin_allowed, SHELL_ORIGIN,
+        state_change_origin_allowed, target_scheme_passes_page_post, SHELL_ORIGIN, TARGET_ORIGIN,
     };
 
     #[test]
@@ -118257,20 +118272,34 @@ mod cors_origin_tests {
         );
         // doorway-stage-a-repo-prompt: the doorway accepts this Bram's own
         // page origin, at this port only; nothing else widens.
-        for own in ["http://127.0.0.1:5000", "http://localhost:5000"] {
+        // pane-doorway-stage: and the target pane's own origin, so an app
+        // inside Bram's window can do what it can in a browser tab.
+        for own in [
+            "http://127.0.0.1:5000",
+            "http://localhost:5000",
+            TARGET_ORIGIN,
+        ] {
             assert_eq!(
                 loopback_gate_refusal("POST", "__doorway/stage", Some(own), h, p),
                 None,
                 "{own}"
             );
         }
+        // The other platform's spelling of the pane origin is not this
+        // platform's pane.
+        let other_pane = if TARGET_ORIGIN == "bramapp://localhost" {
+            "http://bramapp.localhost"
+        } else {
+            "bramapp://localhost"
+        };
         for other in [
             "http://127.0.0.1:5001",
             "http://localhost:57373",
             "https://127.0.0.1:5000",
             "https://evil.example",
-            "bramapp://localhost",
-            "http://bramapp.localhost",
+            other_pane,
+            "bramapp://localhost:5000",
+            "bramapp://evil",
             "null",
             "",
         ] {
@@ -118291,6 +118320,30 @@ mod cors_origin_tests {
             Some("foreign-origin"),
             "the page origin opens only the doorway"
         );
+        for route in ["__worklist/reorder", "__worklist/mutate", "__self-update"] {
+            assert_eq!(
+                loopback_gate_refusal("POST", route, Some(TARGET_ORIGIN), h, p),
+                Some("foreign-origin"),
+                "the pane origin opens only the doorway: {route}"
+            );
+        }
+        // pane-doorway-stage: the pane's scheme handler passes only a POST
+        // to a page-origin route; every other host route stays refused.
+        assert!(target_scheme_passes_page_post("POST", "__doorway/stage"));
+        for (method, rel) in [
+            ("GET", "__doorway/stage"),
+            ("POST", "__doorway/stage/x"),
+            ("POST", "__settings"),
+            ("POST", "__worklist/mutate"),
+            ("POST", "__worklist/commit"),
+            ("GET", "__file"),
+            ("POST", "query"),
+        ] {
+            assert!(
+                !target_scheme_passes_page_post(method, rel),
+                "{method} {rel}"
+            );
+        }
         assert_eq!(
             loopback_gate_refusal("POST", "__doorway/stage", None, h, p),
             None
@@ -118473,6 +118526,32 @@ fn handle_target_scheme<R: tauri::Runtime>(
         // loopback endpoints that read files, mutate git, or drive the PTY. The
         // origin boundary is the primary isolation; this is defense in depth.
         if rel.starts_with("__vendor/") || rel.starts_with("__shell/") {
+            return proxy_to_target(loopback_origin, rel, uri.query(), request);
+        }
+        // pane-doorway-stage: the page-origin POST routes (the doorway) pass
+        // through, as they do for the same page in a browser tab. Only
+        // frames in Bram's own webview reach this handler, so the request
+        // is the pane's: forward it with the pane's origin, whatever WebKit
+        // put in the header (a custom scheme may send "null"), and let the
+        // loopback gate decide as it does for any page.
+        if target_scheme_passes_page_post(request.method().as_str(), rel) {
+            let sent = request
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_string();
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "target-scheme",
+                    &format!("op=pass rel={} origin-sent={}", rel, sent),
+                );
+            }
+            let mut request = request;
+            if let Ok(v) = http::HeaderValue::from_str(TARGET_ORIGIN) {
+                request.headers_mut().insert("origin", v);
+            }
             return proxy_to_target(loopback_origin, rel, uri.query(), request);
         }
         if bram_trace_enabled() {

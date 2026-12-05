@@ -676,9 +676,14 @@ struct LaunchConfig {
     run_at_launch: Option<bool>,
     // launch-stop-command: run when the switch goes off, to stop what `run`
     // started (Bram can't: the command is unowned and detaches). Only after
-    // this computer allowed `run`; never at quit.
+    // this computer allowed `run`; at quit only with `stopAtQuit`.
     #[serde(default)]
     stop: Option<String>,
+    // launch-stop-at-quit: also run `stop` once as Bram quits. Off by
+    // default, so a server meant to outlive Bram keeps doing so. The repo's
+    // call, shown read-only in Settings.
+    #[serde(default, rename = "stopAtQuit")]
+    stop_at_quit: Option<bool>,
     // issue-499: which half of its screen Bram takes when it opens the app
     // in the browser: "left" or "right"; absent or false is off.
     #[serde(default)]
@@ -45972,6 +45977,8 @@ struct LaunchRunView {
     run_at_launch: bool,
     // launch-stop-command: what turning the switch off runs, if anything.
     stop_command: Option<String>,
+    // launch-stop-at-quit: whether the stop command also runs at quit.
+    stop_at_quit: bool,
     project_root: String,
     log_path: String,
     last_run: Option<LaunchRunOutcome>,
@@ -46043,6 +46050,33 @@ fn launch_run_stop_to_run(before: LaunchRunDecision, stop: Option<&str>) -> Opti
     stop.map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_string)
+}
+
+fn launch_stop_at_quit_of(cfg: Option<&ProjectConfig>) -> bool {
+    cfg.and_then(|c| c.launch.as_ref())
+        .and_then(|l| l.stop_at_quit)
+        .unwrap_or(false)
+}
+
+// launch-stop-at-quit: the stop command to run as Bram quits, or the reason
+// it doesn't. Same rule as launch_run_stop_to_run: only an allowed run
+// command earns its stop. With the switch off the stop already ran when it
+// went off, and the decision isn't Allow.
+fn launch_stop_at_quit_to_run(
+    stop_at_quit: bool,
+    decision: LaunchRunDecision,
+    stop: Option<&str>,
+) -> Result<String, &'static str> {
+    if !stop_at_quit {
+        return Err("off-by-repo");
+    }
+    if decision != LaunchRunDecision::Allow {
+        return Err("not-allowed");
+    }
+    stop.map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .ok_or("no-stop-command")
 }
 
 fn launch_run_at_launch_of(cfg: Option<&ProjectConfig>) -> bool {
@@ -46134,6 +46168,7 @@ fn launch_run_view<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Launch
         command,
         run_at_launch,
         stop_command,
+        stop_at_quit: launch_stop_at_quit_of(cfg.as_ref()),
         project_root: root_str,
         log_path: LAUNCH_RUN_LOG_DISPLAY.to_string(),
         last_run,
@@ -46386,6 +46421,138 @@ fn start_launch_run_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
+static LAUNCH_STOP_AT_QUIT_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+const LAUNCH_STOP_AT_QUIT_WAIT_MS: u128 = 5_000;
+
+// launch-stop-at-quit: run the repo's launch.stop once as Bram quits, on
+// whichever exit path comes first. Waits at most LAUNCH_STOP_AT_QUIT_WAIT_MS
+// and quits whatever happens: a stop that refuses (Studio's, while an export
+// runs) is logged, and one still running is left alone, never killed. Not
+// through run_launch_command, which updates the pane's Status and emits to a
+// window that may be gone.
+fn stop_launch_run_at_quit<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
+    if LAUNCH_STOP_AT_QUIT_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Some(root) = project_root(Some(app)) else {
+        return;
+    };
+    let view = launch_run_view(app, &root);
+    if view.command.is_none() {
+        return;
+    }
+    let stop = match launch_stop_at_quit_to_run(
+        view.stop_at_quit,
+        view.decision,
+        view.stop_command.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(reason) => {
+            trace_launch_run(
+                app,
+                &format!("op=quit-stop via={} decision=skip reason={}", via, reason),
+            );
+            return;
+        }
+    };
+    trace_launch_run(
+        app,
+        &format!(
+            "op=quit-stop via={} decision=run cmd={}",
+            via,
+            bram_trace_preview(&stop, 160)
+        ),
+    );
+    let started = std::time::Instant::now();
+    let log_path = resource_relative_path(&root, LAUNCH_RUN_LOG_REL);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .and_then(|log| log.try_clone().map(|log2| (log, log2)));
+    let (mut log, log2) = match opened {
+        Ok(pair) => pair,
+        Err(e) => {
+            trace_launch_run(
+                app,
+                &format!(
+                    "op=quit-stop-exit status=spawn-failed error={}",
+                    bram_trace_preview(&format!("open {}: {}", log_path.display(), e), 160)
+                ),
+            );
+            return;
+        }
+    };
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            log,
+            "[{}] run (quit): {}",
+            format_iso_utc_ms(unix_now_ms()),
+            stop
+        );
+    }
+    let mut note = log.try_clone().ok();
+    let mut child = match launch_run_process(&stop, &root, log, log2).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            trace_launch_run(
+                app,
+                &format!(
+                    "op=quit-stop-exit status=spawn-failed error={}",
+                    bram_trace_preview(&e.to_string(), 160)
+                ),
+            );
+            return;
+        }
+    };
+    let (status, line) = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                let status = s
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                let line = if s.success() {
+                    "stopped".to_string()
+                } else {
+                    format!("the stop command exited {}; Bram quit anyway", status)
+                };
+                break (status, line);
+            }
+            Ok(None) if started.elapsed().as_millis() < LAUNCH_STOP_AT_QUIT_WAIT_MS => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                break (
+                    "timeout".to_string(),
+                    format!(
+                        "the stop command was still running after {} ms; Bram quit and left it running",
+                        LAUNCH_STOP_AT_QUIT_WAIT_MS
+                    ),
+                );
+            }
+            Err(e) => break ("wait-failed".to_string(), format!("couldn't wait: {}", e)),
+        }
+    };
+    if let Some(f) = note.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "[{}] quit: {}", format_iso_utc_ms(unix_now_ms()), line);
+    }
+    trace_launch_run(
+        app,
+        &format!(
+            "op=quit-stop-exit status={} ms={}",
+            status,
+            started.elapsed().as_millis()
+        ),
+    );
+}
+
 // POST /__launch-run/decision {"choice": "allow" | "decline"}. The banner
 // and the Settings switch both come here.
 // - allow: the switch on (local launch.runAtLaunch), this command allowed on
@@ -46532,6 +46699,7 @@ mod launch_run_tests {
             command: Some("./start.sh".to_string()),
             run_at_launch: decision != LaunchRunDecision::Off,
             stop_command: None,
+            stop_at_quit: false,
             project_root: "/Users/me/studio".to_string(),
             log_path: LAUNCH_RUN_LOG_DISPLAY.to_string(),
             last_run: last,
@@ -46914,6 +47082,8 @@ struct CompanionAppView {
     show_target_app: CompanionField<bool>,
     // repo-declares-app-first: the repo's declaration, read-only in Settings.
     app_first: CompanionField<bool>,
+    // launch-stop-at-quit: the repo's declaration, read-only in Settings.
+    stop_at_quit: CompanionField<bool>,
 }
 
 fn companion_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a serde_json::Value> {
@@ -47076,6 +47246,13 @@ fn companion_app_view_from(
             root,
             local,
             "/launch/appFirst",
+            |v| v.as_bool().unwrap_or(false),
+            false,
+        ),
+        stop_at_quit: companion_field(
+            root,
+            local,
+            "/launch/stopAtQuit",
             |v| v.as_bool().unwrap_or(false),
             false,
         ),
@@ -47311,6 +47488,46 @@ mod companion_app_tests {
         );
         assert_eq!(w["stop"], json!({"value": null, "source": "default"}));
         assert_eq!(w["appFirst"], json!({"value": false, "source": "default"}));
+        assert_eq!(
+            w["stopAtQuit"],
+            json!({"value": false, "source": "default"})
+        );
+        let repo = json!({ "launch": { "stop": "./start.sh --stop", "stopAtQuit": true } });
+        let w = serde_json::to_value(companion_app_view_from(&repo, &json!({}), "x")).unwrap();
+        assert_eq!(w["stopAtQuit"], json!({"value": true, "source": "repo"}));
+    }
+
+    // launch-stop-at-quit: the stop runs at quit only when the repo asks,
+    // this computer allowed the run command, and there is a stop command.
+    #[test]
+    fn launch_stop_at_quit_gate() {
+        let allow = LaunchRunDecision::Allow;
+        assert_eq!(
+            launch_stop_at_quit_to_run(true, allow, Some(" ./start.sh --stop ")),
+            Ok("./start.sh --stop".to_string())
+        );
+        assert_eq!(
+            launch_stop_at_quit_to_run(false, allow, Some("./s --stop")),
+            Err("off-by-repo")
+        );
+        for d in [
+            LaunchRunDecision::Off,
+            LaunchRunDecision::Ask,
+            LaunchRunDecision::NotConfigured,
+        ] {
+            assert_eq!(
+                launch_stop_at_quit_to_run(true, d, Some("./s --stop")),
+                Err("not-allowed")
+            );
+        }
+        assert_eq!(
+            launch_stop_at_quit_to_run(true, allow, Some("  ")),
+            Err("no-stop-command")
+        );
+        assert_eq!(
+            launch_stop_at_quit_to_run(true, allow, None),
+            Err("no-stop-command")
+        );
     }
 
     // repo-declares-app-first: launch.appFirst turns "Show the app inside
@@ -120600,6 +120817,8 @@ pub fn run() {
 // `kill` orphaned everything below). Each part take()s its state, so
 // whichever path runs first does the work and the rest are no-ops.
 fn shutdown_children<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
+    // launch-stop-at-quit: first, while the project and its log are intact.
+    stop_launch_run_at_quit(app, via);
     {
         let state = app.state::<WhisperState>();
         let mut guard = state.0.lock().unwrap();

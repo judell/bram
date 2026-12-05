@@ -359,8 +359,11 @@ script that starts the app's back end:
 - **Turning it off can stop it too.** A repo can also name a stop command,
   `"stop": "./start.sh --stop"`, which Bram runs when the switch goes off,
   but only after the run command was allowed on this computer. Bram can't
-  stop the server itself, since the command detaches it. Quitting Bram stops
-  nothing.
+  stop the server itself, since the command detaches it.
+- **Quitting can stop it too, if the repo asks.** With `"stopAtQuit": true`
+  in `launch`, Bram runs the stop command once as it quits, waits up to
+  5 seconds, and quits either way; a stop that refuses or hangs is logged and
+  left alone. Without it, quitting Bram stops nothing.
 
 ### The Companion App section in Settings
 

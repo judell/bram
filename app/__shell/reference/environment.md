@@ -60,6 +60,15 @@ question about the repo's launch command. Each computer's own **Show the
 app inside Bram** and **Open the app at launch** still win. Don't commit
 `ui.showTargetApp` for this: `ui` is a personal key.
 
+When the app's back end should end with the window, add
+`"stopAtQuit": true` beside `run` and `stop` in `launch`. As Bram quits it runs
+`launch.stop` once (only where the user allowed `launch.run`), waits up to
+5 seconds, and quits either way. A stop command may refuse, for instance
+while work is under way: Bram logs it to `.bram/bram-traces/launch-run.log`
+and leaves the server running, so the stop command should reuse a running
+server at the next launch. Without the key, what `launch.run` started
+outlives Bram.
+
 ### Handing the user to the agent from a page (the doorway)
 
 Whether the app is open in the user's browser or in Bram's own window

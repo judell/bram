@@ -86,6 +86,17 @@
   <ChangeListener
     listenTo="{enhanceStatus.value &amp;&amp; (enhanceStatus.value.firstRun || enhanceStatus.value.startupGreetingVisible)}"
     onDidChange="() => { if (window.__bramFirstRunLanding(enhanceStatus.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript') }" />
+  <!-- doorway-say-in-assistant-voice: a page's message in the assistant's
+       voice is the Transcript's last row, so a live arrival goes there, as
+       the first-run landing above does. A replay (pane reload) doesn't move
+       the user. -->
+  <PushSource
+    id="doorwaySayLanding"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-say')}" />
+  <ChangeListener
+    listenTo="{doorwaySayLanding.value &amp;&amp; doorwaySayLanding.value.tick}"
+    onDidChange="() => { if (window.__bramDoorwaySayArrivedLive(doorwaySayLanding.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript') }" />
   <!-- update-banner-visible-on-transcript: on the Transcript the pinned
        update banner yields to the Transcript's own pinned heading, so a
        launch that opens there with an update pending lands on the Worklist

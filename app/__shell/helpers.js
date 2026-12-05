@@ -17194,7 +17194,12 @@ window.__bramLiveTranscriptEvents = function (payload, menu, turnEnd) {
       var split = ncache && ncache.get(ev);
       if (split === undefined || split === null) {
         var sp = window.__bramSplitHostNotes(ev.text);
-        split = sp.notes.length ? Object.assign({}, ev, { text: sp.text, hostNotes: sp.notes }) : false;
+        // doorway-say-in-assistant-voice: a doorway message renders as the
+        // assistant's words above the reply, not as a quiet Bram line.
+        var ds = sp.notes.length ? window.__bramSplitDoorwaySays(sp.notes) : null;
+        split = sp.notes.length
+          ? Object.assign({}, ev, { text: sp.text, hostNotes: ds.rest, doorwaySays: ds.says })
+          : false;
         if (ncache) ncache.set(ev, split);
       }
       if (split) events[i] = split;
@@ -19572,6 +19577,107 @@ window.__bramApplyDoorwayStage = function (evtValue, box) {
     report("focus");
     setTimeout(function () { report("1s"); }, 1000);
   }, 300);
+};
+
+// doorway-say-in-assistant-voice: a page Bram serves showed a repo message
+// in the assistant's voice (/__doorway/say). The host keeps it as a pending
+// note and emits `doorway-say` {pending, app, text}; delivery with the
+// user's next message emits {pending: false}. What the composer shows above
+// the box: the payload while pending, else null. Pure over its argument.
+window.__bramDoorwaySayPending = function (evtValue) {
+  var p = evtValue && evtValue.payload;
+  return p && p.pending === true && p.text ? p : null;
+};
+
+// The Transcript's rows with the waiting message as the last one, shown as
+// the agent's words (Jon, 2026-12-04: "in the transcript as a message from
+// the agent, not in the footer"). Added in the pane, never to the host's
+// projection, whose windows the pane splices by index. Not in a subagent's
+// view. Cached on its two inputs so an unchanged transcript keeps one array.
+var __bramDoorwaySayRowsCache = { all: null, say: null, out: null };
+window.__bramWithDoorwaySay = function (all, evtValue, agentId) {
+  var src = all || [];
+  var say = agentId ? null : window.__bramDoorwaySayPending(evtValue);
+  if (!say) return src;
+  var c = __bramDoorwaySayRowsCache;
+  if (c.all === src && c.say === say) return c.out;
+  var out = src.concat([{
+    kind: "doorway-say",
+    id: "doorway-say-pending",
+    app: say.app,
+    text: say.text,
+  }]);
+  __bramDoorwaySayRowsCache = { all: src, say: say, out: out };
+  return out;
+};
+
+// A message that just arrived (not a replay on mount or reload): the pane
+// goes to the Transcript so it is in view, once per arrival.
+window.__bramDoorwaySayArrivedLive = function (evtValue) {
+  return !!(window.__bramDoorwaySayPending(evtValue) && !(evtValue && evtValue.replayed));
+};
+
+// The label above the message: the app that showed it.
+window.__bramDoorwaySayLabel = function (say) {
+  return "From " + ((say && say.app) || "this project");
+};
+
+// A message arriving needs the user: bring Bram back if it is hidden and
+// focus the empty message box, as a stage does. A replay (pane mount or
+// reload) only redisplays: the reveal and focus happen once per message,
+// guarded like a stage's replay by a project-scoped sessionStorage time.
+window.__bramApplyDoorwaySay = function (evtValue, box) {
+  var p = window.__bramDoorwaySayPending(evtValue);
+  if (!p) return;
+  var replayed = !!(evtValue && evtValue.replayed);
+  var key = null;
+  try { key = window.__bramProjectScopedKey("doorwaySayApplied"); } catch (e) { key = null; }
+  var ts = replayed ? Number(evtValue.tsMs) || 0 : Date.now();
+  if (replayed) {
+    var last = 0;
+    try { last = key ? Number(window.sessionStorage.getItem(key)) || 0 : Infinity; } catch (e) { last = Infinity; }
+    if (!(ts > last)) {
+      try { window.__bramIframeTrace("doorway-say", { path: "replay-shown", message: p.message || "" }); } catch (e) {}
+      return;
+    }
+  }
+  if (key) {
+    try { window.sessionStorage.setItem(key, String(ts)); } catch (e) {}
+  }
+  window.__bramRevealBram("doorway-say");
+  try {
+    window.__bramIframeTrace("doorway-say", {
+      path: replayed ? "replay" : "live",
+      message: p.message || "",
+      chars: String(p.text).length,
+    });
+  } catch (e) {}
+  if (!box) return;
+  setTimeout(function () {
+    try {
+      try { window.focus(); } catch (e) {}
+      if (typeof box.focus === "function") box.focus();
+    } catch (e) {}
+  }, 300);
+};
+
+// The note the host prepends to the user's reply, back into its parts, so
+// the Transcript shows it as the assistant's words again. Keep the phrase
+// equal to DOORWAY_SAY_NOTE_PHRASE in lib.rs. Null for any other note.
+window.__bramParseDoorwaySayNote = function (note) {
+  var m = /^([\s\S]*?) showed the user this message in your voice, just before they wrote what follows: «([\s\S]*)»$/.exec(String(note == null ? "" : note));
+  return m ? { app: m[1], text: m[2] } : null;
+};
+
+// Split a user event's host notes into doorway messages and the rest.
+window.__bramSplitDoorwaySays = function (notes) {
+  var says = [];
+  var rest = [];
+  (notes || []).forEach(function (n) {
+    var s = window.__bramParseDoorwaySayNote(n);
+    if (s) says.push(s); else rest.push(n);
+  });
+  return { says: says, rest: rest };
 };
 
 // pane-send-refuses-bare-shell: `toastApi` is XMLUI's toast()

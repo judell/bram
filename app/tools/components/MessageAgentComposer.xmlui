@@ -81,6 +81,19 @@
   <ChangeListener
     listenTo="{doorwayStage.value &amp;&amp; doorwayStage.value.tick}"
     onDidChange="() => window.__bramApplyDoorwayStage(doorwayStage.value, composerBox)" />
+  <!-- doorway-say-in-assistant-voice: a page Bram serves showed a repo
+       message in the assistant's voice (/__doorway/say). The message
+       itself shows in the Transcript as the agent's (Transcript.xmlui);
+       here the arrival brings Bram back and focuses the empty box. Same
+       PushSource + ChangeListener shape as doorway-stage above
+       (https://www.xmlui.org/docs/reference/components/PushSource). -->
+  <PushSource
+    id="doorwaySay"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-say')}" />
+  <ChangeListener
+    listenTo="{doorwaySay.value &amp;&amp; doorwaySay.value.tick}"
+    onDidChange="() => window.__bramApplyDoorwaySay(doorwaySay.value, composerBox)" />
 
   <PushSource id="asyncQuestion" initial="{null}" subscribe="{window.bramSubscribeQuestionCard}" />
   <VStack when="{asyncQuestion.value &amp;&amp; $props.activeProvider === 'codex'}"

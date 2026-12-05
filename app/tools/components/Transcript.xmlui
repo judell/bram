@@ -68,6 +68,13 @@
     id="turnsEvt"
     initial="{null}"
     subscribe="{window.bramSubscribeProjectedTurns()}" />
+  <!-- doorway-say-in-assistant-voice: a message a page showed in the
+       assistant's voice, waiting for the user's reply; the last row while
+       it waits (__bramWithDoorwaySay). Replay on, so a reload shows it. -->
+  <PushSource
+    id="doorwaySayEvt"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-say')}" />
   <PushSource
     id="transcriptFindClearEvt"
     initial="{null}"
@@ -153,7 +160,7 @@
     onUnmount="window.__bramTranscriptUnmount(atBottom, events.length, $props.agentId)"
     var.allEvents="{window.__bramLiveTranscriptEvents($props.agentId ? subagentTurns.value : turnsEvt.value, null, (turnEndEvt.value &amp;&amp; turnEndEvt.value.tick) || 0)}"
     var.youOnly="{window.__bramYouOnlyInitial()}"
-    var.events="{window.__bramShownTranscriptEvents(allEvents, youOnly)}"
+    var.events="{window.__bramShownTranscriptEvents(window.__bramWithDoorwaySay(allEvents, doorwaySayEvt.value, $props.agentId), youOnly)}"
     var.youTick="{''}"
     var.youStepSeq="{0}"
     var.youNav="{window.__bramYouNavState(events, youTick + ':' + youStepSeq)}"
@@ -363,6 +370,29 @@
           value="Nothing to show." />
       </property>
       <VStack gap="$space-1" paddingVertical="$space-1" paddingHorizontal="$space-4">
+        <!-- doorway-say-in-assistant-voice: the waiting message, the last
+             row until the user replies; it then renders above the reply
+             (the block below). Same label and Markdown, so it reads the same
+             before and after. -->
+        <VStack when="{$item.kind === 'doorway-say'}" gap="$space-0_5">
+          <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{window.__bramDoorwaySayLabel($item)}" />
+          <Markdown interpolateBindings="false" allowHtml="false" content="{$item.text}" />
+        </VStack>
+        <!-- doorway-say-in-assistant-voice: a message a page showed in the
+             assistant's voice went to the agent as a note on this reply;
+             it renders as the assistant's text did above the box, under a
+             quiet label naming the app. Same Items shape as the host notes
+             below. https://www.xmlui.org/docs/reference/components/Items -->
+        <VStack
+          when="{$item.kind === 'user' &amp;&amp; $item.doorwaySays &amp;&amp; $item.doorwaySays.length}"
+          gap="$space-1">
+          <Items data="{$item.doorwaySays}">
+            <VStack gap="$space-0_5">
+              <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{window.__bramDoorwaySayLabel($item)}" />
+              <Markdown interpolateBindings="false" allowHtml="false" content="{$item.text}" />
+            </VStack>
+          </Items>
+        </VStack>
         <!-- transcript-host-notes-render-as-bram: host notes that were
              prepended to the user's message render as quiet "Bram" lines
              above the You row (they were shown at the same weight as what

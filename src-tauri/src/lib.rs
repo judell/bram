@@ -363,6 +363,17 @@ struct ProjectConfig {
     // the message box, by name. The words live in committed repo files.
     #[serde(default)]
     prompts: Option<std::collections::BTreeMap<String, PromptConfig>>,
+    // doorway-say-in-assistant-voice: messages a page can show in the
+    // assistant's voice (BramDoorway.say), by name. The words live in
+    // committed repo files.
+    #[serde(default)]
+    messages: Option<std::collections::BTreeMap<String, MessageConfig>>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+struct MessageConfig {
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[derive(Clone, Default, serde::Deserialize)]
@@ -26662,8 +26673,12 @@ fn host_notes_without(notes: Vec<HostNote>, delivered: &[String]) -> Vec<HostNot
 //   state-folder-moved    fact: where Bram's state lives now
 //   tracked-settings-dirty fact: the settings file's current state
 //   issue-close-withdrawn  event: one per withdrawn close; never merged
+//   doorway-say            fact: the message a page showed, awaiting a reply
 fn host_note_kind_replaces(kind: &str) -> bool {
-    matches!(kind, STATE_MOVED_NOTE_KIND | SETTINGS_NOTE_KIND)
+    matches!(
+        kind,
+        STATE_MOVED_NOTE_KIND | SETTINGS_NOTE_KIND | DOORWAY_SAY_NOTE_KIND
+    )
 }
 
 // Pure: the note list after queuing `note`. For a fact kind, pending notes of
@@ -26715,6 +26730,31 @@ fn drop_state_moved_notes_for_new_session<R: tauri::Runtime>(app: &AppHandle<R>)
             &format!(
                 "op=dropped kind={} reason=new-session ids={}",
                 STATE_MOVED_NOTE_KIND,
+                dropped.join(",")
+            ),
+        );
+    }
+}
+
+// doorway-say-in-assistant-voice: a message a page showed and the user never
+// answered belongs to that sitting; at the next launch it is dropped, not
+// delivered to whatever the user writes days later.
+fn drop_doorway_say_notes_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(path) = host_notes_file(app) else {
+        return;
+    };
+    let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let (kept, dropped) = host_notes_dropping_kind(read_host_notes(&path), DOORWAY_SAY_NOTE_KIND);
+    if dropped.is_empty() {
+        return;
+    }
+    if write_host_notes(&path, &kept).is_ok() {
+        append_bram_trace_line(
+            app,
+            "host-note",
+            &format!(
+                "op=dropped kind={} reason=launch ids={}",
+                DOORWAY_SAY_NOTE_KIND,
                 dropped.join(",")
             ),
         );
@@ -26936,6 +26976,14 @@ fn write_pty_turn_intent<R: tauri::Runtime>(
     let sent = inject_turn_payload(app, state, data);
     if sent.is_ok() && !pending_notes.is_empty() {
         clear_delivered_host_notes(app, &pending_notes);
+        // doorway-say-in-assistant-voice: the message went with this turn;
+        // the pane stops showing it above the box.
+        if pending_notes
+            .iter()
+            .any(|n| n.kind == DOORWAY_SAY_NOTE_KIND)
+        {
+            emit_replayable_payload(app, "doorway-say", serde_json::json!({ "pending": false }));
+        }
     }
     sent
 }
@@ -44774,14 +44822,40 @@ fn doorway_prompt_name_ok(name: &str) -> bool {
 // The text of the repo-declared prompt `name`, or the refusal reason. Pure
 // over the project folder: reads `.bram.json` (merged config) and the file.
 fn doorway_prompt_text(root: &Path, name: &str) -> Result<String, &'static str> {
+    doorway_declared_text(root, name, "unknown-prompt", |c| {
+        c.prompts
+            .as_ref()
+            .and_then(|p| p.get(name))
+            .and_then(|p| p.file.clone())
+    })
+}
+
+// doorway-say-in-assistant-voice: the text of the repo-declared message
+// `name`, with the same checks as a prompt.
+fn doorway_message_text(root: &Path, name: &str) -> Result<String, &'static str> {
+    doorway_declared_text(root, name, "unknown-message", |c| {
+        c.messages
+            .as_ref()
+            .and_then(|m| m.get(name))
+            .and_then(|m| m.file.clone())
+    })
+}
+
+// A prompt's or a message's file, read with one set of checks: the name's
+// spelling, the greeting's containment, the 4 KB cap, UTF-8, non-empty.
+fn doorway_declared_text(
+    root: &Path,
+    name: &str,
+    unknown: &'static str,
+    file_of: impl Fn(&ProjectConfig) -> Option<String>,
+) -> Result<String, &'static str> {
     if !doorway_prompt_name_ok(name) {
         return Err("bad-name");
     }
     let file = load_project_config(root)
-        .and_then(|c| c.prompts)
-        .and_then(|p| p.get(name).cloned())
-        .and_then(|p| p.file)
-        .ok_or("unknown-prompt")?;
+        .as_ref()
+        .and_then(|c| file_of(c))
+        .ok_or(unknown)?;
     if greeting_rel_path_refusal(&file).is_some() {
         return Err("refused-path");
     }
@@ -44795,6 +44869,139 @@ fn doorway_prompt_text(root: &Path, name: &str) -> Result<String, &'static str> 
         return Err("empty");
     }
     Ok(text)
+}
+
+// The raise doorway-focus-test proved brings Bram's window in front of the
+// browser, minimized or covered. Whether all three calls returned ok.
+fn raise_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
+    app.get_webview_window("main")
+        .map(|w| {
+            let a = w.unminimize().is_ok();
+            let b = w.show().is_ok();
+            let c = w.set_focus().is_ok();
+            a && b && c
+        })
+        .unwrap_or(false)
+}
+
+// doorway-say-in-assistant-voice: the app's name for the label and the note:
+// `.bram.json` greeting.name, else the folder's name.
+fn doorway_app_name(root: &Path) -> String {
+    load_project_config(root)
+        .and_then(|c| c.greeting)
+        .and_then(|g| g.name)
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "this project".to_string())
+}
+
+// doorway-say-in-assistant-voice: a host note is one `[bram: …]` line whose
+// end the pane finds at the first `]` before whitespace
+// (__bramSplitHostNotes), and the provider may flatten its line breaks. So
+// the message is folded to one line and a closing bracket before whitespace
+// becomes a full-width one. The pane shows this same folded text before and
+// after the user replies.
+fn doorway_say_fold(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = one_line.replace("] ", "］ ");
+    if out.ends_with(']') {
+        out.pop();
+        out.push('］');
+    }
+    out
+}
+
+const DOORWAY_SAY_NOTE_KIND: &str = "doorway-say";
+// The pane matches this phrase (__bramParseDoorwaySayNote): keep them equal.
+const DOORWAY_SAY_NOTE_PHRASE: &str =
+    "showed the user this message in your voice, just before they wrote what follows:";
+
+fn doorway_say_note_text(app_name: &str, folded: &str) -> String {
+    format!(
+        "{} {} «{}»",
+        app_name.replace(']', ")"),
+        DOORWAY_SAY_NOTE_PHRASE,
+        folded
+    )
+}
+
+// doorway-say-in-assistant-voice: `POST /__doorway/say?message=<name>`. A
+// page Bram serves names a message its repo declared. Bram comes forward
+// and shows it above the message box in the assistant's voice, labelled
+// with the app's name; nothing goes to the agent and the box is left empty.
+// The message waits as a host note, so the agent sees exactly what the user
+// saw, prepended to their next plain message; a newer message replaces it.
+fn handle_doorway_say<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    query: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let name = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("message="))
+        .unwrap_or("")
+        .to_string();
+    let result = project_root(Some(app))
+        .ok_or("no-project")
+        .and_then(|root| Ok((doorway_message_text(&root, &name)?, doorway_app_name(&root))));
+    let (text, app_name) = match result {
+        Ok(v) => v,
+        Err(reason) => {
+            append_bram_trace_line(
+                app,
+                "doorway",
+                &format!(
+                    "op=refused reason={} message={}",
+                    reason,
+                    bram_trace_preview(&name, 60)
+                ),
+            );
+            return (
+                404,
+                JSON,
+                serde_json::json!({ "ok": false, "reason": reason })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    };
+    let folded = doorway_say_fold(&text);
+    queue_host_note(
+        app,
+        DOORWAY_SAY_NOTE_KIND,
+        doorway_say_note_text(&app_name, &folded),
+    );
+    let raised = raise_main_window(app);
+    // Replayable, so a pane that mounts or reloads while the message waits
+    // still shows it; delivery replaces it with {pending: false}.
+    emit_replayable_payload(
+        app,
+        "doorway-say",
+        serde_json::json!({
+            "pending": true,
+            "message": name,
+            "app": app_name,
+            "text": folded,
+        }),
+    );
+    append_bram_trace_line(
+        app,
+        "doorway",
+        &format!(
+            "op=say message={} bytes={} raised={}",
+            name,
+            folded.len(),
+            raised
+        ),
+    );
+    (
+        200,
+        JSON,
+        serde_json::json!({ "ok": true, "message": name })
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 // doorway-stage-a-repo-prompt: `POST /__doorway/stage?prompt=<name>`. A page
@@ -44856,15 +45063,7 @@ fn handle_doorway_stage<R: tauri::Runtime>(
             );
         }
     };
-    let raised = app
-        .get_webview_window("main")
-        .map(|w| {
-            let a = w.unminimize().is_ok();
-            let b = w.show().is_ok();
-            let c = w.set_focus().is_ok();
-            a && b && c
-        })
-        .unwrap_or(false);
+    let raised = raise_main_window(app);
     // Replayable: a stage posted before the pane's composer subscribed is
     // remembered and replayed to it (doorway-stage-survives-late-pane).
     emit_replayable_payload(
@@ -60420,9 +60619,56 @@ mod repo_startup_greeting_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // doorway-say-in-assistant-voice: messages resolve under `messages`, with
+    // the prompts' checks, and never from `prompts`.
+    #[test]
+    fn doorway_message_resolves_only_declared_messages() {
+        use super::{doorway_app_name, doorway_message_text};
+        let root = std::env::temp_dir().join(format!("bram-doorway-say-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join(".bram.json"),
+            r#"{"greeting":{"name":" Studio "},
+                "prompts":{"go":{"file":"docs/go.md"}},
+                "messages":{"ask":{"file":"docs/ask.md"},"escape":{"file":"../x.md"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/go.md"), "Go.").unwrap();
+        std::fs::write(root.join("docs/ask.md"), "\n Ask me anything.\n").unwrap();
+        assert_eq!(
+            doorway_message_text(&root, "ask"),
+            Ok("Ask me anything.".to_string())
+        );
+        assert_eq!(doorway_message_text(&root, "go"), Err("unknown-message"));
+        assert_eq!(doorway_message_text(&root, "escape"), Err("refused-path"));
+        assert_eq!(doorway_message_text(&root, "Ask"), Err("bad-name"));
+        assert_eq!(doorway_app_name(&root), "Studio");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // The note survives __bramSplitHostNotes: one line, and no `]` before
+    // whitespace to end it early.
+    #[test]
+    fn doorway_say_note_is_one_safe_line() {
+        use super::{doorway_say_fold, doorway_say_note_text, DOORWAY_SAY_NOTE_PHRASE};
+        assert_eq!(
+            doorway_say_fold("Ask me\n\nabout [this] now [x]"),
+            "Ask me about [this］ now [x］"
+        );
+        assert_eq!(doorway_say_fold("see [a](b) ok"), "see [a](b) ok");
+        let note = doorway_say_note_text("Bram [Studio]", "Hi.");
+        assert_eq!(
+            note,
+            format!("Bram [Studio) {} «Hi.»", DOORWAY_SAY_NOTE_PHRASE)
+        );
+        assert!(!note.contains('\n'));
+    }
+
     #[test]
     fn prompts_is_a_team_settings_key() {
         assert!(super::TEAM_SETTINGS_KEYS.contains(&"prompts"));
+        assert!(super::TEAM_SETTINGS_KEYS.contains(&"messages"));
     }
 
     // A committed `.bram.json` must not suppress the greeting it declares;
@@ -73145,9 +73391,10 @@ const SETTINGS_NOTE_REL: &str = ".settings-note";
 // for every clone, so they belong in the committed root file and never in
 // private `.bram/settings.json`. `launch` (#414) and `greeting`
 // (repo-authored-first-run-greeting) joined `server`, then `prompts`
-// (doorway-stage-a-repo-prompt); the fold and the settings note share this
-// one list.
-const TEAM_SETTINGS_KEYS: &[&str] = &["server", "launch", "greeting", "prompts"];
+// (doorway-stage-a-repo-prompt), then `messages`
+// (doorway-say-in-assistant-voice); the fold and the settings note share
+// this one list.
+const TEAM_SETTINGS_KEYS: &[&str] = &["server", "launch", "greeting", "prompts", "messages"];
 const SETTINGS_NOTE_HEAD: &str =
     "This project's tracked .bram.json differs from HEAD. Since 0.8.4 \
 Bram keeps personal settings in .bram/settings.json and never writes the root file.";
@@ -117435,6 +117682,14 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
                 .read_to_end(&mut buf);
             handle_doorway_stage(app, query, &buf)
         }
+    } else if path == "__doorway/say" {
+        // doorway-say-in-assistant-voice: no body; the message is named in
+        // the query.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            handle_doorway_say(app, query)
+        }
     } else if path == "__trace/pane" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -117806,7 +118061,11 @@ const READ_ONLY_POST_PATHS: &[&str] = &["query"];
 // what the same app in a browser tab already can. Any app, any provider:
 // nothing here names one. The pane's scheme handler passes these paths, and
 // only these, through to the loopback (handle_target_scheme).
-const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage"];
+//
+// doorway-say-in-assistant-voice: `say` is safe on the same terms: a page
+// can only NAME a message the repo declared, and it is shown, never sent;
+// it reaches the agent only as a note on a message the user chose to send.
+const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage", "__doorway/say"];
 
 fn page_origin_allowed(request_origin: Option<&str>, port: Option<u16>) -> bool {
     let (Some(origin), Some(port)) = (request_origin, port) else {
@@ -118665,8 +118924,22 @@ mod cors_origin_tests {
         // pane-doorway-stage: the pane's scheme handler passes only a POST
         // to a page-origin route; every other host route stays refused.
         assert!(target_scheme_passes_page_post("POST", "__doorway/stage"));
+        assert!(target_scheme_passes_page_post("POST", "__doorway/say"));
+        for own in ["http://127.0.0.1:5000", TARGET_ORIGIN] {
+            assert_eq!(
+                loopback_gate_refusal("POST", "__doorway/say", Some(own), h, p),
+                None,
+                "{own}"
+            );
+        }
+        assert_eq!(
+            loopback_gate_refusal("POST", "__doorway/say", Some("https://evil.example"), h, p),
+            Some("foreign-origin")
+        );
         for (method, rel) in [
             ("GET", "__doorway/stage"),
+            ("GET", "__doorway/say"),
+            ("POST", "__doorway/say/x"),
             ("POST", "__doorway/stage/x"),
             ("POST", "__settings"),
             ("POST", "__worklist/mutate"),
@@ -119415,6 +119688,8 @@ pub fn run() {
             // issue-498-launch-run-command: the repo's launch command, if
             // it has one and the user allowed it here.
             start_launch_run_at_launch(app.handle());
+            // doorway-say-in-assistant-voice: last sitting's unanswered message.
+            drop_doorway_say_notes_at_launch(app.handle());
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app.handle(),

@@ -100797,6 +100797,35 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
 //           iterate-begin | iterate-end | worklist-end
 // Result shape:  {"nonce": "...", "ok": <bool>, "status": <u16>,
 //                 "result"|"error": <json>, "completedAtMs": <ms>}
+// The newest `<ms>-turn.json` in outbound-turns/, as (ms, stem).
+fn newest_outbound_turn(dir: &Path) -> Option<(u64, String)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let stem = n.strip_suffix(".json")?.to_string();
+            let ms: u64 = stem.strip_suffix("-turn")?.parse().ok()?;
+            Some((ms, stem))
+        })
+        .max_by_key(|(ms, _)| *ms)
+}
+
+// flag-chat-ref-optional: the newest send, from the send ledger's entries
+// (injected ms, id) and the newest outbound turn (ms, ref). None when
+// nothing has been sent.
+fn misaddressed_newest_send(
+    ledger: &[(i64, String)],
+    turn: Option<(i64, String)>,
+) -> Option<String> {
+    ledger
+        .iter()
+        .cloned()
+        .chain(turn)
+        .max_by_key(|(ms, _)| *ms)
+        .map(|(_, id)| id)
+}
+
 // codex-misaddressed-file-transport: the ops the intent file may carry to
 // /__worklist/misaddressed. The agent flags; only the user resends or
 // dismisses, from the pane.
@@ -103255,11 +103284,37 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             )
         }
         "flag-chat" => {
-            let turn_ref = req
+            let mut turn_ref = req
                 .get("turnRef")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // flag-chat-ref-optional: no turnRef means the newest send. An
+            // inline send's ref is only in the in-memory ledger, which an agent
+            // without loopback (Codex) can't read. The checks below still
+            // require the message to be the newest send, sent as chat.
+            if turn_ref.is_empty() {
+                let ledger: Vec<(i64, String)> = send_ledger_cell()
+                    .lock()
+                    .ok()
+                    .map(|l| l.iter().map(|e| (e.injected_at_ms, e.id.clone())).collect())
+                    .unwrap_or_default();
+                let turn = outbound_turns_dir(app)
+                    .as_deref()
+                    .and_then(newest_outbound_turn)
+                    .map(|(ms, stem)| (ms as i64, stem));
+                match misaddressed_newest_send(&ledger, turn) {
+                    Some(r) => turn_ref = r,
+                    None => {
+                        trace("op=flag-chat-refused reason=no-send ref=".to_string());
+                        return misaddressed_json(
+                            409,
+                            serde_json::json!({ "error": "no message has been sent to flag" }),
+                        );
+                    }
+                }
+                trace(format!("op=flag-chat-ref-filled ref={}", turn_ref));
+            }
             let item_id = req
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -103315,20 +103370,9 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     })
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
                 let newest = dir
-                    .as_ref()
-                    .and_then(|d| std::fs::read_dir(d).ok())
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .filter_map(|e| {
-                                let n = e.file_name().to_string_lossy().to_string();
-                                let stem = n.strip_suffix(".json")?.to_string();
-                                let ms: u64 = stem.strip_suffix("-turn")?.parse().ok()?;
-                                Some((ms, stem))
-                            })
-                            .max_by_key(|(ms, _)| *ms)
-                            .map(|(_, stem)| stem)
-                    })
-                    .unwrap_or(None);
+                    .as_deref()
+                    .and_then(newest_outbound_turn)
+                    .map(|(_, stem)| stem);
                 // None when the ledger can't be read: don't refuse on this ground.
                 let newer_send = send_ledger_cell()
                     .lock()
@@ -103597,6 +103641,29 @@ mod misaddressed_feedback_tests {
         misaddressed_flag_item_verdict, misaddressed_item_note, misaddressed_note,
         misaddressed_ref_item, misaddressed_ref_items, misaddressed_turn_ref_ok,
     };
+
+    #[test]
+    fn missing_ref_means_the_newest_send() {
+        use super::misaddressed_newest_send;
+        // flag-chat-ref-optional.
+        let ledger = vec![
+            (100, "100-inline".to_string()),
+            (300, "300-inline".to_string()),
+        ];
+        assert_eq!(
+            misaddressed_newest_send(&ledger, Some((200, "200-turn".to_string()))),
+            Some("300-inline".to_string())
+        );
+        assert_eq!(
+            misaddressed_newest_send(&ledger, Some((400, "400-turn".to_string()))),
+            Some("400-turn".to_string())
+        );
+        assert_eq!(
+            misaddressed_newest_send(&[], Some((5, "5-turn".to_string()))),
+            Some("5-turn".to_string())
+        );
+        assert_eq!(misaddressed_newest_send(&[], None), None);
+    }
 
     #[test]
     fn intent_file_carries_only_the_agents_flags() {

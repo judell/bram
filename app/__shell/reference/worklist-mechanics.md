@@ -1124,11 +1124,10 @@ The reverse of a misaddressed feedback message: a message sent as **chat**
 usually a follow-up on work you just did for it. Answering it as chat files
 it under no item and grants no edits.
 
-1. Flag it. The `turnRef` is the outbound turn you were handed (the
-   `<ms>-turn` in `Read and follow this Bram turn: @<state>/outbound-turns/<ms>-turn.json`).
-   A short one-line message arrives as plain text with no such line; its
-   `turnRef` is the newest entry's `id` (`<ms>-inline`) from
-   `GET /__send-ledger`. `id` is the item. Build the body in its own call, then:
+1. Flag it. `id` is the item. Leave out `turnRef`: the host takes the
+   newest send, which is the message you are answering (a long one arrives
+   as `Read and follow this Bram turn: …`, a short one as plain text). Build
+   the body in its own call, then:
 
    ```
    curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \
@@ -1136,10 +1135,11 @@ it under no item and grants no edits.
      "http://127.0.0.1:61455/__worklist/misaddressed"
    ```
 
-   with `{"op":"flag-chat","turnRef":"<ms>-turn","id":"<item-id>"}`.
-   The host accepts it only for the running chat turn's own message (the
-   newest send, sent as chat, not `skip-worklist` or a gate line) and an
-   item on the board.
+   with `{"op":"flag-chat","id":"<item-id>"}`. Codex writes the same body
+   as a `worklist-misaddressed` intent (§Codex transport). The host accepts
+   it only for the running chat turn's own message (the newest send, sent
+   as chat, not `skip-worklist` or a gate line) and an item on the board.
+   An explicit `turnRef` (`<ms>-turn` or `<ms>-inline`) still works.
 2. Reply with one line: "That reads as feedback on `<item-id>`." The message
    box now offers **Resend as feedback**, which ticks that item alone and
    sends the same text and images to it as feedback, noting that it was

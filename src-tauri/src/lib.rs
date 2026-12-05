@@ -53448,7 +53448,17 @@ fn st_tag_value(text: &str, tag: &str) -> String {
 // correct, since a slash command is not a user turn.
 //
 // Only matched at the START of a record, so a user who legitimately types
-// `<command-name>` in prose is untouched.
+// `<command-name>` in prose is untouched. The frame comes in two orders:
+// built-ins lead with `<command-name>`, skill invocations lead with
+// `<command-message>` (then `<command-name>`, `<command-args>`); the
+// message-first form counts only when it also carries a command-name pair.
+fn st_starts_command_frame(t: &str) -> bool {
+    t.starts_with("<command-name>")
+        || (t.starts_with("<command-message>")
+            && t.contains("<command-name>")
+            && t.contains("</command-name>"))
+}
+
 fn st_command_frame_value(text: &str, tag: &str) -> Option<String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -53462,7 +53472,7 @@ fn st_command_frame_value(text: &str, tag: &str) -> Option<String> {
 // untouched. Shared by the transcript parse and `compute_claude_turn_stats`.
 fn st_is_local_command_text(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("<command-name>")
+    st_starts_command_frame(t)
         || t.starts_with("<local-command-stdout>")
         || t.starts_with("<local-command-stderr>")
         || t.starts_with("<local-command-caveat>")
@@ -53470,7 +53480,7 @@ fn st_is_local_command_text(text: &str) -> bool {
 
 fn st_slash_command_turn(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with("<command-name>") {
+    if !st_starts_command_frame(trimmed) {
         return None;
     }
     let name = st_command_frame_value(trimmed, "command-name")?;
@@ -80779,6 +80789,17 @@ mod notification_turn_boundary_tests {
         );
         let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
         assert!(stats.is_working);
+    }
+
+    #[test]
+    fn a_message_first_skill_command_after_an_ended_turn_is_not_working() {
+        let content = format!(
+            "{}{}\n",
+            ended_turn_then_model_command(),
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.000Z","message":{"role":"user","content":"<command-message>foo</command-message>\n<command-name>/foo</command-name>\n<command-args>x</command-args>"}}"#
+        );
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(!stats.is_working, "a skill command frame opens no turn");
     }
 
     #[test]
@@ -121403,6 +121424,33 @@ mod slash_command_turn_tests {
             st_command_stdout_text(kept).unwrap(),
             "Kept model as Opus 5"
         );
+    }
+
+    #[test]
+    fn a_message_first_skill_frame_is_a_system_note_with_args() {
+        let raw = "<command-message>mattpocock-skills:grill-me</command-message>\n<command-name>/mattpocock-skills:grill-me</command-name>\n<command-args>as a demo of grill-me</command-args>";
+        let t = st_slash_command_turn(raw).expect("should reclassify");
+        assert_eq!(t.get("role").and_then(|v| v.as_str()), Some("system"));
+        assert_eq!(
+            t.get("text").and_then(|v| v.as_str()),
+            Some("/mattpocock-skills:grill-me as a demo of grill-me")
+        );
+        assert!(super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn a_message_first_skill_frame_without_args() {
+        let raw = "<command-message>foo</command-message>\n<command-name>/foo</command-name>\n<command-args></command-args>";
+        let t = st_slash_command_turn(raw).unwrap();
+        assert_eq!(t.get("text").and_then(|v| v.as_str()), Some("/foo"));
+        assert!(super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn command_message_prose_without_a_name_is_left_alone() {
+        let prose = "<command-message>foo</command-message> and some prose";
+        assert!(st_slash_command_turn(prose).is_none());
+        assert!(!super::st_is_local_command_text(prose));
     }
 
     // Bounded parsing: only a record that STARTS with the frame is claimed.

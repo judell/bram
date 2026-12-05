@@ -10250,6 +10250,17 @@ function __bramEmitMenuTrace(subkind, fields) {
   window.logToHost(payload);
 }
 
+// bram-button-hides-agent-pane: something arrived that needs the user, so
+// ask the window to show Bram if the top bar's bram button hid it. Only from
+// the agent pane (/tools/); callers dedupe per arrival.
+window.__bramRevealBram = function (cause) {
+  try {
+    if (window.location.pathname.indexOf("/tools/") === -1) return;
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "bram-reveal", cause: String(cause || "") }, "*");
+    }
+  } catch (e) {}
+};
 window.__bramApplyAgentMenu = function (menu, suppressFallback, source) {
   var hostMs = __bramAgentMenuHostMs(menu);
   var stale = !!(hostMs && window.bramAgentMenuLastHostMs && hostMs < window.bramAgentMenuLastHostMs);
@@ -10279,6 +10290,7 @@ window.__bramApplyAgentMenu = function (menu, suppressFallback, source) {
       var __menuRowKey = window.__bramMenuRowKey(window.bramAgentMenu);
       if (__menuRowKey !== window.__bramMenuRowTraceLastKey) {
         window.__bramMenuRowTraceLastKey = __menuRowKey;
+        if (menu) window.__bramRevealBram("agent-menu");
         window.__bramTraceMenuRow(window.bramAgentMenu, "source");
       }
     }
@@ -14268,6 +14280,7 @@ window.__bramWorklistPaneOnPlan = function (board, open) {
   var KEY = "bram.worklistPaneOpenedForPlan";
   if (__bramReadSS(KEY, "") === String(at)) return open;
   __bramWriteSS(KEY, String(at));
+  window.__bramRevealBram("plan");
   if (open) return open;
   return window.__bramSetWorklistPaneOpen(true, "plan");
 };

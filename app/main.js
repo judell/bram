@@ -687,6 +687,7 @@ document
   const apply = (hidden, source) => {
     const wasHidden = document.body.classList.contains("terminal-hidden");
     document.body.classList.toggle("terminal-hidden", hidden);
+    setPaneButtonLabel(btn, hidden ? "hidden" : "shown", "terminal");
     if (!hidden) {
       // Re-measure xterm.js once the layout settles.
       scheduleTerminalFit();
@@ -824,6 +825,14 @@ const LEFT_SPLITTER_KEY = "bram.splitter.left";
 // when the app is shown. (The stacked layout's key, `bram.splitter.shell`,
 // held a share of the column height; it is retired rather than read as a
 // width.)
+// The top bar's pane buttons (terminal, bram, app) mark their state: a
+// filled box while the pane shows, an empty box while it's hidden, and an
+// arrow on app when it opens the browser instead (Jon, 2026-12-04).
+function setPaneButtonLabel(btn, state, name) {
+  if (!btn) return;
+  const mark = state === "shown" ? "\u25A0" : state === "external" ? "\u2197" : "\u25A1";
+  btn.textContent = mark + " " + name;
+}
 const SHELL_SPLITTER_KEY = "bram.splitter.toolsWidth";
 function savedToolsWidthPct() {
   try {
@@ -2378,28 +2387,49 @@ listen("pty-send-sent", (e) => {
   let setting = false;
   let hiddenByUser = false;
   let shown = false;
+  // bram-button-hides-agent-pane: the top bar's bram button hides the agent
+  // pane so the app fills the window. For this window's life only, never
+  // saved (a saved hidden drawer was the 2026-08-07 blank-pane outage). Only
+  // while the app shows: hiding the app brings Bram back, so the window is
+  // never empty. The pane asks for Bram back when something needs the user
+  // (a "bram-reveal" message: a plan, an agent permission menu).
+  let bramHidden = false;
   const appBtn = document.getElementById("toggle-app");
-  const trace = (op, fields) =>
+  const bramBtn = document.getElementById("toggle-bram");
+  const traceAs = (subkind) => (op, fields) =>
     invoke("log_from_right_pane", {
-      payload: Object.assign({ kind: "iframe-trace", subkind: "app-button", op }, fields || {}),
+      payload: Object.assign({ kind: "iframe-trace", subkind, op }, fields || {}),
     }).catch(() => {});
+  const trace = traceAs("app-button");
+  const traceBram = traceAs("bram-button");
   function labelButton() {
-    if (!appBtn) return;
-    appBtn.title = setting
-      ? shown
-        ? "Hide the app"
-        : "Show the app"
-      : "Open the app in your browser";
+    if (appBtn) {
+      setPaneButtonLabel(appBtn, !setting ? "external" : shown ? "shown" : "hidden", "app");
+      appBtn.title = setting
+        ? shown
+          ? "Hide the app"
+          : "Show the app"
+        : "Open the app in your browser";
+    }
+    if (bramBtn) {
+      setPaneButtonLabel(bramBtn, shown && bramHidden ? "hidden" : "shown", "bram");
+      bramBtn.title = !shown ? "Show the app first" : bramHidden ? "Show Bram" : "Hide Bram";
+    }
   }
   function apply() {
     shown = setting && !hiddenByUser;
+    if (!shown && bramHidden) {
+      bramHidden = false;
+      traceBram("reveal", { cause: "app-hidden" });
+    }
     labelButton();
     const right = document.getElementById("right-pane");
     const hSplitter = document.getElementById("h-splitter");
     const tools = document.getElementById("tools-pane");
     if (!right || !hSplitter || !tools) return;
     right.style.display = shown ? "" : "none";
-    hSplitter.style.display = shown ? "" : "none";
+    hSplitter.style.display = shown && !bramHidden ? "" : "none";
+    tools.style.display = bramHidden ? "none" : "";
     // Hidden: grow the tools pane to fill the column. Shown: clear the
     // grow/shrink overrides and restore the saved width, falling back to
     // the CSS default (flex: 0 0 50%) when none is saved. Clearing
@@ -2445,12 +2475,38 @@ listen("pty-send-sent", (e) => {
     const v = e && e.payload;
     set(v && v.ui && v.ui.showTargetApp);
   });
+  // The pane asks for Bram back when something arrives that needs the user.
+  // Only from the agent pane's own window; each sender dedupes per arrival.
+  window.addEventListener("message", (e) => {
+    const d = e && e.data;
+    if (!d || d.type !== "bram-reveal") return;
+    const tools = document.getElementById("tools-pane");
+    if (!tools || e.source !== tools.contentWindow) return;
+    if (!bramHidden) return;
+    bramHidden = false;
+    apply();
+    traceBram("reveal", { cause: String(d.cause || "") });
+  });
+  if (bramBtn) {
+    bramBtn.addEventListener("click", () => {
+      if (!shown) {
+        traceBram("refuse", { reason: "app-not-shown" });
+        return;
+      }
+      bramHidden = !bramHidden;
+      apply();
+      traceBram(bramHidden ? "hide" : "show");
+    });
+  }
   if (!appBtn) return;
-  // Shown only when the project has an app.
+  // Shown only when the project has an app; bram also not in Bram's own
+  // source repo, where Bram is the main show.
   fetch("/__right-pane-info", { cache: "no-store" })
     .then((r) => r.json())
     .then((info) => {
-      appBtn.hidden = !(info && info.hasTargetApp);
+      const hasApp = !!(info && info.hasTargetApp);
+      appBtn.hidden = !hasApp;
+      if (bramBtn) bramBtn.hidden = !(hasApp && !info.isBramSource);
     })
     .catch(() => {});
   appBtn.addEventListener("click", () => {

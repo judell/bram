@@ -98050,15 +98050,23 @@ fn route_request<R: tauri::Runtime>(
             default_right_pane: &'a str,
             spawned: Option<&'a ServerConfig>,
             // issue-414: the browser-safe address (or null), and whether the
-            // project has a target app at all, for the header's Open app ↗.
+            // project has a target app at all, for the top bar's app button.
             #[serde(rename = "browserUrl")]
             browser_url: Option<String>,
             #[serde(rename = "hasTargetApp")]
             has_target_app: bool,
+            // bram-button-hides-agent-pane: whether this is Bram's own source
+            // repo (Setup's test), where Bram is the main show and the top
+            // bar offers no button to hide it.
+            #[serde(rename = "isBramSource")]
+            is_bram_source: bool,
         }
         // Computed before taking the locks below: it takes them itself.
         let browser_url = target_app_browser_url(app);
         let has_target_app = browser_url.is_some();
+        let is_bram_source = project_root(Some(app))
+            .map(|p| p.join(ENHANCE_SOURCE_BUNDLE_REL).exists())
+            .unwrap_or(false);
         let pane_state = app.state::<PaneUrlsState>();
         let urls = pane_state.0.lock().unwrap();
         let spawn_state = app.state::<SpawnedServerState>();
@@ -98069,6 +98077,7 @@ fn route_request<R: tauri::Runtime>(
             spawned: spawned_guard.as_ref().map(|s| &s.config),
             browser_url,
             has_target_app,
+            is_bram_source,
         };
         let body = serde_json::to_vec(&info).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);

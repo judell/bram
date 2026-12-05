@@ -670,16 +670,8 @@
           <ToneSwitch
             tooltip="Switch between light and dark tone" />
         </Theme>
-        <!-- issue-414: opening the target app in a browser was three clicks
-             deep (ⓘ, then Open in browser). The usual case, since the
-             target pane is off by default. Tooltip shows the address. -->
-        <Button
-          when="{rpInfo.value &amp;&amp; rpInfo.value.hasTargetApp}"
-          label="Open app ↗"
-          variant="ghost"
-          size="sm"
-          tooltip="{'Open the target app in your browser: ' + rpInfo.value.browserUrl}"
-          onClick="openExternal(rpInfo.value.browserUrl)" />
+        <!-- app-in-one-place: the one-click way to the app (issue-414) is
+             the App button in Bram's top bar (app/index.html), not here. -->
         <Theme fontSize-Button="$fontSize-lg">
           <Button
             label="ⓘ"

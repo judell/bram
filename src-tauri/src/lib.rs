@@ -826,6 +826,20 @@ fn resolved_open_app(cli: &LaunchOpts, cfg: &LaunchConfig) -> Option<Option<Stri
     })
 }
 
+// app-in-one-place: the app shows in one place at a time (Jon, 2026-12-04).
+// While it shows inside Bram (ui.showTargetApp), launch opens no browser
+// copy, however the open was asked for (config or CLI).
+fn launch_open_app(
+    open_app: Option<Option<String>>,
+    show_target_app: bool,
+) -> Option<Option<String>> {
+    if show_target_app {
+        None
+    } else {
+        open_app
+    }
+}
+
 // issue-500: Stage Manager puts Bram and the externally opened app in
 // separate stage groups, so switching to one hides the other.
 fn stage_manager_splits_companion(
@@ -935,12 +949,20 @@ fn place_main_window<R: tauri::Runtime>(app: &AppHandle<R>, side: Placement) {
 
 fn apply_launch_options<R: tauri::Runtime>(app: &AppHandle<R>, root: Option<&Path>) {
     let cli = CLI_LAUNCH.get().cloned().unwrap_or_default();
-    let cfg = root
-        .and_then(load_project_config)
-        .and_then(|c| c.launch)
-        .unwrap_or_default();
+    let project = root.and_then(load_project_config);
+    let show_target_app = project
+        .as_ref()
+        .and_then(|c| c.ui.as_ref())
+        .and_then(|u| u.show_target_app)
+        .unwrap_or(false);
+    let cfg = project.and_then(|c| c.launch).unwrap_or_default();
     let minimized = cli.minimized.or(cfg.minimized).unwrap_or(false);
-    let open_app = resolved_open_app(&cli, &cfg);
+    let asked = resolved_open_app(&cli, &cfg);
+    let open_app = launch_open_app(asked.clone(), show_target_app);
+    if asked.is_some() && open_app.is_none() {
+        // Placement goes with it: no browser window to make room for.
+        append_bram_trace_line(app, "launch", "op=open-app skipped=shown-inside");
+    }
     // issue-499: minimized wins; a minimized window can't be placed.
     let placement = if minimized {
         None
@@ -127103,6 +127125,26 @@ mod stage_manager_tests {
             None
         );
         assert_eq!(resolved_open_app(&cli, &cfg_open(None)), None);
+    }
+
+    // app-in-one-place: no browser copy while the app shows inside Bram.
+    #[test]
+    fn launch_opens_no_browser_copy_while_the_app_shows_inside() {
+        let home = Some(None);
+        let path = Some(Some("/architecture".to_string()));
+        assert_eq!(launch_open_app(home.clone(), false), home);
+        assert_eq!(launch_open_app(path.clone(), false), path);
+        assert_eq!(launch_open_app(home, true), None);
+        assert_eq!(launch_open_app(path, true), None);
+        assert_eq!(launch_open_app(None, false), None);
+        // A CLI --open-app is skipped too: resolved first, then gated.
+        let cli = LaunchOpts {
+            open_app: Some(Some("/cli".to_string())),
+            ..Default::default()
+        };
+        let asked = resolved_open_app(&cli, &cfg_open(None));
+        assert!(asked.is_some());
+        assert_eq!(launch_open_app(asked, true), None);
     }
 }
 

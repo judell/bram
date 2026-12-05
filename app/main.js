@@ -2367,9 +2367,33 @@ listen("pty-send-sent", (e) => {
 // the agent-tools pane grows to fill the right column (overriding its
 // CSS `flex: 0 0 50%`). True restores the side-by-side split: agent pane
 // left, app right, at the width the user last dragged to.
+//
+// app-in-one-place: the top bar's App button (#toggle-app) acts by the same
+// setting. On, it hides or shows the pane for this window's life (hidden,
+// the app stays loaded, so it comes back where the user left it; turning
+// the setting on in Settings shows it again). Off, it opens the app in the
+// browser. The app shows in one place at a time; launch skips the browser
+// open while it shows inside (launch_open_app in lib.rs).
 (() => {
+  let setting = false;
+  let hiddenByUser = false;
   let shown = false;
+  const appBtn = document.getElementById("toggle-app");
+  const trace = (op, fields) =>
+    invoke("log_from_right_pane", {
+      payload: Object.assign({ kind: "iframe-trace", subkind: "app-button", op }, fields || {}),
+    }).catch(() => {});
+  function labelButton() {
+    if (!appBtn) return;
+    appBtn.title = setting
+      ? shown
+        ? "Hide the app"
+        : "Show the app"
+      : "Open the app in your browser";
+  }
   function apply() {
+    shown = setting && !hiddenByUser;
+    labelButton();
     const right = document.getElementById("right-pane");
     const hSplitter = document.getElementById("h-splitter");
     const tools = document.getElementById("tools-pane");
@@ -2386,11 +2410,15 @@ listen("pty-send-sent", (e) => {
     tools.style.flexBasis = shown ? (pct !== null ? pct + "%" : "") : "0";
   }
   function set(next) {
-    shown = !!next;
+    const was = setting;
+    setting = !!next;
+    // The setting turning on means "show it": clear a hide from the button.
+    if (setting && !was) hiddenByUser = false;
     apply();
     // #275: display and load are separate concerns. Hiding the pane used to
-    // leave it loading; showing it has to actually start it.
-    if (window.__bramSetTargetPaneEnabled) window.__bramSetTargetPaneEnabled(shown);
+    // leave it loading; showing it has to actually start it. Loading follows
+    // the setting, not the button, so a hidden app keeps its state.
+    if (window.__bramSetTargetPaneEnabled) window.__bramSetTargetPaneEnabled(setting);
   }
   fetch("/__settings")
     .then((r) => r.json())
@@ -2399,6 +2427,33 @@ listen("pty-send-sent", (e) => {
   listen("settings-changed", (e) => {
     const v = e && e.payload;
     set(v && v.ui && v.ui.showTargetApp);
+  });
+  if (!appBtn) return;
+  // Shown only when the project has an app.
+  fetch("/__right-pane-info", { cache: "no-store" })
+    .then((r) => r.json())
+    .then((info) => {
+      appBtn.hidden = !(info && info.hasTargetApp);
+    })
+    .catch(() => {});
+  appBtn.addEventListener("click", () => {
+    if (setting) {
+      hiddenByUser = !hiddenByUser;
+      apply();
+      trace(hiddenByUser ? "hide" : "show");
+      return;
+    }
+    // The address is read at click time: a project server can move.
+    fetch("/__right-pane-info", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((info) => {
+        const url = info && info.browserUrl;
+        if (!url) return trace("open-external", { ok: false, reason: "no-url" });
+        return invoke("open_url", { url })
+          .then(() => trace("open-external", { ok: true }))
+          .catch((e) => trace("open-external", { ok: false, reason: String(e) }));
+      })
+      .catch((e) => trace("open-external", { ok: false, reason: String(e) }));
   });
 })();
 

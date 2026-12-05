@@ -57,27 +57,12 @@ prefix, the xs failure modes, and the post-edit error grep) is in
 source-repo-only; `@app/__shell/conventions.md` (also imported below) is
 the cross-target half that Setup seeds into every managed project.
 
-### Files you'll edit most (Bram)
+Custom icons: `app/tools/resources/*.svg`, registered in `config.json`
+`resources` as `icon.<name>`.
 
-- `app/tools/Main.xmlui` — the agent-pane surface
-- `app/tools/components/*.xmlui` — Worklist (the primary gate, route
-  `/worklist2`), Sessions, Toolbar, Architecture, etc. (the legacy
-  `Workspace.xmlui` tab was retired in the 0.5.3 run)
-- `app/tools/config.json` — XMLUI app config (resources, appGlobals)
-- `app/tools/resources/*.svg` — custom icons; register in `config.json`
-  under `resources` with the `icon.<name>` prefix
-- `app/__shell/helpers.js` — window helpers loaded by `index.html` via
-  `xmlui://localhost/__shell/helpers.js`
-
-Reload boundary (settled 2026-08-26): under the documented `./bram`
-symlink launch, ALL of `app/**` is served from disk per request —
-`tools/**`, `helpers.js`, and `vendor/**` go live on a pane reload
-(no rebuild); parent-shell files (`main.js`, `index.html`,
-`styles.css`) need an app relaunch to re-execute but no rebuild.
-Only `src-tauri/**` (Rust) is rebuild + relaunch territory. Launched
-any other way (raw binary, installed bundle), everything serves from
-the embedded tree and the old rebuild-everything rule applies — full
-table, proofs, and launch discipline in `@docs/developing-bram.md`.
+Reload vs. rebuild: see *Build vs. reload boundary* in
+`docs/developing-bram.md` (only `src-tauri/**` needs a rebuild under
+`./bram`).
 
 ## Working on the target app
 

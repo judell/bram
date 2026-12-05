@@ -1016,6 +1016,11 @@ what was rejected and the numbers that settled it. A design doc
 describes how something works. An issue tracks work; a decision doesn't
 sit open waiting for someone to close it.
 
+Candidates are offered at the end of a session, when the user asks: at a
+hand-over, the New session dialog offers **Look for decisions**; you list
+what the session settled, the user ticks which go, and the new session
+records them.
+
 **Note candidates as they're settled.** When the user settles
 something during the session (they choose between options, state a rule,
 correct a direction), append one entry to
@@ -1188,3 +1193,27 @@ A plain tool call (`cargo …`, forward slashes and all) needs no branch.
 **Windows.** `make` isn't installed there by default. The `Makefile` is
 still the record: on Windows, run the target's recipe line (with its
 variable filled in) and say that's what you did.
+
+## Memory note and routing by audience
+
+> Note on memory: Setup seeds this file into every managed project as
+> `.claude/bram-conventions.md`, `@`-imported by `CLAUDE.md`. **Don't
+> save project-related memories** — worklist preferences, helper APIs,
+> release quirks, conventions you discover. Per-user memory is private
+> to one agent on one machine; shared files reach every agent running Bram.
+> Route by audience: knowledge that would
+> change an agent's behavior in a project that is NOT the Bram source
+> repo belongs in these conventions; knowledge that matters only when
+> editing Bram's own source belongs in Bram's source-repo developer
+> docs; XMLUI-framework-generic findings go to the upstream xmlui docs,
+> reachable through the xmlui-mcp server. Memory is for what
+> can't live in any repo (cross-project preferences, provider tool quirks).
+
+## Reference files and Setup: Setup refresh
+
+Setup refreshes the reference files and Bram-bundled skills
+(`.claude/skills/<name>/SKILL.md` carrying a `<!-- bram-managed` marker);
+don't edit installed copies, since the next Setup overwrites them. Setup
+also writes a `.gitignore` inside `.claude/` naming the files it seeds
+there, so they never show as untracked; your own files in `.claude/` stay
+visible to git.

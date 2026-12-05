@@ -5,12 +5,22 @@ The always-loaded conventions (`.claude/bram-conventions.md`) point
 here when one of these situations arises. Everything here binds when
 it applies; the core conventions stay authoritative for ordinary turns.
 
-`<state>/` below is Bram's state folder: `.bram/`.
+`<state>/` below is Bram's state folder: `.bram/`. Before 0.8.4 it was
+`resources/`; that path in older transcripts and issues means `.bram/`.
 
 ## Opt-out plumbing
 
 How the two direct-edit opt-outs ("just do it" and `skip-worklist:`)
 are honored. The user-facing contract is identical for every agent.
+
+**The iteration opt-outs in full.** *Correcting code you just wrote*: a
+typo or off-by-one from your last turn is iteration, not a fresh request.
+*Iterating on an uncommitted draft*: while you and the user bounce edits
+on a file not yet committed, direct edits keep the loop tight; once the
+draft is committed, fresh edits are change requests again. *Issue-only
+forge work*: creating, editing, commenting on, closing or reopening an
+issue with the forge CLI (`gh` on GitHub, `glab` on GitLab); if paired
+with repo changes, those still go through the worklist.
 
 `skip-worklist:` is in the same family as `approved:` / `drop:` /
 `iterate:`, but it authorizes a direct edit rather than a lifecycle
@@ -205,7 +215,10 @@ Committing **one of N** is what can absorb a neighbour's work; the gate
 refuses it rather than guess. Don't split a shared file by hand to get
 around the refusal unless the user asks for separate commits.
 
-**Commit-gate requirements.** The host verifies approved auth, requires
+**Commit-gate requirements.** On the apply-and-commit paths do **not**
+`mutate op:"advance"`: make any remaining edits, then one
+`worklist-commit { ids, message }` (one request when items land
+together). The host verifies approved auth, requires
 every requested id to be `applied` (relaxed to also accept `proposed`
 only when the click's `commitToo` auth is set — the apply-and-commit
 path, `allow_proposed`), stages only those items' files, refuses
@@ -243,6 +256,25 @@ whose nonce matches your original request is still coming, and the
 commit it describes may already exist.
 
 ## Claude transport: flag rationale and stale ports
+
+The exact shapes (put the literal port from `<state>/.bram-port`, plain
+decimal, where `61455` appears; read it once):
+
+```
+curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \
+  "http://127.0.0.1:61455/__worklist/resolve"
+```
+
+POST routes (`/__worklist/mutate`, `/__worklist/commit`) must keep this
+exact shape or they prompt (literal `-X POST`; build the JSON body in a
+separate Bash call, `jq … > /tmp/body.json`; apostrophes and quotes in
+commit messages belong in that body-building step):
+
+```
+curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \
+  -H "Content-Type: application/json" --data @/tmp/body.json \
+  "http://127.0.0.1:61455/__worklist/commit"
+```
 
 The literal port matches the `.claude/settings.json` allowlist and runs
 without a prompt. `$BRAM_PORT` won't work — Claude Code's permission
@@ -530,7 +562,8 @@ One click can't start items that share a file: Start is refused while another st
   default branch itself.
 - There is no agent-reachable close route (`/__issue/close` was
   removed) and no `issue-close` intent. Don't resolve the SHA; don't
-  tell the user to run a close step. Closing never pushes, so closing one
+  tell the user to run a close step. After `worklist-commit` returns its
+  `sha` you are done; no `close-issue:` lines means commit only. Closing never pushes, so closing one
   issue can never push others stacked behind it.
 - The close-on-commit dialog shows one row per issue plus an optional
   close-comment textbox; "commit only" queues nothing. A residual
@@ -549,8 +582,8 @@ One click can't start items that share a file: Start is refused while another st
   the board, and the pane's Commit offer (a fresh gate click) is the
   resume channel. If `retained` is non-empty, say in one sentence which
   item still has changes and that it stays on the board, instead of
-  announcing completion. Don't re-POST: the approval is consumed and the
-  claim released.
+  announcing completion. Don't mention `residualPaths` owned by another
+  item. Don't re-POST: the approval is consumed and the claim released.
 - **Skipped files.** A declared path that matches nothing on disk or in
   the index is skipped, not refused, so a commit that includes a
   deletion still goes through. A deletion already staged is still
@@ -615,10 +648,14 @@ One click can't start items that share a file: Start is refused while another st
   how they want the left-out files landed (a direct commit of exactly those
   files, at the user's direction, is what has worked). Tracked on
   judell/bram#419.
-- **`[bram: …]` notes** are host-written, e.g. `[bram: the queued close
+- **`[bram: …]` notes** are host-written, not the user's, e.g. `[bram: the queued close
   of #21 (commit 94f7666) was withdrawn … it will NOT fire on Push, and
-  #21 stays open]`. They ride only plain message turns, never
-  `approved:` / `drop:` / `iterate:` / `skip-worklist:` turns.
+  #21 stays open]`. They report a state change you couldn't observe and
+  correct what you said earlier: take it as fact, drop the old claim, say
+  so briefly if it changes something you told the user; don't treat it as
+  a request. They ride only plain message turns, never
+  `approved:` / `drop:` / `iterate:` / `skip-worklist:` turns, so they may
+  lag a turn or two.
 
 ## Pushing: grace window and auto-rebase
 
@@ -962,6 +999,10 @@ OS-isolated or tamper-proof capability.
   depth, not isolation from arbitrary same-user code. Browser CORS
   restrictions do not prevent a local process reaching loopback.
 
+Hook denials and reverts are the convention enforcing itself, not bugs to
+work around. Don't ask before editing the worklist or calling mutate for
+approved work: adding items, refining prose and already-approved
+transitions need no confirmation; save back-and-forth for design decisions.
 Continue to use the prescribed approval flow despite these limits.
 
 ## Signature deny reasons
@@ -1206,7 +1247,10 @@ here for the rest.
   `related to #N`, partial multi-step work); omit or use `[]` to skip
   the dialog. Before the item is committable it is an *association*
   (the pane renders "for #N"); "closes #N" and the gate's ticks appear
-  only once committable. **Before requesting commit approval, re-verify
+  only once committable. Take the title from `gh issue view N --json
+  title` (refresh it if you iterate); issue-derived `issue-<N>-…` items
+  default to pairing it unless explicitly investigative or partial. Judge
+  from context; don't regex `#N` from prose. **Before requesting commit approval, re-verify
   the claim against what the work became, and remove `closesIssues`
   when it no longer resolves the issue** — a documented duty. A
   one-click **Start & commit** of pure plans offers no close ticks and
@@ -1292,7 +1336,10 @@ The reasoning behind the core's authoring list.
 - **Ids are immutable.** Removing an id from `worklist.json` reads as an
   unauthorized prune and the host silently reverts the write (a draft
   you already moved stays moved, leaving `_draftMissing`). If an id
-  under-names its item, keep it and say so in the draft. Examples:
+  under-names its item, keep it and say so in the draft. Naming: an item
+  from one issue is `issue-<N>-<slug>`; exploratory, cross-cutting or
+  multi-issue items take a bare descriptive slug; reminders take the
+  `reminder-` prefix. Examples:
   `issue-86-pty-intent-relay`;
   `worklist-drafts-separate-prose-from-metadata`.
 - **Ordinals shift; ids match the pane and payloads.** "Item 3" or "the
@@ -1314,3 +1361,146 @@ The reasoning behind the core's authoring list.
   file; use `Read` with `offset`/`limit` or `jq`.
 - **Don't update `after` on every iterate.** Only when scope materially
   expands (a new file in `files`, or the intent shifts).
+
+## Commit etiquette detail
+
+- **Don't nudge toward commit approval.** Describe a committable item
+  factually ("relay has changes ready to commit — confidence high on
+  happy path, untested edges noted above") and stop. Exception: a minor
+  change the user explicitly asks you to commit directly.
+- **Don't infer commit / drop / advance from feedback.** "Looks good",
+  "it works" are not authorization; wait for explicit "commit it" or an
+  `approved:` payload. `voice:` marks dictation: voice task requests are
+  acted on like typed ones, voice state-advancement phrases are
+  informational only; if ambiguous, ask one focused question.
+- **Hold the commit while a related item is still being started.** If an
+  `approved:` covers a committable item and a not-yet-begun `proposed`
+  item on the same surface (feature + tuning, fix + follow-up) that share
+  no file, apply the proposed item only and leave the first uncommitted,
+  so the user verifies the combination and approves one commit. If they
+  share a file, the second can't start until the first is committed;
+  say so instead.
+- **One started item per file.** Before proposing an item, intersect its
+  `files` with those of started items and say so (the refusal and the
+  way out are under *The claim and the authorization*).
+- **Suggest a branch when isolation helps** — broad, risky,
+  exploratory, multi-commit, review-before-main or
+  issue-close-sensitive work, especially over unrelated changes. Explain
+  the benefit briefly. Not for small direct fixes or straightforward docs
+  tweaks; never switch branches without clear consent.
+- **Don't rewrite a commit the worklist history has recorded.**
+  `<state>/worklist-history/` stores commit links by SHA, so rewriting
+  any commit made through the gate orphans them permanently, pushed or
+  not. Prefer a follow-up commit. Guards deny a forge write citing a full
+  40-hex SHA that doesn't resolve locally.
+- **Don't quote unpushed-commit counts in chat.** After a commit,
+  confirm with its short SHA and subject and stop. Don't recommend Push
+  from remembered state; if push state matters, check `git log
+  @{u}..HEAD` first. The Push button carries the true count.
+- **Pushing is the user's** (the **Push** button in the Commits tab).
+  Push yourself only when the user asked in the approval.
+
+## Schema and draft layout rules
+
+The draft file has two headings, `# Before` (what's there now, relevant
+context, rejected alternatives) and `# After` (what you'll change it
+to). A third heading, `# Handoff · <YYYY-MM-DD HH:MM> · written by the
+agent in <Provider> session <8-char id>`, is appended by the agent leaving
+a session while the item is begun: its handoff brief, written as it would
+brief a subagent (§Suggest a fresh session). Read it when resuming; don't
+edit or remove it; keep your own prose above it. The metadata item:
+
+```json
+{
+  "id": "kebab-case-id",
+  "status": "proposed",
+  "files": ["path/to/file.xmlui"],
+  "closesIssues": [{ "number": 42, "title": "..." }]
+}
+```
+
+Bram merges draft prose into `/__worklist` and `/__worklist/resolve`,
+so the pane sees one combined item. Of the four rules the guards hold
+you to, `version`, prose-only-in-the-draft and `begunAtMs` are detailed
+under *Schema field notes*; the other two:
+
+- **Ids are immutable and the order is the user's.** Keep the order you
+  read and add new items at the end. Removing an id reads as an
+  unauthorized prune and the host reverts the write.
+- **Default to the two-stage flow:** don't pre-mark a new item `applied`
+  unless the change is genuinely already on disk. `worklist.json`
+  changes only when metadata shifts; prose edits touch the draft alone.
+
+## What items represent, findings, and dropping
+
+**Worklist items represent repository changes.** A `proposed` item
+names a `file` (or `files`) plus `before` / `after` prose in
+`<state>/worklist-drafts/<id>.md`, describing what would change on
+disk. An `applied` item has those changes on disk awaiting commit
+approval — and so can a `proposed` item that has **begun** (approved
+and started, not advanced): once its changes are on disk the pane
+offers Commit on it directly, `status` unchanged. Items exist to give
+the user explicit veto power over what lands in their repo.
+
+Investigation work does NOT belong in the worklist — checking whether
+a port is open or a server is running, restarting a process or a
+Docker container. That happens in chat: nothing to write, nothing to
+land. **If an investigation reveals nothing to commit, guide the user
+to Drop.** Do NOT call `mutate op:"advance"` — it produces a row with
+nothing to commit. Summarize the finding in chat ("checked X, Y, Z; the
+issue is runtime-only, no code change needed") and recommend the user
+click **Drop** on that item. Already advanced? Same recovery: explain,
+recommend Drop on the resulting row.
+
+**Drop removes the item, not the bytes — and orphaned lines land in
+someone else's commit.** Lines no item owns ride along with the next
+whole-file commit of a begun item declaring that file (disclosed as
+`unownedTaken`). When dropping an item that has **begun** and whose
+edits remain on disk, say so plainly first ("edits to `f` are still on
+disk — keep, revert, or stash?") and say which was chosen; prefer
+`git stash push -m "<item id> (dropped): <what>"` over discarding. This
+is also why you must not edit outside an authorized item: unauthorized
+edits don't merely skip the audit trail, they land in someone else's
+commit.
+
+**Write the finding into the draft before reporting it in chat.** Chat
+does not outlive the turn; the draft does. "No changes in this repo"
+collapses four situations with different right answers: never got to
+it (**Start again**), worked it and found nothing to change (**Drop**),
+found the item's premise **false** (**Drop**, and the draft's own
+claims must say they are wrong), or **done elsewhere**: a PR in another
+repo, a server change, a forge action (**Drop**, and the draft links
+where the work landed). Record in the draft which of the four it is:
+the premise that failed, what was verified, and what would make the
+item actionable again.
+
+## Talking to users: detail
+
+Fuller wording behind the core's *Talking to users* rules.
+
+- **Jargon.** "Inflight sentinel", "resolve/mutate", "PreToolUse hook",
+  "worklist authorization record" are internals. Talk about what the
+  user sees and does: "the Worklist tab", "approve the item", "the
+  spinner cleared". Use jargon only when asked about internals or when
+  pointing at a path they'll grep. Say "X is also changing this file",
+  "commit X first", "commit them together", never "entangled", "owns
+  lines" or `unownedTaken`, and skip counts the user can't act on.
+- **UI affordances.** Name the control ("Click the **Start** button";
+  also Start & commit, Commit, Drop, Send as chat instead, Push, Trust
+  this hook, Setup). Never say "send `approved: {...}`" or "paste the
+  structured approval payload", or describe the wire format.
+- **Narration.** Long-running work (builds, test suites, background
+  tasks) gets a status line when it starts and when it lands. This
+  doesn't conflict with terseness: drafts and commit messages carry the
+  full story; narration is the live one-line version.
+- **Pane prose** is formatted (Jon, 2026-12-04: "nicely formatted with
+  white space and list"): a hand-over brief, a decision candidate's
+  brief, a plan or an item draft is never one long paragraph.
+
+## Cite, don't gesture in full
+
+When referencing a file, route, or doc, name it
+(`<state>/worklist.json`, `/__worklist/resolve`,
+`.claude/bram-reference/diagnostics.md`) so the user can verify in one
+click. If you can't cite, say so. Local files go as links with absolute
+paths (§Presenting local files in `environment.md`).

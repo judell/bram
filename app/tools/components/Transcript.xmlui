@@ -1,6 +1,10 @@
 <Component name="Transcript"
   var.orientSent="{window.__bramOrientSent()}"
+  var.appSetupSent="{window.__bramAppSetupSent()}"
   var.firstCommitSent="{false}"
+  var.orientClicked="{false}"
+  var.appSetupClicked="{false}"
+  var.firstCommitClicked="{false}"
   var.freestyleNoteSeen="{window.__bramFreestyleNoteSeen()}"
   var.fullscreenImage="{null}">
   <!-- (#427: the List now sits at height="100%" inside the measured
@@ -271,8 +275,30 @@
     <ChangeListener
       listenTo="{orientStatusEvt.value}"
       onDidChange="() => orientStatus.refetch()" />
+    <!-- first-launch-offers-app-setup: the offer rows below send a turn
+         (each click dims its button BEFORE toTurn: a refusal arrives within a
+         millisecond and must land after it. The row stays, dimmed, until the
+         next load, where the per-project mark hides it; a refusal re-enables
+         the button only while that click is pending, so the last event
+         re-delivered to a remounted Transcript does nothing),
+         which the host refuses while the agent shows a prompt (a first
+         launch's folder trust). They wait while the host reports one
+         (offerAttention), and a refused offer comes back (offerRestore; the
+         composer keeps it out of the message box and toasts why). Every
+         provider: both signals are the host's. -->
+    <PushSource
+      id="offerAttention"
+      initial="{null}"
+      subscribe="{window.bramSubscribeTerminalAttention()}" />
+    <PushSource
+      id="offerRestore"
+      initial="{null}"
+      subscribe="{window.bramSubscribeTauriEvent('send-restore')}" />
+    <ChangeListener
+      listenTo="{offerRestore.value &amp;&amp; offerRestore.value.tick}"
+      onDidChange="() => { const k = window.__bramRefusedOfferKey(offerRestore.value); if (k === 'orient' &amp;&amp; orientClicked) { orientClicked = false; window.__bramUnmarkOffer(k); } if (k === 'appSetup' &amp;&amp; appSetupClicked) { appSetupClicked = false; window.__bramUnmarkOffer(k); } if (k === 'firstCommit' &amp;&amp; firstCommitClicked) { firstCommitClicked = false; window.__bramUnmarkOffer(k); } }" />
     <HStack
-      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; orientStatus.value &amp;&amp; orientStatus.value.startupGreetingOrientMe &amp;&amp; window.__bramOrientOfferAllowed(orientStatus.value)}"
+      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; orientStatus.value &amp;&amp; orientStatus.value.startupGreetingOrientMe &amp;&amp; window.__bramOrientOfferAllowed(orientStatus.value)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <!-- width="*": the text takes the row's remainder and wraps, so the
@@ -280,13 +306,31 @@
            (https://www.xmlui.org/docs/howto/keep-a-star-sized-element-from-collapsing). -->
       <Text fontSize="$fontSize-sm" width="*"
         value="{window.__bramOrientOfferText(orientStatus.value)}" />
-      <Button label="Orient me" size="sm"
-        onClick="toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md'); orientSent = true; window.__bramMarkOrientSent(); emitEvent('openWorklist')" />
+      <Button label="Orient me" size="sm" enabled="{!orientClicked}"
+        onClick="orientClicked = true; window.__bramMarkOrientSent(); emitEvent('openWorklist'); toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md')" />
       <!-- orient-me-dismiss-x: hide without orienting; remembered per project
            like the click above. -->
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="orientSent = true; window.__bramMarkOrientSent()" />
+    </HStack>
+    <!-- first-launch-offers-app-setup: while the project has no app (no
+         `server` block, no root index.html), offer to set one up. Same shape
+         and timing as Orient me; the turn names the seeded recipe, and the
+         agent proposes the setup as a Worklist item, so the click opens it.
+         Gone once the app exists (hasTargetApp), or once clicked or ✕'d. -->
+    <DataSource id="appSetupRp" url="/__right-pane-info" />
+    <HStack
+      when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramAppSetupOfferAllowed(orientStatus.value, appSetupRp.value)}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4">
+      <Text fontSize="$fontSize-sm" width="*"
+        value="Building a web app here? Bram can start it when it opens and show it beside this pane. The agent works out how this repo runs and proposes the setup as a Worklist item." />
+      <Button label="Set up my app" size="sm" enabled="{!appSetupClicked}"
+        onClick="appSetupClicked = true; window.__bramMarkAppSetupSent(); emitEvent('openWorklist'); toTurn('Set up this repo’s app in Bram: read and follow .claude/bram-reference/environment.md §Setting up the target app')" />
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Hide this; nothing is sent"
+        onClick="appSetupSent = true; window.__bramMarkAppSetupSent()" />
     </HStack>
     <!-- freestyle-mode-pane: the repo the workflow choice just created has
          no commits. Offer the first one through the Worklist, as Orient me
@@ -298,13 +342,13 @@
          (first-commit-offer-waits-for-user-content, Jon 2026-11-24: in a
          folder with no files of their own the agent proposed Setup's 19). -->
     <HStack
-      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; window.__bramFirstCommitOfferAllowed(orientStatus.value)}"
+      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramFirstCommitOfferAllowed(orientStatus.value)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"
         value="This repo has no commits yet. Make the first one through the Worklist: the agent proposes it as an item, you read what it will commit, and you click Start &amp; commit." />
-      <Button label="First commit" size="sm"
-        onClick="toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.'); firstCommitSent = true; emitEvent('openWorklist')" />
+      <Button label="First commit" size="sm" enabled="{!firstCommitClicked}"
+        onClick="firstCommitClicked = true; emitEvent('openWorklist'); toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.')" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="firstCommitSent = true" />

@@ -2657,6 +2657,19 @@ window.__bramMarkOrientSent = function () {
   try { window.localStorage.setItem(key, "1"); } catch (e) {}
 };
 
+// first-launch-offers-app-setup: Set up my app hides once clicked or
+// dismissed in this project, like Orient me (a decision, so localStorage).
+window.__bramAppSetupSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appSetupSent");
+  if (!key) return false;
+  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
+};
+window.__bramMarkAppSetupSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appSetupSent");
+  if (!key) return;
+  try { window.localStorage.setItem(key, "1"); } catch (e) {}
+};
+
 // message-box-on-draft-editor-pattern: the message box's unsent draft is
 // saved by the host, like the Queue. POST /__draft/save writes
 // resources/.bram-message-draft.json in this project, so it's per project by
@@ -8676,6 +8689,60 @@ window.__bramOrientOfferAllowed = function (status) {
   // this process (a freestyle folder upgraded in a later launch never sees
   // the greeting again, and still deserves the tour; 2026-11-22).
   return !!s.startupGreetingVisible || !!(s.lastSetup && s.lastSetup.source === "mode");
+};
+// first-launch-offers-app-setup: the Set up my app row shows when Orient me
+// could (same timing: workflow mode, an agent running, after Setup), also in
+// a repo the workflow choice just created (it may be where the app starts),
+// and only while the project has no app (/__right-pane-info hasTargetApp
+// false) and isn't Bram's own source. Reads only its arguments.
+// first-launch-offers-app-setup: the Transcript's offer rows (Orient me, Set
+// up my app, First commit) each send a turn, which the host refuses while
+// the agent shows a prompt (its folder-trust prompt on a first launch) and
+// puts back in the message box. So they wait while the host reports a
+// prompt shape on screen (terminal-attention, whether or not the terminal
+// is visible). Reads only its argument.
+window.__bramAgentPromptShowing = function (attention) {
+  return !!(attention && attention.shape);
+};
+// A refused send (send-restore) that is one of those offers' messages:
+// which offer, or null. The prefixes match the rows' toTurn text in
+// Transcript.xmlui. A replay (pane mount) is history, not a refusal.
+// Reads only its argument.
+var __bramOfferTurns = [
+  { key: "orient", prefix: "Orient in this repo:", label: "Orient me", mark: "bram.orientSent" },
+  { key: "appSetup", prefix: "Set up this repo’s app in Bram:", label: "Set up my app", mark: "bram.appSetupSent" },
+  { key: "firstCommit", prefix: "Propose the first commit of this new repo", label: "First commit", mark: null },
+];
+window.__bramRefusedOffer = function (evtValue) {
+  var p = evtValue && evtValue.payload;
+  if (!p || !p.text || p.aborted || (evtValue && evtValue.replayed)) return null;
+  for (var i = 0; i < __bramOfferTurns.length; i++) {
+    if (String(p.text).indexOf(__bramOfferTurns[i].prefix) !== -1) return __bramOfferTurns[i];
+  }
+  return null;
+};
+window.__bramRefusedOfferKey = function (evtValue) {
+  var o = window.__bramRefusedOffer(evtValue);
+  return o ? o.key : "";
+};
+// A refused offer was never sent: forget its per-project "used" mark, so
+// the row is offered again on the next load. Called from the Transcript's
+// listener only while that row's click is pending (a re-delivered old
+// refusal after a remount finds nothing pending and is ignored).
+window.__bramUnmarkOffer = function (key) {
+  for (var i = 0; i < __bramOfferTurns.length; i++) {
+    var o = __bramOfferTurns[i];
+    if (o.key !== key || !o.mark) continue;
+    var k = window.__bramProjectScopedKey(o.mark);
+    if (k) { try { window.localStorage.removeItem(k); } catch (e) {} }
+  }
+  try { window.__bramIframeTrace("offer-row", { op: "refused", key: key }); } catch (e) {}
+};
+window.__bramAppSetupOfferAllowed = function (status, rp) {
+  if (!rp || rp.hasTargetApp !== false || rp.isBramSource) return false;
+  var s = status || {};
+  if (s.modeCreatedRepo) s = Object.assign({}, s, { modeCreatedRepo: false });
+  return window.__bramOrientOfferAllowed(s);
 };
 // The first-commit offer: the repo the workflow choice just created has no
 // commits, so the Transcript offers the first one through the Worklist, the
@@ -19718,6 +19785,21 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   if (window.__bramSequenceQuestion && text.indexOf(window.__bramSequenceQuestion) === 0) {
     try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "sequence-question" }); } catch (e) {}
     if (typeof toastApi === "function") toastApi("The agent wasn't ready, so What's my next move? wasn't sent. Click it again in a moment.");
+    return;
+  }
+  // first-launch-offers-app-setup: a Transcript offer row's message (Orient
+  // me, Set up my app, First commit) is the pane's words too. Refused, it
+  // stays out of the box; the row comes back (the Transcript's listener) and
+  // the toast says to click it again.
+  var offer = window.__bramRefusedOffer(snapshot);
+  if (offer) {
+    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "offer-" + offer.key }); } catch (e) {}
+    if (typeof toastApi === "function") {
+      var waiting = p.reason === "prompt-on-screen" ? " is waiting on a prompt in the terminal" : " isn't ready";
+      var agent = window.__bramProviderKey(p.provider) ? window.__bramProviderLabel(p.provider) : "The agent";
+      toastApi(agent + waiting + ", so " + offer.label + " wasn't sent. " +
+        (p.reason === "prompt-on-screen" ? "Answer it there, then click " : "Click ") + offer.label + " again.");
+    }
     return;
   }
   var existing = "";

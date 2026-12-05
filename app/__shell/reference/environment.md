@@ -171,12 +171,66 @@ When the user asks how to see or share the app, give them the address.
 `GET /__app-info` → `targetAppUrl` is the browser-safe URL: the declared
 `.bram.json` project server (`http://localhost:<port><path>`), or Bram's
 built-in server when the project serves a root `index.html`. It's `null`
-when there's no target app. In the pane, the header's **Open app ↗** button
+when there's no target app. In the pane, the top bar's **app** button
 opens it, and the ⓘ dialog shows it with **Copy**. Don't hand out the
 embedded pane's `bramapp://` URL; a normal browser can't open it. A project
 whose app is the point can launch Bram minimized with the app opened:
 `bram <dir> --minimized --open-app[=<path>]`, or `.bram.json`
 `"launch": { "minimized": true, "openApp": "/route" }`.
+
+## Setting up the target app
+
+The Transcript's **Set up my app** row sends you here when the project has
+no app Bram knows about. Bram knows an app in one of two ways:
+
+- **A `server` block in `.bram.json`** (`command`, `port`, `path`, and `cwd`
+  if needed). Bram runs the command when it opens and knows the address.
+- **A root `index.html`.** Bram serves it, with nothing to configure.
+
+A `launch.run` command alone gives Bram no address, so it shows no app.
+
+1. **Detect how the repo serves a web UI.** Look at `package.json` scripts
+   (`dev`, `start`), `pyproject.toml` / `requirements.txt` with a web
+   framework, `config.json` with `.xmlui` files (XMLUI), a root
+   `index.html`, `Makefile` targets and `docker compose` files. Find the
+   port and the start path in the code or config, never by guessing, and
+   cite where each value came from.
+2. **A root `index.html` that is the app** needs nothing: say so and point
+   at the top bar's **app** button.
+3. **Otherwise, propose one Worklist item** that adds the `server` block to
+   `.bram.json`, with the evidence for each value in the draft. Use
+   `launch.run` / `launch.stop` only when the server must outlive Bram, and
+   say that it gives Bram no address. The draft's `# After` names **two**
+   steps, so whoever applies it does both (a later turn reads the draft, not
+   this recipe): write `.bram.json`, and turn on inside-Bram display (step 5).
+   Say that **Show the app inside Bram** in Settings switches it to the
+   browser.
+4. **No app in the repo yet:** ask the user what they want to build before
+   proposing anything.
+5. **When you apply the item** (before the commit; it isn't a repo change, so
+   the commit doesn't carry it), **make inside Bram the default** on this computer: the
+   app shows beside this pane rather than in the browser. It is a personal
+   setting (`ui.showTargetApp` in `.bram/settings.json`, never the committed
+   `.bram.json`), written through the same route as the Settings switch.
+   Build the body in its own call (`{"ui":{"showTargetApp":true}}` to
+   `/tmp/settings.json`), then:
+
+   ```
+   curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \
+     -H "Content-Type: application/json" --data @/tmp/settings.json \
+     "http://127.0.0.1:61455/__settings"
+   ```
+
+   Skip it only if the user asked for the browser, or if they already chose:
+   `.bram/settings.json` itself has a `ui.showTargetApp` key. Read the file,
+   not `GET /__settings`, which reports the default (`false`) as if it were a
+   choice.
+6. **Then tell the user how to see the app:**
+   - **Relaunch Bram.** The project server starts when Bram opens; the ⓘ
+     dialog's **Restart project server** appears only once one is running.
+   - The top bar's **app** button shows it beside this pane.
+   - **Show the app inside Bram** (Settings) switches it to the browser.
+   - **Open the app when Bram opens** (Settings) shows it at each launch.
 
 ## Presenting local files
 

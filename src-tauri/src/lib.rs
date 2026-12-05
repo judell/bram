@@ -55205,7 +55205,14 @@ fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
         // substring match, since unrelated notification kinds (e.g.
         // artifact-auto-react) share the outer tag family without a
         // <task-id> of their own.
-        let back_start = abs.saturating_sub(8192);
+        // subagent-roster-lookback-char-boundary: 8192 back is a byte
+        // offset; snap forward to a char boundary so non-ASCII text before
+        // the notice can't panic the slice (and with it /__agents). `abs`
+        // starts an ASCII marker, so the loop stops at or before it.
+        let mut back_start = abs.saturating_sub(8192);
+        while !session_text.is_char_boundary(back_start) {
+            back_start += 1;
+        }
         if let Some(open_rel) = session_text[back_start..abs].rfind("<task-notification>") {
             let open_abs = back_start + open_rel;
             if let Some(close_rel) = session_text[open_abs..].find("</task-notification>") {
@@ -55818,6 +55825,21 @@ mod subagent_state_tests {
     fn interim_notification_is_not_finished() {
         let text = interim_notification_record("a1");
         assert!(!st_parent_agent_task_finished(&text, "a1"));
+    }
+
+    // subagent-roster-lookback-char-boundary: the 8192-byte lookback can
+    // land inside a multi-byte char in the text before the notice; that
+    // panicked the slice and made /__agents answer 500 (2026-12-05).
+    #[test]
+    fn lookback_landing_mid_char_does_not_panic() {
+        let notice = notification_record("a1", "completed");
+        let k = notice.find("<task-id>a1</task-id>").unwrap();
+        let arrows = "→".repeat(4000); // 12000 bytes, 3 per char
+        let text = (0..3)
+            .map(|p| format!("{}{}{}", "x".repeat(p), arrows, notice))
+            .find(|t| !t.is_char_boundary(t.len() - notice.len() + k - 8192))
+            .expect("one padding puts the lookback mid-char");
+        assert!(st_parent_agent_task_finished(&text, "a1"));
     }
 
     #[test]

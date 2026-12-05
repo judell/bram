@@ -46,10 +46,12 @@
           role="separator"
           aria-orientation="vertical"
         ></div>
+        <!-- microphone: an app in the pane may dictate, as it can in a
+             browser (pane-microphone). -->
         <iframe
           id="right-pane"
           class="pane pane-project"
-          allow="clipboard-write; clipboard-read"
+          allow="microphone; clipboard-write; clipboard-read"
         ></iframe>
       </div>
     </div>

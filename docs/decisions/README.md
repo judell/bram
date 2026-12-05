@@ -30,6 +30,13 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 ## Index
 
+- [2026-12-04 — Text in a pane row wraps; the long text gets `width="*"`](2026-12-04-pane-rows-wrap.md)
+- [2026-12-04 — Prose the pane shows is formatted Markdown, never one long paragraph](2026-12-04-pane-prose-is-formatted.md)
+- [2026-12-04 — Decision candidates are offered at the hand-over, and only on request](2026-12-04-decision-candidates-on-request.md)
+- [2026-12-04 — What counts as a decision candidate: a broad test, not a list of kinds](2026-12-04-decision-candidates-broad-test.md)
+- [2026-12-04 — Agents keep a running list of settled decisions during the session](2026-12-04-decision-candidates-running-list.md)
+- [2026-12-04 — A hand-over brief is written fresh each time, never patched from an earlier post](2026-12-04-handover-brief-written-fresh.md)
+- [2026-12-04 — What the pane puts in front of the user explains itself; if it's unclear what to do, the pane has failed](2026-12-04-pane-explains-itself.md)
 - [2026-11-24 — The pane-idle flush is retired whole; nothing replaces it](2026-11-24-retire-pane-idle-flush.md)
 - [2026-11-23 — Session size on disk is information; live context is the cost, and the trigger for a fresh session](2026-11-23-session-size-is-data-context-is-the-trigger.md)
 - [2026-11-22 — Bram asks how you want to work when it wakes up somewhere new: workflow or freestyle](2026-11-22-workflow-or-freestyle-at-launch.md)

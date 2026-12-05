@@ -382,6 +382,14 @@ need no confirmation. Save back-and-forth for design decisions.
 
 ## Talking to users
 
+### Prose for the pane is formatted
+
+Anything you write that the pane shows (a hand-over brief, a decision
+candidate's brief, a plan, an item draft) is Markdown laid out for
+reading. Use short paragraphs separated by blank lines, a list for
+parallel points, and bold lead-ins for sections; never one long paragraph
+(Jon, 2026-12-04: "nicely formatted with white space and list").
+
 ### Name UI affordances, not protocols
 
 When the user needs to act and a control exists, name it: "Click the
@@ -596,6 +604,33 @@ Every agent's guard **denies** unsigned forge writes; sign by default.
   owned by another item. Don't re-POST.
 
 - **Close-on-push details, squash-merge repos, residual paths, skipped files** → read `.claude/bram-reference/worklist-mechanics.md` (§Close-on-push and partial landings).
+
+
+## Decision notes
+
+When something gets settled (a choice, a rule the user sets, a
+direction corrected) that a later session would otherwise get wrong or
+re-argue, it belongs in a **decision note**: one short file in `docs/decisions/`, indexed in that folder's
+`README.md`, rather than in an issue or only in a session. Note what
+gets settled as it happens (below); candidates are offered at the end of a
+session, when the user asks. At a hand-over to a
+fresh one, the New session dialog offers **Look for decisions**; on that
+request you list what the session settled as decision candidates, the user
+ticks which go, and the new session records them (a Worklist item each in
+workflow mode). The
+project's first note creates the folder.
+
+- **Keep a running list.** When the user settles something (chooses
+  between options, states a rule, corrects a direction), append an entry
+  to `<state>/decision-candidates/<session id>.md` then, while the
+  evidence is in hand. Shape and use → read
+  `.claude/bram-reference/environment.md` (§Decision notes, "Note
+  candidates as they're settled").
+- **Writing, updating or superseding a note; the README template; a new
+  session's "Decision notes to record now"** → read
+  `.claude/bram-reference/environment.md` (§Decision notes).
+- **A `decision-candidates:` turn arrives** (listing candidates) → read
+  `.claude/bram-reference/environment.md` (§Suggest a fresh session, step 2).
 
 
 ## Search-first

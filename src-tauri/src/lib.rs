@@ -91136,6 +91136,84 @@ fn parse_sessions_suggest_body(body: &[u8]) -> Result<(String, String), &'static
     Ok((name, field("whatsNext")))
 }
 
+// sessions-suggest-decision-candidates: the body may also carry `decisions`,
+// candidate decision notes the agent proposes recording. The pane's New
+// session dialog shows them (new-session-form-decision-candidates) and the
+// hand-over recipe produces them (handover-decision-candidates-recipe).
+// One route for every provider; nothing here branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DecisionKind {
+    New,
+    Update,
+    Covered,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DecisionCandidate {
+    title: String,
+    kind: DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    brief: String,
+}
+
+const DECISION_TITLE_MAX: usize = 200;
+const DECISION_BRIEF_MAX: usize = 20_000;
+const DECISION_MAX: usize = 20;
+
+// Candidates parse one by one so a malformed one is dropped, not the body.
+fn parse_decision_candidates(body: &[u8]) -> Vec<DecisionCandidate> {
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("decisions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let cap = |s: &str, max: usize| s.trim().chars().take(max).collect::<String>();
+    arr.iter()
+        .filter_map(|raw| serde_json::from_value::<DecisionCandidate>(raw.clone()).ok())
+        .filter_map(|c| {
+            let title = cap(&c.title, DECISION_TITLE_MAX);
+            let brief = cap(&c.brief, DECISION_BRIEF_MAX);
+            let note = c
+                .note
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+            let needs_note = c.kind != DecisionKind::New;
+            if title.is_empty() || brief.is_empty() || (needs_note && note.is_none()) {
+                return None;
+            }
+            Some(DecisionCandidate {
+                title,
+                kind: c.kind,
+                note,
+                brief,
+            })
+        })
+        .take(DECISION_MAX)
+        .collect()
+}
+
+// The emitted payload: `decisions` only when non-empty, so a body without
+// them yields the same {name, whatsNext, atMs} as before.
+fn sessions_suggest_payload(
+    name: &str,
+    text: &str,
+    decisions: &[DecisionCandidate],
+    at_ms: i64,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "name": name,
+        "whatsNext": text,
+        "atMs": at_ms,
+    });
+    if !decisions.is_empty() {
+        payload["decisions"] = serde_json::json!(decisions);
+    }
+    payload
+}
+
 // POST /__sessions/suggest {name, whatsNext} (suggest-fresh-session): the
 // agent asks the pane to open its New session dialog pre-filled. Nothing is
 // created here; the user still edits and clicks Create. The emit is a plain
@@ -91155,20 +91233,22 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
             )
         }
     };
+    let decisions = parse_decision_candidates(body);
+    let count = |k: DecisionKind| decisions.iter().filter(|c| c.kind == k).count();
     append_bram_trace_line(
         app,
         "session-suggest",
         &format!(
-            "op=posted name_len={} text_len={}",
+            "op=posted name_len={} text_len={} decisions={} new={} update={} covered={}",
             name.chars().count(),
-            text.chars().count()
+            text.chars().count(),
+            decisions.len(),
+            count(DecisionKind::New),
+            count(DecisionKind::Update),
+            count(DecisionKind::Covered)
         ),
     );
-    let payload = serde_json::json!({
-        "name": name,
-        "whatsNext": text,
-        "atMs": unix_now_ms(),
-    });
+    let payload = sessions_suggest_payload(&name, &text, &decisions, unix_now_ms());
     trace_emit_payload(app, "session-suggest", &payload);
     let _ = app.emit("session-suggest", payload);
     (
@@ -91180,7 +91260,10 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod sessions_suggest_tests {
-    use super::parse_sessions_suggest_body;
+    use super::{
+        parse_decision_candidates, parse_sessions_suggest_body, sessions_suggest_payload,
+        DecisionCandidate, DecisionKind,
+    };
 
     #[test]
     fn valid_body_is_trimmed() {
@@ -91211,6 +91294,81 @@ mod sessions_suggest_tests {
     #[test]
     fn invalid_json_is_rejected() {
         assert_eq!(parse_sessions_suggest_body(b"nope"), Err("invalid json"));
+    }
+
+    #[test]
+    fn body_without_decisions_has_none() {
+        assert!(parse_decision_candidates(br#"{"name":"a","whatsNext":"x"}"#).is_empty());
+        assert!(parse_decision_candidates(br#"{"name":"a","decisions":"nope"}"#).is_empty());
+    }
+
+    #[test]
+    fn mixed_candidates_keep_only_valid() {
+        let body = br#"{"name":"a","decisions":[
+            {"title":" T1 ","kind":"new","brief":" b1 "},
+            {"title":"T2","kind":"bogus","brief":"b"},
+            {"title":"T3","kind":"update","brief":"b"},
+            {"title":"T4","kind":"update","note":"  ","brief":"b"},
+            {"title":"  ","kind":"new","brief":"b"},
+            {"title":"T6","kind":"new","brief":"  "},
+            {"title":"T7","kind":"covered","note":" see x ","brief":"b7"},
+            "junk",
+            {"title":"T9","kind":"update","note":"n","brief":"b9"}
+        ]}"#;
+        let got = parse_decision_candidates(body);
+        let titles: Vec<&str> = got.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["T1", "T7", "T9"]);
+        assert_eq!(got[0].brief, "b1");
+        assert_eq!(got[0].kind, DecisionKind::New);
+        assert_eq!(got[1].note.as_deref(), Some("see x"));
+        assert_eq!(got[2].kind, DecisionKind::Update);
+    }
+
+    #[test]
+    fn caps_apply() {
+        let many: Vec<String> = (0..21)
+            .map(|i| format!(r#"{{"title":"t{i}","kind":"new","brief":"b"}}"#))
+            .collect();
+        let body = format!(r#"{{"name":"a","decisions":[{}]}}"#, many.join(","));
+        assert_eq!(parse_decision_candidates(body.as_bytes()).len(), 20);
+
+        let body = format!(
+            r#"{{"name":"a","decisions":[{{"title":"{}","kind":"new","brief":"{}"}}]}}"#,
+            "é".repeat(300),
+            "x".repeat(20_500)
+        );
+        let got = parse_decision_candidates(body.as_bytes());
+        assert_eq!(got[0].title.chars().count(), 200);
+        assert_eq!(got[0].brief.chars().count(), 20_000);
+    }
+
+    #[test]
+    fn serialized_candidate_omits_none_note() {
+        let c = DecisionCandidate {
+            title: "t".into(),
+            kind: DecisionKind::New,
+            note: None,
+            brief: "b".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"title":"t","kind":"new","brief":"b"}"#
+        );
+    }
+
+    #[test]
+    fn payload_omits_decisions_when_empty() {
+        let p = sessions_suggest_payload("n", "w", &[], 5);
+        assert_eq!(p.to_string(), r#"{"atMs":5,"name":"n","whatsNext":"w"}"#);
+        let c = DecisionCandidate {
+            title: "t".into(),
+            kind: DecisionKind::Covered,
+            note: Some("n".into()),
+            brief: "b".into(),
+        };
+        let p = sessions_suggest_payload("n", "w", &[c], 5);
+        assert_eq!(p["decisions"][0]["kind"], "covered");
+        assert_eq!(p["decisions"][0]["note"], "n");
     }
 }
 

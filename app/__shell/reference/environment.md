@@ -806,10 +806,15 @@ not after.
 **On yes, or when a `new-session:` turn arrives (the user clicked the
 footer's Start a new session), hand the work over; don't start it here.**
 Do not propose the item or file the issue in this session: the new
-session is where it gets discussed and created. Two steps, in one turn:
+session is where it gets discussed and created. On a `new-session:` turn,
+do steps 1 and 3 in one turn and skip step 2; step 2 runs only when the
+user asks for it from the dialog:
 
 1. **Write your handoff brief into each begun Worklist item's draft**
-   (`applied`, or started). Append to `<state>/worklist-drafts/<id>.md`
+   (`applied`, or started) **that this session worked on**: you read,
+   edited, started or got feedback on it here. A resumed older session
+   sees whatever is started on today's board; an item you didn't touch
+   gets no brief and no mention. Append to `<state>/worklist-drafts/<id>.md`
    a section headed `# Handoff · <YYYY-MM-DD HH:MM> · written by the
    agent in <Provider> session <8-char id>` (that grammar exactly; a
    later reader parses it), written **as you would brief a subagent, in
@@ -826,26 +831,110 @@ session is where it gets discussed and created. Two steps, in one turn:
    that settles it and say where it came from. For a live reading, give
    the time it was observed. For code the new session will edit, name
    the file and symbol so it can inspect the current version.
-   Session-level facts go in step 2, once. The new session negotiates the rest with the
+   Session-level facts go in step 3, once. The new session negotiates the rest with the
    user. (Jon, 2026-11-24: "The handoff
    that you would write is nothing like the handoff that you write when
    you are dispatching to a subagent. It should be like that.")
-2. **Post the suggestion.** `POST /__sessions/suggest` with
-   `{"name": …, "whatsNext": …}` (same curl shape as the other POST
-   routes). The Sessions tab opens the New session dialog filled in with
-   both. **They are suggestions for the user to edit, and nothing is
+2. **List the decision candidates, only when asked.** The hand-over
+   leaves this out, and the dialog offers **Look for decisions** (Jon,
+   2026-12-04: "the whole thing should be optional"). That button sends a
+   `decision-candidates:` turn to the session being left. On it, do this
+   step alone: don't rewrite the brief or the item drafts. Then re-post
+   the suggestion (step 3) with the same `name` and `whatsNext` you posted
+   before, plus `decisions`. Post even when you find none, without
+   `decisions`, so the dialog can say none were found. The dialog then
+   updates only its candidate list, keeping the user's edits.
+
+   **Start from the running list.** Read
+   `<state>/decision-candidates/<8-char session id>.md`, which you kept
+   during the session (§Decision notes, "Note candidates as they're
+   settled"). Then do one quick pass over the session for anything it
+   missed. Don't search the whole session again from scratch: the list
+   exists so this step is fast (Jon, 2026-12-04: "pretty slow to do the
+   processing").
+
+   **The test is broad: anything this session settled that should outlast
+   it.** That means anything a later session would otherwise get wrong, ask
+   about again, or argue over again. Don't narrow it to kinds: a choice
+   between designs, a rule the user stated, a direction the user corrected,
+   and much else can qualify. When in doubt, offer it, because the user
+   decides which go (Jon, 2026-12-04, after two standing rules he'd stated
+   weren't offered: "I don't want to go down the rabbit hole of trying to
+   enumerate them"). A finding or a to-do with nothing settled about it is
+   not a candidate.
+
+   Check each against `docs/decisions/` (grep it and `/__search`),
+   including each note's "Revisit when" line, and give it one `kind`:
+   - `new`: no note covers it. A rule already written into an
+     instructions file is still `new` when no note records why: the note
+     keeps the user's words and the reason.
+   - `update`: it amends a note, for example new evidence that meets
+     the note's "Revisit when" line. Set `note` to that file's name.
+   - `covered`: a note already says it. Set `note` to that file's name.
+
+   Where the project has no `docs/decisions/` yet, every candidate is
+   `new`.
+
+   **Each `brief` is short Markdown, about 150 words at most,** because
+   the dialog renders it and the new session writes the note from it:
+   - `**Question.**`, `**Choice.**`, `**Rejected.**` and `**Evidence.**`
+     as bold lead-ins, separated by blank lines;
+   - a bullet for each alternative and each piece of evidence;
+   - the user's own words where they settled it.
+
+   Point at the evidence rather than copying it in: turn times, a trace
+   line, a commit, an issue, the query that finds it. The new session
+   gathers the full numbers when it writes the note. A session that
+   settled nothing has no candidates: send none rather than a weak one.
+3. **Post the suggestion.** `POST /__sessions/suggest` with
+   `{"name": …, "whatsNext": …, "decisions": [{"title": …, "kind": …,
+   "note": …, "brief": …}]}` (same curl shape as the other POST routes;
+   omit `decisions` on a `new-session:` turn and when there are none).
+   The Sessions tab opens the New session dialog with the name and your
+   brief, which it shows read-only; the user adds their own words in a box
+   below it. When `decisions` arrive, the dialog lists the `new` and
+   `update` candidates by title, none ticked, each with its brief folded
+   away; `covered` ones aren't shown. The ones the user ticks go to the new
+   session. After a `decision-candidates:` turn, say how many candidates you
+   sent and that the user picks which go. **They are suggestions for the user to edit, and nothing is
    created until the user clicks Create.** Say so: "I've filled in a
-   suggested name and brief; edit them to say it your way, then click
-   **Create**." Write `whatsNext` in the user's terms, framing the new
-   work. When handing over an open question, say what observation would
+   suggested name and brief; edit the name, add anything of your own
+   below the brief, then click **Create**." Write `whatsNext` in the user's terms, framing the new
+   work.
+
+   **Format `whatsNext` as Markdown with white space and lists:** the
+   dialog renders it, and one long paragraph is hard to read (Jon,
+   2026-12-04: "more nicely formatted with white space and list").
+   - Open with two or three sentences: where the work stands and what the
+     new session is for.
+   - Then short sections, each a bold lead-in line or a `###` heading,
+     separated by blank lines: the begun items, session-level facts, work
+     discussed that never became an item, open questions.
+   - Use a bullet for each item, fact or idea, and a numbered list for
+     open questions, each with what would settle it.
+   - Keep each bullet to one point; put ids, paths and commits in
+     backticks.
+
+   **Write `whatsNext` fresh at each hand-over, in this shape.** Don't
+   re-post or patch a body from an earlier post. A session resumed after
+   this rule changed has to re-read this section, or it will reuse its
+   old one-paragraph brief (2026-12-04: session `b83a76bd` patched its
+   earlier body with `jq` and re-posted it unformatted). The one exception
+   is a `decision-candidates:` turn, which re-posts the brief unchanged.
+
+   When handing over an open question, say what observation would
    answer it. For a UI question, name the action, what the user expects
    to see, and whether anyone has seen it happen. Name the begun items
    and say each draft ends with your brief, and carry the session-level facts here,
    once, not in every draft (what is running or stopped, stashes,
    whether the pane has reloaded since the last edit, the checks that
-   cover every item); with no begun item, put in it what this session
-   already settled about the work, so the new session doesn't have to
-   rediscover it.
+   cover every item). **Always carry the work discussed that never
+   became an item:** what was settled about it, the open questions and
+   what would answer each, plans agreed but not yet proposed, and ideas
+   weighed and set aside, with why. Without this, the new session would
+   have to rediscover them. A settled choice that meets the decision-note
+   bar goes in `decisions` (step 2) and gets one line here pointing at
+   it.
 
 **On no**, carry on here: propose the item or file the issue as usual.
 
@@ -859,6 +948,104 @@ session to resume reads titles, so err toward verbose and descriptive:
   issue number such as `#412`), not only verbs.
 - Leave out ephemera (today's date, "part 2") unless they distinguish
   the session.
+
+## Decision notes
+
+A decision note is one short file recording something settled, with
+the evidence and the reason behind it, that someone would otherwise get
+wrong, re-argue or re-derive: a choice between alternatives, a rule the
+user set, a direction corrected. Notes live in `docs/decisions/`, one per decision,
+indexed in that folder's `README.md`. A note records what was chosen,
+what was rejected and the numbers that settled it. A design doc
+describes how something works. An issue tracks work; a decision doesn't
+sit open waiting for someone to close it.
+
+**Note candidates as they're settled.** When the user settles
+something during the session (they choose between options, state a rule,
+correct a direction), append one entry to
+`<state>/decision-candidates/<8-char session id>.md` at that moment,
+while the evidence is in hand:
+
+```markdown
+## <the decision, as a statement>
+- When: <YYYY-MM-DD HH:MM>, <the turn or item>
+- Words: "<the user's own words that settled it>"
+- Evidence: <a pointer: trace line, commit, issue, query>
+```
+
+Use the Write or Edit tool. It takes seconds and writes nothing to the
+repo. At a `decision-candidates:` turn this list is the starting point
+(§Suggest a fresh session, step 2). Entries the user doesn't tick stay in
+the file; they are not offered again unless asked.
+
+**When a new session's first turn carries "Decision notes to record
+now"**, the user chose those when the last session ended. Record them in
+your first reply, before the framing discussion the turn asks for:
+
+- **In workflow mode**, propose each as a Worklist item: id
+  `decision-<slug>`, `files` the note and `docs/decisions/README.md`,
+  the draft's `# Before` the brief as handed over and `# After` the note
+  you will write. Don't write the note until it is started.
+- **In freestyle mode** (no Worklist), write each note directly and say
+  which files you wrote.
+- **`kind: update`** amends the named note: add the new evidence, and
+  change its status line if the decision itself changed. If the new
+  evidence reverses it, write a new note instead and mark the old one
+  `Status: superseded by <file> (YYYY-MM-DD)`. Don't rewrite history.
+- **A brief whose evidence is thin:** say what's missing in the item
+  rather than inventing it.
+
+**Name a note** `YYYY-MM-DD-<slug>.md`, dated the day the decision was
+made, not the day it was written. Add it to the README's index, newest
+first. Keep it to about five minutes' reading. The format:
+
+```markdown
+# <the decision, as a statement>
+
+Status: decided YYYY-MM-DD · revisit <when>
+
+**Question:** what was being decided.
+
+**Decision:** what we chose.
+
+**Evidence:** the numbers and where they came from (a report, a query, a commit).
+
+**Alternatives:** each option not taken, and why.
+
+**Revisit when:** the condition that should reopen it, if any.
+```
+
+**The project's first note also creates `docs/decisions/README.md`.**
+Write it from this template; the index starts with that first note:
+
+```markdown
+# Decisions
+
+One short file per decision: a choice between alternatives, with the
+evidence behind it, that someone would otherwise re-argue or re-derive.
+Decisions live here rather than in issues, so the tracker stays for work
+and reports, and a decision doesn't sit open waiting for someone to
+close it.
+
+A decision note is not a design doc. Design docs describe how something
+works. A decision note records what was chosen, what was rejected, and
+the numbers that settled it.
+
+## Writing one
+
+Name it `YYYY-MM-DD-<slug>.md`, dated the day the decision was made, and
+add it to the index below, newest first. Keep it short. Five minutes is
+the target. Use the format in Bram's conventions
+(`.claude/bram-reference/environment.md` §Decision notes).
+
+**Superseding.** Don't rewrite an old note. Write a new one, and change
+the old one's status line to `Status: superseded by <file> (YYYY-MM-DD)`.
+The history of why is the point.
+
+## Index
+
+- [YYYY-MM-DD — <the decision>](<file>.md)
+```
 
 ## Saving a task
 

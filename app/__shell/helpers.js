@@ -2023,7 +2023,7 @@ function __bramCreateNewSessionNow(provider, title, pairWith) {
 // goes out as a plain toTurn, which the host's boot hold delivers as the new
 // session's first turn. Plain, so a ticked Worklist row can't turn it into
 // item feedback (the prototype's first run did).
-window.__bramNewSessionBrief = function (words, predecessor) {
+window.__bramNewSessionBrief = function (words, predecessor, decisions) {
   var prev = predecessor && predecessor.id
     ? "the session I just left (" + String(predecessor.provider || "") + " " + predecessor.id +
       (predecessor.title ? ', "' + predecessor.title + '"' : "") + ")"
@@ -2035,17 +2035,80 @@ window.__bramNewSessionBrief = function (words, predecessor) {
     prev += ", whose latest turns Bram wrote to `" + predecessor.digest +
       "` in its state folder (`.bram/`; the header names the full transcript if you need more)";
   }
+  var ds = Array.isArray(decisions) ? decisions : [];
+  var decisionLines = [];
+  if (ds.length) {
+    decisionLines.push("Decision notes to record now (chosen when the last session ended; record each as your conventions' decision-notes rule describes):");
+    ds.forEach(function (d) {
+      decisionLines.push("");
+      decisionLines.push("### " + String(d.title || ""));
+      decisionLines.push(d.kind === "update" ? "Kind: update to `" + String(d.note || "") + "`" : "Kind: new note");
+      decisionLines.push("");
+      decisionLines.push(String(d.brief || ""));
+    });
+    decisionLines.push("");
+  }
   return [
     "You're starting a new session for this line of work, in my words:",
     "",
     String(words || "").trim(),
     "",
+  ].concat(decisionLines, [
     "Before anything else, build your context for it. Search the project history (/__search; the port is in .bram/.bram-port) for what bears on it, and read " + prev + " where it's relevant.",
     "",
-    "Then tell me what you found, with citations; what you looked for and didn't find; and what you think should frame this work. Don't change files or propose worklist items yet. We'll settle the framing together first.",
-  ].join("\n");
+    "Then tell me what you found, with citations; what you looked for and didn't find; and what you think should frame this work. " + (ds.length
+      ? "Don't change files or propose other worklist items yet; record the decision notes above now. We'll settle the framing together first."
+      : "Don't change files or propose worklist items yet. We'll settle the framing together first."),
+  ]).join("\n");
 };
-window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor) {
+// new-session-form-decision-candidates: pure helpers for the dialog's candidate list.
+// Jon, 2026-12-04: nothing is ticked for him ("It's my choice"), and a
+// candidate an existing note already covers isn't shown at all.
+window.__bramShownDecisions = function (decisions) {
+  return (decisions || []).filter(function (d) { return d && d.kind !== "covered"; });
+};
+window.__bramDecisionTicksFor = function (decisions) {
+  return (decisions || []).map(function () { return false; });
+};
+window.__bramSetTick = function (ticks, i, on) {
+  return (ticks || []).map(function (t, j) { return j === i ? !!on : t; });
+};
+window.__bramTickedDecisions = function (decisions, ticks) {
+  return (decisions || []).filter(function (d, i) { return d && !!(ticks && ticks[i]); });
+};
+// The agent's brief is shown read-only; what the user types goes in its own
+// box and is appended, so the agent's words and the user's stay distinct.
+window.__bramComposeNext = function (suggested, agentBrief, mine) {
+  var own = String(mine || "").trim();
+  if (!suggested) return own;
+  var brief = String(agentBrief || "").trim();
+  if (!own) return brief;
+  return brief + "\n\nFrom me:\n\n" + own;
+};
+window.__bramNewSessionMinePlaceholder = function (suggested) {
+  return suggested
+    ? "Anything to add to the agent's brief? (optional, in your own words)"
+    : "What's next? (optional, in your own words)";
+};
+// Looking for decisions is optional and on request (Jon, 2026-12-04: "it
+// takes a while to generate this form now ... it's my call"). The dialog's
+// button asks the session being left, which is still running; its answer
+// arrives as a second suggestion that fills only the candidate list.
+window.__bramDecisionCandidatesTurn = function () {
+  return (
+    "decision-candidates: I'd like decision candidates for the session I'm " +
+    "leaving. List them as the conventions say (§Suggest a fresh session, " +
+    "step 2) and post them to /__sessions/suggest with the same name and " +
+    "brief you suggested. Don't rewrite the brief, and post even if you find " +
+    "none (no decisions field), so the dialog can say so."
+  );
+};
+window.__bramRequestDecisionCandidates = function () {
+  try { window.__bramIframeTrace("new-session-client", { op: "decisions-requested" }); } catch (e) {}
+  if (typeof window.toTurn === "function") window.toTurn(window.__bramDecisionCandidatesTurn());
+  return true;
+};
+window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor, decisions, offeredDecisions) {
   var said = String(words || "").trim();
   // provider-session-pair-offer: a dialog opened from the pair offer creates
   // a session that goes with the offered one, and its brief points there.
@@ -2070,7 +2133,12 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
   };
   window.__bramCreateNewSession(provider, name, offer, onGo).then(function () {
     if (!said) return;
-    var brief = window.__bramNewSessionBrief(said, predecessor);
+    var ticked = Array.isArray(decisions) ? decisions : [];
+    var offeredList = Array.isArray(offeredDecisions) ? offeredDecisions : [];
+    var offered = offeredList.length;
+    var tickedTitles = ticked.map(function (d) { return d.title; });
+    var unticked = offeredList.map(function (d) { return d.title; }).filter(function (t) { return tickedTitles.indexOf(t) < 0; });
+    var brief = window.__bramNewSessionBrief(said, predecessor, ticked);
     window.__bramIframeTrace("new-session-client", {
       op: "first-message-queued",
       provider: String(provider || ""),
@@ -2078,6 +2146,14 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
       briefLength: brief.length,
       predecessor: (predecessor && predecessor.id) || "",
     });
+    if (offered > 0) {
+      window.__bramIframeTrace("new-session-client", {
+        op: "decisions-sent",
+        ticked: ticked.length,
+        offered: offered,
+        unticked: unticked,
+      });
+    }
     window.toTurn(brief);
   }).catch(function (e) {
     if (window.__bramIsEndWorkCancel(e)) return;
@@ -23333,7 +23409,10 @@ window.__bramSessionContextNewSessionTurn = function () {
     "new-session: I clicked Start a new session. Hand the work over as the " +
     "conventions say (§Suggest a fresh session, hand-over step): write your " +
     "handoff brief into each begun Worklist item's draft, then post the New " +
-    "session suggestion. Don't start the work here."
+    "session suggestion. Write the brief fresh, not from an earlier post, " +
+    "and format it with white space and lists (§Suggest a fresh session, " +
+    "step 3). Don't look for decision candidates now; I'll ask from the " +
+    "dialog if I want them. Don't start the work here."
   );
 };
 window.__bramSessionContextNewSession = function (ctx, title) {
@@ -23341,17 +23420,26 @@ window.__bramSessionContextNewSession = function (ctx, title) {
     try { window.__bramIframeTrace("new-session-client", { op: "brief-requested" }); } catch (e) {}
     window.toTurn(window.__bramSessionContextNewSessionTurn());
     window.__bramGateGoTranscript();
-    return;
+    // The footer dims its button until the suggestion arrives (Jon,
+    // 2026-12-04: "the Start new session button should dim when clicked").
+    return Date.now();
   }
   try { window.__bramIframeTrace("new-session-client", { op: "brief-fallback" }); } catch (e) {}
   var name = "continue: " + (title || "this session");
-  return window
+  // No agent turn: the dialog opens at once, so the button needn't dim.
+  window
     .fetch("/__sessions/suggest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: name, whatsNext: "" }),
     })
     .catch(function () {});
+  return 0;
+};
+// The footer's button label while the agent writes the brief. Reads only
+// its argument (check-bound-helpers).
+window.__bramNewSessionButtonLabel = function (requestedAt) {
+  return requestedAt ? "Writing the brief…" : "Start a new session";
 };
 
 // context-dialog-measured-compaction-range (Jon, 2026-11-23): the context
@@ -23445,6 +23533,17 @@ window.__bramEnforcementUpdate = function (paused) {
 // pane reload or replayed event never re-opens a consumed suggestion.
 window.__bramSessionSuggestPending = null;
 window.__bramSessionSuggestSubscribers = new Set();
+window.__bramSessionSuggestArrivedSubscribers = new Set();
+// One factory, returned every time (see __bramSessionSuggestFactory below
+// for why a fresh function per call resubscribes on every render).
+window.__bramSessionSuggestArrivedFactory = function (emit) {
+  var fire = function (v) { emit(v); };
+  window.__bramSessionSuggestArrivedSubscribers.add(fire);
+  return function () { window.__bramSessionSuggestArrivedSubscribers.delete(fire); };
+};
+window.__bramSubscribeSessionSuggestArrived = function () {
+  return window.__bramSessionSuggestArrivedFactory;
+};
 window.__bramSessionSuggestLastAt = 0;
 window.__bramSessionSuggestIngest = function (payload) {
   try {
@@ -23453,11 +23552,24 @@ window.__bramSessionSuggestIngest = function (payload) {
     if (!at || Date.now() - at > 60000 || at <= window.__bramSessionSuggestLastAt) return;
     window.__bramSessionSuggestLastAt = at;
     var sug = { at: at, name: String(p.name || ""), whatsNext: String(p.whatsNext || "") };
+    // new-session-form-decision-candidates: decisions ride along when the host sends any.
+    if (Array.isArray(p.decisions) && p.decisions.length) {
+      sug.decisions = p.decisions.map(function (d) {
+        d = d || {};
+        return { title: String(d.title || ""), kind: String(d.kind || "new"), note: String(d.note || ""), brief: String(d.brief || "") };
+      });
+    }
     var delivered = false;
     window.__bramSessionSuggestSubscribers.forEach(function (fn) {
       try { fn(sug); delivered = true; } catch (e) {}
     });
     if (!delivered) window.__bramSessionSuggestPending = sug;
+    // Tell the footer a suggestion arrived, so its dimmed button comes back.
+    // A separate set: a listener in __bramSessionSuggestSubscribers would
+    // count as delivery and the Sessions tab would lose a held suggestion.
+    window.__bramSessionSuggestArrivedSubscribers.forEach(function (fn) {
+      try { fn({ at: at }); } catch (e) {}
+    });
     if (String(window.location.hash || "").indexOf("/sessions") < 0) window.location.hash = "#/sessions";
   } catch (e) {}
 };

@@ -12,6 +12,11 @@
   var.newSessionSuggested="{false}"
   var.newSessionSuggestedName=""
   var.newSessionSuggestedNext=""
+  var.newSessionDecisions="{[]}"
+  var.newSessionDecisionTicks="{[]}"
+  var.newSessionDecisionOpen="{[]}"
+  var.newSessionDecisionsPending="{false}"
+  var.newSessionDecisionsSearched="{false}"
   var.pendingDeletes="{loadPendingSessionDeletes()}"
   var.pendingRenames="{loadPendingSessionRenames()}"
   var.lastDeleteId="{null}"
@@ -202,11 +207,24 @@
     listenTo="{sessionSuggestEvt.value &amp;&amp; sessionSuggestEvt.value.at}">
     <event name="didChange">
       const s = sessionSuggestEvt.value || null;
-      if (s) {
+      if (s &amp;&amp; newSessionOpen &amp;&amp; newSessionDecisionsPending) {
+        // The answer to Look for decisions: fill only the candidate list, so
+        // the user's edits to the name and their own words survive.
+        newSessionDecisions = window.__bramShownDecisions(s.decisions);
+        newSessionDecisionTicks = window.__bramDecisionTicksFor(newSessionDecisions);
+        newSessionDecisionOpen = [];
+        newSessionDecisionsPending = false;
+        newSessionDecisionsSearched = true;
+      } else if (s) {
         newSessionDraft = s.name;
         newSessionNext = s.whatsNext;
         newSessionSuggestedName = s.name;
         newSessionSuggestedNext = s.whatsNext;
+        newSessionDecisions = window.__bramShownDecisions(s.decisions);
+        newSessionDecisionTicks = window.__bramDecisionTicksFor(newSessionDecisions);
+        newSessionDecisionOpen = [];
+        newSessionDecisionsPending = false;
+        newSessionDecisionsSearched = newSessionDecisions.length > 0;
         newSessionSuggested = true;
         newSessionOpen = true;
         window.__bramSuggestTrace('suggest-opened', true, s.name, s.whatsNext, s.name, s.whatsNext);
@@ -217,14 +235,14 @@
   <ModalDialog
     id="newSessionDialog"
     when="{newSessionOpen}"
-    onClose="window.__bramClearPairOfferForCreate(); window.__bramSuggestTrace('suggest-cancelled', newSessionSuggested, newSessionDraft, newSessionNext, newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent')"
+    onClose="window.__bramClearPairOfferForCreate(); window.__bramSuggestTrace('suggest-cancelled', newSessionSuggested, newSessionDraft, newSessionNext, newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent')"
     title="New session">
     <VStack gap="$space-3" padding="$space-4">
       <Text
         when="{newSessionSuggested}"
         fontWeight="$fontWeight-bold"
         fontSize="$fontSize-sm"
-        value="Suggested by the agent. Edit the name and what's next to say it your way, then click Create." />
+        value="Suggested by the agent. Edit the name, read the agent's brief, add anything of your own below it, then click Create." />
       <TextBox
         id="newSessionBox"
         width="*"
@@ -235,26 +253,113 @@
         spellCheck="{false}"
         autoCapitalize="off"
         onDidChange="(v) => newSessionDraft = v" />
+      <!-- new-session-form-decision-candidates (Jon, 2026-12-04: "let's not
+           dump the agent's brief into a text area ... it can just be marked
+           down"): the agent's brief renders read-only, bounded and scrolling;
+           the editor below holds only the user's own words, appended on Create
+           (window.__bramComposeNext).
+           https://www.xmlui.org/docs/reference/components/Markdown -->
+      <VStack when="{newSessionSuggested}" gap="$space-1">
+        <Text fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" value="The agent's brief" />
+        <VStack
+          maxHeight="320px"
+          overflowY="auto"
+          padding="$space-2"
+          border="1px solid $borderColor"
+          borderRadius="$borderRadius">
+          <Markdown content="{newSessionNext}" interpolateBindings="false" allowHtml="false" />
+        </VStack>
+      </VStack>
       <IsolatedDraftEditor
         id="newSessionNextEditor"
-        placeholder="What's next? (optional, in your own words)"
-        initialValue="{newSessionNext}"
+        placeholder="{window.__bramNewSessionMinePlaceholder(newSessionSuggested)}"
+        initialValue=""
         resize="vertical"
         minRows="4"
         maxRows="16"
         width="100%"
         voiceTarget="new-session"
         voiceTooltip="Dictate what's next" />
+      <!-- new-session-form-decision-candidates. Open state is keyed by index in a
+           dialog var, not ExpandableItem (positional state in Items loops).
+           https://www.xmlui.org/docs/reference/components/Checkbox
+           https://www.xmlui.org/docs/reference/components/Items
+           https://www.xmlui.org/docs/reference/components/Markdown -->
+      <!-- Looking for decisions is optional and on request: the button asks
+           the session being left (window.__bramRequestDecisionCandidates), and
+           its answer fills only this list. -->
+      <VStack when="{newSessionSuggested}" gap="$space-2">
+        <Text fontWeight="$fontWeight-bold" value="Decision candidates" />
+        <HStack
+          when="{!newSessionDecisionsSearched &amp;&amp; !newSessionDecisionsPending}"
+          gap="$space-2"
+          verticalAlignment="center">
+          <Button
+            label="Look for decisions"
+            size="sm"
+            variant="outlined"
+            onClick="newSessionDecisionsPending = window.__bramRequestDecisionCandidates()" />
+          <Text
+            width="*"
+            color="$textColor-secondary"
+            fontSize="$fontSize-sm"
+            value="Optional. The agent looks back over this session for settled choices worth recording as decision notes. It takes a minute or two." />
+        </HStack>
+        <!-- A spinner while the agent looks (Jon, 2026-12-04); delay 0 so it
+             shows at once. https://www.xmlui.org/docs/reference/components/Spinner -->
+        <Theme size-Spinner="1.25em">
+          <HStack when="{newSessionDecisionsPending}" gap="$space-2" verticalAlignment="center">
+            <Spinner delay="0" />
+            <Text
+              width="*"
+              color="$textColor-secondary"
+              fontSize="$fontSize-sm"
+              value="The agent is looking back over this session for decisions…" />
+          </HStack>
+        </Theme>
+        <Text
+          when="{newSessionDecisionsSearched &amp;&amp; newSessionDecisions.length === 0}"
+          color="$textColor-secondary"
+          fontSize="$fontSize-sm"
+          value="The agent found no decisions that aren't already recorded." />
+        <Text
+          when="{newSessionDecisions.length > 0}"
+          color="$textColor-secondary"
+          fontSize="$fontSize-sm"
+          value="Choices this session settled. Tick any you want recorded; the new session writes each as a decision note." />
+        <Items data="{newSessionDecisions}">
+          <VStack gap="$space-1">
+            <!-- Rows wrap: the title takes the row's remaining width
+                 (width="*"), so long titles wrap instead of running off.
+                 The checkbox and title share a row centred on each other, so
+                 the box sits on the title, not above it (Jon, 2026-12-04);
+                 Show brief goes on its own line below.
+                 https://www.xmlui.org/docs/layout -->
+            <HStack gap="$space-2" verticalAlignment="center">
+              <Checkbox
+                initialValue="{newSessionDecisionTicks[$itemIndex]}"
+                onDidChange="(v) => newSessionDecisionTicks = window.__bramSetTick(newSessionDecisionTicks, $itemIndex, v)" />
+              <Text width="*" value="{$item.title}" />
+            </HStack>
+            <Button
+              variant="ghost"
+              size="xs"
+              label="{newSessionDecisionOpen.includes($itemIndex) ? 'Hide brief' : 'Show brief'}"
+              onClick="newSessionDecisionOpen = window.__bramToggleInArray(newSessionDecisionOpen, $itemIndex)" />
+            <Markdown when="{newSessionDecisionOpen.includes($itemIndex)}" content="{$item.brief}" interpolateBindings="false" allowHtml="false" />
+          </VStack>
+        </Items>
+      </VStack>
       <Text
         color="$textColor-secondary"
         fontSize="$fontSize-sm"
         value="Create stops the running agent and starts a new session with this name. If you say what's next, the new session builds its context from your words (project history, and the session you're leaving), reports what it found, and waits for you to settle the framing together. The current session stays in the list, resumable." />
       <HStack horizontalAlignment="end" gap="$space-2">
-        <Button label="Cancel" variant="outlined" onClick="window.__bramClearPairOfferForCreate(); window.__bramSuggestTrace('suggest-cancelled', newSessionSuggested, newSessionDraft, newSessionNextEditor.getValue(), newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent')" />
+        <Button label="Cancel" variant="outlined" onClick="window.__bramClearPairOfferForCreate(); window.__bramSuggestTrace('suggest-cancelled', newSessionSuggested, newSessionDraft, newSessionNextEditor.getValue(), newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent')" />
         <Button
           label="Create"
           enabled="{newSessionDraft &amp;&amp; newSessionDraft.trim().length > 0}"
-          onClick="let name = newSessionDraft; let next = newSessionNextEditor.getValue(); window.__bramSuggestTrace('suggest-created', newSessionSuggested, name, next, newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent'); window.__bramCreateNewSessionClick(currentProvider, name, toast, next, window.__bramCurrentSessionOf(sessionsFirstPage.value))" />
+          onClick="let name = newSessionDraft; let next = window.__bramComposeNext(newSessionSuggested, newSessionNext, newSessionNextEditor.getValue()); let offered = newSessionDecisions; let ticked = window.__bramTickedDecisions(newSessionDecisions, newSessionDecisionTicks); window.__bramSuggestTrace('suggest-created', newSessionSuggested, name, next, newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent'); window.__bramCreateNewSessionClick(currentProvider, name, toast, next, window.__bramCurrentSessionOf(sessionsFirstPage.value), ticked, offered)" />
       </HStack>
     </VStack>
   </ModalDialog>
@@ -289,7 +394,7 @@
         variant="solid"
         size="sm"
         tooltip="Start a fresh session and make it current"
-        onClick="newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionOpen = true" />
+        onClick="newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; newSessionOpen = true" />
     </HStack>
     <!-- sessions-search-all-providers (Jon, 2026-11-25): no provider header.
          The tab follows the agent dropdown, so "Auto-detected provider" only

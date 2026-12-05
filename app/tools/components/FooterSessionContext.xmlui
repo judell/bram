@@ -64,7 +64,25 @@
       verticalAlignment="center"
       var.ctx="{window.__bramSessionContextPick(sessionContextEvt.value, sessionSize.value &amp;&amp; sessionSize.value.context, window.__bramSessionContextKey(window.__bramCurrentSessionOf(ctxSessions.value)))}"
       var.dismissedBoundaryMs="{0}"
+      var.briefRequestedAt="{0}"
       var.infoKey="{''}">
+      <!-- The Start a new session button dims from the click until the
+           suggestion arrives (Jon, 2026-12-04), or for three minutes at most
+           if the agent never posts one, so it can't stay dim for good.
+           https://www.xmlui.org/docs/reference/components/PushSource
+           https://www.xmlui.org/docs/reference/components/Timer -->
+      <PushSource
+        id="suggestArrivedEvt"
+        initial="{null}"
+        subscribe="{window.__bramSubscribeSessionSuggestArrived()}" />
+      <ChangeListener
+        listenTo="{suggestArrivedEvt.value &amp;&amp; suggestArrivedEvt.value.at}"
+        onDidChange="() => { briefRequestedAt = 0; }" />
+      <Timer
+        enabled="{briefRequestedAt > 0}"
+        initialDelay="180000"
+        once="true"
+        onTick="briefRequestedAt = 0" />
       <!-- context-dialog-measured-compaction-range: where the agent has
            compacted on its own in this project, for the context dialog's
            sentence and its Details table. Fetched the first time a dialog
@@ -120,10 +138,11 @@
 **Session handoff.** The agent suggests a name and an opening brief for the next session. You can edit both before choosing **Create**." />
           </property>
           <Button
-            label="Start a new session"
+            label="{window.__bramNewSessionButtonLabel(briefRequestedAt)}"
+            enabled="{!briefRequestedAt}"
             size="xs"
             variant="outlined"
-            onClick="window.__bramSessionContextNewSession(ctx, $props.sessionTitle)" />
+            onClick="briefRequestedAt = window.__bramSessionContextNewSession(ctx, $props.sessionTitle)" />
         </Tooltip>
         <Button
           label="✕"

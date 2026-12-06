@@ -1097,10 +1097,22 @@ the file; they are not offered again unless asked.
 now"**, the user chose those when the last session ended. Record them in
 your first reply, before the framing discussion the turn asks for:
 
-- **In workflow mode**, propose each as a Worklist item: id
-  `decision-<slug>`, `files` the note and `docs/decisions/README.md`,
-  the draft's `# Before` the brief as handed over and `# After` the note
-  you will write. Don't write the note until it is started.
+- **In workflow mode**, propose each note as a Worklist item: id
+  `decision-<slug>`, `files` **only the note**, the draft's `# Before`
+  the brief as handed over and `# After` the note you will write. Don't
+  write the note until it is started.
+- **The README index is one more item,** `decision-notes-index`, whose
+  only file is `docs/decisions/README.md`; its draft lists the index line
+  for every new note in the batch, newest first (and, for a project's
+  first note, says it creates the README from the template below). No
+  two of these items share a file, so the user can start the whole batch
+  in one click and each item can go to its own subagent; one started
+  item per file would refuse a batch whose items all listed the README
+  (Jon, 2026-12-06: "touching the readme was a separate step which
+  enabled parallelization"). Commit the index item last, or with the
+  notes, so no index line points at a note that isn't committed. An
+  `update` to an existing note needs no index item. The same split holds
+  whenever you're asked to write several notes, not only here.
 - **In freestyle mode** (no Worklist), write each note directly and say
   which files you wrote.
 - **`kind: update`** amends the named note: add the new evidence, and

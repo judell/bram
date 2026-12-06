@@ -17,12 +17,22 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 **Decision:** what we chose.
 
-**Evidence:** the numbers and where they came from (a report, a trace query, a commit).
+<details>
+<summary><b>Evidence</b></summary>
 
-**Alternatives:** each option not taken, and why.
+- the numbers and where they came from (a report, a trace query, a commit)
+</details>
+
+<details>
+<summary><b>Alternatives</b></summary>
+
+- each option not taken, and why
+</details>
 
 **Revisit when:** the condition that should reopen it, if any.
 ```
+
+Evidence and Alternatives are folded: the reader comes for the question, the decision and when to revisit it, and opens the folds when the decision is questioned (Jon, 2026-12-06).
 
 **Superseding.** Don't rewrite an old note. Write a new one, and change the old one's status line to `Status: superseded by <file> (YYYY-MM-DD)`. The history of why is the point.
 

@@ -1112,7 +1112,14 @@ your first reply, before the framing discussion the turn asks for:
 
 **Name a note** `YYYY-MM-DD-<slug>.md`, dated the day the decision was
 made, not the day it was written. Add it to the README's index, newest
-first. Keep it to about five minutes' reading. The format:
+first. Keep it to about five minutes' reading.
+
+**Fold Evidence and Alternatives** in `<details>` blocks, as below. The
+reader comes for the question, the decision and when to revisit it; the
+evidence and the options not taken are there for when the decision is
+questioned (Jon, 2026-12-06: "decision notes should fold evidence and
+alternatives"). The folds close on GitHub and in Bram's file preview.
+The format:
 
 ```markdown
 # <the decision, as a statement>
@@ -1123,9 +1130,17 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 **Decision:** what we chose.
 
-**Evidence:** the numbers and where they came from (a report, a query, a commit).
+<details>
+<summary><b>Evidence</b></summary>
 
-**Alternatives:** each option not taken, and why.
+- the numbers and where they came from (a report, a query, a commit)
+</details>
+
+<details>
+<summary><b>Alternatives</b></summary>
+
+- each option not taken, and why
+</details>
 
 **Revisit when:** the condition that should reopen it, if any.
 ```

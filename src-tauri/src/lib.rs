@@ -53481,6 +53481,66 @@ fn st_is_local_command_text(text: &str) -> bool {
         || t.starts_with("<local-command-caveat>")
 }
 
+fn st_command_note(display: String) -> serde_json::Value {
+    serde_json::json!({
+        "role": "system",
+        "notification": true,
+        "command": true,
+        "text": display,
+        "entries": [ { "kind": "text", "text": display } ],
+        "images": [],
+    })
+}
+
+// transcript-shell-command-note: a `!` command typed in Claude Code is
+// written as a user record `<bash-input>cmd</bash-input>`, then one holding
+// `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>`. Same treatment
+// as a slash command: a quiet command note, never a "You" bubble. The format
+// is Claude Code's own; no other provider's session records the user's
+// shell commands, so there is nothing to reclassify for them.
+fn st_shell_command_turn(text: &str) -> Option<serde_json::Value> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<bash-input>") {
+        return None;
+    }
+    let cmd = st_command_frame_value(trimmed, "bash-input")?;
+    if cmd.is_empty() {
+        return None;
+    }
+    Some(st_command_note(format!("! {}", cmd)))
+}
+
+const ST_SHELL_OUTPUT_CAP: usize = 200;
+
+// The output half, folded into the command note by the same path as
+// slash-command stdout. Claude Code's empty-output placeholder reads as no
+// output. A `!` command can print pages, so the note keeps the first
+// ST_SHELL_OUTPUT_CAP characters; the full text stays in the session file.
+fn st_shell_output_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<bash-stdout>") && !trimmed.starts_with("<bash-stderr>") {
+        return None;
+    }
+    let parts: Vec<String> = ["bash-stdout", "bash-stderr"]
+        .iter()
+        .filter_map(|tag| st_command_frame_value(trimmed, tag))
+        .map(|raw| st_clean_command_output(&raw))
+        .filter(|s| !s.is_empty() && s != "(Bash completed with no output)")
+        .collect();
+    let joined = parts.join(" ");
+    if joined.chars().count() > ST_SHELL_OUTPUT_CAP {
+        let cut: String = joined.chars().take(ST_SHELL_OUTPUT_CAP).collect();
+        Some(format!("{}\u{2026}", cut.trim_end()))
+    } else {
+        Some(joined)
+    }
+}
+
+fn st_clean_command_output(raw: &str) -> String {
+    let cleaned = String::from_utf8_lossy(&strip_ansi(raw.as_bytes())).to_string();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn st_slash_command_turn(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim_start();
     if !st_starts_command_frame(trimmed) {
@@ -53496,14 +53556,7 @@ fn st_slash_command_turn(text: &str) -> Option<serde_json::Value> {
     } else {
         format!("{} {}", name, args)
     };
-    Some(serde_json::json!({
-        "role": "system",
-        "notification": true,
-        "command": true,
-        "text": display,
-        "entries": [ { "kind": "text", "text": display } ],
-        "images": [],
-    }))
+    Some(st_command_note(display))
 }
 
 // The stdout half. Deliberately OPAQUE: two observed forms differ entirely --
@@ -53518,9 +53571,7 @@ fn st_command_stdout_text(text: &str) -> Option<String> {
         return None;
     }
     let raw = st_command_frame_value(trimmed, "local-command-stdout")?;
-    let cleaned = String::from_utf8_lossy(&strip_ansi(raw.as_bytes())).to_string();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(collapsed)
+    Some(st_clean_command_output(&raw))
 }
 
 // The notification envelope test, factored out of `st_notification_turn` so
@@ -54677,7 +54728,11 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
             }
             // issue-377: the stdout record folds into the command it belongs
             // to, so one slash command renders as ONE entry rather than two.
-            if let Some(out) = st_command_stdout_text(&text_joined) {
+            // transcript-shell-command-note: a `!` command's output folds the
+            // same way, into the `! cmd` note before it.
+            if let Some(out) =
+                st_command_stdout_text(&text_joined).or_else(|| st_shell_output_text(&text_joined))
+            {
                 let folded = turns
                     .last_mut()
                     .filter(|t| t.get("command").and_then(|v| v.as_bool()) == Some(true))
@@ -54696,18 +54751,16 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                     continue;
                 }
                 // Orphaned stdout (its command record scrolled out of the
-                // window): still a system note, never a "You" bubble.
-                turns.push(serde_json::json!({
-                    "role": "system",
-                    "notification": true,
-                    "command": true,
-                    "text": out,
-                    "entries": [ { "kind": "text", "text": out } ],
-                    "images": [],
-                }));
+                // window): still a system note, never a "You" bubble. An
+                // orphan with no output has nothing to show.
+                if !out.is_empty() {
+                    turns.push(st_command_note(out));
+                }
                 continue;
             }
-            if let Some(cturn) = st_slash_command_turn(&text_joined) {
+            if let Some(cturn) =
+                st_slash_command_turn(&text_joined).or_else(|| st_shell_command_turn(&text_joined))
+            {
                 turns.push(cturn);
                 continue;
             }
@@ -80825,6 +80878,21 @@ mod notification_turn_boundary_tests {
         );
         let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
         assert!(!stats.is_working, "a skill command frame opens no turn");
+    }
+
+    // transcript-shell-command-note: the model answers a `!` command (Claude
+    // Code 2.1.337, demo 2026-12-06 02:17Z; also sessions 2139a94e, 32e1acc8),
+    // so its records open a turn, unlike a slash command's.
+    #[test]
+    fn a_shell_command_after_an_ended_turn_is_working() {
+        let content = format!(
+            "{}{}\n{}\n",
+            ended_turn_then_model_command(),
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.000Z","message":{"role":"user","content":"<bash-input>ls</bash-input>"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.100Z","message":{"role":"user","content":"<bash-stdout>a b</bash-stdout><bash-stderr></bash-stderr>"}}"#
+        );
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working, "the model answers a ! command");
     }
 
     #[test]
@@ -121476,6 +121544,108 @@ mod slash_command_turn_tests {
         let prose = "<command-message>foo</command-message> and some prose";
         assert!(st_slash_command_turn(prose).is_none());
         assert!(!super::st_is_local_command_text(prose));
+    }
+
+    // transcript-shell-command-note: the `!` command records.
+    #[test]
+    fn a_shell_input_record_is_a_command_note() {
+        let raw = "<bash-input> rm -rf /tmp/demo</bash-input>";
+        let t = super::st_shell_command_turn(raw).expect("should reclassify");
+        assert_eq!(t.get("role").and_then(|v| v.as_str()), Some("system"));
+        assert_eq!(t.get("command").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            t.get("text").and_then(|v| v.as_str()),
+            Some("! rm -rf /tmp/demo")
+        );
+        // Not a local command for turn stats: the model answers it.
+        assert!(!super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn the_empty_output_placeholder_reads_as_no_output() {
+        let raw =
+            "<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>";
+        assert_eq!(super::st_shell_output_text(raw).as_deref(), Some(""));
+        assert!(!super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn shell_output_joins_stdout_and_stderr_ansi_stripped() {
+        let raw = "<bash-stdout>hi\n\u{1b}[1mthere\u{1b}[22m</bash-stdout><bash-stderr>warn: x</bash-stderr>";
+        assert_eq!(
+            super::st_shell_output_text(raw).as_deref(),
+            Some("hi there warn: x")
+        );
+        let err_only = "<bash-stdout></bash-stdout><bash-stderr>ls: /nope: No such file or directory</bash-stderr>";
+        assert_eq!(
+            super::st_shell_output_text(err_only).as_deref(),
+            Some("ls: /nope: No such file or directory")
+        );
+    }
+
+    #[test]
+    fn long_shell_output_is_capped_on_a_char_boundary() {
+        let raw = format!(
+            "<bash-stdout>{}</bash-stdout><bash-stderr></bash-stderr>",
+            "→".repeat(500)
+        );
+        let got = super::st_shell_output_text(&raw).unwrap();
+        assert_eq!(got.chars().count(), super::ST_SHELL_OUTPUT_CAP + 1);
+        assert!(got.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn shell_tags_mid_prose_are_left_alone() {
+        let prose = "the record starts <bash-input>ls</bash-input> like that";
+        assert!(super::st_shell_command_turn(prose).is_none());
+        assert!(super::st_shell_output_text(prose).is_none());
+        assert!(!super::st_is_local_command_text(prose));
+    }
+
+    fn shell_record(content: &str) -> String {
+        serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-12-05T20:00:00.000Z",
+            "message": { "role": "user", "content": content },
+        })
+        .to_string()
+    }
+
+    // The screenshot's case: two "You" rows become one quiet note.
+    #[test]
+    fn a_shell_command_and_its_output_parse_to_one_note() {
+        let jsonl = format!(
+            "{}\n{}\n{}\n{}\n",
+            shell_record("<bash-input>rm -rf /tmp/demo</bash-input>"),
+            shell_record("<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>"),
+            shell_record("<bash-input>echo hi</bash-input>"),
+            shell_record("<bash-stdout>hi</bash-stdout><bash-stderr></bash-stderr>"),
+        );
+        let turns = super::st_parse_lines_to_turns(&jsonl);
+        let texts: Vec<&str> = turns
+            .iter()
+            .map(|t| t.get("text").and_then(|v| v.as_str()).unwrap_or(""))
+            .collect();
+        assert_eq!(texts, vec!["! rm -rf /tmp/demo", "! echo hi \u{2192} hi"]);
+        assert!(turns
+            .iter()
+            .all(|t| t.get("role").and_then(|v| v.as_str()) == Some("system")));
+    }
+
+    #[test]
+    fn orphaned_shell_output_is_a_note_and_empty_orphans_vanish() {
+        let jsonl = format!(
+            "{}\n{}\n",
+            shell_record("<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>"),
+            shell_record("<bash-stdout>out</bash-stdout><bash-stderr></bash-stderr>"),
+        );
+        let turns = super::st_parse_lines_to_turns(&jsonl);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].get("text").and_then(|v| v.as_str()), Some("out"));
+        assert_eq!(
+            turns[0].get("role").and_then(|v| v.as_str()),
+            Some("system")
+        );
     }
 
     // Bounded parsing: only a record that STARTS with the frame is claimed.

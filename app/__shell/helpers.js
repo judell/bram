@@ -17726,9 +17726,13 @@ window.__bramCountOccurrences = function (text, needle) {
 // feeds to FindableList as `data` (undecorated — __bramFindPlan owns the search
 // decoration). Head block (message + stats) then one per file diff. Stable `id`
 // keys the inner List in the no-search pass-through.
-window.__bramCommitBlockRows = function (commit) {
+// commit-detail-forge-link-opens: the forge URL rides on the head row, as
+// IssueDetail's does, because the row template's click handler can't reach
+// CommitDetail's $props.
+window.__bramCommitBlockRows = function (commit, url) {
   var rows = [{
     id: "head", kind: "head",
+    url: url || "",
     message: (commit && commit.message) || "",
     stats: (commit && commit.stats) || null,
     filesCount: ((commit && commit.files) || []).length,

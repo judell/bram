@@ -46,16 +46,16 @@
          is decorated onto each $item by FindableList's __bramFindPlan and read
          back through the rowTemplate slot. -->
     <FindableList when="{commit.value}"
-      data="{window.__bramCommitBlockRows(commit.value)}"
+      data="{window.__bramCommitBlockRows(commit.value, $props.url)}"
       markedText="__bramCommitMarkedText"
       query="{$props.query || ''}"
       placeholder="Find in commit…"
       height="{$props.height || '400px'}">
       <property name="rowTemplate">
         <VStack when="{$item.kind === 'head'}" gap="$space-3" paddingBottom="$space-2">
-          <Link when="{$props.url}" noIndicator onClick="openExternal($props.url)">
+          <Link when="{$item.url}" noIndicator onClick="openExternal($item.url)">
             <Text fontWeight="$fontWeight-bold"
-              value="{'Open commit on ' + (($props.url || '').includes('gitlab') ? 'GitLab' : 'GitHub') + ' ↗'}" />
+              value="{'Open commit on ' + (($item.url || '').includes('gitlab') ? 'GitLab' : 'GitHub') + ' ↗'}" />
           </Link>
           <Markdown when="{$item.message}" interpolateBindings="false" allowHtml="false" content="{$item.message}"
             highlightText="{window.__bramSearchTerms($item.__needle)}"

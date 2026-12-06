@@ -13052,7 +13052,7 @@ window.__bramFormatLocalLinkPreview = function (preview) {
   if (!preview) return "";
   if (preview.error) return preview.error;
   var content = preview.content == null ? "" : String(preview.content);
-  if (preview.renderMode === "markdown") return __bramStripMarkdownComments(content);
+  if (preview.renderMode === "markdown") return window.__bramDetailsToMarkdown(__bramStripMarkdownComments(content));
   return window.__bramFenceMarkdown(content, preview.language || "");
 };
 // more-files-tree-view: a Markdown file previews as prose, so it wraps
@@ -13065,22 +13065,15 @@ window.__bramLocalLinkPreviewOverflow = function (preview) {
 // With allowHtml="false" an HTML comment (Bram's <!-- bram:start --> markers)
 // renders as literal text. Drop comments outside fenced code; a comment shown
 // inside a code sample stays.
-// files-preview-details-summary: the same goes for <details> / <summary>
-// (README's collapsible sections, Jon 2026-11-10: "Stray /details?"). Outside
-// fenced code, a line that is only <details …> or </details> is dropped, and
-// <summary>X</summary> (with or without <b>…</b> inside) becomes a bold line,
-// so the section reads as an open section under a heading. The preview keeps
-// allowHtml="false": file contents are data
+// file-preview-folds-details: <details> / <summary> (README's collapsible
+// sections) fold in the preview the way they do in the issue view
+// (issue-view-details-summary-folds): window.__bramDetailsToMarkdown turns
+// them into `> [!DETAILS] summary` blockquote folds, outside fenced code. This
+// partly reverses files-preview-details-summary, which flattened them to an
+// open bold heading: the "no stray tags" outcome still holds, but sections
+// now fold instead of opening. The preview keeps allowHtml="false": file
+// contents are data
 // (https://www.xmlui.org/docs/reference/components/Markdown#allowhtml).
-function __bramPreviewDetailsLine(line) {
-  if (/^\s*<\/?details(\s[^>]*)?>\s*$/i.test(line)) return null;
-  var m = line.match(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>\s*$/i);
-  if (m) {
-    var title = m[1].replace(/<\/?b>/gi, "").replace(/<\/?strong>/gi, "").trim();
-    return title ? "**" + title + "**" : null;
-  }
-  return line;
-}
 // files-preview-links-and-images: the README's demo poster
 // (<a href><img alt src></a>) printed as raw tags too (Jon, 2026-11-10:
 // "different prob now"). Outside inline code, <a href="X">inner</a> becomes
@@ -13118,12 +13111,7 @@ function __bramStripMarkdownComments(text) {
   var buf = [];
   var flush = function () {
     if (buf.length) {
-      var kept = [];
-      for (var j = 0; j < buf.length; j++) {
-        var l = __bramPreviewDetailsLine(buf[j]);
-        if (l !== null) kept.push(l);
-      }
-      out.push(__bramPreviewInlineHtml(kept.join("\n").replace(/<!--[\s\S]*?-->/g, "")));
+      out.push(__bramPreviewInlineHtml(buf.join("\n").replace(/<!--[\s\S]*?-->/g, "")));
     }
     buf = [];
   };

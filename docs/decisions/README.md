@@ -30,6 +30,7 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 ## Index
 
+- [2026-12-05 — Setting up a repo's app turns on "Show the app inside Bram" for this computer](2026-12-05-app-setup-defaults-inside-bram.md)
 - [2026-12-04 — Text in a pane row wraps; the long text gets `width="*"`](2026-12-04-pane-rows-wrap.md)
 - [2026-12-04 — Prose the pane shows is formatted Markdown, never one long paragraph](2026-12-04-pane-prose-is-formatted.md)
 - [2026-12-04 — Decision candidates are offered at the hand-over, and only on request](2026-12-04-decision-candidates-on-request.md)

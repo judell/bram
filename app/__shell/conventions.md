@@ -20,6 +20,23 @@ Detect before you rely on it.
 Bram's own UI is XMLUI. When developing Bram, or when the app is XMLUI,
 expect the XMLUI MCP server, read the xmlui_rules, and follow them.
 
+### Tooltips wrap, in Markdown
+
+A tooltip is as wide as its longest line, so a sentence runs off the
+screen (Jon, 2026-12-07: "i keep having to tell agents to wrap tooltips").
+
+- **XMLUI:** anything longer than a short label goes in
+  `<Tooltip maxWidth="44ch" markdown="…">` wrapped around the trigger
+  (`markdown="{fn(…)}"` when computed). `tooltip=` and
+  `tooltipMarkdown=` never wrap: keep them for a few words. Content
+  beyond text goes in `tooltipTemplate`, as a `Markdown maxWidth="44ch"`.
+  Don't wrap a child its parent reads directly (`NavLink` in `NavPanel`,
+  `MenuItem` in a menu): keep that tooltip short instead.
+  → https://www.xmlui.org/docs/howto/make-a-long-tooltip-wrap
+- **Other frameworks:** cap the tooltip near 44 characters wide and
+  render its text formatted.
+- **Check it with the longest value** before asking the user to look.
+
 **Reference files.** Detail you need only in a recognizable situation
 lives beside this file in `.claude/bram-reference/`:
 `worklist-mechanics.md`, `diagnostics.md`, `environment.md` and

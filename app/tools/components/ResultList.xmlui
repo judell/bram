@@ -125,10 +125,11 @@
       <property name="titleTemplate">
         <HStack gap="$space-2" verticalAlignment="center">
           <Text value="{selectedHit ? selectedHit.source : ''}" fontSize="inherit" fontWeight="inherit" width="*" overflowMode="flow" />
-          <Button when="{selectedHit &amp;&amp; selectedHit.type === 'session' &amp;&amp; !selectedHit.sourceGone}"
-            icon="swap" variant="ghost" size="xs"
-            tooltip="Switch to this session (restarts the agent on it)"
-            onClick="window.__bramReloadAgentSessionClick(selectedHit.provider, selectedHit.id, toast)" />
+          <Tooltip maxWidth="44ch" markdown="Switch to this session (restarts the agent on it)">
+            <Button when="{selectedHit &amp;&amp; selectedHit.type === 'session' &amp;&amp; !selectedHit.sourceGone}"
+              icon="swap" variant="ghost" size="xs"
+              onClick="window.__bramReloadAgentSessionClick(selectedHit.provider, selectedHit.id, toast)" />
+          </Tooltip>
         </HStack>
       </property>
       <!-- search-index-keeps-sessions-whose-source-is-gone: no file to project

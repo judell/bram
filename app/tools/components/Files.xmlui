@@ -161,17 +161,19 @@
         onNodeDidCollapse="(node) => openIds = window.__bramFilesExpanded(openIds, node.id, false)">
         <property name="itemTemplate">
           <Fragment>
-            <HStack when="{$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center"
-              tooltip="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
-              <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
-              <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
-            </HStack>
-            <HStack when="{!$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center"
-              onClick="window.__bramFilesOpen($item)"
-              tooltip="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
-              <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
-              <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
-            </HStack>
+            <Tooltip maxWidth="44ch" markdown="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
+              <HStack when="{$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center">
+                <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
+                <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
+              </HStack>
+            </Tooltip>
+            <Tooltip maxWidth="44ch" markdown="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
+              <HStack when="{!$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center"
+                onClick="window.__bramFilesOpen($item)">
+                <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
+                <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
+              </HStack>
+            </Tooltip>
           </Fragment>
         </property>
       </Tree>
@@ -201,17 +203,19 @@
         onNodeDidCollapse="(node) => openIds = window.__bramFilesExpanded(openIds, node.id, false)">
         <property name="itemTemplate">
           <Fragment>
-            <HStack when="{$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center"
-              tooltip="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
-              <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
-              <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
-            </HStack>
-            <HStack when="{!$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center"
-              onClick="window.__bramFilesOpen($item)"
-              tooltip="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
-              <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
-              <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
-            </HStack>
+            <Tooltip maxWidth="44ch" markdown="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
+              <HStack when="{$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center">
+                <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
+                <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
+              </HStack>
+            </Tooltip>
+            <Tooltip maxWidth="44ch" markdown="{window.__bramFilesReadTooltip($item, sessionReads.value)}">
+              <HStack when="{!$item.isDir}" width="100%" gap="$space-1" verticalAlignment="center"
+                onClick="window.__bramFilesOpen($item)">
+                <Text variant="mono" fontSize="0.82rem" width="0.9em" color="$textColor-secondary" value="{window.__bramFilesReadDot($item)}" />
+                <Text variant="mono" fontSize="0.82rem" value="{$item.name}" />
+              </HStack>
+            </Tooltip>
           </Fragment>
         </property>
       </Tree>

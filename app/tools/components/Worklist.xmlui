@@ -267,11 +267,12 @@
         onClick="worklist2NewItemOpen = !worklist2NewItemOpen" />
       <!-- nav-primary-list-and-more-group: History lives under More in the
            nav; this is the discoverable way in. -->
-      <Button
-        label="History"
-        size="xs"
-        tooltip="Open the Worklist history: what landed and why (also under More in the nav)"
-        onClick="navigate('/history')" />
+      <Tooltip maxWidth="44ch" markdown="Open the Worklist history: what landed and why (also under More in the nav)">
+        <Button
+          label="History"
+          size="xs"
+          onClick="navigate('/history')" />
+      </Tooltip>
       <!-- issue-278 rung 1: the board states its own overlap total, so a
            reader knows the per-row marks are exhaustive without reading every
            row. Says "no shared files" when there are none - the absence is
@@ -574,11 +575,12 @@
                subagent chips already use for "stopped but not finished"
                (⏸ / icon.circle-pause), so one vocabulary covers both
                surfaces rather than each inventing its own. -->
-          <Icon
-            when="{window.__bramItemPaused($item, inflightClaim.value)}"
-            name="circle-pause"
-            size="sm"
-            tooltip="Stopped, not finished — its authorization is still live, so Resume picks the work back up." />
+          <Tooltip maxWidth="44ch" markdown="Stopped, not finished — its authorization is still live, so Resume picks the work back up.">
+            <Icon
+              when="{window.__bramItemPaused($item, inflightClaim.value)}"
+              name="circle-pause"
+              size="sm" />
+          </Tooltip>
           <!-- Badge's text prop is `value` (not `label` — the
                ExpandableItem doc's summary example is wrong, filed
                upstream as xmlui-org/xmlui#3814). Contrast matched to
@@ -716,13 +718,14 @@
                was visible but dimmed until a flagged row was ticked (Jon: "I
                don't like the fact that the mechanism to clear it exists here,
                but is inactive"). -->
-          <Button
-            when="{!!$item.landed}"
-            label="Clear"
-            variant="outlined"
-            size="xs"
-            tooltip="{window.__bramLandedRowClearTooltip($item)}"
-            onClick="window.__bramClearLandedOne($item.id)" />
+          <Tooltip maxWidth="44ch" markdown="{window.__bramLandedRowClearTooltip($item)}">
+            <Button
+              when="{!!$item.landed}"
+              label="Clear"
+              variant="outlined"
+              size="xs"
+              onClick="window.__bramClearLandedOne($item.id)" />
+          </Tooltip>
         </HStack>
         <VStack
           when="{(expandedKeys || []).includes($item.id)}"

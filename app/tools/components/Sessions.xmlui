@@ -421,8 +421,12 @@
         <Text width="140px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="MODIFIED" />
         <!-- sessions-table-context-and-floor: tooltip is plain text,
              https://www.xmlui.org/docs/howto/show-a-multi-line-or-formatted-tooltip -->
-        <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="CONTEXT" tooltip="Tokens in this session's last call: what its next turn would send. Past the threshold in Settings it turns the warning color: start a new session for that work." />
-        <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="FLOOR" tooltip="Tokens in its first call: about where a fresh session starts." />
+        <Tooltip maxWidth="44ch" markdown="Tokens in this session's last call: what its next turn would send. Past the threshold in Settings it turns the warning color: start a new session for that work.">
+          <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="CONTEXT" />
+        </Tooltip>
+        <Tooltip maxWidth="44ch" markdown="Tokens in its first call: about where a fresh session starts.">
+          <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="FLOOR" />
+        </Tooltip>
         <Text width="70px" fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" color="$textColor-secondary" value="SIZE" />
       </HStack>
      </VStack>
@@ -446,33 +450,36 @@
             verticalAlignment="start"
             opacity="{(pendingDeletes.includes($item.id) || pendingRenames.includes($item.id)) ? 0.5 : 1}">
             <!-- sessions-switch-icon-and-land-on-transcript: icon-only switch/reload button -->
-            <Button
-              when="{!$item.unlisted}"
-              icon="{$item.current ? 'restart' : 'swap'}"
-              variant="ghost"
-              size="xs"
-              enabled="{!$item.pending &amp;&amp; !(pendingDeletes.includes($item.id) || pendingRenames.includes($item.id))}"
-              tooltip="{$item.pending ? 'Available after the first message creates the Codex session' : (pendingDeletes.includes($item.id) ? 'delete pending' : (pendingRenames.includes($item.id) ? 'rename pending' : ($item.current ? 'Reload this session (restarts the agent)' : 'Switch to this session (restarts the agent on it)')))}"
-              onClick="window.__bramReloadAgentSessionClick($item.provider, $item.id, toast)" />
+            <Tooltip maxWidth="44ch" markdown="{$item.pending ? 'Available after the first message creates the Codex session' : (pendingDeletes.includes($item.id) ? 'delete pending' : (pendingRenames.includes($item.id) ? 'rename pending' : ($item.current ? 'Reload this session (restarts the agent)' : 'Switch to this session (restarts the agent on it)')))}">
+              <Button
+                when="{!$item.unlisted}"
+                icon="{$item.current ? 'restart' : 'swap'}"
+                variant="ghost"
+                size="xs"
+                enabled="{!$item.pending &amp;&amp; !(pendingDeletes.includes($item.id) || pendingRenames.includes($item.id))}"
+                onClick="window.__bramReloadAgentSessionClick($item.provider, $item.id, toast)" />
+            </Tooltip>
             <!-- Rename before delete (Jon, 2026-11-23): the common action sits
                  next to the switch button, the destructive one at the end.
                  Delete confirms before it sends. -->
-            <Button
-              when="{!$item.unlisted}"
-              label="✎"
-              variant="ghost"
-              size="xs"
-              enabled="{window.__bramSessionEditEnabled($item, 'rename', pendingDeletes, pendingRenames)}"
-              tooltip="{window.__bramSessionEditTooltip($item, 'rename', pendingDeletes, pendingRenames)}"
-              onClick="renamingSession = { id: $item.id, provider: $item.provider, title: ($item.title || '') }; renameDraft = ($item.title || '')" />
-            <Button
-              when="{!$item.unlisted}"
-              label="{deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy &amp;&amp; lastDeleteId === $item.id ? '…' : '✕'}"
-              variant="ghost"
-              size="xs"
-              enabled="{window.__bramSessionEditEnabled($item, 'delete', pendingDeletes, pendingRenames) &amp;&amp; !(deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy)}"
-              tooltip="{window.__bramSessionEditTooltip($item, 'delete', pendingDeletes, pendingRenames)}"
-              onClick="lastDeleteId = $item.id; if (confirm('Delete session?', 'This cannot be undone.', 'Delete')) window.__bramPaneAction('deleteSession', '/__sessions/delete', { query: { id: $item.id, provider: $item.provider } })" />
+            <Tooltip maxWidth="44ch" markdown="{window.__bramSessionEditTooltip($item, 'rename', pendingDeletes, pendingRenames)}">
+              <Button
+                when="{!$item.unlisted}"
+                label="✎"
+                variant="ghost"
+                size="xs"
+                enabled="{window.__bramSessionEditEnabled($item, 'rename', pendingDeletes, pendingRenames)}"
+                onClick="renamingSession = { id: $item.id, provider: $item.provider, title: ($item.title || '') }; renameDraft = ($item.title || '')" />
+            </Tooltip>
+            <Tooltip maxWidth="44ch" markdown="{window.__bramSessionEditTooltip($item, 'delete', pendingDeletes, pendingRenames)}">
+              <Button
+                when="{!$item.unlisted}"
+                label="{deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy &amp;&amp; lastDeleteId === $item.id ? '…' : '✕'}"
+                variant="ghost"
+                size="xs"
+                enabled="{window.__bramSessionEditEnabled($item, 'delete', pendingDeletes, pendingRenames) &amp;&amp; !(deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy)}"
+                onClick="lastDeleteId = $item.id; if (confirm('Delete session?', 'This cannot be undone.', 'Delete')) window.__bramPaneAction('deleteSession', '/__sessions/delete', { query: { id: $item.id, provider: $item.provider } })" />
+            </Tooltip>
             <!-- session-groups: a loose session can join a group that has no
                  session on this agent yet, and takes the group's name. Each
                  entry carries this row's id (inside Items, $item is the
@@ -529,12 +536,13 @@
               fontSize="$fontSize-sm"
               color="$textColor-secondary"
               value="{window.__bramSessionGroupLabel($item)}" />
-            <Button
-              label="Leave"
-              variant="ghost"
-              size="xs"
-              tooltip="{window.__bramSessionLeaveTooltip($item)}"
-              onClick="window.__bramUnpairSession($item.provider, $item.id, toast)" />
+            <Tooltip maxWidth="44ch" markdown="{window.__bramSessionLeaveTooltip($item)}">
+              <Button
+                label="Leave"
+                variant="ghost"
+                size="xs"
+                onClick="window.__bramUnpairSession($item.provider, $item.id, toast)" />
+            </Tooltip>
           </HStack>
           <VStack when="{expandedId === $item.id &amp;&amp; !$item.unlisted}" paddingBottom="$space-2">
             <SessionDetail sessionId="{$item.id}" provider="{$item.provider}"

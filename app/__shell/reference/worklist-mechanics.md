@@ -109,11 +109,11 @@ as an `iterate:` turn.
   from `feedback-drafts/` to `feedback-history/`, so drafts don't
   accumulate. Each draft write emits a `[feedback-draft] op=write` trace
   line with `feedback_id` and byte count.
-- Approve and Drop still use the inline `{id, feedback}` shape (their
+- `approved:` and `drop:` still use the inline `{id, feedback}` shape (their
   feedback is usually short).
 - The host detects the `iterate:` prefix on the `toTurn` write path and
   sets the inflight sentinel; the same turn-finished detectors that
-  clear approve/drop sentinels clear iterate's. There are no
+  clear `approved`/`drop` sentinels clear iterate's. There are no
   `/__iterate/begin` / `/__iterate/end` routes.
 
 ## The claim and the authorization
@@ -140,14 +140,14 @@ that overlap each other starts none. Nothing is written when refused.
 Commit or Drop the item in the way, or send the change to it as feedback.
 
 On the ordinary apply path, `resolve` is unnecessary because the host
-sets the claim at approval time. If the installed provider instructions
+sets the claim at authorization time. If the installed provider instructions
 require resolve, use that flow and capture its response. An approved
 resolve consumes the whole record for future resolver reads; mutate
 still validates the stored grant. Consumption and per-id retirement
 are different operations (see below).
 
 `worklist-commit` retires claims by the ids it resolves, whichever
-approval carried the click.
+authorization carried the click.
 
 `POST /__worklist/end` is an **explicit early release** — use it to
 unlock the board mid-turn when you know you're done holding it. It is
@@ -230,7 +230,7 @@ accepts.
 
 ## Commit timeouts: never re-POST
 
-`worklist-commit` is single-shot per approval. A large commit takes as
+`worklist-commit` is single-shot per authorization. A large commit takes as
 long as `git` takes, and can run past a caller's tool timeout; a
 blocked HTTP request looks identical to a wedged one. It is not wedged,
 and the retry is the dangerous move: a timeout tells you nothing about
@@ -240,7 +240,7 @@ returned into a socket nobody was reading.
 So when the call times out, **check `git log` first** and treat what you
 find there as the answer. The route serializes against itself, so a
 re-POST queues behind the in-flight commit rather than racing its `git`
-invocations, and the approval is consumed exactly once, so a second
+invocations, and the authorization is consumed exactly once, so a second
 request can't produce a second commit. It returns instead an error
 naming the completed commit ("this commit ALREADY RAN … verify with git
 log"); read that as success, not failure. Watch the phases in
@@ -300,7 +300,7 @@ Flag rationale:
   without `--retry N`, and curl has no flag for "retry connection errors
   but not server errors". So on any 5xx the transport re-POSTs three
   more times, beneath the agent, silently. Read *single-shot per
-  approval, never re-POST* as a rule for the AGENT, not a guarantee the
+  authorization, never re-POST* as a rule for the AGENT, not a guarantee the
   transport upholds. Refusal-shaped failures return 4xx, which curl
   doesn't retry, so a 5xx from a Bram route is genuinely a server fault,
   and seeing one repeat four times is expected rather than a second bug.
@@ -393,7 +393,7 @@ for Claude. Trace each drain by grepping `[worklist-intent]` in
 
 ## Incremental claim and authorization retirement
 
-A claim can cover more than one id — approving several items that share no file
+A claim can cover more than one id — starting several items that share no file
 in one click writes one claim listing all of them. Resolving just
 one of those ids is normal, not refused: `mutate op:"advance"`,
 `op:"prune"`, and `worklist-commit` (which delegates a prune to the same
@@ -410,7 +410,7 @@ An unconsumed authorization record retires by the same named subset. Until the
 last id resolves it keeps `consumedAtMs` empty, removes the completed
 ids and their embedded bodies, and traces
 `[auth-record] op=consume-shrink resolved=[...] remaining=[...]`. Named-subset
-retirement still serves sequential commits of one plural approval. The original `issuedAtMs` and
+retirement still serves sequential commits of one plural authorization. The original `issuedAtMs` and
 interrupt flag remain unchanged: TTL still bounds the whole sequence,
 and an interruption blocks publication while allowing reconciliation.
 If an approved resolve has already consumed the whole record, the
@@ -526,7 +526,7 @@ Parallelize the *work*; serialize the *gates*.
 
 ## Items that share a file
 
-One click can't start items that share a file: Start is refused while another started item declares the same file. A pair started before that rule commits together, or one of them is dropped first. When per-item commits on one file are the goal, approve the items in separate clicks, committing the first before starting the second.
+One click can't start items that share a file: Start is refused while another started item declares the same file. A pair started before that rule commits together, or one of them is dropped first. When per-item commits on one file are the goal, start the items in separate clicks, committing the first before starting the second.
 
 ## Close-on-push and partial landings
 
@@ -583,7 +583,7 @@ One click can't start items that share a file: Start is refused while another st
   resume channel. If `retained` is non-empty, say in one sentence which
   item still has changes and that it stays on the board, instead of
   announcing completion. Don't mention `residualPaths` owned by another
-  item. Don't re-POST: the approval is consumed and the claim released.
+  item. Don't re-POST: the authorization is consumed and the claim released.
 - **Skipped files.** A declared path that matches nothing on disk or in
   the index is skipped, not refused, so a commit that includes a
   deletion still goes through. A deletion already staged is still
@@ -635,7 +635,7 @@ One click can't start items that share a file: Start is refused while another st
   answer) and `commit refused: <path> changed while the commit was being
   prepared…` (an edit landed between classification and staging; nothing
   was committed or left staged) are both safe to retry with a fresh
-  **Commit** click. Say so; don't re-POST the consumed approval.
+  **Commit** click. Say so; don't re-POST the consumed authorization.
 - **Untracked residue (#419).** A `residualPaths` entry with
   `"untracked": true` means a new file the item declared did not land in
   the commit (it is still untracked). It always comes with
@@ -661,8 +661,8 @@ One click can't start items that share a file: Start is refused while another st
 
 - **Post-commit push grace.** For 10 minutes after a gate commit both
   guards allow `git push` (only), so "commit this, then push" works on an
-  emptied board. Push within it only when the user asked in the
-  approval; outside it, the Push path is the user's (the **Push** button
+  emptied board. Push within it only when the user asked for a push
+  along with their click; outside it, the Push path is the user's (the **Push** button
   in the Commits tab).
 - **Push auto-rebases.** The Push button fetches and rebases on
   `origin/<branch>` on non-fast-forward. Don't `git pull --rebase`
@@ -681,7 +681,7 @@ One click can't start items that share a file: Start is refused while another st
 ## Recommending next steps
 
 When you recommend Drop, Commit or Start steps on named items ("Drop `a` and
-`b`, then Commit `c`"), also post them as a plan, so the user can approve all of
+`b`, then Commit `c`"), also post them as a plan, so the user can run all of
 them with one click instead of ticking rows button by button (#413):
 
 ```
@@ -751,16 +751,16 @@ items that haven't begun, so "Commit `a`, then Start `b`" is one click:
 ]}
 ```
 
-- **One approval, one turn.** **Do recommended** sends the commits and starts
+- **One authorization, one turn.** **Do recommended** sends the commits and starts
   as a single `approved:` turn, each item with its own gate (`to commit`,
   `to apply`). Handle it in order: `worklist-commit` the commit items first,
   then make the started items' edits and `mutate op:"advance"` them. The
   commit retires only its own ids (§Incremental claim and authorization
-  retirement), so the started items' approval survives it.
+  retirement), so the started items' authorization survives it.
 - **The host refuses**, naming the id:
   - a start on an item that has already begun (post a `resume` step instead);
   - a start beside a commit of an item that isn't `applied`. That commit
-    needs apply-and-commit consent, which is per approval, so the started
+    needs apply-and-commit consent, which is per authorization, so the started
     item would share it. Post that commit alone, then the start.
   - a start beside a `feedback` step: each starts an agent turn.
 
@@ -917,7 +917,7 @@ right item commits.
 ## Edits made in chat turns
 
 An unrelated chat turn with no execution claim credits its edits to no
-item, even when a begun item declares the file. A still-live approval can
+item, even when a begun item declares the file. A still-live authorization can
 rearm a claim on a later turn of the same authorized work; that is a
 continuation, not new authority inferred from chat. Addressed feedback
 also establishes the item's claim.
@@ -960,7 +960,7 @@ advance/prune channel is mutate:
 - `worklist-commit` independently checks `approved`, ids and publish
   freshness. A separate Commit click is policy unless Start & commit
   was authorized. The stored kind does not distinguish apply-only
-  from commit-only approval; that limitation does not expand consent.
+  from commit-only authorization; that limitation does not expand consent.
 
 Same-turn `resolve → edit files → mutate` is valid. Approved resolve
 sets `consumedAtMs`; Drop resolve does not. Mutate and commit do not
@@ -972,7 +972,7 @@ by the interrupt invalidator, so consumption is not comprehensive
 revocation. A failed lifecycle request must be surfaced, not worked
 around.
 
-There is **no approval content-hash verification**. The `version`
+There is **no authorization content-hash verification**. The `version`
 integer on `worklist.json` guards file-write races; it does not verify
 human consent. Authorization is single-slot (a new click replaces it),
 while direct-edit grants have their own sidecar. Neither file is an
@@ -987,13 +987,13 @@ OS-isolated or tamper-proof capability.
   its own grant. The handler assumes the caller is the pane; it does
   not independently establish a human click. Agents must not use this
   exposure to bypass the Drop decision.
-- A posted recommendation is not approval. Do recommended is the
+- A posted recommendation is not authorization. Do recommended is the
   user's click using existing action paths. Phrase-based dropping of
   recommended items (#446) is not implemented at this baseline.
 - Both providers use Rust PreToolUse guards. File coverage can exist
   for an unapproved proposal; some stronger checks emit `would-deny`
   observations without blocking. Bash coverage is coarser than
-  file-aware coverage. A tool allow never overrides the approval rule.
+  file-aware coverage. A tool allow never overrides the authorization rule.
 - The watcher checks unauthorized prunes, and guards reject direct
   lifecycle changes and inline draft prose. These are defense in
   depth, not isolation from arbitrary same-user code. Browser CORS
@@ -1001,9 +1001,9 @@ OS-isolated or tamper-proof capability.
 
 Hook denials and reverts are the convention enforcing itself, not bugs to
 work around. Don't ask before editing the worklist or calling mutate for
-approved work: adding items, refining prose and already-approved
+started work: adding items, refining prose and already-authorized
 transitions need no confirmation; save back-and-forth for design decisions.
-Continue to use the prescribed approval flow despite these limits.
+Continue to use the prescribed Start/Commit flow despite these limits.
 
 ## Signature deny reasons
 
@@ -1098,11 +1098,11 @@ the session; the reminder carries it across.
   that prefix-keyed surfaces won't see the old row.
 - **Shape.** `Before` states the awaited condition plus enough
   self-contained context to act with no conversation history. `After`
-  states the action Approve green-lights and what condition would make
+  states the action Start green-lights and what condition would make
   Drop the right verdict. `files` lists what the eventual action will
   touch (empty for issue-only actions).
-- **Lifecycle.** Approve = condition met; do the action, then it
-  behaves like any approved item. Drop = mooted or superseded — an
+- **Lifecycle.** Start = condition met; do the action, then it
+  behaves like any started item. Drop = mooted or superseded — an
   expected, honorable ending, not a failure.
 - **Boundary.** Not a door back to investigation items: a reminder
   records a *decided future action*; an open question is chat's job.
@@ -1250,7 +1250,7 @@ here for the rest.
   only once committable. Take the title from `gh issue view N --json
   title` (refresh it if you iterate); issue-derived `issue-<N>-…` items
   default to pairing it unless explicitly investigative or partial. Judge
-  from context; don't regex `#N` from prose. **Before requesting commit approval, re-verify
+  from context; don't regex `#N` from prose. **Before asking the user to click Commit, re-verify
   the claim against what the work became, and remove `closesIssues`
   when it no longer resolves the issue** — a documented duty. A
   one-click **Start & commit** of pure plans offers no close ticks and
@@ -1261,11 +1261,11 @@ here for the rest.
   never moves it while the item lives. It is the durable answer to "has
   work on this item begun?" (the authorization record and inflight
   claim are single-slot and displaceable). Its absence means only
-  "never approved".
-- **`status`.** `"proposed"` (default) — the user is approving you to
+  "never started".
+- **`status`.** `"proposed"` (default) — the user clicks **Start** to have you
   make the change; the strip reads "No changes yet" until work begins
   (legacy badge **TO APPLY**). `"applied"` — the change is on disk and
-  the user is approving `git commit` (legacy badge **TO COMMIT**); push
+  the user clicks **Commit** to run `git commit` (legacy badge **TO COMMIT**); push
   is decided separately via the Push button. `applied` means
   committable, but a begun `proposed` item can be committable too; the
   pane reasons in three states: not started, nothing to commit, has
@@ -1304,7 +1304,7 @@ responses you act on.
 - **`/__worklist/resolve`** returns
   `{"kind":"approved"|"drop", "items": [<recorded content>]}` — execute
   those items; don't re-read `worklist.json` to second-guess them.
-  **Approved** records are consumed on first read; Drop records are not.
+  `approved` records are consumed on first read; Drop records are not.
   Capture the returned bodies. `{"kind":"no_active_authorization"}`
   means already consumed or not an authorization turn: **do NOT treat it
   as authorization**. `iterate:` and other non-authorization turns never
@@ -1318,7 +1318,7 @@ responses you act on.
   materially expanded. Either way the item keeps its status; iterate
   never advances or commits on its own.
 - **Claims from feedback.** Addressed feedback establishes the relevant
-  claim; a still-live approval can also rearm its claim on a later turn
+  claim; a still-live authorization can also rearm its claim on a later turn
   of the same work. Chat edits with no claim belong to no item, even
   when a begun item declares the path. Resolve can establish the drop
   claim, and advance/prune retire the affected ids. Respond to any
@@ -1326,7 +1326,7 @@ responses you act on.
 - **Feedback refs.** Feedback items arrive as `{id, feedbackRef}`; refs
   are per send, typically `<unix-ms>-<item-id>`, not item ids. An inline
   `{id, feedback}` appears only as a degradation fallback when the draft
-  write failed. Approve and Drop still use inline `{id, feedback}`. The
+  write failed. `approved:` and `drop:` still use inline `{id, feedback}`. The
   rest is under Feedback payload details above.
 
 ## Authoring detail
@@ -1364,7 +1364,7 @@ The reasoning behind the core's authoring list.
 
 ## Commit etiquette detail
 
-- **Don't nudge toward commit approval.** Describe a committable item
+- **Don't nudge toward Commit.** Describe a committable item
   factually ("relay has changes ready to commit — confidence high on
   happy path, untested edges noted above") and stop. Exception: a minor
   change the user explicitly asks you to commit directly.
@@ -1377,7 +1377,7 @@ The reasoning behind the core's authoring list.
   `approved:` covers a committable item and a not-yet-begun `proposed`
   item on the same surface (feature + tuning, fix + follow-up) that share
   no file, apply the proposed item only and leave the first uncommitted,
-  so the user verifies the combination and approves one commit. If they
+  so the user verifies the combination and clicks Commit once. If they
   share a file, the second can't start until the first is committed;
   say so instead.
 - **One started item per file.** Before proposing an item, intersect its
@@ -1398,7 +1398,7 @@ The reasoning behind the core's authoring list.
   from remembered state; if push state matters, check `git log
   @{u}..HEAD` first. The Push button carries the true count.
 - **Pushing is the user's** (the **Push** button in the Commits tab).
-  Push yourself only when the user asked in the approval.
+  Push yourself only when the user asked for a push along with their click.
 
 ## Schema and draft layout rules
 
@@ -1436,9 +1436,9 @@ under *Schema field notes*; the other two:
 **Worklist items represent repository changes.** A `proposed` item
 names a `file` (or `files`) plus `before` / `after` prose in
 `<state>/worklist-drafts/<id>.md`, describing what would change on
-disk. An `applied` item has those changes on disk awaiting commit
-approval — and so can a `proposed` item that has **begun** (approved
-and started, not advanced): once its changes are on disk the pane
+disk. An `applied` item has those changes on disk awaiting the user's
+**Commit** — and so can a `proposed` item that has **begun** (started,
+not advanced): once its changes are on disk the pane
 offers Commit on it directly, `status` unchanged. Items exist to give
 the user explicit veto power over what lands in their repo.
 
@@ -1480,7 +1480,7 @@ Fuller wording behind the core's *Talking to users* rules.
 
 - **Jargon.** "Inflight sentinel", "resolve/mutate", "PreToolUse hook",
   "worklist authorization record" are internals. Talk about what the
-  user sees and does: "the Worklist tab", "approve the item", "the
+  user sees and does: "the Worklist tab", "click **Start** on the item", "the
   spinner cleared". Use jargon only when asked about internals or when
   pointing at a path they'll grep. Say "X is also changing this file",
   "commit X first", "commit them together", never "entangled", "owns

@@ -63011,7 +63011,7 @@ fn format_worklist_payload_text<R: tauri::Runtime>(
                     display_verb = Some(match (verb, gate) {
                         ("approved", "to commit") => "Committing",
                         ("approved", "apply-and-commit") => "Committing",
-                        ("approved", _) => "Approving",
+                        ("approved", _) => "Starting",
                         ("drop", _) => "Dropping",
                         ("iterate", _) => "Refining",
                         _ => verb,
@@ -87414,7 +87414,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                         "seen": trace["lastGuard"].as_str().unwrap_or(""),
                     },
                     {
-                        "signal": "Stale approvals",
+                        "signal": "Stale clicks",
                         "level": if stale_reject_warn { "none" } else { "ok" },
                         "state": format!("{} rejected stale", trace["staleRejects"].as_i64().unwrap_or(0)),
                         "detail": if trace["staleRejects"].as_i64().unwrap_or(0) > 0 { "Resolve staleness appeared in recent trace" } else { "No rejected_stale resolve records in recent trace" },
@@ -93690,22 +93690,22 @@ fn stranded_approval_row<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::V
             let mut sorted: Vec<String> = ids.into_iter().collect();
             sorted.sort();
             serde_json::json!({
-                "signal": "Stranded approval",
+                "signal": "Stranded click",
                 "level": "warn",
                 "action": "Tell the agent to proceed, or select the item and send it a message",
-                "state": format!("{} approved, agent not notified", sorted.join(", ")),
+                "state": format!("{} green-lit, agent not notified", sorted.join(", ")),
                 "detail": format!(
-                    "An approved authorization ({}s old) has no inflight claim and no agent activity since it was issued — the click's turn never reached the agent. Tell the agent to proceed, or select the item and send it a message; the approval is still valid.",
+                    "A click on Start or Commit ({}s ago) never reached the agent: no claim and no agent activity since. Tell the agent to proceed, or select the item and send it a message; the click still counts.",
                     age_ms / 1000
                 ),
                 "seen": "",
             })
         }
         None => serde_json::json!({
-            "signal": "Stranded approval",
+            "signal": "Stranded click",
             "level": "none",
             "state": "none",
-            "detail": "No approved authorization is waiting without a claim and without agent activity (#350's stranded signature).",
+            "detail": "No click on Start or Commit is waiting without a claim and without agent activity (#350's stranded signature).",
             "seen": "",
         }),
     }
@@ -104843,12 +104843,14 @@ fn worklist_auth_freshness_ok(
             .and_then(|v| v.as_i64())
             .is_some()
     {
-        return Err("authorization was interrupted; re-approve to proceed".to_string());
+        return Err(
+            "authorization was interrupted; click Start or Commit again to proceed".to_string(),
+        );
     }
     let issued = auth.get("issuedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
     if issued > 0 && now_ms - issued > WORKLIST_AUTH_TTL_MS {
         return Err(format!(
-            "authorization expired ({} ms old, TTL {} ms); re-approve to proceed",
+            "authorization expired ({} ms old, TTL {} ms); click Start or Commit again to proceed",
             now_ms - issued,
             WORKLIST_AUTH_TTL_MS
         ));

@@ -10,9 +10,9 @@ Windows block, or coordinates with a session across a project boundary.
 ## Target app helpers
 
 Bram's own Worklist and Sessions tabs already use these helpers
-internally — the worklist Approve/Drop flow works with no extra setup.
+internally — the worklist Start/Drop flow works with no extra setup.
 You only need them if **your own** project markup wants to talk back to
-the agent (custom Approve buttons, in-page forms that submit a fresh
+the agent (custom Confirm buttons, in-page forms that submit a fresh
 user turn).
 
 Include `<script src="/__shell/helpers.js"></script>` in your project's
@@ -25,7 +25,7 @@ Include `<script src="/__shell/helpers.js"></script>` in your project's
 | `openExternal(url)` | open URL in the system browser |
 | `logToHost(payload)` | log to Bram stderr without bothering you |
 
-Use `toTurn` for one-shot form submissions (Approve, Confirm). Use
+Use `toTurn` for one-shot form submissions (Confirm, Submit). Use
 `toShell` to inject text the user can edit before sending.
 
 > **Target-pane origin isolation.** The target pane is served at a
@@ -55,7 +55,7 @@ its committed `.bram.json`:
 Then the app shows inside Bram's window at launch, and Bram's own pane
 starts hidden. The top bar's **bram** button brings Bram back, and Bram
 comes back by itself when something needs the user: a prompt the app
-stages (below), a plan to approve, a permission request, or the one-time
+stages (below), a plan to run with **Do recommended**, a permission request, or the one-time
 question about the repo's launch command. Each computer's own **Show the
 app inside Bram** and **Open the app at launch** still win. Don't commit
 `ui.showTargetApp` for this: `ui` is a personal key.

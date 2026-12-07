@@ -6931,7 +6931,7 @@ window.__bramWorklist2Strip = function (item, claim, items, attribution, agentSt
   // and the way out.
   if (item.strandedApproval) {
     return withCloses(
-      "Approved — agent not yet notified · tell the agent to proceed, or select the item and send a note",
+      "Green-lit — agent not yet notified · tell the agent to proceed, or select the item and send a note",
     );
   }
   return withCloses("With the agent · nothing to do");
@@ -8197,7 +8197,7 @@ window.__bramItemStatusText = function (claim, item, echoItemId, echoKind, tick)
   var inflight = window.__bramItemInflightText(claim, id, echoItemId, echoKind, tick);
   if (inflight) return inflight;
   var auth = item && item.activeAuthorization;
-  if (auth) return (auth === "drop" ? "DROP" : "APPROVED") + " · awaiting agent";
+  if (auth) return (auth === "drop" ? "DROP" : "GREEN-LIT") + " · awaiting agent";
   return "";
 };
 
@@ -8406,7 +8406,7 @@ window.__bramSetupReasonCost = function (code) {
 // step with __bramSetupReasonText and __bramSetupReasonCost.
 window.__bramSetupInfoMarkdown = function () {
   return [
-    "Bram sets up this repo so AI agents share the Worklist: agents propose changes, and you approve them. Setup installs a small set of files, and running it again is safe.",
+    "Bram sets up this repo so AI agents share the Worklist: agents propose changes, and you start and commit them. Setup installs a small set of files, and running it again is safe.",
     "",
     "**Why this banner appears**",
     "",
@@ -8422,7 +8422,7 @@ window.__bramSetupInfoMarkdown = function () {
     "",
     "**What Setup writes**",
     "",
-    "- `.worklist-authorization.json` in Bram's state folder (`.bram/`, or `resources/` before 0.8.4), the approval record every agent's guard reads.",
+    "- `.worklist-authorization.json` in Bram's state folder (`.bram/`, or `resources/` before 0.8.4), the record of your Start, Commit and Drop clicks that every agent's guard reads.",
     "- The conventions file, `.claude/bram-conventions.md`, and its reference files.",
     "- **Claude:** an import in `CLAUDE.md`, and the worklist-guard and permission hooks.",
     "- **Codex:** a block in `AGENTS.md`, plus `developer_instructions` and hooks in `~/.codex/config.toml`.",
@@ -8616,7 +8616,7 @@ window.__bramModeInfoBodies = {
   guardHooks: {
     title: "Guard hooks",
     body:
-      "Guard hooks are small checks that run inside the agent before it edits a file, runs a command or commits. They refuse an edit that no Worklist item covers, a commit you didn't approve, and a few unsafe shell patterns. You can use the \"just do it\" escape for small things that commit directly.\n\nBecause they run inside the agent, they work even when Bram's window is closed."
+      "Guard hooks are small checks that run inside the agent before it edits a file, runs a command or commits. They refuse an edit that no Worklist item covers, a commit you didn't click Commit for, and a few unsafe shell patterns. You can use the \"just do it\" escape for small things that commit directly.\n\nBecause they run inside the agent, they work even when Bram's window is closed."
   },
   worklistGate: {
     title: "The Worklist",
@@ -19455,7 +19455,7 @@ window.__bramSendLedgerNotice = function (payload, dismissedKey) {
     if (/^approved:/.test(String(latest.preview || "")))
       // The host marks the item begun when the approval is recorded, before
       // the turn is delivered, so after the Esc its gate button reads Resume.
-      return "Response interrupted, which withdrew your approval. To run it, tick the item and click Resume.";
+      return "Response interrupted, which withdrew your Start. To run it, tick the item and click Resume.";
     // A gate line's preview is wire JSON, so name it instead of quoting it.
     var what = /^iterate:/.test(String(latest.preview || "")) ? "your feedback" : "your message" + label;
     return "Response interrupted. The agent has " + what + "; Go on gets its answer.";
@@ -24821,7 +24821,7 @@ window.__bramStoryTell = (function () {
       if (!queued) queued = kind === "general" && snd && qsends.some(function (q) { return Math.abs(q - snd.t) < 2000; });
       var why;
       if (kind === "general") why = "for your " + (queued ? "queued" : "chat") + " message" + quote;
-      else if (kind === "approved") why = "for your approval";
+      else if (kind === "approved") why = "for your Start or Commit";
       else if (kind === "iterate") why = "for your feedback";
       else why = "I can't trace back to a message (often a background task waking it)";
       var on = ids.length ? " on " + names(ids) : (n && n !== "0" ? " on " + n + " item(s)" : "");
@@ -24870,7 +24870,7 @@ window.__bramStoryTell = (function () {
         var m = /expired \((\d+) ms old, TTL (\d+) ms\)/.exec(rest);
         var what = kv(rest, "mutate_op") || "request", ids = idsOf(rest);
         if (m) {
-          simple(t, "refusal", "I refused to " + what + " " + names(ids) + ": the approval was " + dur(+m[1] / 1000) +
+          simple(t, "refusal", "I refused to " + what + " " + names(ids) + ": the click was " + dur(+m[1] / 1000) +
             " old and they expire after " + dur(+m[2] / 1000) + ". That's the rule working; it needs a fresh Start.");
         } else {
           var dm = /detail=(.*?) ids=/.exec(rest);
@@ -24909,7 +24909,7 @@ window.__bramStoryTell = (function () {
       var who = ids.length ? linked(ids) : (d.count ? plural(d.count, "item") : "an item");
       if (tg === null) {
         if (!d.recorded) return;
-        s = "An approval for " + who + " was recorded, but I saw no click on Start, Commit or Drop for it" +
+        s = "A Start or Commit for " + who + " was recorded in the authorization file, but I saw no click on Start, Commit or Drop for it" +
           (d.handed ? "; the turn was handed to Claude" : "") + ".";
       } else if (tg === "drop") {
         s = "You clicked Drop on " + who + ".";
@@ -25054,7 +25054,7 @@ window.__bramStoryTell = (function () {
       var i = d.reason.indexOf(":"), base = i < 0 ? d.reason : d.reason.slice(0, i), arg = i < 0 ? "" : d.reason.slice(i + 1);
       var works = " That's the rule working.", s, surprising = false;
       if (base === "stale-worklist-version") s = "I refused Claude's " + d.tool + " of" + at + ": it was written against an old worklist version. It has to re-read and retry." + works;
-      else if (base === "no-coverage-no-opt-out") s = "I refused Claude's " + d.tool + at + ": no approved item covers it and you hadn't said 'just do it'." + works;
+      else if (base === "no-coverage-no-opt-out") s = "I refused Claude's " + d.tool + at + ": no started item covers it and you hadn't said 'just do it'." + works;
       else if (base === "crossboundary-unsigned") s = "I refused a forge post because it lacked the agent signature line." + works;
       else if (base === "crossboundary-stale-version") s = "I refused a forge post: its signature named Bram " + arg + ", which isn't the running version." + works;
       else if (base === "crossboundary-unparsed") s = "I refused a forge post because I couldn't check it (" + (arg || "unparsed") + ")." + works;
@@ -25814,7 +25814,7 @@ window.__bramCostInfoText = function (key, rates) {
   if (key === "listPrices") return window.__bramTokenListPricesText(rates);
   if (key === "sessionColumns") return window.__bramColumnInfoText("costSessions");
   if (key === "itemColumns") return window.__bramColumnInfoText("costItems");
-  if (key === "itemCredit") return "Each call an agent made while an item was being worked is credited to that item; nothing is estimated. Main thread and subagents are added together.\n\n- **Calls**: a call is one request to the model; the agent makes one for your message and one more after each tool result it reads. **Tokens sent** adds up the context of every call: each call sends the whole conversation again, mostly as cache reads, so it grows with calls, not just with size.\n- Discussion outside any item's claim counts as **chat (no item)**, so a conversation about an item before it was started is not credited to it.\n- When one approval covers several items at once, every item in that window is credited the same full amount, so those rows overlap and adding the rows double-counts.\n- Subagents are credited by time: a subagent's calls go to the item that was being worked when it ran, because a subagent does not say which item it serves.";
+  if (key === "itemCredit") return "Each call an agent made while an item was being worked is credited to that item; nothing is estimated. Main thread and subagents are added together.\n\n- **Calls**: a call is one request to the model; the agent makes one for your message and one more after each tool result it reads. **Tokens sent** adds up the context of every call: each call sends the whole conversation again, mostly as cache reads, so it grows with calls, not just with size.\n- Discussion outside any item's claim counts as **chat (no item)**, so a conversation about an item before it was started is not credited to it.\n- When one Start covers several items at once, every item in that window is credited the same full amount, so those rows overlap and adding the rows double-counts.\n- Subagents are credited by time: a subagent's calls go to the item that was being worked when it ran, because a subagent does not say which item it serves.";
   return "";
 };
 

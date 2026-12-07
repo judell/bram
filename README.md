@@ -79,7 +79,7 @@ On the *Issues* tab, use `+ New issue` to ask Bram to file a GitHub issue.
 
 On the *Queue* tab, park thoughts that arrive while the agent is busy. Bram keeps them with the repo across reloads and restarts.
 
-Every item moves from proposal, to altered files, to a commit or drop, and hooks hold the agent to that order: no file alterations without an approved item, no commit without your approval. Between those steps you can dwell as long as you like to:
+Every item moves from proposal, to altered files, to a commit or drop, and hooks hold the agent to that order: no file alterations until you click **Start** on an item, no commit until you click **Commit**. Between those steps you can dwell as long as you like to:
 
 - discuss and refine a proposal
 
@@ -100,7 +100,7 @@ loads that file automatically: Claude through `CLAUDE.md` and the installed
 setup installs, OpenCode through an `instructions` entry in
 `.opencode/opencode.json`, Antigravity through always-on rules in
 `.agents/rules/`. These aren't merely advisory: a `PreToolUse` hook
-(for OpenCode, a plugin; for Antigravity, a hook group in `.agents/hooks.json`) on each agent enforces the core rule, rejecting file edits that aren't covered by an approved
+(for OpenCode, a plugin; for Antigravity, a hook group in `.agents/hooks.json`) on each agent enforces the core rule, rejecting file edits that aren't covered by a started
 Worklist item — so the convention enforces itself rather than relying on the
 agent's goodwill.
 

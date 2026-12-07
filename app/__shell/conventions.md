@@ -73,7 +73,7 @@ suggest "just do it" unless the user asks how to skip the Worklist.
 
 **Worklist items represent repository changes.** A `proposed` item names
 `files` plus `before` / `after` prose in `<state>/worklist-drafts/<id>.md`.
-An `applied` item has those changes on disk awaiting commit approval, and
+An `applied` item has those changes on disk awaiting the user's **Commit**, and
 so can a `proposed` item that has **begun**. Items give the user explicit
 veto power over what lands in their repo. → read `.claude/bram-reference/worklist-mechanics.md` (§What items represent, findings, and dropping).
 
@@ -102,7 +102,7 @@ commit. → read `.claude/bram-reference/worklist-mechanics.md` (§What items re
 A **reminder** is an action already decided but gated on an external
 condition past the end of this session. Its id **begins with `reminder-`**.
 
-- **Proposing, approving or dropping a reminder** → read `.claude/bram-reference/worklist-mechanics.md` (§Reminder items).
+- **Proposing, starting or dropping a reminder** → read `.claude/bram-reference/worklist-mechanics.md` (§Reminder items).
 
 ### Schema and draft layout
 
@@ -130,7 +130,7 @@ truly closes the issue.
    then the metadata item to `<state>/worklist.json`, **both with the
    Write or Edit tool** (the guard refuses a shell redirect or heredoc
    into either file). Each item small, discrete, independently
-   rejectable. Writing the item is *asking*, not approval. Don't show or
+   rejectable. Writing the item is *asking*, not a Start. Don't show or
    instruct on raw `approved:` / `drop:` / `iterate:` payloads — the
    buttons generate them.
 2. **User triages** — ticks rows, optionally types one message, clicks a
@@ -139,8 +139,8 @@ truly closes the issue.
    Read it once, act on it per item, and answer it **once** in chat,
    never per item. Never parse these turn lines for content yourself.
 3. **Mechanical transitions** — `POST /__worklist/mutate` is the only
-   channel for approval-driven state changes:
-   `{"op":"advance","ids":[...],"status":"applied"}` after an approved
+   channel for click-driven state changes:
+   `{"op":"advance","ids":[...],"status":"applied"}` after a started
    apply; `{"op":"prune","ids":[...]}` after a drop, or after a commit of
    already-`applied` items. Never rewrite `"status": "applied"` directly.
 
@@ -157,14 +157,14 @@ kinds are stable. Tell the user the rendered label.
 
 | Button | Wire payload | What you call |
 |---|---|---|
-| **Start** | `approved:`, `gate: "to apply"` | Normally no `resolve`: the host already recorded the approval and claim. Follow any provider instruction requiring it, then edit and call `mutate op:"advance"`. |
+| **Start** | `approved:`, `gate: "to apply"` | Normally no `resolve`: the host already recorded the authorization and claim. Follow any provider instruction requiring it, then edit and call `mutate op:"advance"`. |
 | **Start & commit** | `approved:`, `gate: "apply-and-commit"` | No `advance`. Make any remaining edits, then `worklist-commit { ids, message }`. |
 | **Commit** | `approved:`, `gate: "to commit"` (or `"apply-and-commit"` on a begun `proposed` item) | `worklist-commit { ids, message }`. |
 | **Drop** | `drop:` when feedback needs an agent response | On a delivered drop turn: `resolve`, then `mutate op:"prune"`. Feedback-less pane drops complete in the host without an agent turn. |
 | message with items selected | `iterate:` | No `resolve`, no bracket call. Act per status (below). |
-| message with nothing selected, or **Send as chat instead** | ordinary chat | No new grant. Continue only within an existing live approval or an explicit opt-out; otherwise respond without edits. |
+| message with nothing selected, or **Send as chat instead** | ordinary chat | No new grant. Continue only within an existing live authorization or an explicit opt-out; otherwise respond without edits. |
 
-The host records the approval and claim before delivering an approved
+The host records the authorization and claim before delivering an `approved:`
 turn. **`/__worklist/resolve`** returns the recorded items: execute those.
 `{"kind":"no_active_authorization"}` is **not** authorization.
 
@@ -197,11 +197,11 @@ early release.
 **Start & commit**, and a plain **Commit** on a begun `proposed` item,
 are both apply-and-commit: do **not** `mutate op:"advance"`; make any
 remaining edits, then call `worklist-commit { ids, message }`. The host
-verifies the approval, stages only those items' files, commits, prunes,
+verifies the authorization, stages only those items' files, commits, prunes,
 and records ticked issue closes, which fire on the user's next **Push**.
 There is no close step for you to run.
 
-**`worklist-commit` is single-shot per approval.** On a timeout, never
+**`worklist-commit` is single-shot per authorization.** On a timeout, never
 re-POST: check `git log` first. "ALREADY RAN" is success. When another
 started item also changes a file, commit them together or Drop the other.
 
@@ -209,7 +209,7 @@ started item also changes a file, commit them together or Drop the other.
 
 ### Delegate well-specified edits by default
 
-When your provider supports subagents (Claude today), hand an approved
+When your provider supports subagents (Claude today), hand a started
 item's edits to a subagent on a cheaper model if the draft names the
 files, the change at each site, and how to verify; say so in one line.
 Details → read `.claude/bram-reference/worklist-mechanics.md` (§Delegating worklist items to subagents).
@@ -259,7 +259,7 @@ records clicked ids, and resolve, mutate and the commit route each check
 that record. **A tool allow is not user consent. Hook denials and reverts
 are the convention enforcing itself, not bugs to work around;** never
 route around one. **Don't ask before editing the worklist or calling
-mutate** for approved work.
+mutate** for started work.
 
 - **What each route requires, exceptions, and enforcement limits** → read `.claude/bram-reference/worklist-mechanics.md` (§Enforcement and security contract).
 
@@ -284,8 +284,8 @@ wire format; the button generates the verified payload.
 ### Keep internal jargon out of user-facing chat
 
 "Inflight sentinel", "resolve/mutate", "PreToolUse hook" are internals.
-Talk about what the user sees and does ("the Worklist tab", "approve the
-item"). Say "X is also changing this file", "commit them together",
+Talk about what the user sees and does ("the Worklist tab", "click **Start**
+on the item"). Say "X is also changing this file", "commit them together",
 never "entangled" or `unownedTaken`.
 
 
@@ -365,7 +365,7 @@ Every agent's guard **denies** unsigned forge writes; sign by default.
 
 ## Commit & git etiquette
 
-- **Don't nudge toward commit approval.** Describe a committable item
+- **Don't nudge toward Commit.** Describe a committable item
   factually and stop (unless the user asked you to commit directly).
 - **Don't infer commit / drop / advance from feedback.** "Looks good" is
   not authorization; wait for "commit it" or an `approved:` payload.
@@ -381,7 +381,7 @@ Every agent's guard **denies** unsigned forge writes; sign by default.
   are by SHA); prefer a follow-up commit.
 - **Don't quote unpushed-commit counts in chat.** After a commit, give
   its short SHA and subject; the Push button carries the true count.
-- **Pushing is the user's** (the **Push** button) unless the approval
+- **Pushing is the user's** (the **Push** button) unless the authorization
   said otherwise. Detail → `.claude/bram-reference/worklist-mechanics.md` (§Commit etiquette detail).
 
 - **About to push, a push reports rebase conflicts, or two unpushed commits look like one feature (before offering a squash)** → read `.claude/bram-reference/worklist-mechanics.md` (§Pushing: grace window and auto-rebase).
@@ -405,7 +405,7 @@ Every agent's guard **denies** unsigned forge writes; sign by default.
 ### Closing issues
 
 - Set `closesIssues: [{number, title}]` when the commit truly resolves
-  an issue (judge from context; add it before asking for commit approval,
+  an issue (judge from context; add it before asking the user to click **Commit**,
   remove it when the work didn't resolve the issue). The user's ticks
   arrive as `close-issue:` lines; the host queues them and closes after
   the user's **Push**. After `worklist-commit` returns its `sha`, you are

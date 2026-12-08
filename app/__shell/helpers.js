@@ -21530,6 +21530,118 @@ window.__bramLaunchRunDecide = function (choice) {
     .catch(function (e) { trace("failed", { error: String(e) }); });
 };
 
+// bram-uninstall: Settings › Bram in this repo › Uninstall. The dialog's
+// words, from /__uninstall/plan (before) or its report (after). Pure: reads
+// only its arguments.
+window.__bramUninstallText = function (plan) {
+  var p = plan || {};
+  var steps = p.steps || [];
+  var list = function (kind) {
+    return steps.filter(function (s) { return s.kind === kind; })
+      .map(function (s) {
+        // A path in code font; a description (no slash or dot) in words.
+        var name = /[\/.]/.test(s.path) ? "`" + s.path + "`" : s.path;
+        return "- " + name + ": " + s.what;
+      }).join("\n");
+  };
+  var mb = ((p.historyBytes || 0) / 1048576).toFixed(1) + " MB";
+  var dir = "`" + (p.stateDir || ".bram") + "/`";
+  var out = [];
+  if (p.refusals && p.refusals.length) {
+    out.push("**Not now:**\n\n" + p.refusals.map(function (r) { return "- " + r; }).join("\n"));
+    return out.join("\n\n");
+  }
+  if (p.done) {
+    out.push("**Bram is uninstalled from this repo.** Click **Quit Bram** to finish: Bram's history in " + dir + " is deleted as it quits.");
+    if (p.errors && p.errors.length) {
+      out.push("**These couldn't be changed; do them by hand:**\n\n" +
+        p.errors.map(function (e) { return "- " + e; }).join("\n"));
+    }
+  } else {
+    out.push("Uninstall takes out what Setup wrote in this repo, for every agent, and nothing of yours. " +
+      "Nothing is committed: changes to files git tracks show up as a diff for you to review.");
+  }
+  var removed = list("remove"), edited = list("edit"), kept = list("keep");
+  if (removed) out.push("**" + (p.done ? "Removed" : "Removes") + ":**\n\n" + removed);
+  if (edited) out.push("**" + (p.done ? "Edited" : "Edits") + ", keeping your text:**\n\n" + edited);
+  if (kept) out.push("**Left as they are:**\n\n" + kept);
+  if (p.done) return out.join("\n\n");
+  // Jon, 2026-12-08: "just wipe history, the safekeeping / restore can
+  // bring it back" (a keep-history switch was too much to weigh).
+  out.push("**Bram's history goes too** (" + dir + ", " + mb + ": the worklist history, feedback and traces), when Bram quits. A safekeeping copy keeps it.");
+  if (p.userFiles && p.userFiles.length) {
+    out.push("**Your untracked files stay:**\n\n" + p.userFiles.map(function (f) { return "- `" + f + "`"; }).join("\n") +
+      (p.userFilesMore ? "\n- …and " + p.userFilesMore + " more" : ""));
+  }
+  out.push("Then Bram quits, because a running Bram rewrites its folder. The next time you open this repo, Bram asks how you want to work, as for a new folder.");
+  return out.join("\n\n");
+};
+// The dialog's hedge: a safekeeping copy before uninstalling (Jon,
+// 2026-12-08: "uninstall should offer safekeeping as a hedge before
+// proceeding"). Reads /__safekeeping's view. Pure: reads only its arguments.
+window.__bramUninstallHedgeText = function (sk) {
+  var v = sk || {};
+  if (v.running) return "**Copying to safekeeping…** Uninstall waits for the copy to finish.";
+  if (!v.folder || v.problem || !v.folderExists) {
+    return "**Keep a copy first?** Choose a folder under **Safekeeping** on this page, copy, then come back. " +
+      "A copy holds your untracked files and Bram's history for this repo.";
+  }
+  if (!v.last) return "**Keep a copy first?** This repo hasn't been copied to " + v.copyPath + " yet.";
+  if (v.changedSince === false && !v.last.failedCount) {
+    return "**A safekeeping copy is current** (" + v.copyPath + ", " + new Date(v.last.atMs).toLocaleString() + ").";
+  }
+  return "**Keep a copy first?** Some files have changed since the last copy to " + v.copyPath + ".";
+};
+// Which of the dialog's controls apply. Pure: reads only its arguments.
+// `sk` is /__safekeeping's view: Uninstall waits while a copy runs.
+window.__bramUninstallCan = function (plan, what, sk) {
+  var p = plan || null;
+  if (what === "choose") return !!(p && !p.done && !(p.refusals && p.refusals.length));
+  if (what === "run") return window.__bramUninstallCan(plan, "choose") && !(sk && sk.running);
+  if (what === "hedge") return window.__bramUninstallCan(plan, "choose");
+  if (what === "quit") return !!(p && p.done);
+  if (what === "cancel") return !(p && p.done);
+  return false;
+};
+// Uninstall: POST, then forget this repo in the pane too (Orient me, Set up
+// my app: marks scoped to the project in localStorage, which no host file
+// holds; Jon, 2026-12-08: the welcome "did not" lead into them after a hand
+// cleanup), then show the report.
+window.__bramUninstallRun = function (source, toastApi) {
+  try { window.__bramIframeTrace("uninstall", { op: "click" }); } catch (e) {}
+  return window
+    .fetch("/__uninstall", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+    .then(function (r) {
+      if (r.ok) window.__bramForgetProjectMarks();
+      else if (toastApi && typeof toastApi.error === "function") toastApi.error("Uninstall didn't run: something is still in progress. The dialog says what.");
+      if (source && typeof source.refetch === "function") source.refetch();
+    })
+    .catch(function (e) {
+      if (toastApi && typeof toastApi.error === "function") toastApi.error("Uninstall didn't run: " + String((e && e.message) || e));
+    });
+};
+window.__bramUninstallQuit = function () {
+  try { window.__bramIframeTrace("uninstall", { op: "quit" }); } catch (e) {}
+  return window.fetch("/__uninstall/quit", { method: "POST" }).catch(function () {});
+};
+// Every localStorage key scoped to this project (__bramProjectScopedKey's
+// "<base>:<project>" form).
+window.__bramForgetProjectMarks = function () {
+  var projectKey = "";
+  try { projectKey = String((window.parent && window.parent.__bramProjectKey) || ""); } catch (e) {}
+  if (!projectKey) return 0;
+  var suffix = ":" + projectKey, gone = [];
+  try {
+    for (var i = 0; i < window.localStorage.length; i++) {
+      var k = window.localStorage.key(i);
+      if (k && k.length > suffix.length && k.slice(-suffix.length) === suffix) gone.push(k);
+    }
+    gone.forEach(function (k) { window.localStorage.removeItem(k); });
+  } catch (e) {}
+  try { window.__bramIframeTrace("uninstall", { op: "forget-marks", count: gone.length }); } catch (e) {}
+  return gone.length;
+};
+
 // settings-safekeeping: Settings › Safekeeping, modeled on Bram Studio's.
 // The words for /__safekeeping's view. Pure: reads only its arguments.
 window.__bramSafekeepingText = function (view, field) {

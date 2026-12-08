@@ -1274,6 +1274,20 @@
       onClick="window.__bramStateMoveDecide('not-now')" />
   </HStack>
 
+  <!-- bram-uninstall: after Uninstall, the one thing left is to quit, which
+       deletes .bram/. Shown here too in case the Settings dialog was closed
+       (Jon, 2026-12-08: "lands awkwardly here"). -->
+  <HStack
+    when="{enhanceStatus.value &amp;&amp; enhanceStatus.value.uninstalled}"
+    padding="$space-4"
+    gap="$space-3"
+    verticalAlignment="center"
+    backgroundColor="$color-info-50"
+    borderBottom="1px solid $color-info-200">
+    <Markdown width="*" content="**Bram is uninstalled from this repo.** Click **Quit Bram** to finish: Bram's history in `.bram/` is deleted as it quits." />
+    <Button label="Quit Bram" onClick="window.__bramUninstallQuit()" />
+  </HStack>
+
   <!-- issue-320: gate on providerNeedsSetup ALONE, not activeProvider. The
        host now answers providerNeedsSetup project-level when no provider is
        active, so a fresh/failure-path launch (auto-setup skipped or failed)

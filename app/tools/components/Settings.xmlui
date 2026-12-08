@@ -2,6 +2,7 @@
   name="Settings"
   var.infoTitle="{''}"
   var.infoBody="{''}"
+  var.uninstallAsked="{false}"
   var.highlightKey="{$queryParams.highlight || ''}"
   var.expandAll="{window.__bramSettingsExpandAllInitial()}">
 
@@ -74,7 +75,7 @@
         label="Expand all"
         labelPosition="end"
         initialValue="{window.__bramSettingsExpandAllInitial()}"
-        onDidChange="(v) => window.__bramSettingsExpandAll(v, settingsGroupAgent, settingsGroupCompanion, settingsGroupSessions, settingsGroupWorklist, settingsGroupUi, settingsGroupAi, settingsGroupTraces, settingsGroupSearch, settingsGroupSafekeeping)" />
+        onDidChange="(v) => window.__bramSettingsExpandAll(v, settingsGroupAgent, settingsGroupCompanion, settingsGroupSessions, settingsGroupWorklist, settingsGroupUi, settingsGroupAi, settingsGroupTraces, settingsGroupSearch, settingsGroupSafekeeping, settingsGroupUninstall)" />
     </HStack>
      </VStack>
     </property>
@@ -805,6 +806,27 @@
         </ExpandableItem>
       </Theme>
 
+      <!-- bram-uninstall: take this repo back out of Bram. The dialog reads
+           GET /__uninstall/plan only once asked (DataSource `when`,
+           https://www.xmlui.org/docs/howto/hide-an-element-until-its-datasource-is-ready),
+           since the plan walks the state folder. -->
+      <DataSource id="uninstallPlan" url="/__uninstall/plan" when="{uninstallAsked}" />
+      <Theme paddingLeft-summary-ExpandableItem="0">
+        <ExpandableItem id="settingsGroupUninstall" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Bram in this repo · uninstall">
+      <VStack gap="$space-3">
+        <Text width="*" value="Uninstall takes out everything Setup wrote in this repo, for every agent, and leaves your own files and text. It shows you the list first, then Bram quits." />
+        <HStack>
+          <Button
+            automationId="settings-uninstall-open"
+            label="Uninstall Bram from this repo…"
+            variant="outlined"
+            size="sm"
+            onClick="uninstallAsked = true; uninstallDialog.open()" />
+        </HStack>
+      </VStack>
+        </ExpandableItem>
+      </Theme>
+
     </VStack>
 
     <Text
@@ -822,6 +844,47 @@
         <Markdown content="{infoBody}" />
         <HStack>
           <Button label="Got it" onClick="settingInfoDialog.close()" />
+        </HStack>
+      </VStack>
+    </ModalDialog>
+
+    <ModalDialog id="uninstallDialog" title="Uninstall Bram from this repo">
+      <VStack gap="$space-3" padding="$space-2" paddingTop="0">
+        <Text when="{!uninstallPlan.loaded}" value="Reading what Setup wrote here…" />
+        <Markdown
+          when="{uninstallPlan.loaded}"
+          content="{window.__bramUninstallText(uninstallPlan.value)}" />
+        <!-- The hedge: a safekeeping copy first (Jon, 2026-12-08). Uses the
+             page's safekeeping DataSource, refetched on safekeeping-changed. -->
+        <VStack when="{window.__bramUninstallCan(uninstallPlan.value, 'hedge')}" gap="$space-2">
+          <Markdown content="{window.__bramUninstallHedgeText(safekeeping.value)}" />
+          <HStack verticalAlignment="center">
+            <Button
+              when="{window.__bramSafekeepingCan(safekeeping.value, 'copy')}"
+              label="Copy to safekeeping first"
+              variant="outlined"
+              size="sm"
+              onClick="window.__bramSafekeepingCopy(safekeeping, toast)" />
+            <Spinner when="{window.__bramSafekeepingCan(safekeeping.value, 'running')}" />
+          </HStack>
+        </VStack>
+        <HStack>
+          <Button
+            automationId="settings-uninstall-run"
+            when="{window.__bramUninstallCan(uninstallPlan.value, 'choose')}"
+            enabled="{window.__bramUninstallCan(uninstallPlan.value, 'run', safekeeping.value)}"
+            label="Uninstall"
+            themeColor="attention"
+            onClick="window.__bramUninstallRun(uninstallPlan, toast)" />
+          <Button
+            when="{window.__bramUninstallCan(uninstallPlan.value, 'quit')}"
+            label="Quit Bram"
+            onClick="window.__bramUninstallQuit()" />
+          <Button
+            when="{window.__bramUninstallCan(uninstallPlan.value, 'cancel')}"
+            label="Cancel"
+            variant="outlined"
+            onClick="uninstallDialog.close()" />
         </HStack>
       </VStack>
     </ModalDialog>

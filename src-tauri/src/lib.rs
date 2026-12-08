@@ -29,6 +29,10 @@ mod grant_lifecycle;
 // files and Bram's history to a folder the user names, modeled on Studio's.
 mod safekeeping;
 
+// bram-uninstall: Settings › Bram in this repo › Uninstall undoes what Setup
+// wrote here, and the state folder at quit.
+mod uninstall;
+
 use include_dir::{include_dir, Dir};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tauri::{http, ipc::Channel, AppHandle, Emitter, Manager, State};
@@ -4518,7 +4522,9 @@ fn prepare_bram_trace_log<R: tauri::Runtime>(app: &AppHandle<R>) {
 // validate — the caller is expected to use a token from the spec, and
 // `category` is checked in code review, not at runtime.
 fn append_bram_trace_line<R: tauri::Runtime>(app: &AppHandle<R>, category: &str, body: &str) {
-    if !bram_trace_enabled() {
+    // bram-uninstall: once the state folder is retired at quit, a trace line
+    // would recreate it.
+    if !bram_trace_enabled() || uninstall::state_retired() {
         return;
     }
     let Some(path) = bram_trace_log_file(app) else {
@@ -46931,6 +46937,68 @@ fn handle_safekeeping_copy<R: tauri::Runtime>(
     safekeeping_json(202, serde_json::json!({ "started": true }))
 }
 
+// bram-uninstall: Bram's records of this repo kept under its app folders,
+// keyed by the repo's path. Without them gone, a reinstall at the same path
+// would pick up the old worklist state, last session and greeting mark (the
+// 2026-12-08 demo found all six surviving). The search index stays: it is a
+// cache, and Restore's question.
+fn uninstall_outside_records<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    out.extend(worklist_state_db_path(app));
+    out.extend(pending_advance_state_path(app).ok());
+    out.extend(last_active_session_path(app).ok());
+    out.extend(active_agent_hint_path(app).ok());
+    if let Ok(cache) = app.path().app_cache_dir() {
+        out.push(repo_startup_greeting_marker_path(&cache, root));
+    }
+    if let Ok(data) = app.path().app_local_data_dir() {
+        out.push(token_accounting::ledger_db_path_in(&data, root));
+    }
+    out
+}
+
+// POST /__uninstall: undo Setup's files now; the state folder goes at
+// quit. 409 with the refusals when work is in flight.
+fn handle_uninstall<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+) -> (u16, &'static str, Vec<u8>) {
+    let outside = uninstall_outside_records(app, root);
+    let report = uninstall::run(root, &bram_state_dir(root), &outside, true);
+    append_bram_trace_line(
+        app,
+        "uninstall",
+        &format!(
+            "op=run done={} steps={} refusals={} errors={}",
+            report.done,
+            report.steps.len(),
+            report.refusals.len(),
+            report.errors.len()
+        ),
+    );
+    let status = if report.done { 200 } else { 409 };
+    safekeeping_json(status, serde_json::to_value(&report).unwrap_or_default())
+}
+
+// POST /__uninstall/quit: the dialog's Quit Bram, after an uninstall. Quits
+// off the request thread so the answer gets back first.
+fn handle_uninstall_quit<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
+    if !uninstall::is_uninstalled() {
+        return safekeeping_json(
+            409,
+            serde_json::json!({ "error": "Nothing was uninstalled" }),
+        );
+    }
+    append_bram_trace_line(app, "uninstall", "op=quit");
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        shutdown_children(&app2, "uninstall");
+        app2.exit(0);
+    });
+    safekeeping_json(202, serde_json::json!({ "quitting": true }))
+}
+
 fn handle_launch_run_decision<R: tauri::Runtime>(
     app: &AppHandle<R>,
     root: &Path,
@@ -69057,13 +69125,19 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     );
     let antigravity_needs_setup =
         antigravity_wanted && (!shared_ok || !antigravity_rules_current || !antigravity_hooks_ok);
-    let provider_needs_setup = provider_needs_setup_for(
-        active_provider,
-        claude_needs_setup,
-        codex_needs_setup,
-        opencode_needs_setup,
-        antigravity_needs_setup,
-    );
+    // bram-uninstall: once this window has uninstalled Bram, Setup's files
+    // are gone on purpose and Setup is refused, so nothing needs setting up.
+    // Reporting it would send the pane to its Setup banner, away from the
+    // dialog's Quit Bram (Jon, 2026-12-08: "lands awkwardly here").
+    let uninstalled = uninstall::is_uninstalled();
+    let provider_needs_setup = !uninstalled
+        && provider_needs_setup_for(
+            active_provider,
+            claude_needs_setup,
+            codex_needs_setup,
+            opencode_needs_setup,
+            antigravity_needs_setup,
+        );
     let setup_reasons_list = setup_reasons(
         active_provider,
         SetupReasonInputs {
@@ -69265,6 +69339,8 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     body["runningVersion"] = json!(running_version);
     body["checkoutVersion"] = json!(checkout_version_str);
     body["processOlderThanCheckout"] = json!(process_older_than_checkout);
+    // Outside the json! literal above, which is at the macro's recursion limit.
+    body["uninstalled"] = serde_json::json!(uninstalled);
     body["providerSetupKind"] = if process_older_than_checkout && provider_needs_setup {
         json!("restart-older-process")
     } else if matches!(active_provider, Some(SessionProvider::Codex)) && codex_install_stale_only {
@@ -70408,6 +70484,11 @@ mod home_scaffold_tests {
 }
 
 fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec<u8>, String> {
+    // bram-uninstall: Setup must not put back what an uninstall just removed
+    // while this window finishes; the next launch asks first.
+    if uninstall::is_uninstalled() {
+        return Err("Bram was uninstalled from this repo. Quit Bram to finish.".into());
+    }
     let proj = project_root(Some(app)).ok_or("no project root")?;
     // issue-448: Setup only in a project folder, the root of a git repo.
     match project_folder() {
@@ -100797,6 +100878,26 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
+    // /__uninstall/plan — bram-uninstall: what Uninstall would do, for the
+    // dialog. Read-only.
+    if path == "__uninstall/plan" {
+        let Some(root) = project_root(Some(app)) else {
+            return (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            );
+        };
+        let plan = uninstall::last_report().unwrap_or_else(|| {
+            let outside = uninstall_outside_records(app, &root);
+            uninstall::run(&root, &bram_state_dir(&root), &outside, false)
+        });
+        return match serde_json::to_vec(&plan) {
+            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
+        };
+    }
+
     // /__safekeeping — settings-safekeeping: Settings › Safekeeping's view.
     if path == "__safekeeping" {
         let Some(root) = project_root(Some(app)) else {
@@ -118112,6 +118213,21 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
                 b"no project root".to_vec(),
             )
         }
+    } else if path == "__uninstall" || path == "__uninstall/quit" {
+        // bram-uninstall: the dialog's Uninstall, then its Quit Bram.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if path == "__uninstall/quit" {
+            handle_uninstall_quit(app)
+        } else if let Some(root) = project_root(Some(app)) {
+            handle_uninstall(app, &root)
+        } else {
+            (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            )
+        }
     } else if path == "__safekeeping/folder" || path == "__safekeeping/copy" {
         // settings-safekeeping: Settings › Safekeeping's Save, Make the
         // folder, and Copy now.
@@ -121470,6 +121586,10 @@ fn shutdown_children<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
         }
     }
     hangup_pty_jobs(app, via);
+    // bram-uninstall: last, once nothing Bram started can write there.
+    if let Some(report) = uninstall::finish_at_exit() {
+        eprintln!("[uninstall] op=state-at-exit via={} {}", via, report);
+    }
 }
 
 // issue-405: the terminal's jobs outlived Bram. On macOS the OS does not

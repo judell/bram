@@ -2670,6 +2670,50 @@ window.__bramMarkAppSetupSent = function () {
   try { window.localStorage.setItem(key, "1"); } catch (e) {}
 };
 
+// fresh-clone-asks-again: Show my app, the offer for a repo that already
+// has an app (Jon, 2026-12-08: "what about index.html as offered app?").
+// Hides once clicked or dismissed in this project, like the rows above.
+window.__bramAppShowSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appShowSent");
+  if (!key) return false;
+  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
+};
+window.__bramMarkAppShowSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appShowSent");
+  if (!key) return;
+  try { window.localStorage.setItem(key, "1"); } catch (e) {}
+};
+// Turns on "Show the app inside Bram" for this computer, the setting the
+// Settings switch writes; the parent window shows the app on the
+// settings-changed event (decision 2026-12-05-app-setup-defaults-inside-bram).
+window.__bramShowMyApp = function () {
+  window.__bramMarkAppShowSent();
+  try { window.__bramIframeTrace("offer-row", { op: "click", key: "appShow" }); } catch (e) {}
+  return window
+    .fetch("/__settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ui: { showTargetApp: true } }),
+    })
+    .catch(function () {});
+};
+// The host forgot a stale record this run (a fresh clone, or .bram/ deleted):
+// forget this project's marks once per value, so a pane reload doesn't clear
+// an offer the user has since used. True when it forgot. Focus state, so
+// sessionStorage.
+window.__bramForgetStaleMarks = function (forgotAtMs) {
+  if (!forgotAtMs) return false;
+  var key = window.__bramProjectScopedKey("bram.staleForgotHandled");
+  if (!key) return false;
+  try {
+    if (window.sessionStorage.getItem(key) === String(forgotAtMs)) return false;
+    window.sessionStorage.setItem(key, String(forgotAtMs));
+  } catch (e) { return false; }
+  var n = window.__bramForgetProjectMarks();
+  try { window.__bramIframeTrace("folder-mode", { op: "forget-marks", cause: "stale-record", count: n }); } catch (e) {}
+  return true;
+};
+
 // message-box-on-draft-editor-pattern: the message box's unsent draft is
 // saved by the host, like the Queue. POST /__draft/save writes
 // resources/.bram-message-draft.json in this project, so it's per project by
@@ -8737,6 +8781,48 @@ window.__bramUnmarkOffer = function (key) {
     if (k) { try { window.localStorage.removeItem(k); } catch (e) {} }
   }
   try { window.__bramIframeTrace("offer-row", { op: "refused", key: key }); } catch (e) {}
+};
+// fresh-clone-asks-again: Show my app offers a repo's existing app (a root
+// index.html counts) on a first run: the greeting is up or the mode was
+// chosen this run, the app isn't defined yet (no server block, no choice of
+// where it shows: /__right-pane-info appDefined), and this isn't Bram's own
+// source. No turn is sent, so it needn't wait for the agent, and freestyle
+// gets it too. Reads only its arguments.
+window.__bramAppShowOfferAllowed = function (status, rp) {
+  if (!rp || rp.hasTargetApp !== true || rp.appDefined || rp.isBramSource) return false;
+  var s = status || {};
+  if (s.mode !== "workflow" && s.mode !== "freestyle") return false;
+  return !!s.startupGreetingVisible || !!(s.lastSetup && s.lastSetup.source === "mode");
+};
+// One choice at a time (Jon, 2026-11-22; a standing rule, 2026-12-08:
+// "should not offer two choices at once ... new session must come first").
+// The Transcript's offer rows ask this which of them shows now, in order:
+// Orient me, then the app (Set up my app or Show my app; never both), then
+// First commit. Nothing shows while Setup's "Start a new session" banner
+// is asking (the last Setup postdates the running agent). A row the user
+// clicked or dismissed counts as answered, so the next can come; the
+// clicked row itself stays, dimmed, by its own `clicked` var. Returns the
+// row's key, or "". Reads only its arguments.
+window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked) {
+  var orientDone = !!(orientSent || orientClicked);
+  var appSetupDone = !!(appSetupSent || appSetupClicked);
+  var appShowDone = !!appShowSent;
+  var firstCommitDone = !!(firstCommitSent || firstCommitClicked);
+  var s = status || {};
+  var launched = s.agentLaunchedAtMs || 0;
+  // The agent question, when there is one, comes first; then Setup's ask.
+  if (launched === 0) return "";
+  if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) return "";
+  if (!orientDone && s.startupGreetingOrientMe && window.__bramOrientOfferAllowed(s)) return "orient";
+  if (!appSetupDone && window.__bramAppSetupOfferAllowed(s, rp)) return "appSetup";
+  if (!appShowDone && window.__bramAppShowOfferAllowed(s, rp)) return "appShow";
+  if (!firstCommitDone && window.__bramFirstCommitOfferAllowed(s)) return "firstCommit";
+  return "";
+};
+// A row shows when it is the offer now, or when its click is still
+// pending (dimmed, so a refusal can bring it back). Reads only its arguments.
+window.__bramOfferRowShows = function (key, now, clicked) {
+  return !!clicked || now === key;
 };
 window.__bramAppSetupOfferAllowed = function (status, rp) {
   if (!rp || rp.hasTargetApp !== false || rp.isBramSource) return false;

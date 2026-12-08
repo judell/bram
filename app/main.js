@@ -2439,6 +2439,20 @@ listen("pty-send-sent", (e) => {
     tools.style.flexShrink = shown ? "" : "1";
     tools.style.flexBasis = shown ? (pct !== null ? pct + "%" : "") : "0";
   }
+  // Shown only when the project has a defined app (fresh-clone-asks-again:
+  // a homepage index.html alone is offered in the pane, not assumed here);
+  // bram also not in Bram's own source repo, where Bram is the main show.
+  function refreshAppButtons() {
+    if (!appBtn) return;
+    fetch("/__right-pane-info", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((info) => {
+        const defined = !!(info && info.appDefined);
+        appBtn.hidden = !defined;
+        if (bramBtn) bramBtn.hidden = !(defined && !info.isBramSource);
+      })
+      .catch(() => {});
+  }
   let started = false;
   function set(next) {
     const was = setting;
@@ -2492,6 +2506,9 @@ listen("pty-send-sent", (e) => {
   listen("settings-changed", (e) => {
     const v = e && e.payload;
     set(v && v.ui && v.ui.showTargetApp);
+    // fresh-clone-asks-again: a choice (Show my app, the Settings switch)
+    // or a set-up server can define the app mid-session.
+    refreshAppButtons();
   });
   // The pane asks for Bram back when something arrives that needs the user.
   // Only from the agent pane's own window; each sender dedupes per arrival.
@@ -2517,16 +2534,7 @@ listen("pty-send-sent", (e) => {
     });
   }
   if (!appBtn) return;
-  // Shown only when the project has an app; bram also not in Bram's own
-  // source repo, where Bram is the main show.
-  fetch("/__right-pane-info", { cache: "no-store" })
-    .then((r) => r.json())
-    .then((info) => {
-      const hasApp = !!(info && info.hasTargetApp);
-      appBtn.hidden = !hasApp;
-      if (bramBtn) bramBtn.hidden = !(hasApp && !info.isBramSource);
-    })
-    .catch(() => {});
+  refreshAppButtons();
   appBtn.addEventListener("click", () => {
     if (setting) {
       hiddenByUser = !hiddenByUser;

@@ -718,6 +718,15 @@ struct LaunchConfig {
 // repo-declares-app-first: whether the app shows inside Bram. This
 // computer's (or the repo's) ui.showTargetApp when set, else on when the
 // repo declares launch.appFirst, else off. The one place it's decided.
+// fresh-clone-asks-again: the project defines its app: it was set up (a
+// `server` block), the user chose where it shows (a `ui.showTargetApp`,
+// either value), or the repo declares it the main show (`launch.appFirst`).
+fn project_says_app(c: &ProjectConfig) -> bool {
+    c.server.is_some()
+        || c.ui.as_ref().is_some_and(|u| u.show_target_app.is_some())
+        || c.launch.as_ref().and_then(|l| l.app_first) == Some(true)
+}
+
 fn effective_show_target_app(ui: Option<&UiConfig>, launch: Option<&LaunchConfig>) -> bool {
     ui.and_then(|u| u.show_target_app)
         .or_else(|| launch.and_then(|l| l.app_first).filter(|b| *b))
@@ -24130,7 +24139,9 @@ fn pty_spawn(
         );
         return Ok(());
     }
-    let first_unmanaged_launch = arm_repo_startup_greeting_if_needed(&app);
+    let greeting_armed = arm_repo_startup_greeting_if_needed(&app);
+    let mode = folder_mode(&determine_project_root());
+    let first_unmanaged_launch = fresh_session_at_launch(greeting_armed, mode);
     // first-run-sequence-greeting-vs-setup: Setup runs here, AFTER the
     // greeting is armed (arming checks project_is_managed, which auto-setup
     // is about to flip) and BEFORE the agent autostart below — so the agent's
@@ -32607,6 +32618,16 @@ fn startup_policy_from_shell(shell: Option<&ShellConfig>) -> AgentStartupPolicy 
     }
 }
 
+// The launch starts the agent fresh (never resuming) on the greeting's first
+// launch, and, fresh-clone-asks-again, whenever the folder's mode is still
+// undecided: such a folder is new to Bram, so the sessions an agent keeps
+// for its path (an old clone's, a pre-uninstall demo's) aren't Bram's to
+// resume (Jon, 2026-12-08: "the new session wasnt empty why not?"). Provider-
+// neutral: the policy is settled before any provider's command is built.
+fn fresh_session_at_launch(greeting_armed: bool, mode: FolderModeState) -> bool {
+    greeting_armed || mode == FolderModeState::Undecided
+}
+
 fn startup_policy_for_repo(
     configured: AgentStartupPolicy,
     first_unmanaged_launch: bool,
@@ -32701,9 +32722,10 @@ fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider 
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
-        merge_settings_into_config, new_session_launch_command, provider_identity_for_policy_none,
-        resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
-        startup_policy_from_shell, AgentStartupPolicy, ProjectConfig, SessionProvider, ShellConfig,
+        fresh_session_at_launch, merge_settings_into_config, new_session_launch_command,
+        provider_identity_for_policy_none, resolve_agent_startup_launch, settings_view_from_config,
+        startup_policy_for_repo, startup_policy_from_shell, AgentStartupPolicy, FolderModeState,
+        ProjectConfig, SessionProvider, ShellConfig,
     };
 
     #[test]
@@ -32783,6 +32805,17 @@ mod agent_startup_policy_tests {
             startup_policy_from_shell(Some(&config)),
             AgentStartupPolicy::LastActive
         );
+    }
+
+    // fresh-clone-asks-again: an undecided folder starts fresh even after
+    // its greeting was used (the 19:58 declarelang relaunch resumed the old
+    // clone's session); a decided one resumes unless the greeting is armed.
+    #[test]
+    fn an_undecided_folder_starts_the_agent_fresh() {
+        assert!(fresh_session_at_launch(false, FolderModeState::Undecided));
+        assert!(fresh_session_at_launch(true, FolderModeState::Workflow));
+        assert!(!fresh_session_at_launch(false, FolderModeState::Workflow));
+        assert!(!fresh_session_at_launch(false, FolderModeState::Freestyle));
     }
 
     #[test]
@@ -44716,6 +44749,13 @@ fn project_is_managed(dir: &Path) -> bool {
 }
 
 const REPO_STARTUP_GREETING: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before. You can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
+// fresh-clone-asks-again: the same greetings while Setup's "Start a new
+// session" banner is asking. The pane offers one choice at a time, so the
+// button these copies name waits behind that banner; the greeting points at
+// the banner first (Jon, 2026-12-08: "the message should tell you to click
+// start a new session").
+const REPO_STARTUP_GREETING_AFTER_SETUP: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before, and Setup is done. Click Start a new session at the top of this pane so I load its instructions. Then you can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
+const FOLDER_STARTUP_GREETING_NEW_REPO_AFTER_SETUP: &str = "Hello, this is Bram. This repository is brand new, and Setup is done. Click Start a new session at the top of this pane so I load its instructions. Then its first job is its first commit: click First commit and I'll propose it as a Worklist item for you to approve. You can also just ask me to look around.";
 // freestyle-mode-host (decision 2026-11-22): the first wake in a folder with
 // no mode chosen yet. The chooser at the top of the pane is the next step;
 // Orient me appears only after the workflow choice, in a repo that already
@@ -45509,6 +45549,8 @@ fn repo_startup_greeting_turn() -> serde_json::Value {
     // the chooser instead of a button that isn't there.
     let root = determine_project_root();
     let created_repo = folder_mode_record(&root).map_or(false, |r| r.created_repo);
+    // The banner's own test: the last Setup postdates the running agent.
+    let setup_ask = last_setup().is_some_and(|s| s.at_ms > agent_launched_at_ms());
     let default_copy = match folder_mode(&root) {
         // A repo the workflow choice just created has nothing to orient in;
         // its first job is the first commit, offered below the greeting once
@@ -45516,7 +45558,11 @@ fn repo_startup_greeting_turn() -> serde_json::Value {
         FolderModeState::Workflow if created_repo && folder_only_bram(&root) => {
             FOLDER_STARTUP_GREETING_NEW_REPO_ONLY_BRAM
         }
+        FolderModeState::Workflow if created_repo && setup_ask => {
+            FOLDER_STARTUP_GREETING_NEW_REPO_AFTER_SETUP
+        }
         FolderModeState::Workflow if created_repo => FOLDER_STARTUP_GREETING_NEW_REPO,
+        FolderModeState::Workflow if setup_ask => REPO_STARTUP_GREETING_AFTER_SETUP,
         FolderModeState::Workflow => REPO_STARTUP_GREETING,
         FolderModeState::Freestyle => FOLDER_STARTUP_GREETING_FREESTYLE,
         FolderModeState::Undecided
@@ -46957,6 +47003,42 @@ fn uninstall_outside_records<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path)
     out
 }
 
+// fresh-clone-asks-again: when this run forgot a stale record, the pane
+// forgets its marks for the project once per value (`staleForgotAtMs`).
+static STALE_FORGOT_AT_MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+// fresh-clone-asks-again: a workflow record with no marker in the folder is
+// stale. Setup always writes the marker, and choosing workflow records the
+// mode only after Setup has run, so a missing one means Bram's state is gone:
+// a fresh clone at a path Bram has seen, or `.bram/` deleted by hand (Jon,
+// 2026-12-08, ~/declarelang: "it is a fresh clone"). Forget what Bram knew
+// about the path, as Uninstall does, so this launch is a first run. A
+// freestyle record has no marker to compare, so it stands.
+fn folder_record_is_stale(recorded: Option<FolderMode>, has_marker: bool) -> bool {
+    recorded == Some(FolderMode::Workflow) && !has_marker
+}
+
+fn forget_stale_folder_record<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) {
+    let recorded = folder_mode_record(root).map(|r| r.mode);
+    let has_marker = resource_relative_path(root, WORKLIST_AUTH_REL).exists();
+    if !folder_record_is_stale(recorded, has_marker) {
+        return;
+    }
+    let mut errors = Vec::new();
+    uninstall::forget_folder_mode(root, &mut errors);
+    let (gone, failed) = uninstall::remove_outside(&uninstall_outside_records(app, root));
+    errors.extend(failed);
+    let _ = STALE_FORGOT_AT_MS.set(unix_now_ms());
+    append_bram_trace_line(
+        app,
+        "folder-mode",
+        &format!(
+            "op=forget-stale reason=no-marker outside_deleted={gone} errors={}",
+            errors.join("; ")
+        ),
+    );
+}
+
 // POST /__uninstall: undo Setup's files now; the state folder goes at
 // quit. 409 with the refusals when work is in flight.
 fn handle_uninstall<R: tauri::Runtime>(
@@ -47984,6 +48066,32 @@ mod companion_app_tests {
         let w = serde_json::to_value(&v).unwrap();
         assert_eq!(w["showTargetApp"]["value"], json!(false));
         assert_eq!(w["showTargetApp"]["source"], json!("local"));
+    }
+
+    // fresh-clone-asks-again: a homepage alone isn't a defined app; a set-up
+    // server, a showTargetApp choice either way, or appFirst is.
+    #[test]
+    fn project_says_app_cases() {
+        let cfg = |v: serde_json::Value| serde_json::from_value::<ProjectConfig>(v).unwrap();
+        assert!(!project_says_app(&cfg(json!({}))));
+        assert!(!project_says_app(&cfg(
+            json!({ "ui": { "toolsPaneHotReload": true } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "ui": { "showTargetApp": false } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "ui": { "showTargetApp": true } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "launch": { "appFirst": true } })
+        )));
+        assert!(!project_says_app(&cfg(
+            json!({ "launch": { "appFirst": false } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "server": { "command": "npm start", "port": 3000 } })
+        )));
     }
 
     #[test]
@@ -69341,6 +69449,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     body["processOlderThanCheckout"] = json!(process_older_than_checkout);
     // Outside the json! literal above, which is at the macro's recursion limit.
     body["uninstalled"] = serde_json::json!(uninstalled);
+    body["staleForgotAtMs"] = serde_json::json!(STALE_FORGOT_AT_MS.get().copied());
     body["providerSetupKind"] = if process_older_than_checkout && provider_needs_setup {
         json!("restart-older-process")
     } else if matches!(active_provider, Some(SessionProvider::Codex)) && codex_install_stale_only {
@@ -70034,9 +70143,19 @@ fn handle_mode_choice<R: tauri::Runtime>(
 #[cfg(test)]
 mod folder_mode_tests {
     use super::{
-        read_folder_modes, resolve_folder_mode, write_folder_mode, FolderMode, FolderModeRecord,
-        FolderModeState,
+        folder_record_is_stale, read_folder_modes, resolve_folder_mode, write_folder_mode,
+        FolderMode, FolderModeRecord, FolderModeState,
     };
+
+    // fresh-clone-asks-again: only a workflow record without the marker
+    // Setup always writes is stale; freestyle has no marker to compare.
+    #[test]
+    fn a_workflow_record_without_the_marker_is_stale() {
+        assert!(folder_record_is_stale(Some(FolderMode::Workflow), false));
+        assert!(!folder_record_is_stale(Some(FolderMode::Workflow), true));
+        assert!(!folder_record_is_stale(Some(FolderMode::Freestyle), false));
+        assert!(!folder_record_is_stale(None, false));
+    }
 
     #[test]
     fn the_record_wins_then_the_marker_then_undecided() {
@@ -98976,10 +99095,22 @@ fn route_request<R: tauri::Runtime>(
             // bar offers no button to hide it.
             #[serde(rename = "isBramSource")]
             is_bram_source: bool,
+            // fresh-clone-asks-again: the app exists AND the project says
+            // something about it (a server block, a showTargetApp choice
+            // either way, a repo's appFirst). The top bar's bram and app
+            // buttons wait for this; a homepage index.html alone is offered
+            // (Show my app), not assumed (Jon, 2026-12-08: "the bram icon
+            // only makes sense when there is a defined target app").
+            #[serde(rename = "appDefined")]
+            app_defined: bool,
         }
         // Computed before taking the locks below: it takes them itself.
         let browser_url = target_app_browser_url(app);
         let has_target_app = browser_url.is_some();
+        let app_defined = has_target_app
+            && project_root(Some(app))
+                .and_then(|r| load_project_config(&r))
+                .is_some_and(|c| project_says_app(&c));
         let is_bram_source = project_root(Some(app))
             .map(|p| p.join(ENHANCE_SOURCE_BUNDLE_REL).exists())
             .unwrap_or(false);
@@ -98994,6 +99125,7 @@ fn route_request<R: tauri::Runtime>(
             browser_url,
             has_target_app,
             is_bram_source,
+            app_defined,
         };
         let body = serde_json::to_vec(&info).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
@@ -120104,6 +120236,11 @@ pub fn run() {
                         STATE_MOVED_NOTE.to_string(),
                     );
                 }
+            }
+            if let Some(proj) = startup_project_root.as_ref() {
+                // fresh-clone-asks-again: before the greeting is armed and
+                // auto-setup reads the mode (both at agent autostart).
+                forget_stale_folder_record(app.handle(), proj);
             }
             if let Some(proj) = startup_project_root.as_ref() {
                 if let Some(line) = fold_untracked_root_settings(proj) {

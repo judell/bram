@@ -1,6 +1,7 @@
 <Component name="Transcript"
   var.orientSent="{window.__bramOrientSent()}"
   var.appSetupSent="{window.__bramAppSetupSent()}"
+  var.appShowSent="{window.__bramAppShowSent()}"
   var.firstCommitSent="{false}"
   var.orientClicked="{false}"
   var.appSetupClicked="{false}"
@@ -275,6 +276,14 @@
     <ChangeListener
       listenTo="{orientStatusEvt.value}"
       onDidChange="() => orientStatus.refetch()" />
+    <!-- fresh-clone-asks-again: the host forgot a stale record for this path
+         at launch (a fresh clone, or .bram/ deleted), so the offers' marks
+         from the old clone go too, once per value; the vars read them at
+         mount, so they are reset here as well.
+         https://www.xmlui.org/docs/reference/components/ChangeListener -->
+    <ChangeListener
+      listenTo="{orientStatus.value &amp;&amp; orientStatus.value.staleForgotAtMs}"
+      onDidChange="(c) => { if (window.__bramForgetStaleMarks(c.newValue)) { orientSent = false; appSetupSent = false; appShowSent = false; } }" />
     <!-- first-launch-offers-app-setup: the offer rows below send a turn
          (each click dims its button BEFORE toTurn: a refusal arrives within a
          millisecond and must land after it. The row stays, dimmed, until the
@@ -298,7 +307,7 @@
       listenTo="{offerRestore.value &amp;&amp; offerRestore.value.tick}"
       onDidChange="() => { const k = window.__bramRefusedOfferKey(offerRestore.value); if (k === 'orient' &amp;&amp; orientClicked) { orientClicked = false; window.__bramUnmarkOffer(k); } if (k === 'appSetup' &amp;&amp; appSetupClicked) { appSetupClicked = false; window.__bramUnmarkOffer(k); } if (k === 'firstCommit' &amp;&amp; firstCommitClicked) { firstCommitClicked = false; window.__bramUnmarkOffer(k); } }" />
     <HStack
-      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; orientStatus.value &amp;&amp; orientStatus.value.startupGreetingOrientMe &amp;&amp; window.__bramOrientOfferAllowed(orientStatus.value)}"
+      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('orient', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), orientClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <!-- width="*": the text takes the row's remainder and wraps, so the
@@ -321,7 +330,7 @@
          Gone once the app exists (hasTargetApp), or once clicked or ✕'d. -->
     <DataSource id="appSetupRp" url="/__right-pane-info" />
     <HStack
-      when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramAppSetupOfferAllowed(orientStatus.value, appSetupRp.value)}"
+      when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('appSetup', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), appSetupClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"
@@ -331,6 +340,21 @@
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="appSetupSent = true; window.__bramMarkAppSetupSent()" />
+    </HStack>
+    <!-- fresh-clone-asks-again: the repo already has an app (a root
+         index.html counts; Jon, 2026-12-08), so offer to show it, inside
+         Bram, as app setup would (decision 2026-12-05). Sends no turn. -->
+    <HStack
+      when="{!$props.agentId &amp;&amp; !appShowSent &amp;&amp; window.__bramOfferRowShows('appShow', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), false)}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4">
+      <Text fontSize="$fontSize-sm" width="*"
+        value="This repo has an app. Bram can show it beside this pane, now and whenever you open this repo. Settings can turn that off." />
+      <Button label="Show my app" size="sm"
+        onClick="appShowSent = true; window.__bramShowMyApp()" />
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Hide this; nothing changes"
+        onClick="appShowSent = true; window.__bramMarkAppShowSent()" />
     </HStack>
     <!-- freestyle-mode-pane: the repo the workflow choice just created has
          no commits. Offer the first one through the Worklist, as Orient me
@@ -342,7 +366,7 @@
          (first-commit-offer-waits-for-user-content, Jon 2026-11-24: in a
          folder with no files of their own the agent proposed Setup's 19). -->
     <HStack
-      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramFirstCommitOfferAllowed(orientStatus.value)}"
+      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('firstCommit', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), firstCommitClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"

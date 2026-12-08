@@ -603,8 +603,9 @@ pub(crate) fn run(root: &Path, state_dir: &Path, outside: &[PathBuf], apply: boo
 }
 
 /// The repo's entry in `~/.bram/folders.json`: without it the next launch
-/// asks, as for a new folder, instead of running Setup again.
-fn forget_folder_mode(root: &Path, errors: &mut Vec<String>) {
+/// asks, as for a new folder, instead of running Setup again. Also used at
+/// launch for a stale record (`forget_stale_folder_record`).
+pub(crate) fn forget_folder_mode(root: &Path, errors: &mut Vec<String>) {
     let Some(path) = crate::folder_modes_path() else {
         return;
     };
@@ -645,7 +646,7 @@ pub(crate) fn finish_at_exit() -> Option<String> {
 
 /// Delete each record, with a database's `-wal` and `-shm` beside it. A
 /// record that isn't there is fine. Returns how many went, and what failed.
-fn remove_outside(paths: &[PathBuf]) -> (usize, Vec<String>) {
+pub(crate) fn remove_outside(paths: &[PathBuf]) -> (usize, Vec<String>) {
     let mut gone = 0;
     let mut failed = Vec::new();
     for p in paths {

@@ -8842,8 +8842,11 @@ window.__bramAppShowOfferAllowed = function (status, rp) {
 // One choice at a time (Jon, 2026-11-22; a standing rule, 2026-12-08:
 // "should not offer two choices at once ... new session must come first").
 // The Transcript's offer rows ask this which of them shows now, in order:
-// Orient me, then the app (Set up my app or Show my app; never both), then
-// First commit. Nothing shows while Setup's "Start a new session" banner
+// the app (Set up my app or Show my app; never both), then Orient me, then
+// First commit. The app comes first (app-offer-before-orient, Jon,
+// 2026-12-08): Show my app is one instant click, where an Orient me left
+// unanswered held it back for good (Codex run in ~/declarelang).
+// Nothing shows while Setup's "Start a new session" banner
 // is asking (the last Setup postdates the running agent). A row the user
 // clicked or dismissed counts as answered, so the next can come; the
 // clicked row itself stays, dimmed, by its own `clicked` var. Returns the
@@ -8858,9 +8861,9 @@ window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetu
   // The agent question, when there is one, comes first; then Setup's ask.
   if (launched === 0) return "";
   if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) return "";
-  if (!orientDone && s.startupGreetingOrientMe && window.__bramOrientOfferAllowed(s)) return "orient";
   if (!appSetupDone && window.__bramAppSetupOfferAllowed(s, rp)) return "appSetup";
   if (!appShowDone && window.__bramAppShowOfferAllowed(s, rp)) return "appShow";
+  if (!orientDone && s.startupGreetingOrientMe && window.__bramOrientOfferAllowed(s)) return "orient";
   if (!firstCommitDone && window.__bramFirstCommitOfferAllowed(s)) return "firstCommit";
   return "";
 };

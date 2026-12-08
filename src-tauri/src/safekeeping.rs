@@ -16,9 +16,10 @@
 //!   skipped; nothing in the copy is ever deleted; one copy runs at a time; a
 //!   file lands under a temporary name and is renamed, so a half copy never
 //!   sits where a good one was.
-//! - **SQLite:** a database is copied with `VACUUM INTO`, a consistent
-//!   snapshot rather than its raw bytes, and its `-wal`, `-shm` and
-//!   `-journal` files are left out.
+//! - **No database snapshot:** Studio copies its project database with a
+//!   SQLite backup; here a database is copied as a file, side files
+//!   included. Ignored files, where local databases usually sit, aren't
+//!   copied, and the state folder holds none (Jon, 2026-12-08: "ok cut it").
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -199,19 +200,6 @@ pub(crate) fn folder_problem(folder: &str, root: &Path) -> Option<String> {
     None
 }
 
-fn is_sqlite_sidecar(name: &str) -> bool {
-    name.ends_with("-wal") || name.ends_with("-shm") || name.ends_with("-journal")
-}
-
-fn is_sqlite(path: &Path) -> bool {
-    use std::io::Read;
-    let mut head = [0u8; 16];
-    std::fs::File::open(path)
-        .and_then(|mut f| f.read_exact(&mut head))
-        .map(|_| &head == b"SQLite format 3\0")
-        .unwrap_or(false)
-}
-
 fn push_file(out: &mut Vec<(PathBuf, String)>, abs: PathBuf, rel: String) {
     let Ok(meta) = std::fs::symlink_metadata(&abs) else {
         return;
@@ -225,16 +213,6 @@ fn push_file(out: &mut Vec<(PathBuf, String)>, abs: PathBuf, rel: String) {
         .unwrap_or_default();
     if name == ".DS_Store" {
         return;
-    }
-    if is_sqlite_sidecar(&name) {
-        // A database's sidecar goes only when there's no database beside it.
-        let base = name
-            .trim_end_matches("-wal")
-            .trim_end_matches("-shm")
-            .trim_end_matches("-journal");
-        if abs.with_file_name(base).is_file() {
-            return;
-        }
     }
     out.push((abs, rel));
 }
@@ -308,20 +286,19 @@ fn close(a: SystemTime, b: SystemTime) -> bool {
 }
 
 /// Already safe: the copy has the source's modification time (a copy
-/// stamps it), and for a plain file the same size. A database's snapshot
-/// differs in size, so only its time counts. A folder that rounds times gets
-/// its files copied again, never missed.
-fn unchanged(src: &Path, dst: &Path, db: bool) -> bool {
+/// stamps it) and the same size. A folder that rounds times gets its files
+/// copied again, never missed.
+fn unchanged(src: &Path, dst: &Path) -> bool {
     let (Ok(s), Ok(d)) = (std::fs::metadata(src), std::fs::metadata(dst)) else {
         return false;
     };
     let (Some(sm), Some(dm)) = (mtime(&s), mtime(&d)) else {
         return false;
     };
-    close(sm, dm) && (db || s.len() == d.len())
+    close(sm, dm) && s.len() == d.len()
 }
 
-fn copy_one(src: &Path, dst: &Path, db: bool) -> std::io::Result<u64> {
+fn copy_one(src: &Path, dst: &Path) -> std::io::Result<u64> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -330,17 +307,7 @@ fn copy_one(src: &Path, dst: &Path, db: bool) -> std::io::Result<u64> {
     tmp_name.push(".bram-safekeeping-tmp");
     let tmp = dst.with_file_name(tmp_name);
     let _ = std::fs::remove_file(&tmp);
-    if db {
-        let conn = rusqlite::Connection::open_with_flags(
-            src,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )
-        .map_err(std::io::Error::other)?;
-        conn.execute("VACUUM INTO ?1", [tmp.to_string_lossy().as_ref()])
-            .map_err(std::io::Error::other)?;
-    } else {
-        std::fs::copy(src, &tmp)?;
-    }
+    std::fs::copy(src, &tmp)?;
     std::fs::File::options()
         .write(true)
         .open(&tmp)?
@@ -358,11 +325,10 @@ pub(crate) fn copy_all(files: &[(PathBuf, String)], dest: &Path) -> LastCopy {
     };
     for (src, rel) in files {
         let dst = dest.join(rel);
-        let db = is_sqlite(src);
-        if unchanged(src, &dst, db) {
+        if unchanged(src, &dst) {
             continue;
         }
-        match copy_one(src, &dst, db) {
+        match copy_one(src, &dst) {
             Ok(n) => {
                 out.copied += 1;
                 out.bytes += n;
@@ -486,36 +452,6 @@ mod tests {
         let second = copy_all(&files, &dest);
         assert_eq!(second.copied, 0, "an unchanged file is skipped");
         assert!(!changed_since(&files, unix_ms_now() + 60_000));
-    }
-
-    #[test]
-    fn a_database_is_copied_as_a_snapshot_without_its_sidecars() {
-        let tmp = Scratch::new();
-        let root = tmp.path().join("repo");
-        let state = root.join(".bram");
-        std::fs::create_dir_all(state.join("data")).unwrap();
-        let db = state.join("data/x.db");
-        {
-            let c = rusqlite::Connection::open(&db).unwrap();
-            c.execute_batch(
-                "PRAGMA journal_mode=WAL; CREATE TABLE t(a); INSERT INTO t VALUES (7);",
-            )
-            .unwrap();
-            assert!(
-                state.join("data/x.db-wal").is_file(),
-                "WAL mode keeps a sidecar"
-            );
-            let files = keep_files(&root, &state);
-            let rels: Vec<&str> = files.iter().map(|f| f.1.as_str()).collect();
-            assert_eq!(rels, vec![".bram/data/x.db"]);
-            let dest = tmp.path().join("keep/repo");
-            let out = copy_all(&files, &dest);
-            assert_eq!((out.copied, out.failed_count), (1, 0), "{:?}", out.failed);
-        }
-        let copy =
-            rusqlite::Connection::open(tmp.path().join("keep/repo/.bram/data/x.db")).unwrap();
-        let a: i64 = copy.query_row("SELECT a FROM t", [], |r| r.get(0)).unwrap();
-        assert_eq!(a, 7);
     }
 
     fn unix_ms_now() -> i64 {

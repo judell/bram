@@ -40,6 +40,7 @@ Evidence and Alternatives are folded: the reader comes for the question, the dec
 
 ## Index
 
+- [2026-12-08 — The pane offers one choice at a time; Setup's new session comes first](2026-12-08-one-choice-at-a-time.md)
 - [2026-12-08 — Uninstall always deletes Bram's history; a safekeeping copy is how to keep it](2026-12-08-uninstall-deletes-history.md)
 - [2026-12-08 — Safekeeping copies untracked files and Bram's history, as plain files, to one folder you choose](2026-12-08-safekeeping-copies-plain-files.md)
 - [2026-12-07 — Tooltips wrap, in Markdown: a standing rule, seeded to every project](2026-12-07-tooltips-wrap-in-markdown.md)

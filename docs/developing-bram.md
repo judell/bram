@@ -264,6 +264,33 @@ The pattern is ce94b0cd: a posted plan opens the Worklist pane
 (`__bramWorklistPaneOnPlan`, traced `transcript-worklist op=open
 cause=plan`).
 
+## One choice at a time
+
+The pane puts one choice in front of the user at a time: a banner, an
+offer row, a dialog that asks. The next waits until the current one is
+answered, by a click, a dismiss, or its condition clearing (Jon,
+2026-11-22: "one ask at a time"; 2026-12-08: "should not offer two
+choices at once ... new session must come first").
+
+- **The first-run order:** workflow or freestyle; which agent; Setup's
+  **Start a new session**; the app (**Show my app** or **Set up my
+  app**); **Orient me**; **First commit**.
+- **One sequencer, not per-row waits.** The Transcript's offers ask
+  `__bramOfferNow` (`helpers.js`) which of them shows. A new offer joins
+  its order instead of carrying its own wait: per-row waits are how
+  **Show my app** came to sit beside Setup's banner.
+- **An unanswered choice blocks the ones after it,** so put the quick
+  ones first (the app offer went ahead of **Orient me** for this,
+  `daac5f18`).
+- **Information isn't a choice.** A note with nothing to decide can sit
+  beside the current choice.
+- **What the pane says matches what's offered.** Text that names a
+  button names the one on screen now (the greeting points at **Start a
+  new session** while Setup's banner is asking).
+- **Check it on a first run** of a demo folder before asking Jon to look.
+
+Why → [2026-12-08-one-choice-at-a-time.md](decisions/2026-12-08-one-choice-at-a-time.md).
+
 ## Rust: typed data, not hand-read JSON
 
 Data inside the host is typed (Jon, 2026-11-11, a standing rule):

@@ -1368,6 +1368,7 @@ function __bramSwitchAgentNow(provider) {
     source(function (snapshot) {
       latest = (snapshot && snapshot.payload) || null;
       notify((latest && latest.outcome) || "outcome");
+      window.__bramKickoffAfterFreshAutostart(latest);
     });
   };
 
@@ -2108,6 +2109,38 @@ window.__bramRequestDecisionCandidates = function () {
   if (typeof window.toTurn === "function") window.toTurn(window.__bramDecisionCandidatesTurn());
   return true;
 };
+// The first turn of a new session the user started with nothing typed. All
+// of it is one `[bram: …]` note, so the agent reads it as the host's (the
+// seeded conventions say so) and the Transcript shows it as a quiet Bram line
+// with no You row; a note followed by text put the instruction under "You"
+// (Jon, 2026-12-08, screenshot 1796762029229). No `]` inside: the note ends
+// at the first one.
+window.__bramNewSessionKickoff =
+  "[bram: this session just started, and the user hasn't written anything yet. " +
+  "Greet the user in one or two sentences: say you're ready, and what they can do next here " +
+  "(ask you something, or use an offer on the pane). Don't explore or run tools yet; wait for their reply.]";
+// new-session-agent-speaks-first: a session Bram started fresh on its own at
+// launch (a first run, or the "new session" launch policy) gets the same
+// kickoff, so it doesn't sit silent either (Jon, 2026-12-08: "yes", to
+// extending it). Once per launch: the outcome is replayable, so a pane
+// reload re-delivers it; the handled launch's time is kept in sessionStorage
+// (focus state, per project), and an outcome older than two minutes is a
+// replay, not a launch. Every provider alike: the send waits for the agent
+// to boot like any other.
+window.__bramKickoffAfterFreshAutostart = function (outcome) {
+  var o = outcome || {};
+  if (o.outcome !== "confirmed" || o.source !== "autostart" || o.fresh !== true) return;
+  var at = Number(o.atMs) || 0;
+  if (!at || Date.now() - at > 120000) return;
+  var key = window.__bramProjectScopedKey("bram.kickoffSentAt");
+  if (!key) return;
+  try {
+    if (window.sessionStorage.getItem(key) === String(at)) return;
+    window.sessionStorage.setItem(key, String(at));
+  } catch (e) { return; }
+  try { window.__bramIframeTrace("new-session-client", { op: "kickoff-queued", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
+  window.toTurn(window.__bramNewSessionKickoff);
+};
 window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor, decisions, offeredDecisions) {
   var said = String(words || "").trim();
   // provider-session-pair-offer: a dialog opened from the pair offer creates
@@ -2132,7 +2165,19 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
     try { if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript(); } catch (e) {}
   };
   window.__bramCreateNewSession(provider, name, offer, onGo).then(function () {
-    if (!said) return;
+    if (!said) {
+      // new-session-agent-speaks-first: with nothing of the user's to send,
+      // a stock kickoff, so the agent speaks first and the user sees it's
+      // waiting for them (Jon, 2026-12-08: "if the new session awaits your
+      // input, it's unclear that that is the case"). Same send as a brief,
+      // so the same hold and the same path for every provider.
+      window.__bramIframeTrace("new-session-client", {
+        op: "kickoff-queued",
+        provider: String(provider || ""),
+      });
+      window.toTurn(window.__bramNewSessionKickoff);
+      return;
+    }
     var ticked = Array.isArray(decisions) ? decisions : [];
     var offeredList = Array.isArray(offeredDecisions) ? offeredDecisions : [];
     var offered = offeredList.length;

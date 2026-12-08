@@ -27742,6 +27742,9 @@ fn emit_launch_outcome<R: tauri::Runtime>(
             "status": status,
             "tail": tail,
             "notFound": not_found,
+            // new-session-agent-speaks-first: a fresh launch (nothing resumed),
+            // so the pane can kick off a session Bram started itself.
+            "fresh": l.fresh,
             "atMs": unix_now_ms(),
         }),
     );

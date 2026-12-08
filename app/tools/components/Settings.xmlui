@@ -74,7 +74,7 @@
         label="Expand all"
         labelPosition="end"
         initialValue="{window.__bramSettingsExpandAllInitial()}"
-        onDidChange="(v) => window.__bramSettingsExpandAll(v, settingsGroupAgent, settingsGroupCompanion, settingsGroupSessions, settingsGroupWorklist, settingsGroupUi, settingsGroupAi, settingsGroupTraces, settingsGroupSearch)" />
+        onDidChange="(v) => window.__bramSettingsExpandAll(v, settingsGroupAgent, settingsGroupCompanion, settingsGroupSessions, settingsGroupWorklist, settingsGroupUi, settingsGroupAi, settingsGroupTraces, settingsGroupSearch, settingsGroupSafekeeping)" />
     </HStack>
      </VStack>
     </property>
@@ -748,6 +748,59 @@
           fontSize="$fontSize-xs"
           color="$textColor-secondary"
           value="Changes apply on the next indexing pass. Deeper commit indexing lengthens the next cold rebuild." />
+      </VStack>
+        </ExpandableItem>
+      </Theme>
+
+      <!-- settings-safekeeping: copies of what git doesn't hold, modeled on
+           Bram Studio's Safekeeping (~/bram-studio/components/Settings.xmlui).
+           The folder is the user's (~/.bram/safekeeping.json), each repo
+           copies into <folder>/<repo folder name>. GET /__safekeeping,
+           refetched on safekeeping-changed (a save, a copy's start and end)
+           and on agent-turn-end, since an agent's turn is what usually
+           changes files, so Copy now (dim with nothing new) lights again. -->
+      <DataSource id="safekeeping" url="/__safekeeping" />
+      <PushSource id="safekeepingEvt" initial="{null}"
+        subscribe="{window.bramSubscribeTauriEvent('safekeeping-changed')}" />
+      <ChangeListener listenTo="{safekeepingEvt.value &amp;&amp; safekeepingEvt.value.tick}"
+        onDidChange="window.__bramRefetchOnLiveEvent(safekeepingEvt.value, safekeeping)" />
+      <PushSource id="safekeepingTurnEvt" initial="{null}"
+        subscribe="{window.bramSubscribeTauriEvent('agent-turn-end')}" />
+      <ChangeListener listenTo="{safekeepingTurnEvt.value &amp;&amp; safekeepingTurnEvt.value.tick}"
+        onDidChange="window.__bramRefetchOnLiveEvent(safekeepingTurnEvt.value, safekeeping)" />
+      <Theme paddingLeft-summary-ExpandableItem="0">
+        <ExpandableItem id="settingsGroupSafekeeping" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Safekeeping · copies of untracked files">
+      <VStack gap="$space-3" when="{safekeeping.loaded}">
+        <Text width="*" value="{window.__bramSafekeepingText(safekeeping.value, 'about')}" />
+        <HStack verticalAlignment="center">
+          <TextBox
+            id="safekeepingFolderBox"
+            automationId="settings-safekeeping-folder"
+            width="*"
+            initialValue="{window.__bramSafekeepingText(safekeeping.value, 'folder')}"
+            placeholder="A folder for copies, such as ~/OneDrive/Bram" />
+          <Button
+            label="Save"
+            variant="outlined"
+            size="sm"
+            onClick="window.__bramSafekeepingSave(safekeepingFolderBox.value, false, safekeeping, toast)" />
+        </HStack>
+        <Text width="*" color="$textColor-secondary" value="{window.__bramSafekeepingText(safekeeping.value, 'status')}" />
+        <HStack verticalAlignment="center">
+          <Button
+            when="{window.__bramSafekeepingCan(safekeeping.value, 'make')}"
+            label="Make the folder"
+            variant="outlined"
+            size="sm"
+            onClick="window.__bramSafekeepingSave(safekeepingFolderBox.value, true, safekeeping, toast)" />
+          <Button
+            automationId="settings-safekeeping-copy"
+            label="Copy now"
+            size="sm"
+            enabled="{window.__bramSafekeepingCan(safekeeping.value, 'copy')}"
+            onClick="window.__bramSafekeepingCopy(safekeeping, toast)" />
+          <Spinner when="{window.__bramSafekeepingCan(safekeeping.value, 'running')}" />
+        </HStack>
       </VStack>
         </ExpandableItem>
       </Theme>

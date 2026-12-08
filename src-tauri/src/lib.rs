@@ -25,6 +25,10 @@ mod context_stack;
 // authorization-step-0-grant-semantics: the target grant lifecycle (docs/authorization.md, "Target grant semantics"). Pure and not yet called; migration step 1 is its first caller.
 mod grant_lifecycle;
 
+// settings-safekeeping: Settings › Safekeeping copies the repo's untracked
+// files and Bram's history to a folder the user names, modeled on Studio's.
+mod safekeeping;
+
 use include_dir::{include_dir, Dir};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tauri::{http, ipc::Channel, AppHandle, Emitter, Manager, State};
@@ -46761,6 +46765,172 @@ fn stop_launch_run_at_quit<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
 //   this computer, and run now, so nobody has to relaunch to get it.
 // - decline: the switch off. The command never runs and the banner never
 //   asks, until the switch goes back on.
+// settings-safekeeping: the user's record (`~/.bram/safekeeping.json`).
+fn safekeeping_record_path() -> Option<PathBuf> {
+    user_state_dir().map(|d| d.join(safekeeping::RECORD_LEAF))
+}
+
+// GET /__safekeeping: the folder, this repo's copy folder, its last copy and
+// whether anything kept has changed since.
+fn safekeeping_view(root: &Path) -> safekeeping::View {
+    let record = safekeeping_record_path()
+        .map(|p| safekeeping::read_record(&p))
+        .unwrap_or_default();
+    let copy_path = safekeeping::copy_path(&record.folder, root);
+    let last = record
+        .repos
+        .get(&folder_mode_key(root))
+        .filter(|l| !copy_path.is_empty() && l.to == copy_path)
+        .cloned();
+    let changed_since = last.as_ref().map(|l| {
+        let files = safekeeping::keep_files(root, &bram_state_dir(root));
+        safekeeping::changed_since(&files, l.at_ms)
+    });
+    safekeeping::View {
+        folder_exists: !record.folder.is_empty() && Path::new(&record.folder).is_dir(),
+        problem: safekeeping::folder_problem(&record.folder, root).unwrap_or_default(),
+        folder: record.folder,
+        copy_path,
+        last,
+        changed_since,
+        running: safekeeping::is_running(),
+    }
+}
+
+fn safekeeping_json(status: u16, value: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
+    (
+        status,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&value).unwrap_or_default(),
+    )
+}
+
+// POST /__safekeeping/folder {folder, create}: Save, and "Make the folder".
+// A folder that isn't there yet is saved anyway; the page says so and offers
+// to make it. Refused (400, in words): not a full path, inside this repo, or
+// on top of it.
+fn handle_safekeeping_folder<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let req: safekeeping::FolderRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return safekeeping_json(
+                400,
+                serde_json::json!({ "error": format!("bad request: {e}") }),
+            )
+        }
+    };
+    let folder = match safekeeping::expand_folder(&req.folder, home_dir().as_deref()) {
+        Ok(f) => f,
+        Err(e) => return safekeeping_json(400, serde_json::json!({ "error": e })),
+    };
+    if let Some(problem) = safekeeping::folder_problem(&folder, root) {
+        return safekeeping_json(400, serde_json::json!({ "error": problem }));
+    }
+    if req.create && !folder.is_empty() {
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            return safekeeping_json(
+                400,
+                serde_json::json!({ "error": format!("Couldn't make {folder}: {e}") }),
+            );
+        }
+    }
+    let Some(path) = safekeeping_record_path() else {
+        return safekeeping_json(
+            500,
+            serde_json::json!({ "error": "Your home folder is unknown here" }),
+        );
+    };
+    let mut record = safekeeping::read_record(&path);
+    record.folder = folder.clone();
+    if let Err(e) = safekeeping::write_record(&path, &record) {
+        return safekeeping_json(
+            500,
+            serde_json::json!({ "error": format!("Couldn't save the setting: {e}") }),
+        );
+    }
+    append_bram_trace_line(
+        app,
+        "safekeeping",
+        &format!("op=folder set={} create={}", !folder.is_empty(), req.create),
+    );
+    emit_replayable_signal(app, "safekeeping-changed");
+    safekeeping_json(
+        200,
+        serde_json::to_value(safekeeping_view(root)).unwrap_or_default(),
+    )
+}
+
+// POST /__safekeeping/copy: Copy now. The copy runs off the request thread;
+// the page hears safekeeping-changed when it starts and when it ends. 409
+// while a copy runs, 400 with no usable folder.
+fn handle_safekeeping_copy<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+) -> (u16, &'static str, Vec<u8>) {
+    let view = safekeeping_view(root);
+    if view.folder.is_empty() {
+        return safekeeping_json(
+            400,
+            serde_json::json!({ "error": "Choose a safekeeping folder first" }),
+        );
+    }
+    if !view.problem.is_empty() {
+        return safekeeping_json(400, serde_json::json!({ "error": view.problem }));
+    }
+    if !view.folder_exists {
+        return safekeeping_json(
+            400,
+            serde_json::json!({ "error": format!("There's no folder at {} yet. Make it, or choose another", view.folder) }),
+        );
+    }
+    if !safekeeping::try_begin() {
+        return safekeeping_json(
+            409,
+            serde_json::json!({ "error": "A copy is already running" }),
+        );
+    }
+    emit_replayable_signal(app, "safekeeping-changed");
+    let app2 = app.clone();
+    let root = root.to_path_buf();
+    let dest = PathBuf::from(&view.copy_path);
+    std::thread::spawn(move || {
+        let started = unix_now_ms();
+        let files = safekeeping::keep_files(&root, &bram_state_dir(&root));
+        let mut out = safekeeping::copy_all(&files, &dest);
+        out.at_ms = started;
+        append_bram_trace_line(
+            &app2,
+            "safekeeping",
+            &format!(
+                "op=copy files={} copied={} bytes={} failed={} ms={}",
+                out.files,
+                out.copied,
+                out.bytes,
+                out.failed_count,
+                unix_now_ms() - started
+            ),
+        );
+        if let Some(path) = safekeeping_record_path() {
+            let mut record = safekeeping::read_record(&path);
+            record.repos.insert(folder_mode_key(&root), out);
+            if let Err(e) = safekeeping::write_record(&path, &record) {
+                append_bram_trace_line(
+                    &app2,
+                    "safekeeping",
+                    &format!("op=record-failed error={e}"),
+                );
+            }
+        }
+        safekeeping::finish();
+        emit_replayable_signal(&app2, "safekeeping-changed");
+    });
+    safekeeping_json(202, serde_json::json!({ "started": true }))
+}
+
 fn handle_launch_run_decision<R: tauri::Runtime>(
     app: &AppHandle<R>,
     root: &Path,
@@ -100627,6 +100797,21 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
+    // /__safekeeping — settings-safekeeping: Settings › Safekeeping's view.
+    if path == "__safekeeping" {
+        let Some(root) = project_root(Some(app)) else {
+            return (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            );
+        };
+        return match serde_json::to_vec(&safekeeping_view(&root)) {
+            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
+        };
+    }
+
     // /__state-dir/plan — judell/bram#469: what the 0.8.4 state-folder move
     // would do here. Read-only; the Status tab's "State folder" section.
     if path == "__state-dir/plan" {
@@ -117920,6 +118105,26 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let mut buf = Vec::new();
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_launch_run_decision(app, &root, &buf)
+        } else {
+            (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            )
+        }
+    } else if path == "__safekeeping/folder" || path == "__safekeeping/copy" {
+        // settings-safekeeping: Settings › Safekeeping's Save, Make the
+        // folder, and Copy now.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if let Some(root) = project_root(Some(app)) {
+            if path == "__safekeeping/copy" {
+                handle_safekeeping_copy(app, &root)
+            } else {
+                let mut buf = Vec::new();
+                let _ = request.as_reader().read_to_end(&mut buf);
+                handle_safekeeping_folder(app, &root, &buf)
+            }
         } else {
             (
                 500,

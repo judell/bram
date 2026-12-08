@@ -21530,6 +21530,76 @@ window.__bramLaunchRunDecide = function (choice) {
     .catch(function (e) { trace("failed", { error: String(e) }); });
 };
 
+// settings-safekeeping: Settings › Safekeeping, modeled on Bram Studio's.
+// The words for /__safekeeping's view. Pure: reads only its arguments.
+window.__bramSafekeepingText = function (view, field) {
+  var v = view || {};
+  if (field === "folder") return v.folder || "";
+  if (field === "about") {
+    return "Files git doesn't track (untracked files) live only on this computer. " +
+      "Copy now puts them, and Bram's history for this repo, in a folder you choose, " +
+      "such as a OneDrive or iCloud folder. Each repo gets its own subfolder, laid out " +
+      "as the repo is. A later copy skips files that haven't changed and never deletes " +
+      "anything there. Build output git ignores, such as node_modules, stays out.";
+  }
+  if (field !== "status") return "";
+  if (!v.folder) return "No folder yet. Type one above and click Save.";
+  if (v.problem) return v.problem + ".";
+  if (!v.folderExists) return "There's no folder at " + v.folder + " yet. Make it, or type another.";
+  if (v.running) return "Copying to " + v.copyPath + "…";
+  var last = v.last;
+  if (!last) return "Copies of this repo go to " + v.copyPath + ". Not copied yet.";
+  var when = new Date(last.atMs).toLocaleString();
+  var mb = last.bytes >= 1048576 ? (last.bytes / 1048576).toFixed(1) + " MB" : Math.ceil(last.bytes / 1024) + " KB";
+  var line = "Last copied " + when + " to " + last.to + ": " + last.copied + " of " + last.files +
+    " files needed copying (" + mb + ").";
+  if (last.failedCount) {
+    line += " " + last.failedCount + (last.failedCount === 1 ? " file" : " files") +
+      " couldn't be copied, first " + (last.failed && last.failed[0] ? last.failed[0] : "") +
+      ". Copy now tries again.";
+  }
+  if (v.changedSince === true) line += " Some files have changed since. Copy now brings the copy up to date.";
+  else if (v.changedSince === false) line += " Nothing has changed since.";
+  return line;
+};
+// Which Safekeeping buttons apply. Pure: reads only its arguments.
+window.__bramSafekeepingCan = function (view, what) {
+  var v = view || {};
+  if (what === "make") return !!(v.folder && !v.problem && !v.folderExists);
+  // Copy now dims when there's nothing new to copy (Jon, 2026-12-08: "copy
+  // now should dim when no changes"), but not after a copy with failures,
+  // so a retry stays one click away.
+  if (what === "copy") {
+    var nothingNew = v.changedSince === false && !(v.last && v.last.failedCount);
+    return !!(v.folder && !v.problem && v.folderExists && !v.running && !nothingNew);
+  }
+  if (what === "running") return !!v.running;
+  return false;
+};
+// Save (create false) and Make the folder (create true). A refusal (not a
+// full path, inside the repo) comes back as a toast in plain words.
+window.__bramSafekeepingSave = function (folder, create, source, toastApi) {
+  return window.__bramSafekeepingPost("/__safekeeping/folder", { folder: String(folder || ""), create: !!create }, source, toastApi);
+};
+window.__bramSafekeepingCopy = function (source, toastApi) {
+  return window.__bramSafekeepingPost("/__safekeeping/copy", {}, source, toastApi);
+};
+window.__bramSafekeepingPost = function (url, body, source, toastApi) {
+  try { window.__bramIframeTrace("safekeeping", { op: "click", url: url }); } catch (e) {}
+  var fail = function (msg) {
+    if (toastApi && typeof toastApi.error === "function") toastApi.error(msg);
+  };
+  return window
+    .fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) fail((j && j.error) || "Safekeeping didn't work (" + r.status + ").");
+        if (source && typeof source.refetch === "function") source.refetch();
+      });
+    })
+    .catch(function (e) { fail("Safekeeping didn't work: " + String((e && e.message) || e)); });
+};
+
 // launch-run-setting: the Settings switch. On is Allow (this computer's
 // consent for the command shown, and it runs now); off is Decline. Sends
 // nothing when the host already has that state, so a programmatic setValue

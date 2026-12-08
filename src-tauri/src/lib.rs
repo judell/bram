@@ -24437,7 +24437,26 @@ fn startup_agent_pick_for(app: &AppHandle, startup_policy: AgentStartupPolicy) -
     {
         return StartupAgentPick::Configured;
     }
-    startup_agent_pick(false, installed_agent_flags(), session_flags(app))
+    // new-folder-asks-which-agent: in a folder new to Bram (mode undecided),
+    // the agents' sessions under its path aren't this folder's history: a
+    // fresh clone's are the old clone's (Jon, 2026-12-08, ~/declarelang: "I
+    // missed the choose your agent choice, and so it seems to have assumed
+    // Claude"). They aren't resumed there (fresh_session_at_launch), so they
+    // don't answer the question either. Every provider alike.
+    let undecided = folder_mode(&determine_project_root()) == FolderModeState::Undecided;
+    startup_agent_pick(
+        false,
+        installed_agent_flags(),
+        session_evidence(session_flags(app), undecided),
+    )
+}
+
+fn session_evidence(has_sessions: [bool; 4], folder_undecided: bool) -> [bool; 4] {
+    if folder_undecided {
+        [false; 4]
+    } else {
+        has_sessions
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -24554,11 +24573,28 @@ fn choose_startup_agent(app: AppHandle, provider: String) -> Result<(), String> 
 
 #[cfg(test)]
 mod startup_agent_pick_tests {
-    use super::{provider_slot, startup_agent_pick, SessionProvider, StartupAgentPick};
+    use super::{
+        provider_slot, session_evidence, startup_agent_pick, SessionProvider, StartupAgentPick,
+    };
 
     // Slots: Claude, Codex, OpenCode, Antigravity.
     const ALL_INSTALLED: [bool; 4] = [true, true, true, true];
     const NO_SESSIONS: [bool; 4] = [false, false, false, false];
+
+    // new-folder-asks-which-agent: an undecided folder's sessions (a fresh
+    // clone's, from the old clone) don't answer; a decided folder's still do.
+    #[test]
+    fn an_undecided_folder_asks_despite_one_agents_sessions() {
+        let claude_only = [true, false, false, false];
+        assert_eq!(
+            startup_agent_pick(false, ALL_INSTALLED, session_evidence(claude_only, true)),
+            StartupAgentPick::Ask
+        );
+        assert_eq!(
+            startup_agent_pick(false, ALL_INSTALLED, session_evidence(claude_only, false)),
+            StartupAgentPick::Evidence(SessionProvider::Claude)
+        );
+    }
 
     // Antigravity is now the fourth startup slot, after the established trio.
     #[test]

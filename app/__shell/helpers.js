@@ -9043,6 +9043,62 @@ window.__bramAppSetupOfferAllowed = function (status, rp) {
   if (s.modeCreatedRepo) s = Object.assign({}, s, { modeCreatedRepo: false });
   return window.__bramOrientOfferAllowed(s);
 };
+// app-recognition-offer (Jon, 2026-12-09: "not expect the person to know to
+// ask"): the Set up my app row names what the host found in the repo
+// (/__right-pane-info appCandidate: kind, command, evidence, port,
+// portEvidence), falls back to the generic question while the repo has web
+// signs, and with none says so in place of the offer, with no button. The
+// agent's name comes from the status's activeProvider. Reads only its
+// arguments.
+window.__bramAppOfferAgent = function (status) {
+  return status && status.activeProvider ? window.__bramProviderLabel(status.activeProvider) : "the agent";
+};
+// The same name opening a sentence ("The agent checks it").
+window.__bramAppOfferAgentCap = function (status) {
+  var a = window.__bramAppOfferAgent(status);
+  return a.charAt(0).toUpperCase() + a.slice(1);
+};
+window.__bramAppCandidateSummary = function (c) {
+  if (!c || !c.kind) return "";
+  var article = /^[AEIOUX]/.test(c.kind) ? "an " : "a ";
+  var s = "This looks like " + article + c.kind + " app";
+  var how = [];
+  if (c.command) how.push("`" + c.command + "`");
+  if (c.evidence && c.evidence.length) how.push(c.evidence[0]);
+  if (how.length) s += " (" + how.join("; ") + ")";
+  if (c.port) s += ", port " + c.port + (c.portEvidence ? " from " + c.portEvidence : "");
+  return s + ".";
+};
+window.__bramAppSetupOfferText = function (rp, status) {
+  var agent = window.__bramAppOfferAgent(status);
+  var c = rp && rp.appCandidate;
+  if (c && c.kind) {
+    return window.__bramAppCandidateSummary(c) + " Set it up so it shows beside this pane? " + window.__bramAppOfferAgentCap(status) + " checks it and proposes the setup as a Worklist item.";
+  }
+  if (rp && rp.webSigns === false) {
+    return "No web app found here (no package.json scripts, Python web framework, XMLUI config or compose file). If you're building one, tell " + agent + " what you have in mind.";
+  }
+  return "Building a web app here? Bram can start it when it opens and show it beside this pane. " + window.__bramAppOfferAgentCap(status) + " works out how this repo runs and proposes the setup as a Worklist item.";
+};
+window.__bramAppSetupOfferHasButton = function (rp) {
+  return !!(rp && ((rp.appCandidate && rp.appCandidate.kind) || rp.webSigns !== false));
+};
+// The click's turn. Its first words are the prefix __bramOfferTurns matches a
+// refused send by, so they don't change.
+window.__bramAppSetupTurn = function (rp) {
+  var c = rp && rp.appCandidate;
+  var recipe = "read and follow .claude/bram-reference/environment.md §Setting up the target app";
+  if (!c || !c.kind) return "Set up this repo’s app in Bram: " + recipe;
+  var found = "Bram found " + (c.command ? "`" + c.command + "`" : "no start command");
+  if (c.evidence && c.evidence.length) found += " (" + c.evidence.join("; ") + ")";
+  found += " for " + (/^[AEIOUX]/.test(c.kind) ? "an " : "a ") + c.kind + " app";
+  if (c.port) found += ", port " + c.port + (c.portEvidence ? " from " + c.portEvidence : "");
+  return "Set up this repo’s app in Bram: " + found + ". Verify each value in the code before citing it, then " + recipe;
+};
+// While the click is pending the button is dimmed; the tooltip says why.
+window.__bramAppSetupPendingTooltip = function (clicked, status) {
+  return clicked ? "Sent to " + window.__bramAppOfferAgent(status) + "; waiting for its reply." : "";
+};
 // The first-commit offer: the repo the workflow choice just created has no
 // commits, so the Transcript offers the first one through the Worklist, the
 // way Orient me introduces it (Jon, 2026-11-22: "routing the initial commit

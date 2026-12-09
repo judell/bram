@@ -194,7 +194,11 @@ A `launch.run` command alone gives Bram no address, so it shows no app.
    framework, `config.json` with `.xmlui` files (XMLUI), a root
    `index.html`, `Makefile` targets and `docker compose` files. Find the
    port and the start path in the code or config, never by guessing, and
-   cite where each value came from.
+   cite where each value came from. The **Set up my app** turn may already
+   name what Bram found (a command, a framework, a port, each with its
+   file): treat that as a lead, not a finding. Confirm each value in the
+   code before citing it; a port Bram read from a config file is evidence,
+   not a verdict.
 2. **A root `index.html` that is the app** needs nothing: say so and point
    at the top bar's **app** button.
 3. **Otherwise, propose one Worklist item** that adds the `server` block to

@@ -99368,10 +99368,20 @@ fn route_request<R: tauri::Runtime>(
             // only makes sense when there is a defined target app").
             #[serde(rename = "appDefined")]
             app_defined: bool,
+            // app-recognition-offer: what the repo says about how it serves a
+            // web UI (null when nothing matched), and whether any such file
+            // is there at all, for the Set up my app row's sentence.
+            #[serde(rename = "appCandidate")]
+            app_candidate: Option<AppCandidate>,
+            #[serde(rename = "webSigns")]
+            web_signs: bool,
         }
         // Computed before taking the locks below: it takes them itself.
         let browser_url = target_app_browser_url(app);
         let has_target_app = browser_url.is_some();
+        let root = project_root(Some(app));
+        let app_candidate = root.as_deref().and_then(app_candidate);
+        let web_signs = root.as_deref().is_some_and(app_web_signs);
         let app_defined = has_target_app
             && project_root(Some(app))
                 .and_then(|r| load_project_config(&r))
@@ -99391,6 +99401,8 @@ fn route_request<R: tauri::Runtime>(
             has_target_app,
             is_bram_source,
             app_defined,
+            app_candidate,
+            web_signs,
         };
         let body = serde_json::to_vec(&info).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
@@ -103146,6 +103158,480 @@ fn target_app_browser_url<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Strin
         None
     } else {
         Some(url)
+    }
+}
+
+// app-recognition-offer: what a repo says about how it serves a web UI, so
+// the Transcript's Set up my app row can name what Bram found instead of
+// asking "Building a web app here?" (Jon, 2026-12-09, in ~/cognitive-tours:
+// "it missed the app's startup protocol ... The thing is to not expect the
+// person to know to ask"). Evidence only: a command the manifests spell out
+// and a port a file states, never a framework's default port. The agent
+// still verifies it and proposes the `.bram.json` item.
+#[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppCandidate {
+    kind: String,
+    command: Option<String>,
+    evidence: Vec<String>,
+    port: Option<u16>,
+    port_evidence: Option<String>,
+}
+
+fn app_read(root: &Path, name: &str) -> Option<String> {
+    let p = root.join(name);
+    if p.is_file() {
+        std::fs::read_to_string(&p).ok()
+    } else {
+        None
+    }
+}
+
+/// A `--port 3001`, `--port=3001` or `-p 3001` in a script.
+fn app_port_in_script(script: &str) -> Option<u16> {
+    let toks: Vec<&str> = script.split_whitespace().collect();
+    for (i, t) in toks.iter().enumerate() {
+        if let Some(v) = t.strip_prefix("--port=") {
+            if let Ok(n) = v.parse() {
+                return Some(n);
+            }
+        }
+        if *t == "--port" || *t == "-p" {
+            if let Some(n) = toks.get(i + 1).and_then(|v| v.parse().ok()) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// `port: 5173` in a config file (Vite's `server.port`), or a
+/// `localhost:3000` in one (a Playwright `baseURL`).
+fn app_port_in_config(text: &str) -> Option<u16> {
+    let digits = |s: &str| -> Option<u16> {
+        let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+        d.parse().ok().filter(|n| *n > 0)
+    };
+    for line in text.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_prefix("port:") {
+            if let Some(n) = digits(rest.trim()) {
+                return Some(n);
+            }
+        }
+        if let Some(i) = l.find("localhost:") {
+            if let Some(n) = digits(&l[i + "localhost:".len()..]) {
+                return Some(n);
+            }
+        }
+    }
+    None
+}
+
+/// The package manager's run form, by lockfile.
+fn app_package_runner(root: &Path) -> &'static str {
+    if root.join("pnpm-lock.yaml").is_file() {
+        "pnpm"
+    } else if root.join("yarn.lock").is_file() {
+        "yarn"
+    } else if root.join("bun.lockb").is_file() || root.join("bun.lock").is_file() {
+        "bun run"
+    } else {
+        "npm run"
+    }
+}
+
+/// A `dev`, `serve` or `run` target in the root Makefile or justfile: the
+/// command when the manifests spell none out.
+fn app_runner_target(root: &Path) -> Option<(String, String)> {
+    for (file, run) in [("Makefile", "make"), ("justfile", "just")] {
+        let Some(text) = app_read(root, file) else {
+            continue;
+        };
+        for t in ["dev", "serve", "run"] {
+            let hit = text
+                .lines()
+                .any(|l| l.starts_with(t) && l[t.len()..].trim_start().starts_with(':'));
+            if hit {
+                return Some((
+                    format!("{} {}", run, t),
+                    format!("`{}` target in {}", t, file),
+                ));
+            }
+        }
+    }
+    None
+}
+
+const APP_NODE_FRAMEWORKS: [(&str, &str); 7] = [
+    ("next", "Next.js"),
+    ("vite", "Vite"),
+    ("react-scripts", "Create React App"),
+    ("astro", "Astro"),
+    ("@sveltejs/kit", "SvelteKit"),
+    ("nuxt", "Nuxt"),
+    ("express", "Express"),
+];
+
+fn app_candidate_node(root: &Path) -> Option<AppCandidate> {
+    let text = app_read(root, "package.json")?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let scripts = v.get("scripts")?.as_object()?;
+    let (name, script) = ["dev", "start"]
+        .iter()
+        .find_map(|k| scripts.get(*k).and_then(|s| s.as_str()).map(|s| (*k, s)))?;
+    let deps: Vec<String> = ["dependencies", "devDependencies"]
+        .iter()
+        .filter_map(|k| v.get(*k)?.as_object())
+        .flat_map(|o| o.keys().cloned())
+        .collect();
+    let mut evidence = vec![format!("`{}` script in package.json: `{}`", name, script)];
+    let kind = APP_NODE_FRAMEWORKS
+        .iter()
+        .find(|(d, _)| deps.iter().any(|x| x == d))
+        .map(|(d, k)| {
+            evidence.push(format!("`{}` in package.json dependencies", d));
+            k.to_string()
+        })
+        .or_else(|| {
+            APP_NODE_FRAMEWORKS
+                .iter()
+                .find(|(d, _)| script.split_whitespace().next() == Some(*d))
+                .map(|(_, k)| k.to_string())
+        })
+        .unwrap_or_else(|| "Node".to_string());
+    let runner = app_package_runner(root);
+    let command = if name == "start" && runner == "npm run" {
+        "npm start".to_string()
+    } else {
+        format!("{} {}", runner, name)
+    };
+    let mut c = AppCandidate {
+        kind,
+        command: Some(command),
+        evidence,
+        ..Default::default()
+    };
+    if let Some(p) = app_port_in_script(script) {
+        c.port = Some(p);
+        c.port_evidence = Some(format!("the `{}` script in package.json", name));
+        return Some(c);
+    }
+    for f in [
+        "vite.config.ts",
+        "vite.config.js",
+        "vite.config.mts",
+        "vite.config.mjs",
+        "playwright.config.ts",
+        "playwright.config.js",
+    ] {
+        if let Some(p) = app_read(root, f).and_then(|t| app_port_in_config(&t)) {
+            c.port = Some(p);
+            c.port_evidence = Some(f.to_string());
+            break;
+        }
+    }
+    Some(c)
+}
+
+const APP_PYTHON_FRAMEWORKS: [(&str, &str); 4] = [
+    ("fastapi", "FastAPI"),
+    ("flask", "Flask"),
+    ("django", "Django"),
+    ("uvicorn", "Uvicorn"),
+];
+
+fn app_candidate_python(root: &Path) -> Option<AppCandidate> {
+    if root.join("manage.py").is_file() {
+        return Some(AppCandidate {
+            kind: "Django".into(),
+            command: Some("python manage.py runserver".into()),
+            evidence: vec!["manage.py at the root".into()],
+            ..Default::default()
+        });
+    }
+    for f in ["pyproject.toml", "requirements.txt"] {
+        let Some(text) = app_read(root, f) else {
+            continue;
+        };
+        let lower = text.to_lowercase();
+        let Some((d, k)) = APP_PYTHON_FRAMEWORKS
+            .iter()
+            .find(|(d, _)| lower.contains(d))
+        else {
+            continue;
+        };
+        let mut c = AppCandidate {
+            kind: k.to_string(),
+            evidence: vec![format!("`{}` in {}", d, f)],
+            ..Default::default()
+        };
+        if let Some((cmd, ev)) = app_runner_target(root) {
+            c.command = Some(cmd);
+            c.evidence.push(ev);
+        }
+        return Some(c);
+    }
+    None
+}
+
+fn app_candidate_xmlui(root: &Path) -> Option<AppCandidate> {
+    if !root.join("config.json").is_file() {
+        return None;
+    }
+    let has_xmlui = root.join("Main.xmlui").is_file()
+        || std::fs::read_dir(root)
+            .ok()?
+            .flatten()
+            .any(|e| e.path().extension().is_some_and(|x| x == "xmlui"));
+    has_xmlui.then(|| AppCandidate {
+        kind: "XMLUI".into(),
+        evidence: vec!["config.json beside .xmlui files".into()],
+        ..Default::default()
+    })
+}
+
+const APP_COMPOSE_FILES: [&str; 4] = [
+    "docker-compose.yml",
+    "docker-compose.yaml",
+    "compose.yml",
+    "compose.yaml",
+];
+
+fn app_candidate_compose(root: &Path) -> Option<AppCandidate> {
+    for f in APP_COMPOSE_FILES {
+        let Some(text) = app_read(root, f) else {
+            continue;
+        };
+        let mut c = AppCandidate {
+            kind: "Docker Compose".into(),
+            command: Some("docker compose up".into()),
+            evidence: vec![format!("{} at the root", f)],
+            ..Default::default()
+        };
+        // The first published port: `- "8080:80"` or `- 127.0.0.1:8080:80`
+        // under a `ports:` key, host side.
+        let mut in_ports = false;
+        for line in text.lines() {
+            let t = line.trim();
+            if t.starts_with("ports:") {
+                in_ports = true;
+                continue;
+            }
+            if !in_ports {
+                continue;
+            }
+            let Some(item) = t.strip_prefix('-') else {
+                in_ports = false;
+                continue;
+            };
+            let item = item.trim().trim_matches(|ch| ch == '"' || ch == '\'');
+            let parts: Vec<&str> = item.split(':').collect();
+            if parts.len() >= 2 {
+                if let Ok(n) = parts[parts.len() - 2].trim().parse::<u16>() {
+                    c.port = Some(n);
+                    c.port_evidence = Some(format!("`ports` in {}", f));
+                    break;
+                }
+            }
+        }
+        return Some(c);
+    }
+    None
+}
+
+/// The first shape that matches: a Node manifest with a run script, a
+/// Python web framework, an XMLUI app, a compose file.
+fn app_candidate(root: &Path) -> Option<AppCandidate> {
+    app_candidate_node(root)
+        .or_else(|| app_candidate_python(root))
+        .or_else(|| app_candidate_xmlui(root))
+        .or_else(|| app_candidate_compose(root))
+}
+
+/// Whether any of the files the recipe reads is there at all, so the offer
+/// can tell "no web app here" from "one Bram couldn't name".
+fn app_web_signs(root: &Path) -> bool {
+    let files = [
+        "package.json",
+        "manage.py",
+        "pyproject.toml",
+        "requirements.txt",
+        "config.json",
+        "index.html",
+    ];
+    files
+        .iter()
+        .chain(APP_COMPOSE_FILES.iter())
+        .any(|f| root.join(f).is_file())
+}
+
+#[cfg(test)]
+mod app_candidate_tests {
+    use super::*;
+
+    fn tree(tag: &str, files: &[(&str, &str)]) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("bram-appcand-{}-{}", tag, std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        for (n, c) in files {
+            std::fs::write(d.join(n), c).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn next_with_a_port_in_the_script() {
+        let d = tree(
+            "next",
+            &[(
+                "package.json",
+                r#"{"scripts":{"dev":"next dev --port 3001"},"dependencies":{"next":"15","react":"19"}}"#,
+            )],
+        );
+        let c = app_candidate(&d).unwrap();
+        assert_eq!(c.kind, "Next.js");
+        assert_eq!(c.command.as_deref(), Some("npm run dev"));
+        assert_eq!(c.port, Some(3001));
+        assert_eq!(
+            c.port_evidence.as_deref(),
+            Some("the `dev` script in package.json")
+        );
+        assert!(c.evidence[1].contains("`next` in package.json"));
+        assert!(app_web_signs(&d));
+    }
+
+    // ~/cognitive-tours, 2026-12-09: `next dev` with the port only in the
+    // Playwright config's baseURL.
+    #[test]
+    fn next_with_the_port_in_the_playwright_config() {
+        let d = tree(
+            "pw",
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts":{"dev":"next dev","build":"next build"},"dependencies":{"next":"16"}}"#,
+                ),
+                (
+                    "playwright.config.ts",
+                    "export default defineConfig({\n  use: {\n    baseURL: 'http://localhost:3000',\n  },\n});\n",
+                ),
+            ],
+        );
+        let c = app_candidate(&d).unwrap();
+        assert_eq!((c.kind.as_str(), c.port), ("Next.js", Some(3000)));
+        assert_eq!(c.port_evidence.as_deref(), Some("playwright.config.ts"));
+    }
+
+    #[test]
+    fn vite_with_pnpm_and_server_port() {
+        let d = tree(
+            "vite",
+            &[
+                (
+                    "package.json",
+                    r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"6"}}"#,
+                ),
+                ("pnpm-lock.yaml", ""),
+                (
+                    "vite.config.ts",
+                    "export default {\n  server: {\n    port: 5173,\n  },\n};\n",
+                ),
+            ],
+        );
+        let c = app_candidate(&d).unwrap();
+        assert_eq!(c.kind, "Vite");
+        assert_eq!(c.command.as_deref(), Some("pnpm dev"));
+        assert_eq!(
+            (c.port, c.port_evidence.as_deref()),
+            (Some(5173), Some("vite.config.ts"))
+        );
+    }
+
+    #[test]
+    fn a_start_script_without_a_framework_is_node_with_no_port() {
+        let d = tree(
+            "node",
+            &[("package.json", r#"{"scripts":{"start":"node server.js"}}"#)],
+        );
+        let c = app_candidate(&d).unwrap();
+        assert_eq!(
+            (c.kind.as_str(), c.command.as_deref()),
+            ("Node", Some("npm start"))
+        );
+        assert_eq!(c.port, None);
+    }
+
+    #[test]
+    fn django_and_fastapi() {
+        let d = tree("django", &[("manage.py", "")]);
+        let c = app_candidate(&d).unwrap();
+        assert_eq!(c.kind, "Django");
+        assert_eq!(c.command.as_deref(), Some("python manage.py runserver"));
+        let d = tree(
+            "fastapi",
+            &[
+                ("requirements.txt", "fastapi==0.115\nuvicorn\n"),
+                ("Makefile", "dev:\n\tuvicorn app:app --reload\n"),
+            ],
+        );
+        let c = app_candidate(&d).unwrap();
+        assert_eq!(c.kind, "FastAPI");
+        assert_eq!(c.command.as_deref(), Some("make dev"));
+        assert_eq!(
+            c.evidence,
+            vec!["`fastapi` in requirements.txt", "`dev` target in Makefile"]
+        );
+        assert_eq!(c.port, None);
+    }
+
+    #[test]
+    fn xmlui_and_compose() {
+        let d = tree("xmlui", &[("config.json", "{}"), ("Main.xmlui", "<App/>")]);
+        let c = app_candidate(&d).unwrap();
+        assert_eq!((c.kind.as_str(), c.command), ("XMLUI", None));
+        let d = tree(
+            "compose",
+            &[(
+                "compose.yaml",
+                "services:\n  web:\n    image: nginx\n    ports:\n      - \"8080:80\"\n",
+            )],
+        );
+        let c = app_candidate(&d).unwrap();
+        assert_eq!(c.kind, "Docker Compose");
+        assert_eq!(c.command.as_deref(), Some("docker compose up"));
+        assert_eq!(
+            (c.port, c.port_evidence.as_deref()),
+            (Some(8080), Some("`ports` in compose.yaml"))
+        );
+    }
+
+    #[test]
+    fn no_web_script_and_an_empty_folder() {
+        let d = tree(
+            "tooling",
+            &[("package.json", r#"{"scripts":{"lint":"eslint ."}}"#)],
+        );
+        assert_eq!(app_candidate(&d), None);
+        assert!(app_web_signs(&d));
+        let d = tree("empty", &[("README.md", "# notes\n")]);
+        assert_eq!(app_candidate(&d), None);
+        assert!(!app_web_signs(&d));
+    }
+
+    #[test]
+    fn wire_shape_is_camel_case() {
+        let c = AppCandidate {
+            kind: "Next.js".into(),
+            command: Some("npm run dev".into()),
+            evidence: vec!["e".into()],
+            port: Some(3000),
+            port_evidence: Some("playwright.config.ts".into()),
+        };
+        let v = serde_json::to_value(&c).unwrap();
+        assert_eq!(v["portEvidence"], "playwright.config.ts");
+        assert_eq!(v["port"], 3000);
+        assert!(v.get("port_evidence").is_none());
     }
 }
 

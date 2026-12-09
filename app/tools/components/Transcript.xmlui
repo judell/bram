@@ -327,16 +327,21 @@
          `server` block, no root index.html), offer to set one up. Same shape
          and timing as Orient me; the turn names the seeded recipe, and the
          agent proposes the setup as a Worklist item, so the click opens it.
-         Gone once the app exists (hasTargetApp), or once clicked or ✕'d. -->
+         Gone once the app exists (hasTargetApp), or once clicked or ✕'d.
+         app-recognition-offer: the sentence names what the host found
+         (appCandidate), and the turn carries it; a repo with no web signs
+         gets the no-app line and no button. -->
     <DataSource id="appSetupRp" url="/__right-pane-info" />
     <HStack
       when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('appSetup', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), appSetupClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"
-        value="Building a web app here? Bram can start it when it opens and show it beside this pane. The agent works out how this repo runs and proposes the setup as a Worklist item." />
+        value="{window.__bramAppSetupOfferText(appSetupRp.value, orientStatus.value)}" />
       <Button label="Set up my app" size="sm" enabled="{!appSetupClicked}"
-        onClick="appSetupClicked = true; window.__bramMarkAppSetupSent(); emitEvent('openWorklist'); toTurn('Set up this repo’s app in Bram: read and follow .claude/bram-reference/environment.md §Setting up the target app')" />
+        when="{window.__bramAppSetupOfferHasButton(appSetupRp.value)}"
+        tooltip="{window.__bramAppSetupPendingTooltip(appSetupClicked, orientStatus.value)}"
+        onClick="appSetupClicked = true; window.__bramMarkAppSetupSent(); emitEvent('openWorklist'); toTurn(window.__bramAppSetupTurn(appSetupRp.value))" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="appSetupSent = true; window.__bramMarkAppSetupSent()" />

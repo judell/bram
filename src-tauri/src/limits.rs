@@ -1,4 +1,4 @@
-//! Read-only provider quota readings for the Limits pane.
+//! Read-only provider quota readings for the footer's limit figure and its dialog.
 //!
 //! Quotas belong to the account, not the project, so every Bram window on
 //! the machine shares them: readings that arrive in one window (Claude's
@@ -695,7 +695,7 @@ fn antigravity_placeholder() -> ProviderLimits {
     ProviderLimits {
         provider: "antigravity".into(),
         source: "agy /usage".into(),
-        unavailable: Some("Not read yet. Press Refresh to ask Antigravity.".into()),
+        unavailable: Some("Not read yet. Opening this dialog asks Antigravity.".into()),
         ..Default::default()
     }
 }

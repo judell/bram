@@ -411,20 +411,52 @@ fn a_large_output_is_read_while_the_command_runs() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
-// claude-context-window-from-statusline: the live payload's window is the
-// session's, kept per session, and a repeat of the same size isn't news.
+// limits-review-fixes-on-524: the live payload implies the session's
+// compaction point (39,521 tokens at 10% of the auto-compact window: about
+// 395k, Claude Code's default for 1M models since 2.1.334), kept per session.
+// A coarse early reading stores nothing, a sharper later one replaces, and a
+// post after a compaction (a lower percentage) doesn't undo it.
 #[test]
-fn claude_window_size_is_recorded_per_session() {
+fn claude_compaction_point_is_derived_and_recorded_per_session() {
     let data: ClaudeStatus = serde_json::from_str(CLAUDE_LIVE_PAYLOAD).unwrap();
+    assert_eq!(claude_compaction_point_of(&data), Some((395_210, 10)));
     assert_eq!(claude_window_size(&data), Some(1_000_000));
-    assert!(note_claude_window("s-window-a", 1_000_000));
-    assert!(!note_claude_window("s-window-a", 1_000_000));
-    assert!(note_claude_window("s-window-b", 200_000));
-    assert_eq!(claude_context_window("s-window-a"), Some(1_000_000));
-    assert_eq!(claude_context_window("s-window-b"), Some(200_000));
-    assert_eq!(claude_context_window("s-window-none"), None);
+    let at = |tokens: u64, pct: u64| -> ClaudeStatus {
+        serde_json::from_value(serde_json::json!({
+            "session_id": "s",
+            "context_window": {"context_window_size": 1_000_000, "total_input_tokens": tokens, "used_percentage": pct}
+        }))
+        .unwrap()
+    };
+    // Under 5% the whole-number percentage is too coarse; no tokens, nothing.
+    assert_eq!(claude_compaction_point_of(&at(20_000, 2)), None);
+    assert_eq!(claude_compaction_point_of(&at(0, 10)), None);
+    // An auto-compact window set to the full 1M (this Mac, 2026-12-09):
+    // the point is the window.
+    assert_eq!(
+        claude_compaction_point_of(&at(123_310, 12)),
+        Some((1_027_583, 12))
+    );
+    assert!(note_claude_point("s-point-a", 395_210, 10));
+    assert!(!note_claude_point("s-point-a", 395_210, 10));
+    assert!(note_claude_point("s-point-a", 398_000, 20));
+    // Coarser (a post after a compaction) leaves the sharper one in place.
+    assert!(!note_claude_point("s-point-a", 380_000, 5));
+    assert_eq!(claude_compaction_point("s-point-a"), Some(398_000));
+    assert_eq!(claude_compaction_point("s-point-none"), None);
     let no_window: ClaudeStatus = serde_json::from_str(r#"{"session_id":"s"}"#).unwrap();
+    assert_eq!(claude_compaction_point_of(&no_window), None);
     assert_eq!(claude_window_size(&no_window), None);
+}
+
+// One `agy /usage` at a time: a second refresh while one runs gets no claim,
+// and the claim releases when the run ends, however it ended.
+#[test]
+fn one_agy_run_at_a_time() {
+    let first = begin_agy_run().expect("no run under way");
+    assert!(begin_agy_run().is_none());
+    drop(first);
+    assert!(begin_agy_run().is_some());
 }
 
 fn switch_history(

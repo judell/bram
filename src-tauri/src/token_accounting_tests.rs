@@ -2726,15 +2726,41 @@ fn suggest_window_beats_ceiling_beats_default_beats_none() {
         "claude",
         "claude-fable-5-1",
         Some(&pts),
-        Some(1_000_000),
+        Some(SessionBasis::Window(1_000_000)),
         &fb,
     );
     assert_eq!(r.tokens, 400_000);
     assert_eq!(r.basis.kind, SuggestBasisKind::Window);
     assert_eq!(r.basis.source, "claude");
 
+    // The point the session's statusLine implies beats all of them: it is
+    // this Claude's own auto-compact window (395k on the default for 1M
+    // models), so the offer comes at 40% of where it will compact, not at
+    // the compaction (limits-review-fixes-on-524).
+    let r = resolve_suggest(
+        None,
+        None,
+        "claude",
+        "claude-fable-5-1",
+        Some(&pts),
+        Some(SessionBasis::Reported(395_210)),
+        &fb,
+    );
+    assert_eq!(r.tokens, 158_084);
+    assert_eq!(r.basis.kind, SuggestBasisKind::Reported);
+    assert_eq!(r.basis.point, 395_210);
+    assert_eq!(r.basis.source, "claude");
+
     // A model with no compaction of its own also takes the window.
-    let r = resolve_suggest(None, None, "codex", "gpt-6", Some(&pts), Some(258_400), &fb);
+    let r = resolve_suggest(
+        None,
+        None,
+        "codex",
+        "gpt-6",
+        Some(&pts),
+        Some(SessionBasis::Window(258_400)),
+        &fb,
+    );
     assert_eq!(r.tokens, 103_360);
     assert_eq!(r.basis.kind, SuggestBasisKind::Window);
     assert_eq!(r.basis.source, "codex");

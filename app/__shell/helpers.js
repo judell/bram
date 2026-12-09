@@ -23629,12 +23629,17 @@ window.__bramSuggestResolvedTokens = function (settings, provider, models) {
   return typeof r.tokens === "number" ? r.tokens : 0;
 };
 // What a threshold is made of: "40% of where Claude has compacted in this
-// project (968k on `claude-fable-5-1`)". Empty when there is none.
+// project (968k on `claude-fable-5-1`)", or "40% of the point where Claude
+// will compact in this session, as its status line reports it (395k)".
+// Empty when there is none.
 window.__bramSuggestBasisText = function (basis, providerName, forProvider) {
   if (!basis || !basis.kind || basis.kind === "none") return "";
   var K = window.__bramTokenK;
   var who = providerName || "the agent";
   if (basis.kind === "absolute") return "a fixed figure set in Settings before the share existed";
+  if (basis.kind === "reported") {
+    return basis.share + "% of the point where " + who + " will compact in this session, as its status line reports it (" + K(basis.point) + ")";
+  }
   var of = basis.kind === "ceiling"
     ? "where " + who + " has compacted in this project (" + K(basis.point) + (basis.source ? " on `" + basis.source + "`" : "") + ")"
     : basis.kind === "window"

@@ -7437,11 +7437,22 @@ pub fn effective_compaction_fallback(
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SuggestBasisKind {
+    Reported,
     Ceiling,
     Window,
     Default,
     Absolute,
     None,
+}
+
+/// What a live session itself says about its compaction point: the window
+/// its provider records (Codex's rollouts), or the point its statusLine
+/// implies (Claude: `total_input_tokens × 100 / used_percentage`, the
+/// session's auto-compact window).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SessionBasis {
+    Window(u64),
+    Reported(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -7461,16 +7472,17 @@ pub struct SuggestResolution {
 }
 
 /// Where the footer offers a new session: a share of the model's compaction
-/// point. Ceiling (this project's measured max for the model) beats the
-/// provider's recorded window, which beats the per-provider fallback. A
-/// legacy absolute applies only when no share is set.
+/// point. The point the live session reports (Claude's statusLine) beats the
+/// window its provider records (Codex), which beats the project's measured
+/// ceiling for the model, which beats the per-provider fallback. A legacy
+/// absolute applies only when no share is set.
 pub fn resolve_suggest(
     share: Option<u8>,
     legacy_tokens: Option<u64>,
     provider: &str,
     model: &str,
     points: Option<&CompactionPoints>,
-    session_window: Option<u64>,
+    session: Option<SessionBasis>,
     fallback: &BTreeMap<String, u64>,
 ) -> SuggestResolution {
     let none = |point: u64, share: u8| SuggestResolution {
@@ -7502,23 +7514,28 @@ pub fn resolve_suggest(
     if share == 0 {
         return none(0, 0);
     }
-    // A recorded window is an upper bound on the compaction point and a
-    // measured ceiling a lower bound (a model with few compactions sits well
-    // under it: gpt-5.4 measured 217k against a 258k window), so the window
-    // wins where the provider records one (Codex) and the ceiling fills in
-    // where none does (Claude).
+    // A reported point is the session's own auto-compact window. A recorded
+    // window is an upper bound on the compaction point and a measured
+    // ceiling a lower bound (a model with few compactions sits well under
+    // it: gpt-5.4 measured 217k against a 258k window), so the window wins
+    // where the provider records one (Codex) and the ceiling fills in where
+    // none does (Claude before its statusLine's first post).
     let ceiling = points
         .and_then(|p| p.providers.get(provider))
         .and_then(|p| p.by_model.get(model))
         .map(|r| r.max);
-    let (kind, point, source) = if let Some(w) = session_window {
-        (SuggestBasisKind::Window, w, provider.to_string())
-    } else if let Some(m) = ceiling {
-        (SuggestBasisKind::Ceiling, m, model.to_string())
-    } else if let Some(d) = fallback.get(provider) {
-        (SuggestBasisKind::Default, *d, provider.to_string())
-    } else {
-        return none(0, share);
+    let (kind, point, source) = match session {
+        Some(SessionBasis::Reported(p)) => (SuggestBasisKind::Reported, p, provider.to_string()),
+        Some(SessionBasis::Window(w)) => (SuggestBasisKind::Window, w, provider.to_string()),
+        None => {
+            if let Some(m) = ceiling {
+                (SuggestBasisKind::Ceiling, m, model.to_string())
+            } else if let Some(d) = fallback.get(provider) {
+                (SuggestBasisKind::Default, *d, provider.to_string())
+            } else {
+                return none(0, share);
+            }
+        }
     };
     SuggestResolution {
         tokens: (point as f64 * share as f64 / 100.0).round() as u64,
@@ -7544,12 +7561,13 @@ pub fn suggest_resolved_view(
         let label = lp.label;
         let pc = points.and_then(|p| p.providers.get(label));
         let window = pc.and_then(|p| p.window);
-        let base = resolve_suggest(share, legacy_tokens, label, "", points, window, fallback);
+        let basis = window.map(SessionBasis::Window);
+        let base = resolve_suggest(share, legacy_tokens, label, "", points, basis, fallback);
         let mut by_model = serde_json::Map::new();
         if let Some(pc) = pc {
             for model in pc.by_model.keys() {
                 let r =
-                    resolve_suggest(share, legacy_tokens, label, model, points, window, fallback);
+                    resolve_suggest(share, legacy_tokens, label, model, points, basis, fallback);
                 by_model.insert(
                     model.clone(),
                     serde_json::json!({

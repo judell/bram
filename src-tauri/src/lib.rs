@@ -57611,23 +57611,28 @@ fn session_context_block<R: tauri::Runtime>(
         token_accounting::since_boundary(&lc.timeline, &windows);
     let (share, legacy, fallback) = suggest_settings(app);
     let cached = token_accounting::compaction_points_cached();
-    // Codex's transcripts carry its window; Claude's don't, so a Claude
-    // session takes the window its statusLine reported to the Limits relay
-    // (claude-context-window-from-statusline). A session Bram didn't start,
-    // or before its first post, keeps the measured-compaction basis.
-    let window = lc.context_window.or_else(|| {
-        (provider_label == "claude")
-            .then(|| live_session_id(app, SessionProvider::Claude))
-            .flatten()
-            .and_then(|id| limits::claude_context_window(&id))
-    });
+    // Codex's transcripts carry its window. Claude's don't, but its statusLine
+    // reports how full the auto-compact window is, so a Claude session takes
+    // the compaction point the Limits relay derived from that
+    // (limits-review-fixes-on-524). A session Bram didn't start, or before
+    // its first post, keeps the measured-compaction basis.
+    let session_basis = lc
+        .context_window
+        .map(token_accounting::SessionBasis::Window)
+        .or_else(|| {
+            (provider_label == "claude")
+                .then(|| live_session_id(app, SessionProvider::Claude))
+                .flatten()
+                .and_then(|id| limits::claude_compaction_point(&id))
+                .map(token_accounting::SessionBasis::Reported)
+        });
     let resolution = token_accounting::resolve_suggest(
         share,
         legacy,
         provider_label,
         &lc.model,
         cached.as_deref(),
-        window,
+        session_basis,
         &fallback,
     );
     let suggest_tokens = resolution.tokens;
@@ -120396,9 +120401,6 @@ pub fn run() {
             whisper_preflight,
         ])
         .setup(move |app| {
-            // limits-tab: quotas are per account, so every window watches
-            // the machine-wide readings folder.
-            limits::start_watcher(app.handle().clone());
             // switch-matrix-harness: test-drive routes, only on request.
             if test_drive_enabled() {
                 let _ = TEST_DRIVE_APP.set(app.handle().clone());
@@ -120505,6 +120507,11 @@ pub fn run() {
             // archive rename below would carry that handle into the archive
             // (test-drive-trace-before-archive).
             prepare_bram_trace_log(app.handle());
+            // limits-tab: quotas are per account, so every window watches
+            // the machine-wide readings folder. After the trace log is
+            // prepared, so its `op=watch` line lands in the live log, not
+            // the archive (limits-review-fixes-on-524).
+            limits::start_watcher(app.handle().clone());
             if let Some((lines, moved)) = &state_migrate_lines {
                 for line in lines {
                     append_bram_trace_line(app.handle(), "state-migrate", line);

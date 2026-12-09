@@ -77,13 +77,21 @@ struct ClaudeStatus {
     context_window: Option<ClaudeContextWindow>,
 }
 
-/// `context_window.context_window_size`: the session's real window (1000000
-/// for Opus 5.5 set to 1M in a live capture, Claude Code 2.1.340). Claude
-/// records it nowhere else Bram reads.
+/// `context_window`: `total_input_tokens` is the current context (input plus
+/// cache writes and reads) and, since Claude Code 2.1.336, `used_percentage`
+/// is that figure against the session's auto-compact window (the full
+/// `context_window_size` when auto-compact is off), per the statusLine docs.
+/// Their ratio is the point where this Claude will compact, which it records
+/// nowhere else Bram reads: about 395k on the "near 400K" default for 1M
+/// models (Claude Code 2.1.334), 1M when the user set `autoCompactWindow` so.
 #[derive(Deserialize, Default)]
 struct ClaudeContextWindow {
     #[serde(default)]
     context_window_size: Option<u64>,
+    #[serde(default)]
+    total_input_tokens: Option<u64>,
+    #[serde(default)]
+    used_percentage: Option<f64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -781,8 +789,27 @@ fn run_with_timeout(
     Ok((status, bytes))
 }
 
+/// Whether an `agy /usage` is under way in this process. Two windows opening
+/// the dialog together would otherwise spawn two and race to write the
+/// shared file (Jon's review of PR #524, finding 11).
+static AGY_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// The one `agy` run; dropping it releases the claim on every path out.
+struct AgyRun;
+
+/// Claims the run; `None` while another holds it.
+fn begin_agy_run() -> Option<AgyRun> {
+    (!AGY_RUNNING.swap(true, Ordering::SeqCst)).then_some(AgyRun)
+}
+
+impl Drop for AgyRun {
+    fn drop(&mut self) {
+        AGY_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// Run `agy /usage` (up to 30 s). Only Refresh does this; a plain read uses
-/// the shared reading.
+/// the shared reading. The caller holds the `AgyRun`.
 fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "antigravity".into(),
@@ -829,12 +856,23 @@ fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
 fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) -> Limits {
     let now = now_ms();
     let switch_order = switch_order(app);
-    let antigravity = if refresh_antigravity {
-        let reading = antigravity_run(app);
-        publish(app, &reading, true);
-        reading
-    } else {
-        read_shared("antigravity").unwrap_or_else(antigravity_placeholder)
+    let antigravity = match (refresh_antigravity, begin_agy_run()) {
+        (true, Some(_run)) => {
+            let reading = antigravity_run(app);
+            publish(app, &reading, true);
+            reading
+        }
+        (true, None) => {
+            // Another window's refresh is running; its write will reach this
+            // window through the watcher.
+            crate::append_bram_trace_line(
+                app,
+                "limits",
+                "op=antigravity-busy provider=antigravity",
+            );
+            read_shared("antigravity").unwrap_or_else(antigravity_placeholder)
+        }
+        (false, _) => read_shared("antigravity").unwrap_or_else(antigravity_placeholder),
     };
     let claude = read_shared("claude").unwrap_or_else(claude_placeholder);
     Limits {
@@ -1025,13 +1063,20 @@ fn switch_order_trace(order: &[SwitchCandidate]) -> String {
         .join(",")
 }
 
-// ---- Claude's context window -------------------------------------------------
+// ---- Claude's compaction point ----------------------------------------------
 
-/// Each Claude session's window, as its statusLine last reported it. Kept per
-/// session and in memory only: it is this window's own session, posted to
-/// this window's port, and the next reply after a restart reports it again.
-static CLAUDE_WINDOWS: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+/// Each Claude session's compaction point, as its statusLine last implied it,
+/// with the `used_percentage` it was derived from. Kept per session and in
+/// memory only: it is this window's own session, posted to this window's
+/// port, and the next reply after a restart reports it again.
+static CLAUDE_POINTS: OnceLock<Mutex<std::collections::HashMap<String, (u64, u8)>>> =
+    OnceLock::new();
 
+/// The lowest `used_percentage` worth deriving from. It arrives as a whole
+/// number, so at 1% the point can be off by half; at 5%, by a tenth.
+const CLAUDE_POINT_MIN_PERCENT: f64 = 5.0;
+
+/// The session's real window, for the trace.
 fn claude_window_size(data: &ClaudeStatus) -> Option<u64> {
     data.context_window
         .as_ref()
@@ -1039,18 +1084,44 @@ fn claude_window_size(data: &ClaudeStatus) -> Option<u64> {
         .filter(|n| *n > 0)
 }
 
-/// Record `size` for `session`; true when it is new or changed.
-fn note_claude_window(session: &str, size: u64) -> bool {
-    let map = CLAUDE_WINDOWS.get_or_init(|| Mutex::new(Default::default()));
-    let Ok(mut g) = map.lock() else { return false };
-    g.insert(session.to_string(), size) != Some(size)
+/// The compaction point a payload implies, `total_input_tokens × 100 /
+/// used_percentage`, with the whole percentage it came from. `None` early in
+/// a session (under 5% used) or when the payload lacks the fields.
+fn claude_compaction_point_of(data: &ClaudeStatus) -> Option<(u64, u8)> {
+    let c = data.context_window.as_ref()?;
+    let tokens = c.total_input_tokens.filter(|n| *n > 0)?;
+    let pct = c
+        .used_percentage
+        .filter(|p| (CLAUDE_POINT_MIN_PERCENT..=100.0).contains(p))?;
+    let point = (tokens as f64 * 100.0 / pct).round() as u64;
+    Some((point, pct.round() as u8))
 }
 
-/// The window Claude reported for `session`, if its statusLine has posted.
-/// The new-session threshold uses it as its `Window` basis, as Codex's
-/// rollouts give theirs, instead of a measured compaction (PR #524).
-pub fn claude_context_window(session: &str) -> Option<u64> {
-    CLAUDE_WINDOWS.get()?.lock().ok()?.get(session).copied()
+/// Record `point` for `session` unless the stored one came from a higher
+/// `used_percentage`: a later, sharper reading replaces an earlier one, and
+/// the coarse readings after a compaction don't undo it. True when the
+/// stored point changed.
+fn note_claude_point(session: &str, point: u64, percent: u8) -> bool {
+    let map = CLAUDE_POINTS.get_or_init(|| Mutex::new(Default::default()));
+    let Ok(mut g) = map.lock() else { return false };
+    let prev = g.get(session).copied();
+    if matches!(prev, Some((_, p)) if p > percent) {
+        return false;
+    }
+    g.insert(session.to_string(), (point, percent));
+    prev.map(|(stored, _)| stored) != Some(point)
+}
+
+/// The compaction point Claude's statusLine implied for `session`, if it has
+/// posted. The new-session threshold uses it as its `reported` basis, ahead
+/// of a measured compaction or the shipped default (PR #524).
+pub fn claude_compaction_point(session: &str) -> Option<u64> {
+    CLAUDE_POINTS
+        .get()?
+        .lock()
+        .ok()?
+        .get(session)
+        .map(|(p, _)| *p)
 }
 
 /// One `claude.json` per machine, not per account. Claude Code's statusLine
@@ -1064,18 +1135,21 @@ pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, 
     };
     let fresh = claude_reading(&data);
     let size = claude_window_size(&data);
+    let point = claude_compaction_point_of(&data);
+    let dash = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
     crate::append_bram_trace_line(
         app,
         "limits",
         &format!(
-            "op=claude-post provider=claude session={} windows={} window={}",
+            "op=claude-post provider=claude session={} windows={} window={} point={}",
             data.session_id.as_deref().unwrap_or("-"),
             fresh.windows.len(),
-            size.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
+            dash(size),
+            dash(point.map(|(p, _)| p))
         ),
     );
-    if let (Some(id), Some(n)) = (data.session_id.as_deref(), size) {
-        if note_claude_window(id, n) {
+    if let (Some(id), Some((p, pct))) = (data.session_id.as_deref(), point) {
+        if note_claude_point(id, p, pct) {
             // The footer's threshold reads it at its next refresh; push one
             // now rather than wait for the next turn end.
             crate::emit_session_context_changed(app);

@@ -795,6 +795,10 @@ window.toTurn = function (text, questionSession) {
       at: new Date().toISOString(),
     });
   } catch (e) {}
+  // kickoff-yields-to-queued-turn: remember that someone spoke to this
+  // agent, so a fresh autostart's greeting kickoff stands down. The kickoff
+  // itself doesn't count.
+  if (s !== window.__bramNewSessionKickoff) window.__bramMarkTurnSent();
   try { if (window.__bramSendFollowupSend) window.__bramSendFollowupSend(s); } catch (e) {}
   // Send the text RAW. Per-transport normalization is the host's job now
   // (docs/turn-transport-redesign.md step 6): the host collapses whitespace
@@ -2127,6 +2131,76 @@ window.__bramNewSessionKickoff =
 // (focus state, per project), and an outcome older than two minutes is a
 // replay, not a launch. Every provider alike: the send waits for the agent
 // to boot like any other.
+// kickoff-yields-to-queued-turn: when a turn last left this pane for this
+// project, from toTurn. Focus state, per project: it survives the reload
+// that replays a launch outcome and dies with the pane's session. 0 when
+// none, or when the project is unknown.
+window.__bramMarkTurnSent = function () {
+  var key = window.__bramProjectScopedKey("bram.turnSentAt");
+  if (!key) return;
+  try { window.sessionStorage.setItem(key, String(Date.now())); } catch (e) {}
+};
+window.__bramTurnSentAt = function () {
+  var key = window.__bramProjectScopedKey("bram.turnSentAt");
+  if (!key) return 0;
+  try { return Number(window.sessionStorage.getItem(key)) || 0; } catch (e) { return 0; }
+};
+// kickoff-yields-to-queued-turn: a kickoff the send gate refused (a prompt
+// on screen: `[send-gate] op=refuse-prompt`) is tried again every five
+// seconds until one attempt isn't refused. The gate reads the prompt off
+// the PTY tail at each drain and emits nothing when the prompt goes (the
+// terminal-attention classifier needs ten seconds of quiet, and a trust
+// prompt is answered in less), so a retry is the only signal there is. The
+// first refusal's time is kept (sessionStorage, per project, focus state);
+// the kickoff is dropped instead when a turn left the pane after it (the
+// user spoke) or ten minutes passed (the launch it greeted is history). A
+// pane reload between refusal and success loses the timer, and the mark
+// then goes stale.
+var __bramKickoffRetryTimer = null;
+var __bramKickoffRefusedAt = 0;
+var __bramKickoffAttempts = 0;
+window.__bramHoldKickoffForPrompt = function () {
+  var key = window.__bramProjectScopedKey("bram.kickoffHeldAt");
+  if (!key) return;
+  __bramKickoffRefusedAt = Date.now();
+  var held = 0;
+  try { held = Number(window.sessionStorage.getItem(key)) || 0; } catch (e) { return; }
+  if (!held) {
+    try { window.sessionStorage.setItem(key, String(__bramKickoffRefusedAt)); } catch (e) { return; }
+  }
+  if (__bramKickoffRetryTimer) return;
+  __bramKickoffRetryTimer = setTimeout(function () {
+    __bramKickoffRetryTimer = null;
+    window.__bramRetryHeldKickoff();
+  }, 5000);
+};
+window.__bramRetryHeldKickoff = function () {
+  var key = window.__bramProjectScopedKey("bram.kickoffHeldAt");
+  if (!key) return;
+  var held = 0;
+  try { held = Number(window.sessionStorage.getItem(key)) || 0; } catch (e) { return; }
+  if (!held) return;
+  var spoke = window.__bramTurnSentAt();
+  var reason = Date.now() - held > 600000 ? "stale" : spoke > held ? "turn-sent" : "";
+  if (reason) {
+    try { window.sessionStorage.removeItem(key); } catch (e) {}
+    try { window.__bramIframeTrace("new-session-client", { op: "kickoff-dropped", reason: reason, attempts: __bramKickoffAttempts }); } catch (e) {}
+    __bramKickoffAttempts = 0;
+    return;
+  }
+  __bramKickoffAttempts += 1;
+  var attemptAt = Date.now();
+  try { window.__bramIframeTrace("new-session-client", { op: "kickoff-retry", attempt: __bramKickoffAttempts }); } catch (e) {}
+  window.toTurn(window.__bramNewSessionKickoff);
+  // A refusal comes back as send-restore within the drain's own tick, which
+  // re-arms the timer above; two seconds without one means it went.
+  setTimeout(function () {
+    if (__bramKickoffRefusedAt > attemptAt) return;
+    try { window.sessionStorage.removeItem(key); } catch (e) {}
+    try { window.__bramIframeTrace("new-session-client", { op: "kickoff-resent", attempts: __bramKickoffAttempts }); } catch (e) {}
+    __bramKickoffAttempts = 0;
+  }, 2000);
+};
 window.__bramKickoffAfterFreshAutostart = function (outcome) {
   var o = outcome || {};
   if (o.outcome !== "confirmed" || o.source !== "autostart" || o.fresh !== true) return;
@@ -2138,6 +2212,18 @@ window.__bramKickoffAfterFreshAutostart = function (outcome) {
     if (window.sessionStorage.getItem(key) === String(at)) return;
     window.sessionStorage.setItem(key, String(at));
   } catch (e) { return; }
+  // kickoff-yields-to-queued-turn: a greeting is for a session nobody has
+  // spoken to. A turn sent since the launch's own window opened (the two
+  // minutes before confirmation take in an offer clicked while the agent
+  // was still booting: 2026-12-09, Set up my app was clicked 5 s before
+  // launch-confirmed, and the kickoff's "wait for their reply" parked it)
+  // means the agent answers that instead. The launch stays marked handled
+  // above, so a reload doesn't send the greeting either.
+  var spoke = window.__bramTurnSentAt();
+  if (spoke && spoke >= at - 120000) {
+    try { window.__bramIframeTrace("new-session-client", { op: "kickoff-skipped", reason: "turn-sent", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
+    return;
+  }
   try { window.__bramIframeTrace("new-session-client", { op: "kickoff-queued", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
   window.toTurn(window.__bramNewSessionKickoff);
 };
@@ -19926,6 +20012,15 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
       toastApi(agent + waiting + ", so " + offer.label + " wasn't sent. " +
         (p.reason === "prompt-on-screen" ? "Answer it there, then click " : "Click ") + offer.label + " again.");
     }
+    return;
+  }
+  // kickoff-yields-to-queued-turn: the greeting kickoff is the host's words,
+  // not the user's. Refused by a prompt (a first launch's folder trust), it
+  // stays out of the box and goes out once the host says the prompt is
+  // gone (2026-12-09 18:01Z: the note landed in the message box instead).
+  if (text === window.__bramNewSessionKickoff) {
+    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "kickoff" }); } catch (e) {}
+    window.__bramHoldKickoffForPrompt();
     return;
   }
   var existing = "";

@@ -7437,11 +7437,22 @@ pub fn effective_compaction_fallback(
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SuggestBasisKind {
+    Reported,
     Ceiling,
     Window,
     Default,
     Absolute,
     None,
+}
+
+/// What a live session itself says about its compaction point: the window
+/// its provider records (Codex's rollouts), or the point its statusLine
+/// implies (Claude: `total_input_tokens × 100 / used_percentage`, the
+/// session's auto-compact window).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SessionBasis {
+    Window(u64),
+    Reported(u64),
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -7461,16 +7472,17 @@ pub struct SuggestResolution {
 }
 
 /// Where the footer offers a new session: a share of the model's compaction
-/// point. Ceiling (this project's measured max for the model) beats the
-/// provider's recorded window, which beats the per-provider fallback. A
-/// legacy absolute applies only when no share is set.
+/// point. The point the live session reports (Claude's statusLine) beats the
+/// window its provider records (Codex), which beats the project's measured
+/// ceiling for the model, which beats the per-provider fallback. A legacy
+/// absolute applies only when no share is set.
 pub fn resolve_suggest(
     share: Option<u8>,
     legacy_tokens: Option<u64>,
     provider: &str,
     model: &str,
     points: Option<&CompactionPoints>,
-    session_window: Option<u64>,
+    session: Option<SessionBasis>,
     fallback: &BTreeMap<String, u64>,
 ) -> SuggestResolution {
     let none = |point: u64, share: u8| SuggestResolution {
@@ -7502,23 +7514,28 @@ pub fn resolve_suggest(
     if share == 0 {
         return none(0, 0);
     }
-    // A recorded window is an upper bound on the compaction point and a
-    // measured ceiling a lower bound (a model with few compactions sits well
-    // under it: gpt-5.4 measured 217k against a 258k window), so the window
-    // wins where the provider records one (Codex) and the ceiling fills in
-    // where none does (Claude).
+    // A reported point is the session's own auto-compact window. A recorded
+    // window is an upper bound on the compaction point and a measured
+    // ceiling a lower bound (a model with few compactions sits well under
+    // it: gpt-5.4 measured 217k against a 258k window), so the window wins
+    // where the provider records one (Codex) and the ceiling fills in where
+    // none does (Claude before its statusLine's first post).
     let ceiling = points
         .and_then(|p| p.providers.get(provider))
         .and_then(|p| p.by_model.get(model))
         .map(|r| r.max);
-    let (kind, point, source) = if let Some(w) = session_window {
-        (SuggestBasisKind::Window, w, provider.to_string())
-    } else if let Some(m) = ceiling {
-        (SuggestBasisKind::Ceiling, m, model.to_string())
-    } else if let Some(d) = fallback.get(provider) {
-        (SuggestBasisKind::Default, *d, provider.to_string())
-    } else {
-        return none(0, share);
+    let (kind, point, source) = match session {
+        Some(SessionBasis::Reported(p)) => (SuggestBasisKind::Reported, p, provider.to_string()),
+        Some(SessionBasis::Window(w)) => (SuggestBasisKind::Window, w, provider.to_string()),
+        None => {
+            if let Some(m) = ceiling {
+                (SuggestBasisKind::Ceiling, m, model.to_string())
+            } else if let Some(d) = fallback.get(provider) {
+                (SuggestBasisKind::Default, *d, provider.to_string())
+            } else {
+                return none(0, share);
+            }
+        }
     };
     SuggestResolution {
         tokens: (point as f64 * share as f64 / 100.0).round() as u64,
@@ -7544,12 +7561,13 @@ pub fn suggest_resolved_view(
         let label = lp.label;
         let pc = points.and_then(|p| p.providers.get(label));
         let window = pc.and_then(|p| p.window);
-        let base = resolve_suggest(share, legacy_tokens, label, "", points, window, fallback);
+        let basis = window.map(SessionBasis::Window);
+        let base = resolve_suggest(share, legacy_tokens, label, "", points, basis, fallback);
         let mut by_model = serde_json::Map::new();
         if let Some(pc) = pc {
             for model in pc.by_model.keys() {
                 let r =
-                    resolve_suggest(share, legacy_tokens, label, model, points, window, fallback);
+                    resolve_suggest(share, legacy_tokens, label, model, points, basis, fallback);
                 by_model.insert(
                     model.clone(),
                     serde_json::json!({
@@ -7608,8 +7626,21 @@ pub struct Sample {
     /// (session-context-host).
     pub floor: u64,
     pub agents: usize,
-    pub five_hour_pct: Option<f64>,
-    pub weekly_pct: Option<f64>,
+    pub quota_windows: Vec<(Option<u64>, Option<f64>)>,
+}
+
+pub fn quota_window_label(window_minutes: u64) -> String {
+    // Provider window lengths can vary slightly; classify within 5% of
+    // the familiar windows, then preserve any other duration verbatim.
+    if (285..=315).contains(&window_minutes) {
+        "5h".into()
+    } else if (9_576..=10_584).contains(&window_minutes) {
+        "weekly".into()
+    } else if (41_040..=45_360).contains(&window_minutes) {
+        "monthly".into()
+    } else {
+        format!("{}m", window_minutes)
+    }
 }
 
 pub fn format_sample(s: &Sample) -> String {
@@ -7635,11 +7666,15 @@ pub fn format_sample(s: &Sample) -> String {
     } else {
         line.push_str(&format!(" compactions={} floor={}", s.compactions, s.floor));
     }
-    if let Some(p) = s.five_hour_pct {
-        line.push_str(&format!(" fiveHourPct={}", p));
-    }
-    if let Some(p) = s.weekly_pct {
-        line.push_str(&format!(" weeklyPct={}", p));
+    for (minutes, pct) in &s.quota_windows {
+        if let (Some(minutes), Some(pct)) = (minutes, pct) {
+            let label = quota_window_label(*minutes);
+            line.push_str(&format!(
+                " quota{}Pct={}",
+                label[..1].to_uppercase() + &label[1..],
+                pct
+            ));
+        }
     }
     line
 }
@@ -8000,16 +8035,17 @@ fn main_sample(label: &'static str, lc: &LiveCalls) -> Option<Sample> {
         compactions: lc.compactions,
         floor: lc.calls.first().map(|c| c.context).unwrap_or(0),
         agents: 0,
-        five_hour_pct: lc
+        quota_windows: lc
             .quota
             .as_ref()
-            .and_then(|q| q.primary.as_ref())
-            .and_then(|w| w.used_percent),
-        weekly_pct: lc
-            .quota
-            .as_ref()
-            .and_then(|q| q.secondary.as_ref())
-            .and_then(|w| w.used_percent),
+            .map(|q| {
+                [&q.primary, &q.secondary]
+                    .into_iter()
+                    .flatten()
+                    .map(|w| (w.window_minutes, w.used_percent))
+                    .collect()
+            })
+            .unwrap_or_default(),
     })
 }
 

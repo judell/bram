@@ -1,0 +1,117 @@
+<Component
+  name="FooterLimits"
+  var.refreshTick="{0}"
+  var.nowTick="{Date.now()}">
+  <!-- limits-footer-figure (PR #524, Jon 2026-12-03): the current agent's
+       usage limit on the footer's session line, beside the context figure,
+       with a little-i opening every provider's limits. Replaces the Limits
+       tab. Contract:
+         props   session — the footer's current session row (its provider)
+       Readings come from /__limits; the host emits limits-changed when any
+       window on the machine stores one, so this refetches on push, never on
+       a poll (developing-bram.md, "Push over polling").
+       https://www.xmlui.org/docs/reference/components/DataSource
+       https://www.xmlui.org/docs/reference/components/PushSource -->
+  <DataSource id="limits" url="/__limits" />
+  <!-- Opening the dialog asks Antigravity (`agy /usage`): it has no turn-end
+       reading, and a plain read never runs agy. The host stores the result,
+       whose limits-changed push refetches `limits` above. -->
+  <DataSource
+    id="refreshLimits"
+    url="{window.__bramLimitsRefreshUrl(refreshTick)}"
+    when="{refreshTick > 0}" />
+  <PushSource
+    id="limitsChanged"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('limits-changed')}" />
+  <ChangeListener
+    listenTo="{limitsChanged.value &amp;&amp; limitsChanged.value.tick}"
+    onDidChange="limits.refetch()" />
+  <!-- The helpers read only their arguments; XMLUI owns the clock and moves
+       it once a minute for reset times.
+       https://www.xmlui.org/docs/reference/components/Timer -->
+  <Timer interval="60000" onTick="nowTick = Date.now()" />
+
+  <HStack gap="$space-1" wrapContent="true" verticalAlignment="center">
+    <!-- Neutral unless it names an action: warning color only together with
+         the switch button (developing-bram.md, "Warning color is earned"). -->
+    <Text
+      fontSize="$fontSize-sm"
+      color="{window.__bramLimitsFooterColor(limits.value, $props.session, nowTick)}"
+      value="{window.__bramLimitsFooterText(limits.value, $props.session, nowTick)}" />
+    <!-- The little-i opens a modal, the footer's pattern (contextInfoDialog
+         in FooterSessionContext.xmlui); no tooltip. The dialog's own open
+         event asks Antigravity, so the handler stays one call.
+         https://www.xmlui.org/docs/reference/components/ModalDialog -->
+    <Button icon="info" size="xs" variant="ghost" onClick="limitsDialog.open()" />
+    <!-- The switch target is the first agent with room in the host's
+         history order (switchOrder), not the emptiest (Jon, 2026-12-09).
+         Its own little-i says why, and names the agent picker for any
+         other choice. -->
+    <Button
+      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick)}"
+      label="{window.__bramLimitsSwitchLabel(limits.value, $props.session, nowTick)}"
+      size="xs"
+      variant="outlined"
+      onClick="window.__bramSwitchAgent(window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick))" />
+    <Button
+      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick)}"
+      icon="info" size="xs" variant="ghost"
+      onClick="switchWhyDialog.open()" />
+
+    <Theme maxWidth-ModalDialog="min(640px, 95vw)">
+    <ModalDialog
+      id="switchWhyDialog"
+      title="{window.__bramLimitsSwitchWhyTitle(limits.value, $props.session, nowTick)}">
+      <VStack gap="$space-3" padding="$space-2" paddingTop="0">
+        <Markdown content="{window.__bramLimitsSwitchWhy(limits.value, $props.session, nowTick)}" />
+        <HStack>
+          <Button label="Got it" onClick="switchWhyDialog.close()" />
+        </HStack>
+      </VStack>
+    </ModalDialog>
+    <ModalDialog id="limitsDialog" title="Usage limits" onOpen="refreshTick = refreshTick + 1">
+      <VStack gap="$space-3" padding="$space-2" paddingTop="0">
+        <Markdown content="{window.__bramLimitsDialogLead(refreshLimits.inProgress)}" />
+        <!-- One group per provider, one line per window, so rows stay one
+             height; the current provider's group starts open. The provider
+             list is fixed (four, in the route's order), so initiallyExpanded
+             is stable across refetches.
+             https://www.xmlui.org/docs/reference/components/ExpandableItem -->
+        <Items data="{window.__bramLimitsProviders(limits.value)}">
+          <ExpandableItem
+            summary="{window.__bramLimitsProviderSummary($item, nowTick)}"
+            initiallyExpanded="{window.__bramLimitsIsCurrent($item, $props.session)}"
+            iconPosition="start">
+            <VStack gap="$space-1" paddingLeft="$space-6" paddingBottom="$space-2">
+              <Items data="{$item.windows || []}">
+                <HStack gap="$space-2" verticalAlignment="center" wrapContent="true">
+                  <Text width="*" fontSize="$fontSize-sm"
+                    value="{window.__bramLimitsWindowLine($item, nowTick)}" />
+                </HStack>
+              </Items>
+              <Text
+                when="{!!$item.unavailable}"
+                fontSize="$fontSize-sm"
+                color="$textColor-secondary"
+                value="{$item.unavailable}" />
+              <HStack gap="$space-2" verticalAlignment="center" wrapContent="true">
+                <Text width="*" fontSize="$fontSize-sm" color="$textColor-secondary"
+                  value="{window.__bramLimitsSourceLine($item, nowTick)}" />
+                <Button
+                  label="Plan limits ↗"
+                  size="xs"
+                  variant="ghost"
+                  onClick="openExternal(window.__bramLimitsDocsUrl($item.provider))" />
+              </HStack>
+            </VStack>
+          </ExpandableItem>
+        </Items>
+        <HStack>
+          <Button label="Got it" onClick="limitsDialog.close()" />
+        </HStack>
+      </VStack>
+    </ModalDialog>
+    </Theme>
+  </HStack>
+</Component>

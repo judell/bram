@@ -23629,12 +23629,17 @@ window.__bramSuggestResolvedTokens = function (settings, provider, models) {
   return typeof r.tokens === "number" ? r.tokens : 0;
 };
 // What a threshold is made of: "40% of where Claude has compacted in this
-// project (968k on `claude-fable-5-1`)". Empty when there is none.
+// project (968k on `claude-fable-5-1`)", or "40% of the point where Claude
+// will compact in this session, as its status line reports it (395k)".
+// Empty when there is none.
 window.__bramSuggestBasisText = function (basis, providerName, forProvider) {
   if (!basis || !basis.kind || basis.kind === "none") return "";
   var K = window.__bramTokenK;
   var who = providerName || "the agent";
   if (basis.kind === "absolute") return "a fixed figure set in Settings before the share existed";
+  if (basis.kind === "reported") {
+    return basis.share + "% of the point where " + who + " will compact in this session, as its status line reports it (" + K(basis.point) + ")";
+  }
   var of = basis.kind === "ceiling"
     ? "where " + who + " has compacted in this project (" + K(basis.point) + (basis.source ? " on `" + basis.source + "`" : "") + ")"
     : basis.kind === "window"
@@ -25840,6 +25845,265 @@ window.__bramCostSince = function (period) {
 };
 window.__bramCostUrl = function (since) {
   return "/__token-accounting" + (since ? "?since=" + encodeURIComponent(since) : "");
+};
+
+// limits-footer-figure: the footer's limit figure and its dialog
+// (FooterLimits.xmlui). Every helper reads only its arguments; the clock
+// arrives as nowTick from the component's Timer.
+//
+// Opening the dialog mounts a conditional DataSource with
+// refresh=antigravity; plain limits-changed pushes re-read stored readings
+// without rerunning agy.
+window.__bramLimitsRefreshUrl = function (tick) {
+  return "/__limits?refresh=antigravity&request=" + encodeURIComponent(String(tick));
+};
+window.__bramLimitsProviderName = function (provider) {
+  var names = { codex: "Codex", claude: "Claude", antigravity: "Antigravity", opencode: "OpenCode" };
+  return names[provider] || String(provider || "Provider");
+};
+window.__bramLimitsProviders = function (data) {
+  return data && Array.isArray(data.providers) ? data.providers : [];
+};
+// The session row's provider, spelled the way /__limits spells it.
+function __bramLimitsProviderOf(session) {
+  var p = String((session && session.provider) || "").toLowerCase();
+  if (p === "claud") return "claude";
+  if (p === "agy") return "antigravity";
+  return p;
+}
+window.__bramLimitsIsCurrent = function (item, session) {
+  return !!item && item.provider === __bramLimitsProviderOf(session);
+};
+// A window whose reset has passed no longer describes anything.
+function __bramLimitsLive(item, nowTick) {
+  var ws = (item && Array.isArray(item.windows)) ? item.windows : [];
+  return ws.filter(function (w) {
+    return w && typeof w.usedPercent === "number" && isFinite(w.usedPercent)
+      && !(typeof w.resetsAtMs === "number" && w.resetsAtMs <= nowTick);
+  });
+}
+// The window with the least room left.
+function __bramLimitsTightest(item, nowTick) {
+  return __bramLimitsLive(item, nowTick).reduce(function (best, w) {
+    return !best || w.usedPercent > best.usedPercent ? w : best;
+  }, null);
+}
+function __bramLimitsLimitedNow(item, nowTick) {
+  var l = item && item.limited;
+  return !!l && !(typeof l.resetsAtMs === "number" && l.resetsAtMs <= nowTick);
+}
+function __bramLimitsReading(data, session) {
+  var want = __bramLimitsProviderOf(session);
+  return window.__bramLimitsProviders(data).find(function (p) { return p && p.provider === want; }) || null;
+}
+// A reset more than 20 hours off names its day ("Tue 5:40 PM"); one more
+// than six days off names its date ("Dec 9, 5:40 PM").
+window.__bramLimitsTime = function (timestamp, nowTick) {
+  if (typeof timestamp !== "number" || !isFinite(timestamp)) return "";
+  var d = new Date(timestamp);
+  var time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  var away = Math.abs(timestamp - nowTick);
+  if (!(away > 20 * 3600000)) return time;
+  if (away > 6 * 86400000) {
+    return d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + time;
+  }
+  return d.toLocaleDateString([], { weekday: "short" }) + " " + time;
+};
+window.__bramLimitsDuration = function (milliseconds) {
+  var minutes = Math.max(1, Math.ceil(milliseconds / 60000));
+  if (minutes < 60) return minutes + "m";
+  var hours = Math.floor(minutes / 60);
+  if (hours >= 24) {
+    var days = Math.floor(hours / 24);
+    var restHours = hours % 24;
+    return days + "d" + (restHours ? " " + restHours + "h" : "");
+  }
+  var rest = minutes % 60;
+  return hours + "h" + (rest ? " " + rest + "m" : "");
+};
+// A window's name, capitalized: the host sends "5-hour"/"Weekly", but
+// Antigravity's own pool labels arrive as agy spells them ("weekly").
+function __bramLimitsLabel(w) {
+  var l = String((w && w.label) || "usage");
+  return l.charAt(0).toUpperCase() + l.slice(1);
+}
+function __bramLimitsPct(used) {
+  return Math.round(Math.max(0, Math.min(100, used))) + "%";
+}
+function __bramLimitsResets(resetsAtMs, nowTick) {
+  var t = window.__bramLimitsTime(resetsAtMs, nowTick);
+  return t ? "resets " + t : "";
+}
+// Footer: "· 5-hour 22% · resets 10:44 PM", "· Codex limited · resets Tue
+// 5:40 PM", or "· limits" when the current agent has nothing to report (the
+// little-i still opens every provider's readings).
+window.__bramLimitsFooterText = function (data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  if (__bramLimitsLimitedNow(item, nowTick)) {
+    var r = __bramLimitsResets(item.limited.resetsAtMs, nowTick);
+    return "· limited" + (r ? " · " + r : "");
+  }
+  var w = __bramLimitsTightest(item, nowTick);
+  if (!w) return "· limits";
+  var reset = __bramLimitsResets(w.resetsAtMs, nowTick);
+  return "· " + __bramLimitsLabel(w) + " " + __bramLimitsPct(w.usedPercent) + (reset ? " · " + reset : "");
+};
+// A window this full is worth acting on, when another agent has room.
+var __BRAM_LIMITS_HIGH = 80;
+// Room: every live window under half used.
+var __BRAM_LIMITS_ROOM = 50;
+function __bramLimitsHasRoom(item, nowTick) {
+  if (!item || item.unavailable || __bramLimitsLimitedNow(item, nowTick)) return false;
+  var live = __bramLimitsLive(item, nowTick);
+  return live.length > 0 && live.every(function (w) { return w.usedPercent < __BRAM_LIMITS_ROOM; });
+}
+// The host's switchOrder: the other providers ranked for a switch from the
+// current one by this project's history (its session groups and session
+// files). An older host sends none; then the route's own order stands in.
+window.__bramLimitsSwitchOrder = function (data) {
+  if (data && Array.isArray(data.switchOrder) && data.switchOrder.length) return data.switchOrder;
+  return window.__bramLimitsProviders(data).map(function (p) {
+    return { provider: p && p.provider, reason: "default" };
+  });
+};
+// The candidates in order, each with its reading and whether it has room.
+function __bramLimitsSwitchCandidates(data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  if (!item) return [];
+  var providers = window.__bramLimitsProviders(data);
+  return window.__bramLimitsSwitchOrder(data).map(function (c) {
+    var p = providers.find(function (x) { return x && c && x.provider === c.provider; });
+    if (!p || p.provider === item.provider) return null;
+    return { provider: p.provider, reason: (c && c.reason) || "default", reading: p, room: __bramLimitsHasRoom(p, nowTick) };
+  }).filter(Boolean);
+}
+function __bramLimitsPressed(item, nowTick) {
+  var w = __bramLimitsTightest(item, nowTick);
+  return __bramLimitsLimitedNow(item, nowTick) || !!(w && w.usedPercent >= __BRAM_LIMITS_HIGH);
+}
+// The provider to suggest switching to, or "": only when the current agent
+// is limited or its tightest window is high, and another one has room. Among
+// those with room, the first in the host's history order (Jon, 2026-12-09:
+// "'most room' is wrong"), not the emptiest. No room anywhere means nothing
+// to do, so no warning.
+window.__bramLimitsSwitchTarget = function (data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  if (!item || !__bramLimitsPressed(item, nowTick)) return "";
+  var pick = __bramLimitsSwitchCandidates(data, session, nowTick).find(function (c) { return c.room; });
+  return pick ? pick.provider : "";
+};
+// "Why Codex?": the dialog behind the little-i beside the switch button. It
+// names the rule that placed the offered agent, its figures, the current
+// agent's pressure, any better-ranked agent skipped for lack of room, and
+// the agent picker as the way to any other agent.
+var __BRAM_LIMITS_REASONS = {
+  partner: "it is this session's **partner**: the agent you switched to from here before, whose session the switch resumes",
+  pairedHere: "it is the agent your switches in this project have gone to most often",
+  recentHere: "it is the agent you used most recently in this project",
+  default: "it is the next agent with room"
+};
+function __bramLimitsFigures(reading, nowTick) {
+  return __bramLimitsLive(reading, nowTick).map(function (w) {
+    return __bramLimitsLabel(w) + " " + __bramLimitsPct(w.usedPercent);
+  }).join(", ");
+}
+window.__bramLimitsSwitchWhyTitle = function (data, session, nowTick) {
+  var target = window.__bramLimitsSwitchTarget(data, session, nowTick);
+  return target ? "Why " + window.__bramLimitsProviderName(target) + "?" : "Why this agent?";
+};
+window.__bramLimitsSwitchWhy = function (data, session, nowTick) {
+  var target = window.__bramLimitsSwitchTarget(data, session, nowTick);
+  if (!target) return "";
+  var item = __bramLimitsReading(data, session);
+  var candidates = __bramLimitsSwitchCandidates(data, session, nowTick);
+  var pick = candidates.find(function (c) { return c.provider === target; });
+  var name = window.__bramLimitsProviderName(target);
+  var reason = __BRAM_LIMITS_REASONS[pick.reason] || __BRAM_LIMITS_REASONS.default;
+  var figures = __bramLimitsFigures(pick.reading, nowTick);
+  var lines = ["**" + name + " is offered because " + reason + ".** It has room: every window under half used (" + figures + ")."];
+  var current = window.__bramLimitsProviderName(item.provider);
+  if (__bramLimitsLimitedNow(item, nowTick)) {
+    var r = __bramLimitsResets(item.limited.resetsAtMs, nowTick);
+    lines.push(current + " is limited" + (r ? ", and " + r : "") + ".");
+  } else {
+    var w = __bramLimitsTightest(item, nowTick);
+    if (w) lines.push(current + "'s " + __bramLimitsLabel(w) + " window is at " + __bramLimitsPct(w.usedPercent) + ".");
+  }
+  var skipped = [];
+  for (var i = 0; i < candidates.length && candidates[i].provider !== target; i++) {
+    var c = candidates[i];
+    var f = __bramLimitsFigures(c.reading, nowTick);
+    skipped.push(window.__bramLimitsProviderName(c.provider) + (f ? " (" + f + ")" : c.reading.unavailable ? " (no reading)" : ""));
+  }
+  if (skipped.length) lines.push("Ranked ahead but without room: " + skipped.join(", ") + ".");
+  var others = candidates.filter(function (c) { return c.room; }).map(function (c) { return window.__bramLimitsProviderName(c.provider); });
+  lines.push("To switch to a different agent, use the agent picker in the header." + (others.length > 1 ? " Agents with room now: " + others.join(", ") + "." : ""));
+  return lines.join("\n\n");
+};
+window.__bramLimitsSwitchLabel = function (data, session, nowTick) {
+  var target = window.__bramLimitsSwitchTarget(data, session, nowTick);
+  if (!target) return "";
+  var p = window.__bramLimitsProviders(data).find(function (x) { return x && x.provider === target; });
+  var t = __bramLimitsTightest(p, nowTick);
+  return "Switch to " + window.__bramLimitsProviderName(target) + " (" + __bramLimitsPct(t ? t.usedPercent : 0) + " used)";
+};
+window.__bramLimitsFooterColor = function (data, session, nowTick) {
+  return window.__bramLimitsSwitchTarget(data, session, nowTick) ? "$color-warn-700" : "$textColor-secondary";
+};
+window.__bramLimitsDialogLead = function (refreshing) {
+  var lead = "A **limit** is how much a plan lets you use in a stretch of time (a **window**). When the window resets, the count starts again. Each agent reports its own, so a reading can be older than your last turn.";
+  return refreshing ? lead + "\n\n_Asking Antigravity…_" : lead;
+};
+// One line per provider: "Claude · 5-hour 22% · Weekly 9%", "Codex ·
+// limited · resets Tue 5:40 PM", or "OpenCode · nothing reported".
+window.__bramLimitsProviderSummary = function (item, nowTick) {
+  var name = window.__bramLimitsProviderName(item && item.provider);
+  if (__bramLimitsLimitedNow(item, nowTick)) {
+    var r = __bramLimitsResets(item.limited.resetsAtMs, nowTick);
+    return name + " · limited" + (r ? " · " + r : "");
+  }
+  var live = __bramLimitsLive(item, nowTick);
+  if (!live.length) return name + " · nothing reported";
+  return name + " · " + live.map(function (w) {
+    return (w.group ? w.group + ", " : "") + __bramLimitsLabel(w) + " " + __bramLimitsPct(w.usedPercent);
+  }).join(" · ");
+};
+// "5-hour: 22% used · resets 10:44 PM (in 3h 5m)".
+window.__bramLimitsWindowLine = function (w, nowTick) {
+  if (!w) return "";
+  var name = (w.group ? w.group + ", " : "") + __bramLimitsLabel(w);
+  var used = typeof w.usedPercent === "number" && isFinite(w.usedPercent) ? __bramLimitsPct(w.usedPercent) + " used" : "—";
+  var reset = w.resetsAtMs;
+  if (typeof reset !== "number" || !isFinite(reset)) return name + ": " + used;
+  if (reset <= nowTick) return name + ": has reset since " + window.__bramLimitsTime(reset, nowTick);
+  return name + ": " + used + " · resets " + window.__bramLimitsTime(reset, nowTick)
+    + " (in " + window.__bramLimitsDuration(reset - nowTick) + ")";
+};
+// Where the number comes from, and how fresh it is.
+window.__bramLimitsSourceLine = function (item, nowTick) {
+  var from = {
+    codex: "From Codex's latest session file",
+    claude: "From Claude's status line, sent after each reply in sessions Bram starts",
+    antigravity: "From Antigravity's usage command, asked when this dialog opens",
+    opencode: "From OpenCode's last limit error",
+  }[item && item.provider] || "";
+  var at = item && item.asOfMs;
+  if (typeof at !== "number" || !isFinite(at)) return from;
+  var elapsed = Math.max(0, nowTick - at);
+  var ago = elapsed < 60000 ? "just now"
+    : elapsed < 3600000 ? Math.floor(elapsed / 60000) + " min ago"
+    : elapsed < 86400000 ? Math.floor(elapsed / 3600000) + " hr ago"
+    : Math.floor(elapsed / 86400000) + (elapsed < 2 * 86400000 ? " day ago" : " days ago");
+  return from + (from ? ", " : "") + ago;
+};
+// Each provider's published plan limits (checked 2026-12-09).
+window.__bramLimitsDocsUrl = function (provider) {
+  return {
+    claude: "https://support.claude.com/en/articles/11145838-using-claude-code-with-your-pro-or-max-plan",
+    codex: "https://developers.openai.com/codex/pricing",
+    antigravity: "https://antigravity.google/docs/plans",
+    opencode: "https://opencode.ai/docs/zen",
+  }[provider] || "";
 };
 // Totals read in billions once they get there ("1.66B"), millions below.
 window.__bramCostTokens = function (n) {

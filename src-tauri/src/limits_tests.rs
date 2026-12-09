@@ -1,0 +1,541 @@
+use super::*;
+
+#[test]
+fn codex_quota_windows_are_labeled_by_duration() {
+    assert_eq!(crate::token_accounting::quota_window_label(300), "5h");
+    assert_eq!(
+        crate::token_accounting::quota_window_label(10_080),
+        "weekly"
+    );
+    assert_eq!(
+        crate::token_accounting::quota_window_label(43_200),
+        "monthly"
+    );
+    assert_eq!(crate::token_accounting::quota_window_label(120), "120m");
+}
+
+#[test]
+fn claude_statusline_maps_both_windows_and_resets() {
+    let input = br#"{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":25.0,"resets_at":"2026-12-02T23:00:00Z"},"seven_day":{"used_percentage":50.0,"resets_at":"2026-12-08T23:00:00Z"}}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
+    let result = claude_reading(&data);
+    assert_eq!(result.windows.len(), 2);
+    assert_eq!(result.windows[0].label, "5-hour");
+    assert_eq!(result.windows[0].used_percent, 25.0);
+    assert_eq!(result.windows[1].label, "Weekly");
+    assert!(result.windows[0].resets_at_ms.is_some());
+}
+
+#[test]
+fn public_types_serialize_in_camel_case() {
+    let result = Limits {
+        providers: vec![ProviderLimits {
+            provider: "codex".into(),
+            source: "rollout".into(),
+            as_of_ms: Some(10),
+            windows: vec![window(
+                "monthly".into(),
+                None,
+                Some(43_200),
+                63.0,
+                Some(now_ms() + 60_000),
+            )],
+            ..Default::default()
+        }],
+        switch_order: vec![SwitchCandidate {
+            provider: "codex".into(),
+            reason: SwitchReason::PairedHere,
+        }],
+    };
+    let value: serde_json::Value =
+        serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
+    assert_eq!(value["providers"][0]["asOfMs"], 10);
+    assert_eq!(value["switchOrder"][0]["provider"], "codex");
+    assert_eq!(value["switchOrder"][0]["reason"], "pairedHere");
+    assert_eq!(value["providers"][0]["windows"][0]["windowMinutes"], 43_200);
+    assert_eq!(value["providers"][0]["windows"][0]["resetPassed"], false);
+}
+
+#[test]
+fn antigravity_usage_json_maps_remaining_fraction_and_reset() {
+    let fixture = serde_json::json!({"command":{"data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-09T22:53:43Z"}]}]}}});
+    let windows = antigravity_windows(&fixture);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].label, "weekly");
+    assert_eq!(windows[0].group.as_deref(), Some("Gemini Models"));
+    assert_eq!(windows[0].used_percent, 25.0);
+    assert!(windows[0].resets_at_ms.is_some());
+}
+
+#[test]
+fn opencode_limit_errors_produce_retry_duration() {
+    let fixture = serde_json::json!({"error":{"type":"provider.free-limit","status":429,"retryAfterMs":3600000}});
+    assert_eq!(open_code_limit(&fixture), Some(3_600_000));
+    let ordinary =
+        serde_json::json!({"error":{"type":"provider.error","status":500,"retryAfterMs":3600000}});
+    assert_eq!(open_code_limit(&ordinary), None);
+}
+
+#[test]
+fn a_used_up_window_marks_the_provider_limited_until_its_last_reset() {
+    let now = 1_000_000;
+    let p = ProviderLimits {
+        provider: "claude".into(),
+        windows: vec![
+            LimitWindow {
+                label: "5h".into(),
+                used_percent: 100.0,
+                resets_at_ms: Some(now + 60_000),
+                ..Default::default()
+            },
+            LimitWindow {
+                label: "weekly".into(),
+                used_percent: 100.0,
+                resets_at_ms: Some(now + 600_000),
+                ..Default::default()
+            },
+        ],
+        ..Default::default()
+    };
+    let limited = settle(p.clone(), now).limited.unwrap();
+    assert_eq!(limited.resets_at_ms, now + 600_000);
+    assert_eq!(limited.message, "weekly limit used up");
+    // After every used-up window resets, the provider is no longer limited.
+    let later = settle(p, now + 700_000);
+    assert!(later.limited.is_none());
+    assert!(later.windows.iter().all(|w| w.reset_passed));
+}
+
+#[test]
+fn an_expired_opencode_limit_is_not_shown_as_limited() {
+    let live = opencode_from_hit(Some((1_000, 3_600_000)), 2_000, None);
+    assert_eq!(live.limited.unwrap().resets_at_ms, 3_601_000);
+    let over = opencode_from_hit(Some((1_000, 3_600_000)), 3_601_000, None);
+    assert!(over.limited.is_none());
+    assert!(over.unavailable.is_some());
+}
+
+#[test]
+fn shared_readings_are_rewritten_on_change_or_once_a_minute() {
+    let dir = std::env::temp_dir().join(format!("bram-limits-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut r = ProviderLimits {
+        provider: "claude".into(),
+        as_of_ms: Some(1_000),
+        windows: vec![LimitWindow {
+            label: "5h".into(),
+            used_percent: 10.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    assert!(write_shared_in(&dir, &r, false).unwrap());
+    assert_eq!(read_shared_in(&dir, "claude").unwrap(), r);
+    r.as_of_ms = Some(30_000);
+    assert!(
+        !write_shared_in(&dir, &r, false).unwrap(),
+        "same content, fresh"
+    );
+    r.windows[0].used_percent = 11.0;
+    assert!(write_shared_in(&dir, &r, false).unwrap(), "content changed");
+    r.as_of_ms = Some(30_000 + SHARED_RESTAMP_MS);
+    assert!(write_shared_in(&dir, &r, false).unwrap(), "stale as-of");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn claude_statusline_accepts_the_documented_payload_shape() {
+    // The shape docs.claude.com documents, trimmed to the fields that matter
+    // here: `resets_at` is Unix epoch **seconds**, and the payload also
+    // carries model, workspace, cost, context_window, prompt_cache and an
+    // optional `spend_limit`, none of which may break parsing. Typed as a
+    // string, `resets_at` rejected this whole payload with a 400, which is
+    // why no claude.json ever appeared.
+    let input = br#"{"cwd":"/tmp/project","session_id":"s1","session_name":"Limits work","transcript_path":"/tmp/t.jsonl","version":"2.1.90","model":{"id":"claude-opus-5-5","display_name":"Opus"},"workspace":{"current_dir":"/tmp/project","project_dir":"/tmp/project","added_dirs":[]},"cost":{"total_cost_usd":0.01234,"total_duration_ms":45000,"total_api_duration_ms":2300,"total_lines_added":1,"total_lines_removed":0},"context_window":{"total_input_tokens":15500,"total_output_tokens":1200,"context_window_size":200000,"used_percentage":8,"remaining_percentage":92},"exceeds_200k_tokens":false,"prompt_cache":{"warm":true,"ttl":"5m","expires_at":1738429200,"hit_ratio":0.91},"rate_limits":{"five_hour":{"used_percentage":23.5,"resets_at":1738425600},"seven_day":{"used_percentage":41.2,"resets_at":1738857600},"spend_limit":{"used_percentage":62.8,"resets_at":1740787200,"used_usd":314.12,"limit_usd":500,"period":"monthly"}},"vim":{"mode":"NORMAL"}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
+    let result = claude_reading(&data);
+    assert_eq!(result.windows.len(), 2);
+    assert_eq!(result.windows[0].label, "5-hour");
+    assert_eq!(result.windows[0].used_percent, 23.5);
+    assert_eq!(result.windows[0].resets_at_ms, Some(1_738_425_600_000));
+    assert_eq!(result.windows[1].label, "Weekly");
+    assert_eq!(result.windows[1].resets_at_ms, Some(1_738_857_600_000));
+}
+
+#[test]
+fn claude_statusline_accepts_millisecond_and_decimal_epoch_resets() {
+    let millis =
+        br#"{"rate_limits":{"five_hour":{"used_percentage":1.0,"resets_at":1738425600000}}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(millis).unwrap();
+    assert_eq!(
+        claude_reading(&data).windows[0].resets_at_ms,
+        Some(1_738_425_600_000)
+    );
+    let decimal =
+        br#"{"rate_limits":{"five_hour":{"used_percentage":1.0,"resets_at":1738425600.5}}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(decimal).unwrap();
+    assert_eq!(
+        claude_reading(&data).windows[0].resets_at_ms,
+        Some(1_738_425_600_500)
+    );
+}
+
+#[test]
+fn concurrent_writers_leave_one_valid_reading() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("bram-limits-race-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("claude.json");
+    let torn = Arc::new(AtomicUsize::new(0));
+    let stopping = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (torn_in, stopping_in, read_path) = (torn.clone(), stopping.clone(), path.clone());
+    let reader = std::thread::spawn(move || {
+        while !stopping_in.load(Ordering::SeqCst) {
+            if let Ok(bytes) = std::fs::read(&read_path) {
+                if serde_json::from_slice::<ProviderLimits>(&bytes).is_err() {
+                    torn_in.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    let writers: Vec<_> = (0..8)
+        .map(|i| {
+            let dir = dir.clone();
+            std::thread::spawn(move || {
+                let reading = ProviderLimits {
+                    provider: "claude".into(),
+                    as_of_ms: Some(i),
+                    windows: vec![LimitWindow {
+                        label: "5h".into(),
+                        used_percent: i as f64,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                };
+                for _ in 0..25 {
+                    write_shared_in(&dir, &reading, true).unwrap();
+                }
+            })
+        })
+        .collect();
+    for writer in writers {
+        writer.join().unwrap();
+    }
+    stopping.store(true, Ordering::SeqCst);
+    reader.join().unwrap();
+    assert!(read_shared_in(&dir, "claude").is_some());
+    assert_eq!(torn.load(Ordering::SeqCst), 0, "no reader saw torn bytes");
+    let leftovers: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".tmp"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "temp files are renamed: {leftovers:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn one_settled_write_signals_the_watcher_once() {
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::Arc;
+
+    let dir = std::env::temp_dir().join(format!("bram-limits-watch-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Attach before writing so the event can't be missed.
+    let (watcher, events) = attach_watcher(&dir).expect("watch the store folder");
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (stop_in, hits_in) = (stop.clone(), hits.clone());
+    let pump = std::thread::spawn(move || {
+        pump_settled(&events, &stop_in, || {
+            hits_in.fetch_add(1, Ordering::SeqCst);
+        })
+    });
+    let reading = ProviderLimits {
+        provider: "claude".into(),
+        as_of_ms: Some(1_000),
+        windows: vec![LimitWindow {
+            label: "5h".into(),
+            used_percent: 10.0,
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    write_shared_in(&dir, &reading, true).unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while hits.load(Ordering::SeqCst) == 0 && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    // Well past the settle window: one write must not signal twice.
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let seen = hits.load(Ordering::SeqCst);
+    stop.store(true, Ordering::SeqCst);
+    let _ = pump.join();
+    drop(watcher);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(seen, 1, "one write, one limits-changed");
+}
+
+#[test]
+fn codex_rollout_reading_takes_the_last_rate_limits_line() {
+    let text = concat!(
+        r#"{"timestamp":"2026-12-02T20:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":1798844574},"plan_type":"plus"}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-02T23:57:18.509Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":23.0,"window_minutes":43200,"resets_at":1798844574},"secondary":null,"plan_type":"free","rate_limit_reached_type":null}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-02T23:58:00Z","type":"response_item","payload":{"type":"message"}}"#,
+    );
+    let r = codex_reading_from_text(text).unwrap();
+    assert_eq!(r.plan.as_deref(), Some("free"));
+    assert_eq!(r.windows.len(), 1);
+    assert_eq!(r.windows[0].label, "Monthly");
+    assert_eq!(r.windows[0].group, None);
+    assert_eq!(r.windows[0].used_percent, 23.0);
+    assert_eq!(r.windows[0].resets_at_ms, Some(1_798_844_574_000));
+    assert!(r.as_of_ms.is_some());
+}
+
+// A live payload, captured 2026-12-09 from Claude Code 2.1.340 by a
+// throwaway session whose statusLine wrote its input to a file (paths and
+// ids replaced). The documented-shape test above is from the docs; this one
+// is what Claude actually sends.
+const CLAUDE_LIVE_PAYLOAD: &str = r#"{"session_id":"s-live","transcript_path":"/tmp/t.jsonl","cwd":"/tmp/project","scratchpad_dir":"/tmp/scratch","prompt_id":"p1","effort":{"level":"medium"},"session_name":"Single word reply","model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"workspace":{"current_dir":"/tmp/project","project_dir":"/tmp/project","added_dirs":[]},"version":"2.1.340","output_style":{"name":"default"},"cost":{"total_cost_usd":0.1858152,"total_duration_ms":9976,"total_api_duration_ms":1092,"total_lines_added":0,"total_lines_removed":0},"context_window":{"total_input_tokens":39521,"total_output_tokens":4,"context_window_size":1000000,"current_usage":{"input_tokens":2,"output_tokens":4,"cache_creation_input_tokens":22782,"cache_read_input_tokens":16737},"used_percentage":10,"remaining_percentage":90},"exceeds_200k_tokens":false,"prompt_cache":{"warm":true,"caching_observed":true,"ttl":"1h","expires_at":1796847409,"requests":1,"misses":0,"expected_rebuilds":0,"hit_ratio":0.42349636901900256,"cache_write_tokens":22782,"miss_recache_tokens":0,"last_miss_at":null,"last_miss_cause":null,"miss_causes":{},"recache_tokens_if_cold":39521},"fast_mode":false,"thinking":{"enabled":true},"rate_limits":{"five_hour":{"used_percentage":4,"resets_at":1796859600},"seven_day":{"used_percentage":9,"resets_at":1797246000}}}"#;
+
+#[test]
+fn claude_live_payload_gives_both_windows() {
+    let data: ClaudeStatus = serde_json::from_str(CLAUDE_LIVE_PAYLOAD).unwrap();
+    let r = claude_reading(&data);
+    assert_eq!(r.session_id.as_deref(), Some("s-live"));
+    let got: Vec<_> = r
+        .windows
+        .iter()
+        .map(|w| (w.label.as_str(), w.used_percent, w.resets_at_ms))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("5-hour", 4.0, Some(1_796_859_600_000)),
+            ("Weekly", 9.0, Some(1_797_246_000_000)),
+        ]
+    );
+}
+
+// Finding 5: a payload without the 5-hour window keeps the stored one (with
+// its own reading time) instead of erasing it; an expired one is dropped.
+#[test]
+fn a_claude_payload_missing_a_window_keeps_the_stored_one() {
+    let now = 1_796_850_000_000;
+    let stored_window = |minutes, used, reset| LimitWindow {
+        label: window_name(minutes),
+        window_minutes: Some(minutes),
+        used_percent: used,
+        resets_at_ms: Some(reset),
+        ..Default::default()
+    };
+    let stored = ProviderLimits {
+        provider: "claude".into(),
+        windows: vec![
+            stored_window(300, 40.0, now + 3_600_000),
+            stored_window(10080, 10.0, now + 86_400_000),
+        ],
+        ..Default::default()
+    };
+    let data: ClaudeStatus = serde_json::from_str(
+        r#"{"session_id":"s","rate_limits":{"seven_day":{"used_percentage":12,"resets_at":1797246000}}}"#,
+    )
+    .unwrap();
+    let merged = merge_claude(Some(&stored), claude_reading(&data), now);
+    let got: Vec<_> = merged
+        .windows
+        .iter()
+        .map(|w| (w.label.as_str(), w.used_percent))
+        .collect();
+    assert_eq!(got, [("5-hour", 40.0), ("Weekly", 12.0)]);
+
+    let expired = ProviderLimits {
+        windows: vec![stored_window(300, 40.0, now - 1)],
+        ..stored
+    };
+    let merged = merge_claude(Some(&expired), claude_reading(&data), now);
+    assert_eq!(merged.windows.len(), 1);
+}
+
+// Finding 6: a zero reset is "none", and an Antigravity pool the account
+// doesn't have (0% used, epoch reset) isn't listed.
+#[test]
+fn a_zero_reset_means_none_and_an_absent_antigravity_pool_is_left_out() {
+    assert_eq!(
+        window("x".into(), None, None, 5.0, Some(0)).resets_at_ms,
+        None
+    );
+    let fixture = serde_json::json!({"command":{"data":{"groups":[
+        {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-09T22:53:43Z"}]},
+        {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}]}
+    ]}}});
+    let windows = antigravity_windows(&fixture);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].group.as_deref(), Some("Gemini Models"));
+}
+
+// Finding 8: an empty `rate_limits` doesn't hide an older real reading.
+#[test]
+fn an_empty_codex_rate_limits_line_does_not_end_the_search() {
+    let text = concat!(
+        r#"{"timestamp":"2026-12-02T20:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":1798844574}}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-02T21:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":null}}}"#,
+    );
+    let r = codex_reading_from_text(text).unwrap();
+    assert_eq!(r.windows.len(), 1);
+    assert_eq!(r.windows[0].label, "5-hour");
+}
+
+// Finding 3: output larger than a pipe buffer must not block the child
+// until the timeout.
+#[cfg(unix)]
+#[test]
+fn a_large_output_is_read_while_the_command_runs() {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "head -c 1000000 /dev/zero"]);
+    let started = std::time::Instant::now();
+    let (status, bytes) = run_with_timeout(command, std::time::Duration::from_secs(10)).unwrap();
+    assert!(status.success());
+    assert_eq!(bytes.len(), 1_000_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+// limits-review-fixes-on-524: the live payload implies the session's
+// compaction point (39,521 tokens at 10% of the auto-compact window: about
+// 395k, Claude Code's default for 1M models since 2.1.334), kept per session.
+// A coarse early reading stores nothing, a sharper later one replaces, and a
+// post after a compaction (a lower percentage) doesn't undo it.
+#[test]
+fn claude_compaction_point_is_derived_and_recorded_per_session() {
+    let data: ClaudeStatus = serde_json::from_str(CLAUDE_LIVE_PAYLOAD).unwrap();
+    assert_eq!(claude_compaction_point_of(&data), Some((395_210, 10)));
+    assert_eq!(claude_window_size(&data), Some(1_000_000));
+    let at = |tokens: u64, pct: u64| -> ClaudeStatus {
+        serde_json::from_value(serde_json::json!({
+            "session_id": "s",
+            "context_window": {"context_window_size": 1_000_000, "total_input_tokens": tokens, "used_percentage": pct}
+        }))
+        .unwrap()
+    };
+    // Under 5% the whole-number percentage is too coarse; no tokens, nothing.
+    assert_eq!(claude_compaction_point_of(&at(20_000, 2)), None);
+    assert_eq!(claude_compaction_point_of(&at(0, 10)), None);
+    // An auto-compact window set to the full 1M (this Mac, 2026-12-09):
+    // the point is the window.
+    assert_eq!(
+        claude_compaction_point_of(&at(123_310, 12)),
+        Some((1_027_583, 12))
+    );
+    assert!(note_claude_point("s-point-a", 395_210, 10));
+    assert!(!note_claude_point("s-point-a", 395_210, 10));
+    assert!(note_claude_point("s-point-a", 398_000, 20));
+    // Coarser (a post after a compaction) leaves the sharper one in place.
+    assert!(!note_claude_point("s-point-a", 380_000, 5));
+    assert_eq!(claude_compaction_point("s-point-a"), Some(398_000));
+    assert_eq!(claude_compaction_point("s-point-none"), None);
+    let no_window: ClaudeStatus = serde_json::from_str(r#"{"session_id":"s"}"#).unwrap();
+    assert_eq!(claude_compaction_point_of(&no_window), None);
+    assert_eq!(claude_window_size(&no_window), None);
+}
+
+// One `agy /usage` at a time: a second refresh while one runs gets no claim,
+// and the claim releases when the run ends, however it ended.
+#[test]
+fn one_agy_run_at_a_time() {
+    let first = begin_agy_run().expect("no run under way");
+    assert!(begin_agy_run().is_none());
+    drop(first);
+    assert!(begin_agy_run().is_some());
+}
+
+fn switch_history(
+    partners: &[&str],
+    paired: &[(&str, usize)],
+    recent: &[(&str, u64)],
+) -> SwitchHistory {
+    SwitchHistory {
+        partners: partners.iter().map(|p| p.to_string()).collect(),
+        paired: paired.iter().map(|(p, n)| (p.to_string(), *n)).collect(),
+        recent: recent.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
+    }
+}
+
+fn order_of(ranked: &[SwitchCandidate]) -> Vec<(&str, SwitchReason)> {
+    ranked
+        .iter()
+        .map(|c| (c.provider.as_str(), c.reason))
+        .collect()
+}
+
+#[test]
+fn switch_targets_rank_partner_then_pairings_then_recency_then_fixed_order() {
+    // Antigravity is the newest session here and pairs most often, but Codex
+    // is this session's partner, so Codex leads (Jon, 2026-12-09: the demo
+    // offered Antigravity at 0% while Codex is the agent this project
+    // switches to).
+    let h = switch_history(
+        &["codex"],
+        &[("antigravity", 5), ("codex", 3)],
+        &[("antigravity", 300), ("opencode", 200), ("codex", 100)],
+    );
+    assert_eq!(
+        order_of(&rank_switch_targets("claude", &h)),
+        vec![
+            ("codex", SwitchReason::Partner),
+            ("antigravity", SwitchReason::PairedHere),
+            ("opencode", SwitchReason::RecentHere),
+        ]
+    );
+}
+
+#[test]
+fn switch_targets_without_history_follow_the_fixed_order_and_skip_the_current() {
+    let ranked = rank_switch_targets("codex", &SwitchHistory::default());
+    assert_eq!(
+        order_of(&ranked),
+        vec![
+            ("antigravity", SwitchReason::Default),
+            ("opencode", SwitchReason::Default),
+            ("claude", SwitchReason::Default),
+        ]
+    );
+    // Every provider once, the current one absent, whatever history says.
+    let h = switch_history(
+        &["codex", "claude"],
+        &[("claude", 9), ("codex", 1)],
+        &[("claude", 5)],
+    );
+    let ranked = rank_switch_targets("claude", &h);
+    assert_eq!(ranked.len(), 3);
+    assert!(ranked.iter().all(|c| c.provider != "claude"));
+    assert_eq!(order_of(&ranked)[0], ("codex", SwitchReason::Partner));
+}
+
+#[test]
+fn switch_targets_break_ties_by_the_fixed_order() {
+    let h = switch_history(&[], &[("opencode", 2), ("codex", 2)], &[("antigravity", 7)]);
+    assert_eq!(
+        order_of(&rank_switch_targets("claude", &h)),
+        vec![
+            ("codex", SwitchReason::PairedHere),
+            ("opencode", SwitchReason::PairedHere),
+            ("antigravity", SwitchReason::RecentHere),
+        ]
+    );
+    assert_eq!(
+        switch_order_trace(&rank_switch_targets("claude", &h)),
+        "codex:pairedHere,opencode:pairedHere,antigravity:recentHere"
+    );
+    assert_eq!(switch_order_trace(&[]), "-");
+}

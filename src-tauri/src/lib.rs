@@ -18,6 +18,7 @@ mod worklist_state;
 
 // issue-486-token-accounting-instrument: per-call token accounting, its own
 // module so the instrument for #487 does not grow lib.rs.
+mod limits;
 mod token_accounting;
 // context-stack-viewer: the sending view of a Claude session, block by block.
 mod context_stack;
@@ -27661,6 +27662,33 @@ fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
             launch.command =
                 opencode_instance_launch_command(&launch.command, opencode_supports_standalone());
         }
+        if launch.provider == "claude" {
+            let root = project_root(Some(&launch.app));
+            let user_statusline = root.as_deref().and_then(claude_user_statusline_command);
+            let relayed = claude_limits_launch_for(
+                &launch.command,
+                user_statusline.as_deref(),
+                root.as_deref(),
+            );
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    &launch.app,
+                    "limits",
+                    &format!(
+                        "op=launch-flag provider=claude chained={} relay={}",
+                        if user_statusline.is_some() {
+                            "yes"
+                        } else {
+                            "no"
+                        },
+                        if relayed.is_some() { "yes" } else { "no" }
+                    ),
+                );
+            }
+            if let Some(command) = relayed {
+                launch.command = command;
+            }
+        }
         run_agent_launch(launch)
     });
 }
@@ -32570,6 +32598,110 @@ fn new_session_launch_command(provider: &str, title: &str, session_id: Option<&s
     }
 }
 
+// Read the user's active Claude statusLine command without changing any of
+// their settings files. A command-line statusLine is needed to receive
+// rate_limits on stdin, so Bram wraps it and forwards the same input after
+// posting the quota snapshot to this shell's Limits route.
+fn claude_user_statusline_command(project: &Path) -> Option<String> {
+    let mut paths = vec![
+        project.join(".claude").join("settings.local.json"),
+        project.join(".claude").join("settings.json"),
+    ];
+    if let Some(home) = home_dir() {
+        paths.push(home.join(".claude").join("settings.json"));
+    }
+    paths.into_iter().find_map(|path| {
+        let bytes = std::fs::read(path).ok()?;
+        let settings: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+        let command = settings.pointer("/statusLine/command")?.as_str()?;
+        (!command.trim().is_empty()).then(|| command.to_string())
+    })
+}
+
+/// Put `--settings '…'` right after the `claude` program word, not at the end
+/// of the command. A configured `shell.args` is free text and can be compound
+/// (`--verbose; exec claude` or `… && echo done`), and a flag appended after
+/// that lands in the wrong command, so the relay never starts and no Claude
+/// reading is ever stored. Falls back to appending when the command doesn't
+/// start with a bare `claude` word (an env prefix or a wrapper script).
+fn with_claude_settings(command: &str, quoted_value: &str) -> String {
+    let flag = format!("--settings {quoted_value}");
+    match command.trim_start().strip_prefix("claude") {
+        Some("") => format!("claude {flag}"),
+        Some(rest) if rest.starts_with(char::is_whitespace) => format!("claude {flag}{rest}"),
+        _ => format!("{command} {flag}"),
+    }
+}
+
+/// The statusLine command Claude Code runs after each reply: post its input
+/// to this window's Limits route in the background, then hand the same input
+/// to the user's own statusLine. It is POSIX shell on every platform: Claude
+/// Code runs statusLine commands through its own shell (Git Bash on Windows),
+/// not through the terminal Bram typed the launch into.
+fn claude_limits_statusline_command(user_statusline: Option<&str>) -> String {
+    let mut statusline_command = String::from(
+        "input=$(cat); (printf '%s' \"$input\" | curl -4 -s -m 2 -X POST --data-binary @- \"http://127.0.0.1:${BRAM_PORT}/__limits/claude\") >/dev/null 2>&1 &",
+    );
+    if let Some(user_command) = user_statusline {
+        // A newline, not `;`, after the backgrounded relay: `&;` is a syntax
+        // error, and then neither the relay nor the user's line runs (PR
+        // #524 review, finding 1). Through `sh -c`, so a command with `;`,
+        // `&&` or `|` gets the input as a whole, not only its first part.
+        statusline_command.push_str("\nprintf '%s' \"$input\" | sh -c ");
+        statusline_command.push_str(&shell_single_quote(user_command));
+    }
+    statusline_command
+}
+
+fn claude_limits_settings_json(user_statusline: Option<&str>) -> String {
+    serde_json::json!({
+        "statusLine": {
+            "type": "command",
+            "command": claude_limits_statusline_command(user_statusline),
+        }
+    })
+    .to_string()
+}
+
+/// macOS and Linux: the settings inline, single-quoted for the POSIX shell
+/// the launch is typed into.
+fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) -> String {
+    let settings = claude_limits_settings_json(user_statusline);
+    with_claude_settings(command, &shell_single_quote(&settings))
+}
+
+/// Windows: the terminal is PowerShell, which neither reads POSIX quoting
+/// nor reliably passes a JSON argument's double quotes to a native program
+/// (PR #524 review, finding 2). So the settings go in a file, and the launch
+/// names its path, single-quoted the PowerShell way (`'` doubled).
+fn claude_limits_file_launch_command(command: &str, settings_path: &str) -> String {
+    let quoted = format!("'{}'", settings_path.replace('\'', "''"));
+    with_claude_settings(command, &quoted)
+}
+
+/// The launch command with Bram's statusLine relay added. On Windows the
+/// settings are written to `<state>/claude-statusline-settings.json`; if
+/// that write fails, the launch goes ahead without the relay rather than
+/// with a flag PowerShell would mangle.
+fn claude_limits_launch_for(
+    command: &str,
+    user_statusline: Option<&str>,
+    root: Option<&Path>,
+) -> Option<String> {
+    if cfg!(windows) {
+        let dir = bram_state_dir(root?);
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("claude-statusline-settings.json");
+        atomic_write_text(&path, &claude_limits_settings_json(user_statusline)).ok()?;
+        Some(claude_limits_file_launch_command(
+            command,
+            &path.to_string_lossy(),
+        ))
+    } else {
+        Some(claude_limits_launch_command(command, user_statusline))
+    }
+}
+
 // Resume a specific past session for `provider`, using each CLI's own
 // resume syntax. An empty id falls back to the provider's "continue most
 // recent" form. Session ids are uuid/hex-shaped, so no shell quoting.
@@ -32761,10 +32893,12 @@ fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider 
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
-        fresh_session_at_launch, merge_settings_into_config, new_session_launch_command,
-        provider_identity_for_policy_none, resolve_agent_startup_launch, settings_view_from_config,
-        startup_policy_for_repo, startup_policy_from_shell, AgentStartupPolicy, FolderModeState,
-        ProjectConfig, SessionProvider, ShellConfig,
+        claude_limits_file_launch_command, claude_limits_launch_command,
+        claude_limits_statusline_command, fresh_session_at_launch, merge_settings_into_config,
+        new_session_launch_command, provider_identity_for_policy_none,
+        resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
+        startup_policy_from_shell, AgentStartupPolicy, FolderModeState, ProjectConfig,
+        SessionProvider, ShellConfig,
     };
 
     #[test]
@@ -32945,6 +33079,81 @@ mod agent_startup_policy_tests {
             new_session_launch_command("claude", "R&D's plan", None),
             "claude --name 'R&D'\\''s plan'"
         );
+    }
+
+    #[test]
+    fn claude_limits_statusline_is_inline_and_chains_the_users_command() {
+        let launch = claude_limits_launch_command(
+            "claude --resume session-id",
+            Some("my-statusline --color blue"),
+        );
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.ends_with("--resume session-id"));
+        assert!(launch.contains("/__limits/claude"));
+        assert!(launch.contains("my-statusline --color blue"));
+        assert!(launch.contains("| sh -c '\\''my-statusline --color blue'\\''"));
+    }
+
+    #[test]
+    fn claude_limits_statusline_without_user_command_emits_no_status_output() {
+        let launch = claude_limits_launch_command("claude --continue", None);
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.ends_with("--continue"));
+        assert!(launch.contains("/__limits/claude"));
+        assert!(!launch.contains(" | my-statusline"));
+    }
+
+    // `shell.args` is free text and can be compound: the flag must ride the
+    // `claude` word, or it lands in the trailing command and the relay never
+    // starts (limits-shared-store, step 4).
+    #[test]
+    fn claude_limits_flag_rides_the_claude_word_not_a_compound_tail() {
+        let launch = claude_limits_launch_command("claude --verbose; echo done", None);
+        assert!(launch.starts_with("claude --settings '{"));
+        assert!(launch.contains("--verbose; echo done"));
+        assert_eq!(launch.matches("--settings").count(), 1);
+        assert!(launch.find("--settings").unwrap() < launch.find("echo done").unwrap());
+    }
+
+    // PR #524 review, finding 1: `&;` after the backgrounded relay was a
+    // syntax error, so neither the relay nor the user's statusLine ran. A
+    // substring test can't see that; the shell's own parser can.
+    #[cfg(unix)]
+    #[test]
+    fn claude_limits_commands_parse_as_shell() {
+        let parses = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", script])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        for user in [None, Some("my-statusline --color blue; echo done")] {
+            let statusline = claude_limits_statusline_command(user);
+            assert!(parses(&statusline), "statusLine: {statusline}");
+            let launch = claude_limits_launch_command("claude --continue", user);
+            assert!(parses(&launch), "launch: {launch}");
+        }
+    }
+
+    // Finding 2: on Windows the launch is typed into PowerShell, so the
+    // settings travel as a file path, quoted the PowerShell way.
+    #[test]
+    fn claude_limits_windows_launch_names_a_powershell_quoted_settings_file() {
+        let launch = claude_limits_file_launch_command(
+            "claude --resume abc",
+            r"C:\Users\O'Brien\proj\.bram\claude-statusline-settings.json",
+        );
+        assert_eq!(
+            launch,
+            r"claude --settings 'C:\Users\O''Brien\proj\.bram\claude-statusline-settings.json' --resume abc"
+        );
+        assert!(!launch.contains("'\\''"));
+    }
+
+    #[test]
+    fn claude_limits_flag_appends_when_the_command_is_not_a_bare_claude_word() {
+        let launch = claude_limits_launch_command("env FOO=1 claude", None);
+        assert!(launch.starts_with("env FOO=1 claude --settings '{"));
     }
 
     #[test]
@@ -57402,13 +57611,28 @@ fn session_context_block<R: tauri::Runtime>(
         token_accounting::since_boundary(&lc.timeline, &windows);
     let (share, legacy, fallback) = suggest_settings(app);
     let cached = token_accounting::compaction_points_cached();
+    // Codex's transcripts carry its window. Claude's don't, but its statusLine
+    // reports how full the auto-compact window is, so a Claude session takes
+    // the compaction point the Limits relay derived from that
+    // (limits-review-fixes-on-524). A session Bram didn't start, or before
+    // its first post, keeps the measured-compaction basis.
+    let session_basis = lc
+        .context_window
+        .map(token_accounting::SessionBasis::Window)
+        .or_else(|| {
+            (provider_label == "claude")
+                .then(|| live_session_id(app, SessionProvider::Claude))
+                .flatten()
+                .and_then(|id| limits::claude_compaction_point(&id))
+                .map(token_accounting::SessionBasis::Reported)
+        });
     let resolution = token_accounting::resolve_suggest(
         share,
         legacy,
         provider_label,
         &lc.model,
         cached.as_deref(),
-        lc.context_window,
+        session_basis,
         &fallback,
     );
     let suggest_tokens = resolution.tokens;
@@ -82371,6 +82595,8 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                 }
                 agent_status_emit_finished(app, provider_label, None, None, "jsonl-end-turn");
                 token_accounting::sample_turn_end(app, "codex", path);
+                // limits-tab: share Codex's fresh quota with every window.
+                limits::codex_turn_ended(app);
                 emit_session_context_changed(app);
                 clear_proposing_flag(app, "turn-finished");
                 // issue-368: the addressed-turn window ends with the turn.
@@ -100947,6 +101173,14 @@ fn route_request<R: tauri::Runtime>(
         );
     }
 
+    if path == "__limits" {
+        return (
+            200,
+            "application/json; charset=utf-8",
+            limits::get_route(app, query),
+        );
+    }
+
     // /__token-accounting[?since=<ISO>&session=<provider>:<id>&calls=1] —
     // issue-486-token-accounting-instrument: per-call token readings from the
     // agents' transcripts, joined to the claim ledger. `bram
@@ -113968,6 +114202,8 @@ fn opencode_note_failure<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms
         .and_then(|c| opencode_failure_text_in(&c, sid))
         .unwrap_or_else(|| "unknown: the model call failed".to_string());
     agent_note_api_error(app, "opencode", &text, at_ms);
+    // A limit hit fails the turn: tell every window's Limits reading.
+    limits::opencode_turn_ended(app);
 }
 
 fn opencode_note_delivered_prompt<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str) {
@@ -114034,6 +114270,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
     opencode_set_retry(app, None);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
     token_accounting::sample_opencode_turn_end(app, sid);
+    limits::opencode_turn_ended(app);
     emit_session_context_changed(app);
     clear_opencode_prompt_claims(app, "opencode-turn-ended", None);
     // search-index-opencode-sessions: no watcher sees OpenCode's database, so
@@ -118540,6 +118777,15 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);
         handle_settings_post(app, &buf)
+    } else if path == "__limits/claude" {
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            let mut buf = Vec::new();
+            let _ = request.as_reader().take(64 * 1024).read_to_end(&mut buf);
+            let (status, body) = limits::claude_post(app, &buf);
+            (status, "application/json; charset=utf-8", body)
+        }
     } else if path == "__diff/annotate" && method == "POST" {
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);
@@ -120261,6 +120507,11 @@ pub fn run() {
             // archive rename below would carry that handle into the archive
             // (test-drive-trace-before-archive).
             prepare_bram_trace_log(app.handle());
+            // limits-tab: quotas are per account, so every window watches
+            // the machine-wide readings folder. After the trace log is
+            // prepared, so its `op=watch` line lands in the live log, not
+            // the archive (limits-review-fixes-on-524).
+            limits::start_watcher(app.handle().clone());
             if let Some((lines, moved)) = &state_migrate_lines {
                 for line in lines {
                     append_bram_trace_line(app.handle(), "state-migrate", line);

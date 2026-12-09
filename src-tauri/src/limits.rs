@@ -1,0 +1,1170 @@
+//! Read-only provider quota readings for the footer's limit figure and its dialog.
+//!
+//! Quotas belong to the account, not the project, so every Bram window on
+//! the machine shares them: readings that arrive in one window (Claude's
+//! statusLine relay, an Antigravity refresh, a Codex turn end) are written
+//! to `<user state>/limits/<provider>.json`, and each window watches that
+//! folder and emits `limits-changed` when a file in it changes.
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use tauri::{AppHandle, Emitter};
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct Limits {
+    pub providers: Vec<ProviderLimits>,
+    /// The other providers, ranked for a switch from the current one by this
+    /// project's history (limits-switch-target-from-history, Jon 2026-12-09:
+    /// "'most room' is wrong"). The pane offers the first with room.
+    #[serde(default)]
+    pub switch_order: Vec<SwitchCandidate>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderLimits {
+    pub provider: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    #[serde(default)]
+    pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub as_of_ms: Option<i64>,
+    #[serde(default)]
+    pub windows: Vec<LimitWindow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limited: Option<Limited>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unavailable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limit_reached_type: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LimitWindow {
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_minutes: Option<u64>,
+    pub used_percent: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    #[serde(default)]
+    pub reset_passed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Limited {
+    pub resets_at_ms: i64,
+    pub message: String,
+}
+
+#[derive(Deserialize)]
+struct ClaudeStatus {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    rate_limits: Option<ClaudeRateLimits>,
+    #[serde(default)]
+    context_window: Option<ClaudeContextWindow>,
+}
+
+/// `context_window`: `total_input_tokens` is the current context (input plus
+/// cache writes and reads) and, since Claude Code 2.1.336, `used_percentage`
+/// is that figure against the session's auto-compact window (the full
+/// `context_window_size` when auto-compact is off), per the statusLine docs.
+/// Their ratio is the point where this Claude will compact, which it records
+/// nowhere else Bram reads: about 395k on the "near 400K" default for 1M
+/// models (Claude Code 2.1.334), 1M when the user set `autoCompactWindow` so.
+#[derive(Deserialize, Default)]
+struct ClaudeContextWindow {
+    #[serde(default)]
+    context_window_size: Option<u64>,
+    #[serde(default)]
+    total_input_tokens: Option<u64>,
+    #[serde(default)]
+    used_percentage: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeRateLimits {
+    #[serde(default)]
+    five_hour: Option<ClaudeWindow>,
+    #[serde(default)]
+    seven_day: Option<ClaudeWindow>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeWindow {
+    #[serde(default)]
+    used_percentage: Option<f64>,
+    #[serde(default)]
+    resets_at: Option<ResetsAt>,
+}
+
+/// Claude Code's statusLine sends `rate_limits.*.resets_at` as Unix epoch
+/// **seconds** (docs.claude.com, "Customize your status line"), while the
+/// fixtures that shaped this code used RFC 3339. A typed `Option<String>`
+/// rejects the real payload with a 400 before any window is read, so accept
+/// either. Numbers arrive as `f64` so an integer or a decimal epoch both parse.
+#[derive(Deserialize, Debug, PartialEq)]
+#[serde(untagged)]
+enum ResetsAt {
+    Iso(String),
+    Epoch(f64),
+}
+
+/// Epoch values under 10¹² are seconds (10¹² s is well past year 30000);
+/// larger ones are already milliseconds.
+fn epoch_to_ms(value: f64) -> i64 {
+    let ms = if value.abs() < 1e12 {
+        value * 1000.0
+    } else {
+        value
+    };
+    ms as i64
+}
+
+fn resets_at_ms(value: Option<&ResetsAt>) -> Option<i64> {
+    match value? {
+        ResetsAt::Iso(text) => parse_iso_ms(text),
+        ResetsAt::Epoch(number) => Some(epoch_to_ms(*number)),
+    }
+}
+
+/// A shared reading is rewritten when its content changes, or when the
+/// stored one is older than this, so "as of" stays honest without a write
+/// (and a refetch in every window) on each statusLine refresh.
+const SHARED_RESTAMP_MS: i64 = 60_000;
+
+fn now_ms() -> i64 {
+    crate::unix_now_ms()
+}
+
+fn reset_passed(reset: Option<i64>, now: i64) -> bool {
+    reset.is_some_and(|r| r <= now)
+}
+
+/// The window's name as the pane shows it: "5-hour", "Weekly", "Monthly".
+/// Not `quota_window_label`'s "5h"/"weekly", which are trace keys.
+fn window_name(minutes: u64) -> String {
+    match crate::token_accounting::quota_window_label(minutes).as_str() {
+        "5h" => "5-hour".into(),
+        "weekly" => "Weekly".into(),
+        "monthly" => "Monthly".into(),
+        other => other.into(),
+    }
+}
+
+/// A reset time of zero or before is a provider's "none" (Antigravity sends
+/// the epoch for a pool the account doesn't have), not a reset in 1970.
+fn real_reset(reset: Option<i64>) -> Option<i64> {
+    reset.filter(|r| *r > 0)
+}
+
+fn window(
+    label: String,
+    group: Option<String>,
+    minutes: Option<u64>,
+    used: f64,
+    reset: Option<i64>,
+) -> LimitWindow {
+    let reset = real_reset(reset);
+    LimitWindow {
+        label,
+        group,
+        window_minutes: minutes,
+        used_percent: used,
+        resets_at_ms: reset,
+        reset_passed: reset_passed(reset, now_ms()),
+    }
+}
+
+/// Refresh the time-dependent fields of a reading for `now`: whether each
+/// window's reset has passed, and whether the provider is limited. A
+/// provider is limited while any window is used up and its reset is still
+/// ahead; it stays limited until the last such window resets.
+fn settle(mut p: ProviderLimits, now: i64) -> ProviderLimits {
+    for w in &mut p.windows {
+        w.reset_passed = reset_passed(w.resets_at_ms, now);
+    }
+    if p.limited.as_ref().is_some_and(|l| l.resets_at_ms <= now) {
+        p.limited = None;
+    }
+    if p.limited.is_none() {
+        let exhausted = p
+            .windows
+            .iter()
+            .filter(|w| w.used_percent >= 100.0)
+            .filter_map(|w| w.resets_at_ms.filter(|r| *r > now).map(|r| (r, w)))
+            .max_by_key(|(r, _)| *r);
+        if let Some((resets_at_ms, w)) = exhausted {
+            p.limited = Some(Limited {
+                resets_at_ms,
+                message: format!("{} limit used up", w.label),
+            });
+        }
+    }
+    p
+}
+
+// ---- the machine-wide store ------------------------------------------------
+
+fn shared_dir() -> Option<PathBuf> {
+    crate::user_state_dir().map(|d| d.join("limits"))
+}
+
+fn read_shared_in(dir: &Path, provider: &str) -> Option<ProviderLimits> {
+    let bytes = std::fs::read(dir.join(format!("{provider}.json"))).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+fn read_shared(provider: &str) -> Option<ProviderLimits> {
+    read_shared_in(&shared_dir()?, provider)
+}
+
+/// Whether `next` should replace `stored`: its content differs, or the
+/// stored reading is old enough that its "as of" would mislead.
+fn shared_needs_write(stored: Option<&ProviderLimits>, next: &ProviderLimits) -> bool {
+    let Some(stored) = stored else {
+        return true;
+    };
+    let content = |p: &ProviderLimits| {
+        (
+            p.plan.clone(),
+            p.windows
+                .iter()
+                .map(|w| {
+                    (
+                        w.label.clone(),
+                        w.group.clone(),
+                        w.used_percent,
+                        w.resets_at_ms,
+                    )
+                })
+                .collect::<Vec<_>>(),
+            p.limited.clone(),
+            p.unavailable.clone(),
+        )
+    };
+    content(stored) != content(next)
+        || next.as_of_ms.unwrap_or(0) - stored.as_of_ms.unwrap_or(0) >= SHARED_RESTAMP_MS
+}
+
+/// Publish one reading: write a temp file unique to this process and this
+/// write, then rename. `crate::atomic_write_text`'s fixed `<provider>.tmp`
+/// name is shared by every window, so two saving at the same moment could
+/// rename the other's half-written bytes into place. The watcher ignores
+/// non-`.json` files, so the temp never reads as a reading.
+fn write_shared_json(path: &Path, body: &str) -> Result<(), String> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("{}.{}.tmp", std::process::id(), seq));
+    std::fs::write(&tmp, body).map_err(|e| format!("write {}: {}", tmp.display(), e))?;
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("rename {} -> {}: {}", tmp.display(), path.display(), e)
+    })
+}
+
+fn write_shared_in(dir: &Path, reading: &ProviderLimits, force: bool) -> Result<bool, String> {
+    let stored = read_shared_in(dir, &reading.provider);
+    if !force && !shared_needs_write(stored.as_ref(), reading) {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
+    let body = serde_json::to_string(reading).map_err(|e| e.to_string())?;
+    write_shared_json(&dir.join(format!("{}.json", reading.provider)), &body)?;
+    Ok(true)
+}
+
+/// Store a reading for every window. Without a running watcher, this window
+/// signals its own pane directly.
+fn publish<R: tauri::Runtime>(app: &AppHandle<R>, reading: &ProviderLimits, force: bool) {
+    let Some(dir) = shared_dir() else {
+        return;
+    };
+    match write_shared_in(&dir, reading, force) {
+        Ok(true) => {
+            crate::append_bram_trace_line(
+                app,
+                "limits",
+                &format!("op=shared-write provider={}", reading.provider),
+            );
+            if !WATCHING.load(Ordering::SeqCst) {
+                let _ = app.emit("limits-changed", ());
+            }
+        }
+        Ok(false) => {}
+        Err(e) => crate::append_bram_trace_line(
+            app,
+            "limits",
+            &format!(
+                "op=shared-write-fail provider={} error={}",
+                reading.provider,
+                e.replace(char::is_whitespace, "_")
+            ),
+        ),
+    }
+}
+
+static WATCHING: AtomicBool = AtomicBool::new(false);
+
+/// The window's own watcher runs for the life of the process; only a test
+/// stops one.
+static WATCH_STOP: AtomicBool = AtomicBool::new(false);
+
+type StoreEvents = std::sync::mpsc::Receiver<notify::Result<notify::Event>>;
+
+/// Attach a non-recursive watcher to the store folder, creating it first.
+/// `None` when the folder or the platform's watcher is unavailable.
+fn attach_watcher(dir: &Path) -> Option<(notify::RecommendedWatcher, StoreEvents)> {
+    use notify::{recommended_watcher, RecursiveMode, Watcher};
+    use std::sync::mpsc::channel;
+
+    std::fs::create_dir_all(dir).ok()?;
+    let (tx, events) = channel::<notify::Result<notify::Event>>();
+    let mut watcher = recommended_watcher(tx).ok()?;
+    watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+    Some((watcher, events))
+}
+
+/// Call `on_change` once per settled burst of `.json` writes, until `stop` is
+/// set or the watcher goes away. Split out of `start_watcher` so a test can
+/// drive it against a temp folder with no `AppHandle`.
+fn pump_settled(events: &StoreEvents, stop: &AtomicBool, mut on_change: impl FnMut()) {
+    use std::sync::mpsc::RecvTimeoutError;
+    use std::time::Duration;
+
+    // Poll so a test can stop a thread it started; a settle window absorbs
+    // the several file events one write produces.
+    const WATCH_POLL_MS: u64 = 250;
+    const SETTLE_MS: u64 = 300;
+    let is_reading = |ev: &notify::Event| {
+        ev.paths
+            .iter()
+            .any(|p| p.extension().and_then(|e| e.to_str()) == Some("json"))
+    };
+    while !stop.load(Ordering::SeqCst) {
+        match events.recv_timeout(Duration::from_millis(WATCH_POLL_MS)) {
+            Ok(Ok(ev)) if is_reading(&ev) => {
+                // One write is several file events; settle, then emit once.
+                loop {
+                    match events.recv_timeout(Duration::from_millis(SETTLE_MS)) {
+                        Ok(_) => continue,
+                        Err(RecvTimeoutError::Timeout) => break,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    }
+                }
+                on_change();
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Watch the shared folder and tell this window's pane when another window
+/// (or this one) stores a reading. Started once at launch.
+pub fn start_watcher<R: tauri::Runtime>(app: AppHandle<R>) {
+    std::thread::spawn(move || {
+        let Some(dir) = shared_dir() else {
+            return;
+        };
+        // `_watcher` stays bound: dropping it would stop the events.
+        let Some((_watcher, events)) = attach_watcher(&dir) else {
+            crate::append_bram_trace_line(&app, "limits", "op=watch-fail");
+            return;
+        };
+        WATCHING.store(true, Ordering::SeqCst);
+        crate::append_bram_trace_line(&app, "limits", "op=watch");
+        pump_settled(&events, &WATCH_STOP, || {
+            let _ = app.emit("limits-changed", ());
+        });
+        WATCHING.store(false, Ordering::SeqCst);
+    });
+}
+
+// ---- Codex ------------------------------------------------------------------
+
+/// The newest rollout's last `rate_limits`, cached by the file's identity so
+/// a refetch doesn't read it again.
+type CodexKey = (PathBuf, u64, Option<std::time::SystemTime>);
+static CODEX_CACHE: OnceLock<Mutex<Option<(CodexKey, ProviderLimits)>>> = OnceLock::new();
+
+/// Bytes read from the end of a rollout before falling back to the whole
+/// file: token_count events are frequent, so the tail almost always holds one.
+const CODEX_TAIL_BYTES: u64 = 512 * 1024;
+
+/// Rollouts read, newest first, before giving up on finding a reading: a
+/// reading older than this many sessions is too stale to show.
+const CODEX_ROLLOUTS_SEARCHED: usize = 20;
+
+fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
+    for line in text.lines().rev() {
+        if !line.contains("\"rate_limits\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(limits) = v.pointer("/payload/rate_limits").filter(|l| l.is_object()) else {
+            continue;
+        };
+        // An empty `rate_limits` (no primary or secondary) says nothing
+        // about the quota, so keep looking further back.
+        let reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));
+        if !reading.windows.is_empty() {
+            return Some(reading);
+        }
+    }
+    None
+}
+
+fn codex_reading(v: &serde_json::Value, timestamp: Option<&str>) -> ProviderLimits {
+    let text = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_owned);
+    let mut out = ProviderLimits {
+        provider: "codex".into(),
+        source: "latest Codex rollout".into(),
+        as_of_ms: timestamp.and_then(parse_iso_ms),
+        plan: text("plan_type"),
+        rate_limit_reached_type: text("rate_limit_reached_type"),
+        ..Default::default()
+    };
+    for slot in ["primary", "secondary"] {
+        let Some(w) = v.get(slot) else { continue };
+        let minutes = w.get("window_minutes").and_then(|x| x.as_u64());
+        let Some(used) = w.get("used_percent").and_then(|x| x.as_f64()) else {
+            continue;
+        };
+        // The slot name (`primary`/`secondary`) is Codex's field name, not
+        // something the reader needs, so it isn't shown.
+        let label = minutes.map(window_name).unwrap_or_else(|| "Usage".into());
+        let reset = w
+            .get("resets_at")
+            .and_then(|x| x.as_i64())
+            .map(|s| s.saturating_mul(1000));
+        out.windows.push(window(label, None, minutes, used, reset));
+    }
+    out
+}
+
+fn codex_reading_in(path: &Path) -> Option<ProviderLimits> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let start = len.saturating_sub(CODEX_TAIL_BYTES);
+    f.seek(SeekFrom::Start(start)).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    if let Some(r) = codex_reading_from_text(&String::from_utf8_lossy(&bytes)) {
+        return Some(r);
+    }
+    if start == 0 {
+        return None;
+    }
+    let whole = std::fs::read(path).ok()?;
+    codex_reading_from_text(&String::from_utf8_lossy(&whole))
+}
+
+fn codex() -> ProviderLimits {
+    let mut paths = Vec::new();
+    if let Some(home) = crate::home_dir() {
+        let base = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".codex"));
+        let _ = crate::collect_codex_session_paths(&base.join("sessions"), &mut paths);
+    }
+    let mut stamped: Vec<(Option<std::time::SystemTime>, u64, PathBuf)> = paths
+        .into_iter()
+        .filter_map(|p| {
+            let m = std::fs::metadata(&p).ok()?;
+            Some((m.modified().ok(), m.len(), p))
+        })
+        .collect();
+    stamped.sort_by(|a, b| b.0.cmp(&a.0));
+    let cache = CODEX_CACHE.get_or_init(|| Mutex::new(None));
+    for (modified, len, path) in stamped.into_iter().take(CODEX_ROLLOUTS_SEARCHED) {
+        let key: CodexKey = (path.clone(), len, modified);
+        if let Ok(g) = cache.lock() {
+            if let Some((k, r)) = g.as_ref() {
+                if *k == key {
+                    return r.clone();
+                }
+            }
+        }
+        if let Some(reading) = codex_reading_in(&path) {
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((key, reading.clone()));
+            }
+            return reading;
+        }
+    }
+    ProviderLimits {
+        provider: "codex".into(),
+        source: "latest Codex rollout".into(),
+        unavailable: Some("No Codex rate limit reading found in local rollouts".into()),
+        ..Default::default()
+    }
+}
+
+/// A Codex turn ended in this window: store the fresh reading so every
+/// window's pane refetches.
+pub fn codex_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let reading = codex();
+    if reading.unavailable.is_none() {
+        publish(app, &reading, false);
+    }
+}
+
+fn parse_iso_ms(s: &str) -> Option<i64> {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .ok()
+        .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
+}
+
+// ---- Claude -----------------------------------------------------------------
+
+fn claude_reading(data: &ClaudeStatus) -> ProviderLimits {
+    let mut out = ProviderLimits {
+        provider: "claude".into(),
+        source: "Claude Code statusLine".into(),
+        session_id: data.session_id.clone(),
+        as_of_ms: Some(now_ms()),
+        ..Default::default()
+    };
+    if let Some(r) = &data.rate_limits {
+        for (minutes, w) in [(300, &r.five_hour), (10080, &r.seven_day)] {
+            if let Some(w) = w {
+                if let Some(used) = w.used_percentage {
+                    let reset = resets_at_ms(w.resets_at.as_ref());
+                    out.windows.push(window(
+                        window_name(minutes),
+                        None,
+                        Some(minutes),
+                        used,
+                        reset,
+                    ));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// A payload without one of Claude's windows doesn't say the window is gone
+/// (a live capture, Claude Code 2.1.340, carried both; nothing shows what an
+/// absent one means), so the stored window is kept, still marked with the
+/// reading time it came from. A stored window whose reset has passed is
+/// dropped: its number no longer describes anything.
+fn merge_claude(
+    stored: Option<&ProviderLimits>,
+    mut next: ProviderLimits,
+    now: i64,
+) -> ProviderLimits {
+    let Some(stored) = stored else { return next };
+    for old in &stored.windows {
+        let present = next
+            .windows
+            .iter()
+            .any(|w| w.window_minutes == old.window_minutes);
+        let still_current = old.resets_at_ms.is_some_and(|r| r > now);
+        if !present && still_current {
+            next.windows.push(old.clone());
+        }
+    }
+    next.windows.sort_by_key(|w| w.window_minutes);
+    next
+}
+
+fn claude_placeholder() -> ProviderLimits {
+    ProviderLimits {
+        provider: "claude".into(),
+        source: "Claude Code statusLine".into(),
+        unavailable: Some(
+            "Claude reports its limits only in sessions Bram starts, after its first reply".into(),
+        ),
+        ..Default::default()
+    }
+}
+
+// ---- OpenCode ---------------------------------------------------------------
+
+fn opencode() -> ProviderLimits {
+    let Some(conn) = crate::opencode_open_db() else {
+        return opencode_from_hit(None, now_ms(), Some("OpenCode database not found"));
+    };
+    let hit = conn
+        .prepare(
+            // Narrow to rows that can hold a limit error before LIMIT, so a
+            // limit still in force isn't pushed out by newer replies.
+            "SELECT time_created, data FROM session_message WHERE type='assistant' AND data LIKE '%retryAfterMs%' ORDER BY time_created DESC LIMIT 1000",
+        )
+        .ok()
+        .and_then(|mut stmt| {
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))
+                .ok()?;
+            rows.flatten().find_map(|(created, data)| {
+                let value = serde_json::from_str::<serde_json::Value>(&data).ok()?;
+                open_code_limit(&value).map(|retry| (created, retry))
+            })
+        });
+    opencode_from_hit(hit, now_ms(), None)
+}
+
+/// An OpenCode turn ended (or failed) in this window. OpenCode's database is
+/// machine-wide, so every window reads the limit itself; storing a reading
+/// that is limited only signals the other windows to read again.
+pub fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let reading = opencode();
+    if reading.limited.is_some() {
+        publish(app, &reading, false);
+    }
+}
+
+/// OpenCode's newest limit error, as a reading. A limit whose retry time has
+/// passed is over, so it reads as no limit, not as "Limited".
+fn opencode_from_hit(hit: Option<(i64, i64)>, now: i64, missing: Option<&str>) -> ProviderLimits {
+    let mut out = ProviderLimits {
+        provider: "opencode".into(),
+        source: "OpenCode error database".into(),
+        ..Default::default()
+    };
+    match hit {
+        Some((created, retry)) if created.saturating_add(retry) > now => {
+            out.as_of_ms = Some(created);
+            out.limited = Some(Limited {
+                resets_at_ms: created.saturating_add(retry),
+                message: "OpenCode reported a provider limit".into(),
+            });
+        }
+        _ => {
+            out.unavailable = Some(
+                missing
+                    .unwrap_or("OpenCode reports its free-model limit only after a limit is hit")
+                    .into(),
+            );
+        }
+    }
+    out
+}
+
+fn open_code_limit(v: &serde_json::Value) -> Option<i64> {
+    let err = v.get("error").unwrap_or(v);
+    let kind = err.get("type").and_then(|x| x.as_str()).unwrap_or("");
+    let status = err.get("status").and_then(|x| x.as_i64()).unwrap_or(0);
+    let retry = err.get("retryAfterMs").and_then(|x| x.as_i64())?;
+    (kind == "provider.free-limit" || status == 429).then_some(retry)
+}
+
+// ---- Antigravity ------------------------------------------------------------
+
+fn antigravity_windows(v: &serde_json::Value) -> Vec<LimitWindow> {
+    let mut windows = Vec::new();
+    for group in v
+        .pointer("/command/data/groups")
+        .and_then(|x| x.as_array())
+        .into_iter()
+        .flatten()
+    {
+        let group_name = group
+            .get("name")
+            .and_then(|x| x.as_str())
+            .map(str::to_owned);
+        for b in group
+            .get("buckets")
+            .and_then(|x| x.as_array())
+            .into_iter()
+            .flatten()
+        {
+            let Some(remaining) = b.get("remaining_fraction").and_then(|x| x.as_f64()) else {
+                continue;
+            };
+            let reset = b
+                .get("reset_time")
+                .and_then(|x| x.as_str())
+                .and_then(parse_iso_ms);
+            // A pool at 0% whose reset is the epoch is one the account
+            // doesn't have (a free account's "Claude and GPT models").
+            if remaining >= 1.0 && reset.is_some_and(|r| r <= 0) {
+                continue;
+            }
+            let label = b
+                .get("window")
+                .and_then(|x| x.as_str())
+                .or_else(|| b.get("name").and_then(|x| x.as_str()))
+                .unwrap_or("usage");
+            windows.push(window(
+                label.into(),
+                group_name.clone(),
+                None,
+                (1.0 - remaining) * 100.0,
+                reset,
+            ));
+        }
+    }
+    windows
+}
+
+fn antigravity_placeholder() -> ProviderLimits {
+    ProviderLimits {
+        provider: "antigravity".into(),
+        source: "agy /usage".into(),
+        unavailable: Some("Not read yet. Opening this dialog asks Antigravity.".into()),
+        ..Default::default()
+    }
+}
+
+/// `agy -p /usage --output-format json`. On Windows, npm installs `agy` as a
+/// `.cmd` shim, which `Command::new` can't run, so it goes through
+/// `cmd.exe /d /c` with no console window, like the other CLI probes.
+fn agy_usage_command() -> std::process::Command {
+    let args = ["-p", "/usage", "--output-format", "json"];
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/d", "/c", "agy"]).args(args);
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new("agy");
+        command.args(args);
+        command
+    }
+}
+
+/// Run `command` and collect its stdout, killing it after `limit`. Stdout is
+/// drained on its own thread while waiting: read only after exit, an output
+/// larger than the pipe buffer would block the child until the timeout.
+fn run_with_timeout(
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if started.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Not joined: through `cmd.exe` the real `agy` can outlive
+                // the kill and hold the pipe open; the reader ends with it.
+                drop(reader);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                ));
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    Ok((status, bytes))
+}
+
+/// Whether an `agy /usage` is under way in this process. Two windows opening
+/// the dialog together would otherwise spawn two and race to write the
+/// shared file (Jon's review of PR #524, finding 11).
+static AGY_RUNNING: AtomicBool = AtomicBool::new(false);
+
+/// The one `agy` run; dropping it releases the claim on every path out.
+struct AgyRun;
+
+/// Claims the run; `None` while another holds it.
+fn begin_agy_run() -> Option<AgyRun> {
+    (!AGY_RUNNING.swap(true, Ordering::SeqCst)).then_some(AgyRun)
+}
+
+impl Drop for AgyRun {
+    fn drop(&mut self) {
+        AGY_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Run `agy /usage` (up to 30 s). Only Refresh does this; a plain read uses
+/// the shared reading. The caller holds the `AgyRun`.
+fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
+    let mut out = ProviderLimits {
+        provider: "antigravity".into(),
+        source: "agy /usage".into(),
+        as_of_ms: Some(now_ms()),
+        ..Default::default()
+    };
+    let output = run_with_timeout(agy_usage_command(), std::time::Duration::from_secs(30));
+    match output {
+        Ok((status, stdout)) if status.success() => {
+            match serde_json::from_slice::<serde_json::Value>(&stdout) {
+                Ok(v) => {
+                    out.windows = antigravity_windows(&v);
+                    if out.windows.is_empty() {
+                        out.unavailable = Some("agy returned no usage buckets".into());
+                    }
+                }
+                Err(_) => out.unavailable = Some("agy returned invalid usage JSON".into()),
+            }
+        }
+        Ok(_) => out.unavailable = Some("agy /usage failed or requires sign-in".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
+            out.unavailable = Some("agy /usage timed out after 30 seconds".into())
+        }
+        Err(_) => out.unavailable = Some("agy command not found".into()),
+    }
+    crate::append_bram_trace_line(
+        app,
+        "limits",
+        &format!(
+            "op={} provider=antigravity",
+            if out.unavailable.is_some() {
+                "agy-fail"
+            } else {
+                "agy-run"
+            }
+        ),
+    );
+    out
+}
+
+// ---- routes -----------------------------------------------------------------
+
+fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) -> Limits {
+    let now = now_ms();
+    let switch_order = switch_order(app);
+    let antigravity = match (refresh_antigravity, begin_agy_run()) {
+        (true, Some(_run)) => {
+            let reading = antigravity_run(app);
+            publish(app, &reading, true);
+            reading
+        }
+        (true, None) => {
+            // Another window's refresh is running; its write will reach this
+            // window through the watcher.
+            crate::append_bram_trace_line(
+                app,
+                "limits",
+                "op=antigravity-busy provider=antigravity",
+            );
+            read_shared("antigravity").unwrap_or_else(antigravity_placeholder)
+        }
+        (false, _) => read_shared("antigravity").unwrap_or_else(antigravity_placeholder),
+    };
+    let claude = read_shared("claude").unwrap_or_else(claude_placeholder);
+    Limits {
+        providers: [codex(), claude, antigravity, opencode()]
+            .into_iter()
+            .map(|p| settle(p, now))
+            .collect(),
+        switch_order,
+    }
+}
+
+pub fn get_route<R: tauri::Runtime>(app: &AppHandle<R>, query: &str) -> Vec<u8> {
+    let refresh = query.split('&').any(|p| p == "refresh=antigravity");
+    let result = readings(app, refresh);
+    crate::append_bram_trace_line(app, "limits", "op=read");
+    crate::append_bram_trace_line(
+        app,
+        "limits",
+        &format!(
+            "op=switch-order current={} order={}",
+            crate::current_provider(app)
+                .map(crate::session_provider_label)
+                .unwrap_or("-"),
+            switch_order_trace(&result.switch_order)
+        ),
+    );
+    serde_json::to_vec(&result).unwrap_or_else(|_| b"{\"providers\":[]}".to_vec())
+}
+
+// ---- Switch order --------------------------------------------------------------
+
+/// The rule that placed a provider in `switchOrder`; the pane's "Why Codex?"
+/// dialog names it in plain words.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchReason {
+    /// A member of the current session's group: the one a switch resumes.
+    Partner,
+    /// Paired with the current provider in this project's groups, most often first.
+    PairedHere,
+    /// Has the newest session file of the remaining providers in this project.
+    RecentHere,
+    /// The rest, in the route's fixed order.
+    Default,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchCandidate {
+    pub provider: String,
+    pub reason: SwitchReason,
+}
+
+/// The fixed order, used to break ties and to place what history doesn't.
+pub const SWITCH_PROVIDERS: [&str; 4] = ["codex", "antigravity", "opencode", "claude"];
+
+/// What this project's history says about switches from `current`.
+#[derive(Debug, Default, PartialEq)]
+pub struct SwitchHistory {
+    /// Providers with a session in the current session's group.
+    pub partners: Vec<String>,
+    /// Groups in this project pairing `current` with each provider.
+    pub paired: std::collections::HashMap<String, usize>,
+    /// The newest session file's mtime (seconds) per provider in this project.
+    pub recent: std::collections::HashMap<String, u64>,
+}
+
+/// Rank the other providers for a switch from `current`: partners first,
+/// then by how often this project has paired `current` with them, then by
+/// their newest session here, then the fixed order. Each provider once, with
+/// the first rule that placed it; `current` left out.
+pub fn rank_switch_targets(current: &str, history: &SwitchHistory) -> Vec<SwitchCandidate> {
+    let mut out: Vec<SwitchCandidate> = Vec::new();
+    let place = |provider: &str, reason: SwitchReason, out: &mut Vec<SwitchCandidate>| {
+        if provider != current
+            && SWITCH_PROVIDERS.contains(&provider)
+            && !out.iter().any(|c| c.provider == provider)
+        {
+            out.push(SwitchCandidate {
+                provider: provider.to_string(),
+                reason,
+            });
+        }
+    };
+    let fixed_rank = |p: &str| {
+        SWITCH_PROVIDERS
+            .iter()
+            .position(|q| *q == p)
+            .unwrap_or(usize::MAX)
+    };
+    for p in SWITCH_PROVIDERS.iter() {
+        if history.partners.iter().any(|q| q == p) {
+            place(p, SwitchReason::Partner, &mut out);
+        }
+    }
+    let mut paired: Vec<(&String, &usize)> =
+        history.paired.iter().filter(|(_, n)| **n > 0).collect();
+    paired.sort_by(|a, b| {
+        b.1.cmp(a.1)
+            .then_with(|| fixed_rank(a.0).cmp(&fixed_rank(b.0)))
+    });
+    for (p, _) in paired {
+        place(p, SwitchReason::PairedHere, &mut out);
+    }
+    let mut recent: Vec<(&String, &u64)> = history.recent.iter().filter(|(_, t)| **t > 0).collect();
+    recent.sort_by(|a, b| {
+        b.1.cmp(a.1)
+            .then_with(|| fixed_rank(a.0).cmp(&fixed_rank(b.0)))
+    });
+    for (p, _) in recent {
+        place(p, SwitchReason::RecentHere, &mut out);
+    }
+    for p in SWITCH_PROVIDERS.iter() {
+        place(p, SwitchReason::Default, &mut out);
+    }
+    out
+}
+
+/// This project's switch history for the current session, from the session
+/// groups the host already keeps (`worklist_state`) and the providers' session
+/// files; the same lookups the Sessions tab's switch uses.
+fn switch_history<R: tauri::Runtime>(app: &AppHandle<R>, current: &str) -> SwitchHistory {
+    let mut history = SwitchHistory::default();
+    let snapshot = crate::worklist_state_open(app)
+        .and_then(|conn| crate::worklist_state::group_snapshot(&conn).ok());
+    if let Some(snap) = snapshot.as_ref() {
+        let live =
+            crate::SessionProvider::from_str(current).and_then(|p| crate::live_session_id(app, p));
+        if let Some(sid) = live.as_deref() {
+            if let Some(g) = snap.group_of(current, sid) {
+                history.partners = g
+                    .members
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| p != current)
+                    .collect();
+            }
+        }
+        for g in snap.groups() {
+            if !g.members.iter().any(|(p, _)| p == current) {
+                continue;
+            }
+            for (p, _) in g.members {
+                if p != current {
+                    *history.paired.entry(p).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for p in SWITCH_PROVIDERS.iter().filter(|p| **p != current) {
+        let Some(provider) = crate::SessionProvider::from_str(p) else {
+            continue;
+        };
+        let newest = crate::sessions_for_provider(app, Some(provider), None)
+            .ok()
+            .and_then(|(_, sessions)| sessions.iter().map(|s| s.mtime).max());
+        if let Some(t) = newest {
+            history.recent.insert(p.to_string(), t);
+        }
+    }
+    history
+}
+
+fn switch_order<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<SwitchCandidate> {
+    let Some(current) = crate::current_provider(app).map(crate::session_provider_label) else {
+        return Vec::new();
+    };
+    rank_switch_targets(current, &switch_history(app, current))
+}
+
+fn switch_order_trace(order: &[SwitchCandidate]) -> String {
+    if order.is_empty() {
+        return "-".into();
+    }
+    order
+        .iter()
+        .map(|c| {
+            format!(
+                "{}:{}",
+                c.provider,
+                serde_json::to_value(c.reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+// ---- Claude's compaction point ----------------------------------------------
+
+/// Each Claude session's compaction point, as its statusLine last implied it,
+/// with the `used_percentage` it was derived from. Kept per session and in
+/// memory only: it is this window's own session, posted to this window's
+/// port, and the next reply after a restart reports it again.
+static CLAUDE_POINTS: OnceLock<Mutex<std::collections::HashMap<String, (u64, u8)>>> =
+    OnceLock::new();
+
+/// The lowest `used_percentage` worth deriving from. It arrives as a whole
+/// number, so at 1% the point can be off by half; at 5%, by a tenth.
+const CLAUDE_POINT_MIN_PERCENT: f64 = 5.0;
+
+/// The session's real window, for the trace.
+fn claude_window_size(data: &ClaudeStatus) -> Option<u64> {
+    data.context_window
+        .as_ref()
+        .and_then(|c| c.context_window_size)
+        .filter(|n| *n > 0)
+}
+
+/// The compaction point a payload implies, `total_input_tokens × 100 /
+/// used_percentage`, with the whole percentage it came from. `None` early in
+/// a session (under 5% used) or when the payload lacks the fields.
+fn claude_compaction_point_of(data: &ClaudeStatus) -> Option<(u64, u8)> {
+    let c = data.context_window.as_ref()?;
+    let tokens = c.total_input_tokens.filter(|n| *n > 0)?;
+    let pct = c
+        .used_percentage
+        .filter(|p| (CLAUDE_POINT_MIN_PERCENT..=100.0).contains(p))?;
+    let point = (tokens as f64 * 100.0 / pct).round() as u64;
+    Some((point, pct.round() as u8))
+}
+
+/// Record `point` for `session` unless the stored one came from a higher
+/// `used_percentage`: a later, sharper reading replaces an earlier one, and
+/// the coarse readings after a compaction don't undo it. True when the
+/// stored point changed.
+fn note_claude_point(session: &str, point: u64, percent: u8) -> bool {
+    let map = CLAUDE_POINTS.get_or_init(|| Mutex::new(Default::default()));
+    let Ok(mut g) = map.lock() else { return false };
+    let prev = g.get(session).copied();
+    if matches!(prev, Some((_, p)) if p > percent) {
+        return false;
+    }
+    g.insert(session.to_string(), (point, percent));
+    prev.map(|(stored, _)| stored) != Some(point)
+}
+
+/// The compaction point Claude's statusLine implied for `session`, if it has
+/// posted. The new-session threshold uses it as its `reported` basis, ahead
+/// of a measured compaction or the shipped default (PR #524).
+pub fn claude_compaction_point(session: &str) -> Option<u64> {
+    CLAUDE_POINTS
+        .get()?
+        .lock()
+        .ok()?
+        .get(session)
+        .map(|(p, _)| *p)
+}
+
+/// One `claude.json` per machine, not per account. Claude Code's statusLine
+/// payload names no account or config dir (the documented schema has `cwd`,
+/// `session_id`, `version` and usage fields, nothing that identifies the
+/// login), so two Claude accounts on one machine overwrite each other's
+/// reading. Keying the file would need an identity the relay doesn't carry.
+pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, Vec<u8>) {
+    let Ok(data) = serde_json::from_slice::<ClaudeStatus>(body) else {
+        return (400, b"{\"error\":\"invalid statusLine JSON\"}".to_vec());
+    };
+    let fresh = claude_reading(&data);
+    let size = claude_window_size(&data);
+    let point = claude_compaction_point_of(&data);
+    let dash = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_else(|| "-".into());
+    crate::append_bram_trace_line(
+        app,
+        "limits",
+        &format!(
+            "op=claude-post provider=claude session={} windows={} window={} point={}",
+            data.session_id.as_deref().unwrap_or("-"),
+            fresh.windows.len(),
+            dash(size),
+            dash(point.map(|(p, _)| p))
+        ),
+    );
+    if let (Some(id), Some((p, pct))) = (data.session_id.as_deref(), point) {
+        if note_claude_point(id, p, pct) {
+            // The footer's threshold reads it at its next refresh; push one
+            // now rather than wait for the next turn end.
+            crate::emit_session_context_changed(app);
+        }
+    }
+    let reading = if fresh.windows.is_empty() {
+        fresh
+    } else {
+        let merged = merge_claude(read_shared("claude").as_ref(), fresh, now_ms());
+        publish(app, &merged, false);
+        merged
+    };
+    (200, serde_json::to_vec(&reading).unwrap_or_default())
+}
+
+#[path = "limits_tests.rs"]
+#[cfg(test)]
+mod tests;

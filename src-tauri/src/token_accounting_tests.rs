@@ -657,14 +657,24 @@ fn the_sample_line_names_the_turn() {
         cache_read: 123456,
         compactions: 1,
         floor: 18200,
-        five_hour_pct: Some(7.0),
-        weekly_pct: Some(43.0),
+        quota_windows: vec![(Some(300), Some(7.0)), (Some(10080), Some(43.0))],
         ..Default::default()
     };
     assert_eq!(
         format_sample(&s),
-        "op=sample provider=codex session=abc model=gpt-6-astra tokens=79324 turnCalls=3 turnOutput=400 cacheRead=123456 compactions=1 floor=18200 fiveHourPct=7 weeklyPct=43"
+        "op=sample provider=codex session=abc model=gpt-6-astra tokens=79324 turnCalls=3 turnOutput=400 cacheRead=123456 compactions=1 floor=18200 quota5hPct=7 quotaWeeklyPct=43"
     );
+    let monthly = Sample {
+        provider: "codex",
+        quota_windows: vec![(Some(43200), Some(63.0))],
+        ..Default::default()
+    };
+    assert!(format_sample(&monthly).ends_with("quotaMonthlyPct=63"));
+    let missing_minutes = Sample {
+        quota_windows: vec![(None, Some(63.0))],
+        ..Default::default()
+    };
+    assert!(!format_sample(&missing_minutes).contains("Pct="));
     let sub = Sample {
         subagent: true,
         agents: 2,
@@ -2716,15 +2726,41 @@ fn suggest_window_beats_ceiling_beats_default_beats_none() {
         "claude",
         "claude-fable-5-1",
         Some(&pts),
-        Some(1_000_000),
+        Some(SessionBasis::Window(1_000_000)),
         &fb,
     );
     assert_eq!(r.tokens, 400_000);
     assert_eq!(r.basis.kind, SuggestBasisKind::Window);
     assert_eq!(r.basis.source, "claude");
 
+    // The point the session's statusLine implies beats all of them: it is
+    // this Claude's own auto-compact window (395k on the default for 1M
+    // models), so the offer comes at 40% of where it will compact, not at
+    // the compaction (limits-review-fixes-on-524).
+    let r = resolve_suggest(
+        None,
+        None,
+        "claude",
+        "claude-fable-5-1",
+        Some(&pts),
+        Some(SessionBasis::Reported(395_210)),
+        &fb,
+    );
+    assert_eq!(r.tokens, 158_084);
+    assert_eq!(r.basis.kind, SuggestBasisKind::Reported);
+    assert_eq!(r.basis.point, 395_210);
+    assert_eq!(r.basis.source, "claude");
+
     // A model with no compaction of its own also takes the window.
-    let r = resolve_suggest(None, None, "codex", "gpt-6", Some(&pts), Some(258_400), &fb);
+    let r = resolve_suggest(
+        None,
+        None,
+        "codex",
+        "gpt-6",
+        Some(&pts),
+        Some(SessionBasis::Window(258_400)),
+        &fb,
+    );
     assert_eq!(r.tokens, 103_360);
     assert_eq!(r.basis.kind, SuggestBasisKind::Window);
     assert_eq!(r.basis.source, "codex");

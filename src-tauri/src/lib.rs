@@ -57611,13 +57611,23 @@ fn session_context_block<R: tauri::Runtime>(
         token_accounting::since_boundary(&lc.timeline, &windows);
     let (share, legacy, fallback) = suggest_settings(app);
     let cached = token_accounting::compaction_points_cached();
+    // Codex's transcripts carry its window; Claude's don't, so a Claude
+    // session takes the window its statusLine reported to the Limits relay
+    // (claude-context-window-from-statusline). A session Bram didn't start,
+    // or before its first post, keeps the measured-compaction basis.
+    let window = lc.context_window.or_else(|| {
+        (provider_label == "claude")
+            .then(|| live_session_id(app, SessionProvider::Claude))
+            .flatten()
+            .and_then(|id| limits::claude_context_window(&id))
+    });
     let resolution = token_accounting::resolve_suggest(
         share,
         legacy,
         provider_label,
         &lc.model,
         cached.as_deref(),
-        lc.context_window,
+        window,
         &fallback,
     );
     let suggest_tokens = resolution.tokens;

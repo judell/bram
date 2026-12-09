@@ -404,3 +404,19 @@ fn a_large_output_is_read_while_the_command_runs() {
     assert_eq!(bytes.len(), 1_000_000);
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
+
+// claude-context-window-from-statusline: the live payload's window is the
+// session's, kept per session, and a repeat of the same size isn't news.
+#[test]
+fn claude_window_size_is_recorded_per_session() {
+    let data: ClaudeStatus = serde_json::from_str(CLAUDE_LIVE_PAYLOAD).unwrap();
+    assert_eq!(claude_window_size(&data), Some(1_000_000));
+    assert!(note_claude_window("s-window-a", 1_000_000));
+    assert!(!note_claude_window("s-window-a", 1_000_000));
+    assert!(note_claude_window("s-window-b", 200_000));
+    assert_eq!(claude_context_window("s-window-a"), Some(1_000_000));
+    assert_eq!(claude_context_window("s-window-b"), Some(200_000));
+    assert_eq!(claude_context_window("s-window-none"), None);
+    let no_window: ClaudeStatus = serde_json::from_str(r#"{"session_id":"s"}"#).unwrap();
+    assert_eq!(claude_window_size(&no_window), None);
+}

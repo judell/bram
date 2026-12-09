@@ -68,6 +68,17 @@ struct ClaudeStatus {
     session_id: Option<String>,
     #[serde(default)]
     rate_limits: Option<ClaudeRateLimits>,
+    #[serde(default)]
+    context_window: Option<ClaudeContextWindow>,
+}
+
+/// `context_window.context_window_size`: the session's real window (1000000
+/// for Opus 5.5 set to 1M in a live capture, Claude Code 2.1.340). Claude
+/// records it nowhere else Bram reads.
+#[derive(Deserialize, Default)]
+struct ClaudeContextWindow {
+    #[serde(default)]
+    context_window_size: Option<u64>,
 }
 
 #[derive(Deserialize, Default)]
@@ -835,6 +846,34 @@ pub fn get_route<R: tauri::Runtime>(app: &AppHandle<R>, query: &str) -> Vec<u8> 
     serde_json::to_vec(&result).unwrap_or_else(|_| b"{\"providers\":[]}".to_vec())
 }
 
+// ---- Claude's context window -------------------------------------------------
+
+/// Each Claude session's window, as its statusLine last reported it. Kept per
+/// session and in memory only: it is this window's own session, posted to
+/// this window's port, and the next reply after a restart reports it again.
+static CLAUDE_WINDOWS: OnceLock<Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
+
+fn claude_window_size(data: &ClaudeStatus) -> Option<u64> {
+    data.context_window
+        .as_ref()
+        .and_then(|c| c.context_window_size)
+        .filter(|n| *n > 0)
+}
+
+/// Record `size` for `session`; true when it is new or changed.
+fn note_claude_window(session: &str, size: u64) -> bool {
+    let map = CLAUDE_WINDOWS.get_or_init(|| Mutex::new(Default::default()));
+    let Ok(mut g) = map.lock() else { return false };
+    g.insert(session.to_string(), size) != Some(size)
+}
+
+/// The window Claude reported for `session`, if its statusLine has posted.
+/// The new-session threshold uses it as its `Window` basis, as Codex's
+/// rollouts give theirs, instead of a measured compaction (PR #524).
+pub fn claude_context_window(session: &str) -> Option<u64> {
+    CLAUDE_WINDOWS.get()?.lock().ok()?.get(session).copied()
+}
+
 /// One `claude.json` per machine, not per account. Claude Code's statusLine
 /// payload names no account or config dir (the documented schema has `cwd`,
 /// `session_id`, `version` and usage fields, nothing that identifies the
@@ -845,15 +884,24 @@ pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, 
         return (400, b"{\"error\":\"invalid statusLine JSON\"}".to_vec());
     };
     let fresh = claude_reading(&data);
+    let size = claude_window_size(&data);
     crate::append_bram_trace_line(
         app,
         "limits",
         &format!(
-            "op=claude-post provider=claude session={} windows={}",
+            "op=claude-post provider=claude session={} windows={} window={}",
             data.session_id.as_deref().unwrap_or("-"),
-            fresh.windows.len()
+            fresh.windows.len(),
+            size.map(|n| n.to_string()).unwrap_or_else(|| "-".into())
         ),
     );
+    if let (Some(id), Some(n)) = (data.session_id.as_deref(), size) {
+        if note_claude_window(id, n) {
+            // The footer's threshold reads it at its next refresh; push one
+            // now rather than wait for the next turn end.
+            crate::emit_session_context_changed(app);
+        }
+    }
     let reading = if fresh.windows.is_empty() {
         fresh
     } else {

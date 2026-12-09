@@ -42,10 +42,16 @@ fn public_types_serialize_in_camel_case() {
             )],
             ..Default::default()
         }],
+        switch_order: vec![SwitchCandidate {
+            provider: "codex".into(),
+            reason: SwitchReason::PairedHere,
+        }],
     };
     let value: serde_json::Value =
         serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
     assert_eq!(value["providers"][0]["asOfMs"], 10);
+    assert_eq!(value["switchOrder"][0]["provider"], "codex");
+    assert_eq!(value["switchOrder"][0]["reason"], "pairedHere");
     assert_eq!(value["providers"][0]["windows"][0]["windowMinutes"], 43_200);
     assert_eq!(value["providers"][0]["windows"][0]["resetPassed"], false);
 }
@@ -419,4 +425,85 @@ fn claude_window_size_is_recorded_per_session() {
     assert_eq!(claude_context_window("s-window-none"), None);
     let no_window: ClaudeStatus = serde_json::from_str(r#"{"session_id":"s"}"#).unwrap();
     assert_eq!(claude_window_size(&no_window), None);
+}
+
+fn switch_history(
+    partners: &[&str],
+    paired: &[(&str, usize)],
+    recent: &[(&str, u64)],
+) -> SwitchHistory {
+    SwitchHistory {
+        partners: partners.iter().map(|p| p.to_string()).collect(),
+        paired: paired.iter().map(|(p, n)| (p.to_string(), *n)).collect(),
+        recent: recent.iter().map(|(p, t)| (p.to_string(), *t)).collect(),
+    }
+}
+
+fn order_of(ranked: &[SwitchCandidate]) -> Vec<(&str, SwitchReason)> {
+    ranked
+        .iter()
+        .map(|c| (c.provider.as_str(), c.reason))
+        .collect()
+}
+
+#[test]
+fn switch_targets_rank_partner_then_pairings_then_recency_then_fixed_order() {
+    // Antigravity is the newest session here and pairs most often, but Codex
+    // is this session's partner, so Codex leads (Jon, 2026-12-09: the demo
+    // offered Antigravity at 0% while Codex is the agent this project
+    // switches to).
+    let h = switch_history(
+        &["codex"],
+        &[("antigravity", 5), ("codex", 3)],
+        &[("antigravity", 300), ("opencode", 200), ("codex", 100)],
+    );
+    assert_eq!(
+        order_of(&rank_switch_targets("claude", &h)),
+        vec![
+            ("codex", SwitchReason::Partner),
+            ("antigravity", SwitchReason::PairedHere),
+            ("opencode", SwitchReason::RecentHere),
+        ]
+    );
+}
+
+#[test]
+fn switch_targets_without_history_follow_the_fixed_order_and_skip_the_current() {
+    let ranked = rank_switch_targets("codex", &SwitchHistory::default());
+    assert_eq!(
+        order_of(&ranked),
+        vec![
+            ("antigravity", SwitchReason::Default),
+            ("opencode", SwitchReason::Default),
+            ("claude", SwitchReason::Default),
+        ]
+    );
+    // Every provider once, the current one absent, whatever history says.
+    let h = switch_history(
+        &["codex", "claude"],
+        &[("claude", 9), ("codex", 1)],
+        &[("claude", 5)],
+    );
+    let ranked = rank_switch_targets("claude", &h);
+    assert_eq!(ranked.len(), 3);
+    assert!(ranked.iter().all(|c| c.provider != "claude"));
+    assert_eq!(order_of(&ranked)[0], ("codex", SwitchReason::Partner));
+}
+
+#[test]
+fn switch_targets_break_ties_by_the_fixed_order() {
+    let h = switch_history(&[], &[("opencode", 2), ("codex", 2)], &[("antigravity", 7)]);
+    assert_eq!(
+        order_of(&rank_switch_targets("claude", &h)),
+        vec![
+            ("codex", SwitchReason::PairedHere),
+            ("opencode", SwitchReason::PairedHere),
+            ("antigravity", SwitchReason::RecentHere),
+        ]
+    );
+    assert_eq!(
+        switch_order_trace(&rank_switch_targets("claude", &h)),
+        "codex:pairedHere,opencode:pairedHere,antigravity:recentHere"
+    );
+    assert_eq!(switch_order_trace(&[]), "-");
 }

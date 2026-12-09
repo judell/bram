@@ -25952,22 +25952,88 @@ function __bramLimitsHasRoom(item, nowTick) {
   var live = __bramLimitsLive(item, nowTick);
   return live.length > 0 && live.every(function (w) { return w.usedPercent < __BRAM_LIMITS_ROOM; });
 }
+// The host's switchOrder: the other providers ranked for a switch from the
+// current one by this project's history (its session groups and session
+// files). An older host sends none; then the route's own order stands in.
+window.__bramLimitsSwitchOrder = function (data) {
+  if (data && Array.isArray(data.switchOrder) && data.switchOrder.length) return data.switchOrder;
+  return window.__bramLimitsProviders(data).map(function (p) {
+    return { provider: p && p.provider, reason: "default" };
+  });
+};
+// The candidates in order, each with its reading and whether it has room.
+function __bramLimitsSwitchCandidates(data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  if (!item) return [];
+  var providers = window.__bramLimitsProviders(data);
+  return window.__bramLimitsSwitchOrder(data).map(function (c) {
+    var p = providers.find(function (x) { return x && c && x.provider === c.provider; });
+    if (!p || p.provider === item.provider) return null;
+    return { provider: p.provider, reason: (c && c.reason) || "default", reading: p, room: __bramLimitsHasRoom(p, nowTick) };
+  }).filter(Boolean);
+}
+function __bramLimitsPressed(item, nowTick) {
+  var w = __bramLimitsTightest(item, nowTick);
+  return __bramLimitsLimitedNow(item, nowTick) || !!(w && w.usedPercent >= __BRAM_LIMITS_HIGH);
+}
 // The provider to suggest switching to, or "": only when the current agent
-// is limited or its tightest window is high, and another one has room (the
-// one with the most). No room anywhere means nothing to do, so no warning.
+// is limited or its tightest window is high, and another one has room. Among
+// those with room, the first in the host's history order (Jon, 2026-12-09:
+// "'most room' is wrong"), not the emptiest. No room anywhere means nothing
+// to do, so no warning.
 window.__bramLimitsSwitchTarget = function (data, session, nowTick) {
   var item = __bramLimitsReading(data, session);
-  if (!item) return "";
-  var w = __bramLimitsTightest(item, nowTick);
-  var pressed = __bramLimitsLimitedNow(item, nowTick) || (w && w.usedPercent >= __BRAM_LIMITS_HIGH);
-  if (!pressed) return "";
-  var best = null;
-  window.__bramLimitsProviders(data).forEach(function (p) {
-    if (!p || p.provider === item.provider || !__bramLimitsHasRoom(p, nowTick)) return;
-    var t = __bramLimitsTightest(p, nowTick);
-    if (!best || t.usedPercent < best.used) best = { provider: p.provider, used: t.usedPercent };
-  });
-  return best ? best.provider : "";
+  if (!item || !__bramLimitsPressed(item, nowTick)) return "";
+  var pick = __bramLimitsSwitchCandidates(data, session, nowTick).find(function (c) { return c.room; });
+  return pick ? pick.provider : "";
+};
+// "Why Codex?": the dialog behind the little-i beside the switch button. It
+// names the rule that placed the offered agent, its figures, the current
+// agent's pressure, any better-ranked agent skipped for lack of room, and
+// the agent picker as the way to any other agent.
+var __BRAM_LIMITS_REASONS = {
+  partner: "it is this session's **partner**: the agent you switched to from here before, whose session the switch resumes",
+  pairedHere: "it is the agent your switches in this project have gone to most often",
+  recentHere: "it is the agent you used most recently in this project",
+  default: "it is the next agent with room"
+};
+function __bramLimitsFigures(reading, nowTick) {
+  return __bramLimitsLive(reading, nowTick).map(function (w) {
+    return __bramLimitsLabel(w) + " " + __bramLimitsPct(w.usedPercent);
+  }).join(", ");
+}
+window.__bramLimitsSwitchWhyTitle = function (data, session, nowTick) {
+  var target = window.__bramLimitsSwitchTarget(data, session, nowTick);
+  return target ? "Why " + window.__bramLimitsProviderName(target) + "?" : "Why this agent?";
+};
+window.__bramLimitsSwitchWhy = function (data, session, nowTick) {
+  var target = window.__bramLimitsSwitchTarget(data, session, nowTick);
+  if (!target) return "";
+  var item = __bramLimitsReading(data, session);
+  var candidates = __bramLimitsSwitchCandidates(data, session, nowTick);
+  var pick = candidates.find(function (c) { return c.provider === target; });
+  var name = window.__bramLimitsProviderName(target);
+  var reason = __BRAM_LIMITS_REASONS[pick.reason] || __BRAM_LIMITS_REASONS.default;
+  var figures = __bramLimitsFigures(pick.reading, nowTick);
+  var lines = ["**" + name + " is offered because " + reason + ".** It has room: every window under half used (" + figures + ")."];
+  var current = window.__bramLimitsProviderName(item.provider);
+  if (__bramLimitsLimitedNow(item, nowTick)) {
+    var r = __bramLimitsResets(item.limited.resetsAtMs, nowTick);
+    lines.push(current + " is limited" + (r ? ", and " + r : "") + ".");
+  } else {
+    var w = __bramLimitsTightest(item, nowTick);
+    if (w) lines.push(current + "'s " + __bramLimitsLabel(w) + " window is at " + __bramLimitsPct(w.usedPercent) + ".");
+  }
+  var skipped = [];
+  for (var i = 0; i < candidates.length && candidates[i].provider !== target; i++) {
+    var c = candidates[i];
+    var f = __bramLimitsFigures(c.reading, nowTick);
+    skipped.push(window.__bramLimitsProviderName(c.provider) + (f ? " (" + f + ")" : c.reading.unavailable ? " (no reading)" : ""));
+  }
+  if (skipped.length) lines.push("Ranked ahead but without room: " + skipped.join(", ") + ".");
+  var others = candidates.filter(function (c) { return c.room; }).map(function (c) { return window.__bramLimitsProviderName(c.provider); });
+  lines.push("To switch to a different agent, use the agent picker in the header." + (others.length > 1 ? " Agents with room now: " + others.join(", ") + "." : ""));
+  return lines.join("\n\n");
 };
 window.__bramLimitsSwitchLabel = function (data, session, nowTick) {
   var target = window.__bramLimitsSwitchTarget(data, session, nowTick);

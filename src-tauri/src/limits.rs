@@ -16,6 +16,11 @@ use tauri::{AppHandle, Emitter};
 #[serde(rename_all = "camelCase")]
 pub struct Limits {
     pub providers: Vec<ProviderLimits>,
+    /// The other providers, ranked for a switch from the current one by this
+    /// project's history (limits-switch-target-from-history, Jon 2026-12-09:
+    /// "'most room' is wrong"). The pane offers the first with room.
+    #[serde(default)]
+    pub switch_order: Vec<SwitchCandidate>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -823,6 +828,7 @@ fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
 
 fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) -> Limits {
     let now = now_ms();
+    let switch_order = switch_order(app);
     let antigravity = if refresh_antigravity {
         let reading = antigravity_run(app);
         publish(app, &reading, true);
@@ -836,6 +842,7 @@ fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) ->
             .into_iter()
             .map(|p| settle(p, now))
             .collect(),
+        switch_order,
     }
 }
 
@@ -843,7 +850,179 @@ pub fn get_route<R: tauri::Runtime>(app: &AppHandle<R>, query: &str) -> Vec<u8> 
     let refresh = query.split('&').any(|p| p == "refresh=antigravity");
     let result = readings(app, refresh);
     crate::append_bram_trace_line(app, "limits", "op=read");
+    crate::append_bram_trace_line(
+        app,
+        "limits",
+        &format!(
+            "op=switch-order current={} order={}",
+            crate::current_provider(app)
+                .map(crate::session_provider_label)
+                .unwrap_or("-"),
+            switch_order_trace(&result.switch_order)
+        ),
+    );
     serde_json::to_vec(&result).unwrap_or_else(|_| b"{\"providers\":[]}".to_vec())
+}
+
+// ---- Switch order --------------------------------------------------------------
+
+/// The rule that placed a provider in `switchOrder`; the pane's "Why Codex?"
+/// dialog names it in plain words.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum SwitchReason {
+    /// A member of the current session's group: the one a switch resumes.
+    Partner,
+    /// Paired with the current provider in this project's groups, most often first.
+    PairedHere,
+    /// Has the newest session file of the remaining providers in this project.
+    RecentHere,
+    /// The rest, in the route's fixed order.
+    Default,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SwitchCandidate {
+    pub provider: String,
+    pub reason: SwitchReason,
+}
+
+/// The fixed order, used to break ties and to place what history doesn't.
+pub const SWITCH_PROVIDERS: [&str; 4] = ["codex", "antigravity", "opencode", "claude"];
+
+/// What this project's history says about switches from `current`.
+#[derive(Debug, Default, PartialEq)]
+pub struct SwitchHistory {
+    /// Providers with a session in the current session's group.
+    pub partners: Vec<String>,
+    /// Groups in this project pairing `current` with each provider.
+    pub paired: std::collections::HashMap<String, usize>,
+    /// The newest session file's mtime (seconds) per provider in this project.
+    pub recent: std::collections::HashMap<String, u64>,
+}
+
+/// Rank the other providers for a switch from `current`: partners first,
+/// then by how often this project has paired `current` with them, then by
+/// their newest session here, then the fixed order. Each provider once, with
+/// the first rule that placed it; `current` left out.
+pub fn rank_switch_targets(current: &str, history: &SwitchHistory) -> Vec<SwitchCandidate> {
+    let mut out: Vec<SwitchCandidate> = Vec::new();
+    let place = |provider: &str, reason: SwitchReason, out: &mut Vec<SwitchCandidate>| {
+        if provider != current
+            && SWITCH_PROVIDERS.contains(&provider)
+            && !out.iter().any(|c| c.provider == provider)
+        {
+            out.push(SwitchCandidate {
+                provider: provider.to_string(),
+                reason,
+            });
+        }
+    };
+    let fixed_rank = |p: &str| {
+        SWITCH_PROVIDERS
+            .iter()
+            .position(|q| *q == p)
+            .unwrap_or(usize::MAX)
+    };
+    for p in SWITCH_PROVIDERS.iter() {
+        if history.partners.iter().any(|q| q == p) {
+            place(p, SwitchReason::Partner, &mut out);
+        }
+    }
+    let mut paired: Vec<(&String, &usize)> =
+        history.paired.iter().filter(|(_, n)| **n > 0).collect();
+    paired.sort_by(|a, b| {
+        b.1.cmp(a.1)
+            .then_with(|| fixed_rank(a.0).cmp(&fixed_rank(b.0)))
+    });
+    for (p, _) in paired {
+        place(p, SwitchReason::PairedHere, &mut out);
+    }
+    let mut recent: Vec<(&String, &u64)> = history.recent.iter().filter(|(_, t)| **t > 0).collect();
+    recent.sort_by(|a, b| {
+        b.1.cmp(a.1)
+            .then_with(|| fixed_rank(a.0).cmp(&fixed_rank(b.0)))
+    });
+    for (p, _) in recent {
+        place(p, SwitchReason::RecentHere, &mut out);
+    }
+    for p in SWITCH_PROVIDERS.iter() {
+        place(p, SwitchReason::Default, &mut out);
+    }
+    out
+}
+
+/// This project's switch history for the current session, from the session
+/// groups the host already keeps (`worklist_state`) and the providers' session
+/// files; the same lookups the Sessions tab's switch uses.
+fn switch_history<R: tauri::Runtime>(app: &AppHandle<R>, current: &str) -> SwitchHistory {
+    let mut history = SwitchHistory::default();
+    let snapshot = crate::worklist_state_open(app)
+        .and_then(|conn| crate::worklist_state::group_snapshot(&conn).ok());
+    if let Some(snap) = snapshot.as_ref() {
+        let live =
+            crate::SessionProvider::from_str(current).and_then(|p| crate::live_session_id(app, p));
+        if let Some(sid) = live.as_deref() {
+            if let Some(g) = snap.group_of(current, sid) {
+                history.partners = g
+                    .members
+                    .into_iter()
+                    .map(|(p, _)| p)
+                    .filter(|p| p != current)
+                    .collect();
+            }
+        }
+        for g in snap.groups() {
+            if !g.members.iter().any(|(p, _)| p == current) {
+                continue;
+            }
+            for (p, _) in g.members {
+                if p != current {
+                    *history.paired.entry(p).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    for p in SWITCH_PROVIDERS.iter().filter(|p| **p != current) {
+        let Some(provider) = crate::SessionProvider::from_str(p) else {
+            continue;
+        };
+        let newest = crate::sessions_for_provider(app, Some(provider), None)
+            .ok()
+            .and_then(|(_, sessions)| sessions.iter().map(|s| s.mtime).max());
+        if let Some(t) = newest {
+            history.recent.insert(p.to_string(), t);
+        }
+    }
+    history
+}
+
+fn switch_order<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<SwitchCandidate> {
+    let Some(current) = crate::current_provider(app).map(crate::session_provider_label) else {
+        return Vec::new();
+    };
+    rank_switch_targets(current, &switch_history(app, current))
+}
+
+fn switch_order_trace(order: &[SwitchCandidate]) -> String {
+    if order.is_empty() {
+        return "-".into();
+    }
+    order
+        .iter()
+        .map(|c| {
+            format!(
+                "{}:{}",
+                c.provider,
+                serde_json::to_value(c.reason)
+                    .ok()
+                    .and_then(|v| v.as_str().map(String::from))
+                    .unwrap_or_default()
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 // ---- Claude's context window -------------------------------------------------

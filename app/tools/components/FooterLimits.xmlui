@@ -40,19 +40,37 @@
       color="{window.__bramLimitsFooterColor(limits.value, $props.session, nowTick)}"
       value="{window.__bramLimitsFooterText(limits.value, $props.session, nowTick)}" />
     <!-- The little-i opens a modal, the footer's pattern (contextInfoDialog
-         in FooterSessionContext.xmlui); no tooltip.
+         in FooterSessionContext.xmlui); no tooltip. The dialog's own open
+         event asks Antigravity, so the handler stays one call.
          https://www.xmlui.org/docs/reference/components/ModalDialog -->
-    <Button icon="info" size="xs" variant="ghost"
-      onClick="refreshTick = refreshTick + 1; limitsDialog.open()" />
+    <Button icon="info" size="xs" variant="ghost" onClick="limitsDialog.open()" />
+    <!-- The switch target is the first agent with room in the host's
+         history order (switchOrder), not the emptiest (Jon, 2026-12-09).
+         Its own little-i says why, and names the agent picker for any
+         other choice. -->
     <Button
       when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick)}"
       label="{window.__bramLimitsSwitchLabel(limits.value, $props.session, nowTick)}"
       size="xs"
       variant="outlined"
       onClick="window.__bramSwitchAgent(window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick))" />
+    <Button
+      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick)}"
+      icon="info" size="xs" variant="ghost"
+      onClick="switchWhyDialog.open()" />
 
     <Theme maxWidth-ModalDialog="min(640px, 95vw)">
-    <ModalDialog id="limitsDialog" title="Usage limits">
+    <ModalDialog
+      id="switchWhyDialog"
+      title="{window.__bramLimitsSwitchWhyTitle(limits.value, $props.session, nowTick)}">
+      <VStack gap="$space-3" padding="$space-2" paddingTop="0">
+        <Markdown content="{window.__bramLimitsSwitchWhy(limits.value, $props.session, nowTick)}" />
+        <HStack>
+          <Button label="Got it" onClick="switchWhyDialog.close()" />
+        </HStack>
+      </VStack>
+    </ModalDialog>
+    <ModalDialog id="limitsDialog" title="Usage limits" onOpen="refreshTick = refreshTick + 1">
       <VStack gap="$space-3" padding="$space-2" paddingTop="0">
         <Markdown content="{window.__bramLimitsDialogLead(refreshLimits.inProgress)}" />
         <!-- One group per provider, one line per window, so rows stay one

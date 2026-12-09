@@ -120130,6 +120130,153 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
     }
 }
 
+// watcher-skips-database-files: a runtime database file is nothing the
+// app pane should reload for (the app wrote it; the app already knows), and
+// SQLite's journal, WAL and shm siblings appear and vanish on every
+// transaction. ~/cognitive-tours (2026-12-09 18:40:28Z): each save wrote
+// `dev.db-journal` at the repo root, and the watcher reloaded the pane.
+// Pure; the last path component is taken after folding both separators, so
+// a Windows spelling tests the same on every platform.
+fn watcher_is_runtime_data_file(path: &str) -> bool {
+    let name = path
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_ascii_lowercase();
+    let base = name
+        .strip_suffix("-journal")
+        .or_else(|| name.strip_suffix("-wal"))
+        .or_else(|| name.strip_suffix("-shm"))
+        .unwrap_or(&name);
+    base.ends_with(".db") || base.ends_with(".sqlite") || base.ends_with(".sqlite3")
+}
+
+// watcher-skips-database-files: the root `.gitignore`'s file patterns, the
+// two classes `gitignore_ignored_dir_names` leaves out: a root-relative
+// path (`prisma/dev.db`, `build/out/`; a line with `/` inside) and a
+// suffix glob (`*.log`). `?`, `[`, `**`, a mid-pattern `*` and negations
+// are still skipped: full gitignore semantics are `git check-ignore`'s,
+// and a process per event is more than the watcher's bursts can bear.
+// Read once at watcher start, like the directory names.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct GitignoreFilePatterns {
+    /// Root-relative, `/`-separated, no leading or trailing slash.
+    paths: Vec<String>,
+    /// Lower-case, with the dot: `.log`.
+    suffixes: Vec<String>,
+}
+
+fn gitignore_file_patterns(content: &str) -> GitignoreFilePatterns {
+    let mut out = GitignoreFilePatterns::default();
+    for raw in content.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        if line.contains('?') || line.contains('[') || line.contains('{') || line.contains("**") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("*.") {
+            if !rest.is_empty() && !rest.contains('*') && !rest.contains('/') {
+                let suffix = format!(".{}", rest.to_ascii_lowercase());
+                if !out.suffixes.contains(&suffix) {
+                    out.suffixes.push(suffix);
+                }
+            }
+            continue;
+        }
+        if line.contains('*') {
+            continue;
+        }
+        let path = line.trim_matches('/');
+        if path.is_empty() || !path.contains('/') {
+            // A single segment is a directory name, `gitignore_ignored_dir_names`'s.
+            continue;
+        }
+        if !out.paths.iter().any(|p| p == path) {
+            out.paths.push(path.to_string());
+        }
+    }
+    out
+}
+
+impl GitignoreFilePatterns {
+    /// `rel` is the path under the project root, with either separator.
+    fn matches(&self, rel: &str) -> bool {
+        let rel = rel.replace('\\', "/");
+        let rel = rel.trim_start_matches('/');
+        if self
+            .paths
+            .iter()
+            .any(|p| rel == p || rel.starts_with(&format!("{}/", p)))
+        {
+            return true;
+        }
+        let lower = rel.to_ascii_lowercase();
+        self.suffixes.iter().any(|s| lower.ends_with(s.as_str()))
+    }
+}
+
+#[cfg(test)]
+mod watcher_noise_tests {
+    use super::{gitignore_file_patterns, watcher_is_runtime_data_file};
+
+    #[test]
+    fn database_files_and_their_siblings_are_data() {
+        for p in [
+            "/Users/x/proj/dev.db",
+            "/Users/x/proj/dev.db-journal",
+            "/Users/x/proj/data/app.sqlite-wal",
+            "/Users/x/proj/App.SQLITE3-shm",
+            "C:\\Users\\x\\proj\\dev.db-journal",
+            "C:/Users/x/proj/prisma/dev.db",
+        ] {
+            assert!(watcher_is_runtime_data_file(p), "{}", p);
+        }
+    }
+
+    #[test]
+    fn source_and_config_files_are_not_data() {
+        for p in [
+            "/Users/x/proj/app/page.tsx",
+            "/Users/x/proj/db.ts",
+            "/Users/x/proj/schema.prisma",
+            "/Users/x/proj/notes-journal.md",
+            "C:\\Users\\x\\proj\\README.md",
+        ] {
+            assert!(!watcher_is_runtime_data_file(p), "{}", p);
+        }
+    }
+
+    #[test]
+    fn parses_paths_and_suffix_globs_and_skips_the_rest() {
+        let pats = gitignore_file_patterns(
+            "# comment\n\n*.log\n/prisma/dev.db\nprisma/dev.db-journal\nbuild/out/\n!keep.log\nnode_modules\n*.{a,b}\nfoo?.txt\n**/cache\nsrc/*.tmp\n",
+        );
+        assert_eq!(pats.suffixes, vec![".log".to_string()]);
+        assert_eq!(
+            pats.paths,
+            vec![
+                "prisma/dev.db".to_string(),
+                "prisma/dev.db-journal".to_string(),
+                "build/out".to_string()
+            ]
+        );
+    }
+
+    #[test]
+    fn matches_paths_as_files_or_prefixes_and_suffixes_anywhere() {
+        let pats = gitignore_file_patterns("*.log\nprisma/dev.db\nbuild/out/\n");
+        assert!(pats.matches("prisma/dev.db"));
+        assert!(pats.matches("build/out/index.js"));
+        assert!(pats.matches("build\\out\\index.js"));
+        assert!(pats.matches("logs/today.LOG"));
+        assert!(!pats.matches("prisma/dev.db-journal"));
+        assert!(!pats.matches("build/output.js"));
+        assert!(!pats.matches("src/log.ts"));
+    }
+}
+
 // preview-shim-hmr-websocket: the spawned project server's origin
 // (`http://localhost:<port>`), for the shim to redirect a page-origin
 // websocket to. None when no server is spawned: a static root index.html
@@ -121127,6 +121274,21 @@ pub fn run() {
                         ),
                     );
                 }
+                // watcher-skips-database-files: the file patterns too.
+                let gitignore_files = gitignore_file_patterns(
+                    &std::fs::read_to_string(proj_root_path.join(".gitignore")).unwrap_or_default(),
+                );
+                if bram_trace_enabled() {
+                    append_bram_trace_line(
+                        &app_handle,
+                        "watcher",
+                        &format!(
+                            "op=gitignore-files paths={} suffixes={}",
+                            gitignore_files.paths.len(),
+                            gitignore_files.suffixes.len()
+                        ),
+                    );
+                }
                 // issue-342: trailing-edge coalesce for git-status-changed. The
                 // 100ms path was tuned for human-speed atomic saves; a bulk
                 // change to NON-ignored tracked files can still burst, so emit
@@ -121293,6 +121455,32 @@ pub fn run() {
                                 || gitignore_dirs.iter().any(|g| name == g.as_str())
                         })
                     };
+                    // watcher-skips-database-files: why a project path is
+                    // noise, or None when it is the project's own change.
+                    // `ignored-dir` is the directory rule above; `data-file`
+                    // a runtime database and its journal, WAL or shm;
+                    // `gitignored-file` the root .gitignore's path or
+                    // suffix patterns. The git-status and right-pane gates
+                    // and the all-noise skip read it.
+                    let noise_reason = |p: &std::path::Path| -> Option<&'static str> {
+                        if in_ignored_dir(p) {
+                            return Some("ignored-dir");
+                        }
+                        let s = p.to_string_lossy();
+                        if watcher_is_runtime_data_file(&s) {
+                            return Some("data-file");
+                        }
+                        let rel = p
+                            .strip_prefix(&proj_root_path)
+                            .ok()
+                            .map(|r| r.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if !rel.is_empty() && gitignore_files.matches(&rel) {
+                            return Some("gitignored-file");
+                        }
+                        None
+                    };
+                    let is_noise = |p: &std::path::Path| noise_reason(p).is_some();
                     let trace_rel_path = |p: &std::path::Path| {
                         let rel = p
                             .strip_prefix(&proj_root_path)
@@ -121785,9 +121973,10 @@ pub fn run() {
                     // the project's .gitignore dir entries, issue-342). Commits
                     // refetches its log. Coalesced by the trailing-edge
                     // git-status debounce above, not emitted per event.
-                    let is_git_status_event = event.paths.iter().any(|p| {
-                        p.starts_with(&proj_root_path) && !in_ignored_dir(p)
-                    });
+                    let is_git_status_event = event
+                        .paths
+                        .iter()
+                        .any(|p| p.starts_with(&proj_root_path) && !is_noise(p));
                     if is_git_status_event {
                         trace_dispatch("git-status", &[]);
                         // issue-342: defer to the trailing-edge debounce above
@@ -121840,10 +122029,17 @@ pub fn run() {
                     // Skip events whose paths are entirely inside noisy or
                     // data-only directories. resources/ is data the DataSource
                     // polls; target/, .git/, node_modules/ are build/VCS noise.
-                    if event.paths.iter().all(|p| {
-                        p.starts_with(&proj_root_path) && in_ignored_dir(p)
-                    }) {
-                        trace_dispatch("skip", &[("reason", "ignored-dir".to_string())]);
+                    if event
+                        .paths
+                        .iter()
+                        .all(|p| p.starts_with(&proj_root_path) && is_noise(p))
+                    {
+                        let reason = event
+                            .paths
+                            .first()
+                            .and_then(|p| noise_reason(p))
+                            .unwrap_or("ignored-dir");
+                        trace_dispatch("skip", &[("reason", reason.to_string())]);
                         continue;
                     }
                     // Editors often write twice (atomic save). Debounce 100ms.
@@ -121882,7 +122078,7 @@ pub fn run() {
                     let is_in_project_change = event
                         .paths
                         .iter()
-                        .any(|p| p.starts_with(&proj_root_path) && !in_ignored_dir(p));
+                        .any(|p| p.starts_with(&proj_root_path) && !is_noise(p));
                     if is_tools_event {
                         trace_dispatch(
                             "tools-pane",
@@ -121940,7 +122136,7 @@ pub fn run() {
                                     // too.
                                     Some("foreign-agent-hint")
                                 } else if p.starts_with(&proj_root_path) {
-                                    Some("ignored-dir")
+                                    noise_reason(p).or(Some("ignored-dir"))
                                 } else {
                                     Some("outside-project")
                                 }

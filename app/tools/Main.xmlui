@@ -449,13 +449,18 @@
           <Text>path:</Text>
           <Text fontFamily="$fontFamily-monospace">{rpInfo.value.spawned.path}</Text>
         </HStack>
-        <HStack gap="$space-2" marginTop="$space-1">
+        <!-- server-reuse-counts-as-target-app: Bram can restart only a server
+             it spawned; one it found live and reused gets a line instead. -->
+        <HStack gap="$space-2" marginTop="$space-1" when="{rpInfo.value.serverOwned !== false}">
           <Button
             label="{restartServerAct.value &amp;&amp; restartServerAct.value.busy ? 'Restarting…' : 'Restart project server'}"
             enabled="{!(restartServerAct.value &amp;&amp; restartServerAct.value.busy)}"
             size="sm"
             onClick="window.__bramPaneAction('restartServer', '/__restart-server')" />
         </HStack>
+        <Text when="{rpInfo.value.serverOwned === false}" fontSize="$fontSize-sm" marginTop="$space-1">
+          Bram found this server already running and is using it. Restart it where it runs.
+        </Text>
       </VStack>
 
       <VStack

@@ -587,8 +587,12 @@ fn default_server_path() -> String {
 // project config. Killed on ExitRequested, or on hot-reload when the
 // declared command/cwd/port changes. Carries the spawn-time config so the
 // reload path can diff against the new file and decide whether to respawn.
+// server-reuse-counts-as-target-app: `child` is `None` for a server Bram
+// found already live on the configured port and reused. It is still the
+// project's server (the app button, the preview shim and the Target app
+// dialog read `config`), but Bram owns no process to kill or restart.
 struct SpawnedServer {
-    child: std::process::Child,
+    child: Option<std::process::Child>,
     config: ServerConfig,
 }
 
@@ -34599,21 +34603,49 @@ fn handle_project_config_reload<R: tauri::Runtime>(app_handle: &AppHandle<R>, pr
         if needs_respawn {
             if let Some(mut cur) = guard.take() {
                 port_changed = new_server.as_ref().map(|n| n.port) != Some(cur.config.port);
-                let pid = cur.child.id();
-                let _ = cur.child.kill();
-                let _ = cur.child.wait();
-                eprintln!("[server] killed pid={} on config reload", pid);
+                match cur.child.take() {
+                    Some(mut child) => {
+                        let pid = child.id();
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        eprintln!("[server] killed pid={} on config reload", pid);
+                    }
+                    // server-reuse-counts-as-target-app: a reused server
+                    // isn't ours to kill; only the record goes.
+                    None => eprintln!(
+                        "[server] reused server on port {} left running on config reload",
+                        cur.config.port
+                    ),
+                }
             }
             if let Some(cfg) = new_server.as_ref() {
-                match spawn_project_server(cfg, proj_root) {
-                    Ok(child) => {
-                        *guard = Some(SpawnedServer {
-                            child,
-                            config: cfg.clone(),
-                        });
-                        spawned = true;
+                // As at startup: a port already serving is reused, not
+                // fought over (server-reuse-counts-as-target-app).
+                if matches!(probe_port_http(cfg.port, &cfg.path), PortStatus::Live) {
+                    eprintln!(
+                        "[server] port {} is live on config reload; reusing",
+                        cfg.port
+                    );
+                    append_bram_trace_line(
+                        app_handle,
+                        "server",
+                        &format!("op=reuse-live port={}", cfg.port),
+                    );
+                    *guard = Some(SpawnedServer {
+                        child: None,
+                        config: cfg.clone(),
+                    });
+                } else {
+                    match spawn_project_server(cfg, proj_root) {
+                        Ok(child) => {
+                            *guard = Some(SpawnedServer {
+                                child: Some(child),
+                                config: cfg.clone(),
+                            });
+                            spawned = true;
+                        }
+                        Err(e) => eprintln!("[server] respawn failed: {}", e),
                     }
-                    Err(e) => eprintln!("[server] respawn failed: {}", e),
                 }
             }
         }
@@ -99375,6 +99407,11 @@ fn route_request<R: tauri::Runtime>(
             app_candidate: Option<AppCandidate>,
             #[serde(rename = "webSigns")]
             web_signs: bool,
+            // server-reuse-counts-as-target-app: whether Bram spawned the
+            // project server (it can restart it) or found it live and
+            // reused it (it can't).
+            #[serde(rename = "serverOwned")]
+            server_owned: bool,
         }
         // Computed before taking the locks below: it takes them itself.
         let browser_url = target_app_browser_url(app);
@@ -99403,6 +99440,7 @@ fn route_request<R: tauri::Runtime>(
             app_defined,
             app_candidate,
             web_signs,
+            server_owned: spawned_guard.as_ref().is_some_and(|s| s.child.is_some()),
         };
         let body = serde_json::to_vec(&info).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
@@ -99434,16 +99472,34 @@ fn route_request<R: tauri::Runtime>(
                 );
             };
 
-            let old_pid = spawned.child.id();
-            let _ = spawned.child.kill();
-            let _ = spawned.child.wait();
+            // server-reuse-counts-as-target-app: a server Bram found live and
+            // reused has no process of ours to restart. Keep the record and
+            // say so in plain words.
+            let Some(mut child) = spawned.child.take() else {
+                *guard = Some(spawned);
+                let body = serde_json::json!({
+                    "ok": false,
+                    "error": format!(
+                        "The server on port {} was not started by Bram. Restart it where it runs, then reopen the app.",
+                        cfg.port
+                    ),
+                });
+                return (
+                    409,
+                    "application/json; charset=utf-8",
+                    serde_json::to_vec(&body).unwrap_or_default(),
+                );
+            };
+            let old_pid = child.id();
+            let _ = child.kill();
+            let _ = child.wait();
             eprintln!("[server] killed pid={} on manual restart", old_pid);
 
             match spawn_project_server(&cfg, &proj_root) {
                 Ok(child) => {
                     let pid = child.id();
                     *guard = Some(SpawnedServer {
-                        child,
+                        child: Some(child),
                         config: cfg.clone(),
                     });
                     (cfg, pid)
@@ -121328,6 +121384,21 @@ pub fn run() {
                             "[server] port {} is live (HTTP responsive); reusing (skipping spawn of `{}`)",
                             cfg.port, cfg.command
                         );
+                        // server-reuse-counts-as-target-app: the reused
+                        // server is the project's server, so record it (with
+                        // no child of ours), else the app button, the preview
+                        // shim and the Target app dialog see no server at all
+                        // (Jon, 2026-12-09).
+                        append_bram_trace_line(
+                            app.handle(),
+                            "server",
+                            &format!("op=reuse-live port={}", cfg.port),
+                        );
+                        *app.state::<SpawnedServerState>().0.lock().unwrap() =
+                            Some(SpawnedServer {
+                                child: None,
+                                config: cfg.clone(),
+                            });
                         (right_pane_external.clone(), external_origin.clone())
                     }
                     PortStatus::Unresponsive(reason) => {
@@ -121361,7 +121432,7 @@ pub fn run() {
                                 Ok(child) => {
                                     *app.state::<SpawnedServerState>().0.lock().unwrap() =
                                         Some(SpawnedServer {
-                                            child,
+                                            child: Some(child),
                                             config: cfg.clone(),
                                         });
                                     if !wait_for_port(cfg.port, 5000) {
@@ -122709,18 +122780,32 @@ fn shutdown_children<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
         let state = app.state::<SpawnedServerState>();
         let mut guard = state.0.lock().unwrap();
         if let Some(mut spawned) = guard.take() {
-            let pid = spawned.child.id();
-            // issue-341: group kill + sidecar cleanup, not a
-            // bare pid kill — compound sh -c commands leave the
-            // real server as a grandchild.
-            kill_server_group(pid, project_root(Some(app)).as_deref());
-            let _ = spawned.child.wait();
-            eprintln!("[server] op=exit-kill pid={} via={}", pid, via);
-            append_bram_trace_line(
-                app,
-                "server",
-                &format!("op=exit-kill pid={} via={}", pid, via),
-            );
+            match spawned.child.take() {
+                Some(mut child) => {
+                    let pid = child.id();
+                    // issue-341: group kill + sidecar cleanup, not a
+                    // bare pid kill — compound sh -c commands leave the
+                    // real server as a grandchild.
+                    kill_server_group(pid, project_root(Some(app)).as_deref());
+                    let _ = child.wait();
+                    eprintln!("[server] op=exit-kill pid={} via={}", pid, via);
+                    append_bram_trace_line(
+                        app,
+                        "server",
+                        &format!("op=exit-kill pid={} via={}", pid, via),
+                    );
+                }
+                // server-reuse-counts-as-target-app: not ours to kill.
+                None => {
+                    let port = spawned.config.port;
+                    eprintln!("[server] op=exit-skip-reused port={} via={}", port, via);
+                    append_bram_trace_line(
+                        app,
+                        "server",
+                        &format!("op=exit-skip-reused port={} via={}", port, via),
+                    );
+                }
+            }
         }
     }
     hangup_pty_jobs(app, via);

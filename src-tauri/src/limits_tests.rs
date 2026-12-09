@@ -20,9 +20,9 @@ fn claude_statusline_maps_both_windows_and_resets() {
     let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
     let result = claude_reading(&data);
     assert_eq!(result.windows.len(), 2);
-    assert_eq!(result.windows[0].label, "5h");
+    assert_eq!(result.windows[0].label, "5-hour");
     assert_eq!(result.windows[0].used_percent, 25.0);
-    assert_eq!(result.windows[1].label, "weekly");
+    assert_eq!(result.windows[1].label, "Weekly");
     assert!(result.windows[0].resets_at_ms.is_some());
 }
 
@@ -149,10 +149,10 @@ fn claude_statusline_accepts_the_documented_payload_shape() {
     let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
     let result = claude_reading(&data);
     assert_eq!(result.windows.len(), 2);
-    assert_eq!(result.windows[0].label, "5h");
+    assert_eq!(result.windows[0].label, "5-hour");
     assert_eq!(result.windows[0].used_percent, 23.5);
     assert_eq!(result.windows[0].resets_at_ms, Some(1_738_425_600_000));
-    assert_eq!(result.windows[1].label, "weekly");
+    assert_eq!(result.windows[1].label, "Weekly");
     assert_eq!(result.windows[1].resets_at_ms, Some(1_738_857_600_000));
 }
 
@@ -289,8 +289,118 @@ fn codex_rollout_reading_takes_the_last_rate_limits_line() {
     let r = codex_reading_from_text(text).unwrap();
     assert_eq!(r.plan.as_deref(), Some("free"));
     assert_eq!(r.windows.len(), 1);
-    assert_eq!(r.windows[0].label, "monthly");
+    assert_eq!(r.windows[0].label, "Monthly");
+    assert_eq!(r.windows[0].group, None);
     assert_eq!(r.windows[0].used_percent, 23.0);
     assert_eq!(r.windows[0].resets_at_ms, Some(1_798_844_574_000));
     assert!(r.as_of_ms.is_some());
+}
+
+// A live payload, captured 2026-12-09 from Claude Code 2.1.340 by a
+// throwaway session whose statusLine wrote its input to a file (paths and
+// ids replaced). The documented-shape test above is from the docs; this one
+// is what Claude actually sends.
+const CLAUDE_LIVE_PAYLOAD: &str = r#"{"session_id":"s-live","transcript_path":"/tmp/t.jsonl","cwd":"/tmp/project","scratchpad_dir":"/tmp/scratch","prompt_id":"p1","effort":{"level":"medium"},"session_name":"Single word reply","model":{"id":"claude-opus-5-5","display_name":"Opus 5.5"},"workspace":{"current_dir":"/tmp/project","project_dir":"/tmp/project","added_dirs":[]},"version":"2.1.340","output_style":{"name":"default"},"cost":{"total_cost_usd":0.1858152,"total_duration_ms":9976,"total_api_duration_ms":1092,"total_lines_added":0,"total_lines_removed":0},"context_window":{"total_input_tokens":39521,"total_output_tokens":4,"context_window_size":1000000,"current_usage":{"input_tokens":2,"output_tokens":4,"cache_creation_input_tokens":22782,"cache_read_input_tokens":16737},"used_percentage":10,"remaining_percentage":90},"exceeds_200k_tokens":false,"prompt_cache":{"warm":true,"caching_observed":true,"ttl":"1h","expires_at":1796847409,"requests":1,"misses":0,"expected_rebuilds":0,"hit_ratio":0.42349636901900256,"cache_write_tokens":22782,"miss_recache_tokens":0,"last_miss_at":null,"last_miss_cause":null,"miss_causes":{},"recache_tokens_if_cold":39521},"fast_mode":false,"thinking":{"enabled":true},"rate_limits":{"five_hour":{"used_percentage":4,"resets_at":1796859600},"seven_day":{"used_percentage":9,"resets_at":1797246000}}}"#;
+
+#[test]
+fn claude_live_payload_gives_both_windows() {
+    let data: ClaudeStatus = serde_json::from_str(CLAUDE_LIVE_PAYLOAD).unwrap();
+    let r = claude_reading(&data);
+    assert_eq!(r.session_id.as_deref(), Some("s-live"));
+    let got: Vec<_> = r
+        .windows
+        .iter()
+        .map(|w| (w.label.as_str(), w.used_percent, w.resets_at_ms))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            ("5-hour", 4.0, Some(1_796_859_600_000)),
+            ("Weekly", 9.0, Some(1_797_246_000_000)),
+        ]
+    );
+}
+
+// Finding 5: a payload without the 5-hour window keeps the stored one (with
+// its own reading time) instead of erasing it; an expired one is dropped.
+#[test]
+fn a_claude_payload_missing_a_window_keeps_the_stored_one() {
+    let now = 1_796_850_000_000;
+    let stored_window = |minutes, used, reset| LimitWindow {
+        label: window_name(minutes),
+        window_minutes: Some(minutes),
+        used_percent: used,
+        resets_at_ms: Some(reset),
+        ..Default::default()
+    };
+    let stored = ProviderLimits {
+        provider: "claude".into(),
+        windows: vec![
+            stored_window(300, 40.0, now + 3_600_000),
+            stored_window(10080, 10.0, now + 86_400_000),
+        ],
+        ..Default::default()
+    };
+    let data: ClaudeStatus = serde_json::from_str(
+        r#"{"session_id":"s","rate_limits":{"seven_day":{"used_percentage":12,"resets_at":1797246000}}}"#,
+    )
+    .unwrap();
+    let merged = merge_claude(Some(&stored), claude_reading(&data), now);
+    let got: Vec<_> = merged
+        .windows
+        .iter()
+        .map(|w| (w.label.as_str(), w.used_percent))
+        .collect();
+    assert_eq!(got, [("5-hour", 40.0), ("Weekly", 12.0)]);
+
+    let expired = ProviderLimits {
+        windows: vec![stored_window(300, 40.0, now - 1)],
+        ..stored
+    };
+    let merged = merge_claude(Some(&expired), claude_reading(&data), now);
+    assert_eq!(merged.windows.len(), 1);
+}
+
+// Finding 6: a zero reset is "none", and an Antigravity pool the account
+// doesn't have (0% used, epoch reset) isn't listed.
+#[test]
+fn a_zero_reset_means_none_and_an_absent_antigravity_pool_is_left_out() {
+    assert_eq!(
+        window("x".into(), None, None, 5.0, Some(0)).resets_at_ms,
+        None
+    );
+    let fixture = serde_json::json!({"command":{"data":{"groups":[
+        {"name":"Gemini Models","buckets":[{"window":"weekly","remaining_fraction":0.75,"reset_time":"2026-12-09T22:53:43Z"}]},
+        {"name":"Claude and GPT models","buckets":[{"window":"weekly","remaining_fraction":1.0,"reset_time":"1970-01-01T00:00:00Z"}]}
+    ]}}});
+    let windows = antigravity_windows(&fixture);
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].group.as_deref(), Some("Gemini Models"));
+}
+
+// Finding 8: an empty `rate_limits` doesn't hide an older real reading.
+#[test]
+fn an_empty_codex_rate_limits_line_does_not_end_the_search() {
+    let text = concat!(
+        r#"{"timestamp":"2026-12-02T20:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":10.0,"window_minutes":300,"resets_at":1798844574}}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-02T21:00:00Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":null,"secondary":null}}}"#,
+    );
+    let r = codex_reading_from_text(text).unwrap();
+    assert_eq!(r.windows.len(), 1);
+    assert_eq!(r.windows[0].label, "5-hour");
+}
+
+// Finding 3: output larger than a pipe buffer must not block the child
+// until the timeout.
+#[cfg(unix)]
+#[test]
+fn a_large_output_is_read_while_the_command_runs() {
+    let mut command = std::process::Command::new("/bin/sh");
+    command.args(["-c", "head -c 1000000 /dev/zero"]);
+    let started = std::time::Instant::now();
+    let (status, bytes) = run_with_timeout(command, std::time::Duration::from_secs(10)).unwrap();
+    assert!(status.success());
+    assert_eq!(bytes.len(), 1_000_000);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

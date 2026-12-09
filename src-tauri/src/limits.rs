@@ -129,6 +129,23 @@ fn reset_passed(reset: Option<i64>, now: i64) -> bool {
     reset.is_some_and(|r| r <= now)
 }
 
+/// The window's name as the pane shows it: "5-hour", "Weekly", "Monthly".
+/// Not `quota_window_label`'s "5h"/"weekly", which are trace keys.
+fn window_name(minutes: u64) -> String {
+    match crate::token_accounting::quota_window_label(minutes).as_str() {
+        "5h" => "5-hour".into(),
+        "weekly" => "Weekly".into(),
+        "monthly" => "Monthly".into(),
+        other => other.into(),
+    }
+}
+
+/// A reset time of zero or before is a provider's "none" (Antigravity sends
+/// the epoch for a pool the account doesn't have), not a reset in 1970.
+fn real_reset(reset: Option<i64>) -> Option<i64> {
+    reset.filter(|r| *r > 0)
+}
+
 fn window(
     label: String,
     group: Option<String>,
@@ -136,6 +153,7 @@ fn window(
     used: f64,
     reset: Option<i64>,
 ) -> LimitWindow {
+    let reset = real_reset(reset);
     LimitWindow {
         label,
         group,
@@ -363,6 +381,10 @@ static CODEX_CACHE: OnceLock<Mutex<Option<(CodexKey, ProviderLimits)>>> = OnceLo
 /// file: token_count events are frequent, so the tail almost always holds one.
 const CODEX_TAIL_BYTES: u64 = 512 * 1024;
 
+/// Rollouts read, newest first, before giving up on finding a reading: a
+/// reading older than this many sessions is too stale to show.
+const CODEX_ROLLOUTS_SEARCHED: usize = 20;
+
 fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
     for line in text.lines().rev() {
         if !line.contains("\"rate_limits\"") {
@@ -374,10 +396,12 @@ fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
         let Some(limits) = v.pointer("/payload/rate_limits").filter(|l| l.is_object()) else {
             continue;
         };
-        return Some(codex_reading(
-            limits,
-            v.get("timestamp").and_then(|x| x.as_str()),
-        ));
+        // An empty `rate_limits` (no primary or secondary) says nothing
+        // about the quota, so keep looking further back.
+        let reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));
+        if !reading.windows.is_empty() {
+            return Some(reading);
+        }
     }
     None
 }
@@ -398,15 +422,14 @@ fn codex_reading(v: &serde_json::Value, timestamp: Option<&str>) -> ProviderLimi
         let Some(used) = w.get("used_percent").and_then(|x| x.as_f64()) else {
             continue;
         };
-        let label = minutes
-            .map(crate::token_accounting::quota_window_label)
-            .unwrap_or_else(|| slot.into());
+        // The slot name (`primary`/`secondary`) is Codex's field name, not
+        // something the reader needs, so it isn't shown.
+        let label = minutes.map(window_name).unwrap_or_else(|| "Usage".into());
         let reset = w
             .get("resets_at")
             .and_then(|x| x.as_i64())
             .map(|s| s.saturating_mul(1000));
-        out.windows
-            .push(window(label, Some(slot.into()), minutes, used, reset));
+        out.windows.push(window(label, None, minutes, used, reset));
     }
     out
 }
@@ -445,7 +468,7 @@ fn codex() -> ProviderLimits {
         .collect();
     stamped.sort_by(|a, b| b.0.cmp(&a.0));
     let cache = CODEX_CACHE.get_or_init(|| Mutex::new(None));
-    for (modified, len, path) in stamped {
+    for (modified, len, path) in stamped.into_iter().take(CODEX_ROLLOUTS_SEARCHED) {
         let key: CodexKey = (path.clone(), len, modified);
         if let Ok(g) = cache.lock() {
             if let Some((k, r)) = g.as_ref() {
@@ -495,17 +518,47 @@ fn claude_reading(data: &ClaudeStatus) -> ProviderLimits {
         ..Default::default()
     };
     if let Some(r) = &data.rate_limits {
-        for (name, minutes, w) in [("5h", 300, &r.five_hour), ("weekly", 10080, &r.seven_day)] {
+        for (minutes, w) in [(300, &r.five_hour), (10080, &r.seven_day)] {
             if let Some(w) = w {
                 if let Some(used) = w.used_percentage {
                     let reset = resets_at_ms(w.resets_at.as_ref());
-                    out.windows
-                        .push(window(name.into(), None, Some(minutes), used, reset));
+                    out.windows.push(window(
+                        window_name(minutes),
+                        None,
+                        Some(minutes),
+                        used,
+                        reset,
+                    ));
                 }
             }
         }
     }
     out
+}
+
+/// A payload without one of Claude's windows doesn't say the window is gone
+/// (a live capture, Claude Code 2.1.340, carried both; nothing shows what an
+/// absent one means), so the stored window is kept, still marked with the
+/// reading time it came from. A stored window whose reset has passed is
+/// dropped: its number no longer describes anything.
+fn merge_claude(
+    stored: Option<&ProviderLimits>,
+    mut next: ProviderLimits,
+    now: i64,
+) -> ProviderLimits {
+    let Some(stored) = stored else { return next };
+    for old in &stored.windows {
+        let present = next
+            .windows
+            .iter()
+            .any(|w| w.window_minutes == old.window_minutes);
+        let still_current = old.resets_at_ms.is_some_and(|r| r > now);
+        if !present && still_current {
+            next.windows.push(old.clone());
+        }
+    }
+    next.windows.sort_by_key(|w| w.window_minutes);
+    next
 }
 
 fn claude_placeholder() -> ProviderLimits {
@@ -527,7 +580,9 @@ fn opencode() -> ProviderLimits {
     };
     let hit = conn
         .prepare(
-            "SELECT time_created, data FROM session_message WHERE type='assistant' ORDER BY time_created DESC LIMIT 1000",
+            // Narrow to rows that can hold a limit error before LIMIT, so a
+            // limit still in force isn't pushed out by newer replies.
+            "SELECT time_created, data FROM session_message WHERE type='assistant' AND data LIKE '%retryAfterMs%' ORDER BY time_created DESC LIMIT 1000",
         )
         .ok()
         .and_then(|mut stmt| {
@@ -540,6 +595,16 @@ fn opencode() -> ProviderLimits {
             })
         });
     opencode_from_hit(hit, now_ms(), None)
+}
+
+/// An OpenCode turn ended (or failed) in this window. OpenCode's database is
+/// machine-wide, so every window reads the limit itself; storing a reading
+/// that is limited only signals the other windows to read again.
+pub fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let reading = opencode();
+    if reading.limited.is_some() {
+        publish(app, &reading, false);
+    }
 }
 
 /// OpenCode's newest limit error, as a reading. A limit whose retry time has
@@ -604,6 +669,11 @@ fn antigravity_windows(v: &serde_json::Value) -> Vec<LimitWindow> {
                 .get("reset_time")
                 .and_then(|x| x.as_str())
                 .and_then(parse_iso_ms);
+            // A pool at 0% whose reset is the epoch is one the account
+            // doesn't have (a free account's "Claude and GPT models").
+            if remaining >= 1.0 && reset.is_some_and(|r| r <= 0) {
+                continue;
+            }
             let label = b
                 .get("window")
                 .and_then(|x| x.as_str())
@@ -630,6 +700,71 @@ fn antigravity_placeholder() -> ProviderLimits {
     }
 }
 
+/// `agy -p /usage --output-format json`. On Windows, npm installs `agy` as a
+/// `.cmd` shim, which `Command::new` can't run, so it goes through
+/// `cmd.exe /d /c` with no console window, like the other CLI probes.
+fn agy_usage_command() -> std::process::Command {
+    let args = ["-p", "/usage", "--output-format", "json"];
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut command = std::process::Command::new("cmd.exe");
+        command.args(["/d", "/c", "agy"]).args(args);
+        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        command
+    }
+    #[cfg(not(windows))]
+    {
+        let mut command = std::process::Command::new("agy");
+        command.args(args);
+        command
+    }
+}
+
+/// Run `command` and collect its stdout, killing it after `limit`. Stdout is
+/// drained on its own thread while waiting: read only after exit, an output
+/// larger than the pipe buffer would block the child until the timeout.
+fn run_with_timeout(
+    mut command: std::process::Command,
+    limit: std::time::Duration,
+) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let mut stdout = child.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(out) = stdout.as_mut() {
+            let _ = out.read_to_end(&mut bytes);
+        }
+        bytes
+    });
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(status) => break status,
+            None if started.elapsed() < limit => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            None => {
+                let _ = child.kill();
+                let _ = child.wait();
+                // Not joined: through `cmd.exe` the real `agy` can outlive
+                // the kill and hold the pipe open; the reader ends with it.
+                drop(reader);
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "timed out",
+                ));
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    Ok((status, bytes))
+}
+
 /// Run `agy /usage` (up to 30 s). Only Refresh does this; a plain read uses
 /// the shared reading.
 fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
@@ -639,44 +774,19 @@ fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
         as_of_ms: Some(now_ms()),
         ..Default::default()
     };
-    let started = std::time::Instant::now();
-    let child = std::process::Command::new("agy")
-        .args(["-p", "/usage", "--output-format", "json"])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .spawn();
-    let output = match child {
-        Ok(mut child) => loop {
-            match child.try_wait() {
-                Ok(Some(_)) => break child.wait_with_output(),
-                Ok(None) if started.elapsed() < std::time::Duration::from_secs(30) => {
-                    std::thread::sleep(std::time::Duration::from_millis(50));
-                }
-                Ok(None) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "agy /usage timed out",
-                    ));
-                }
-                Err(e) => break Err(e),
-            }
-        },
-        Err(e) => Err(e),
-    };
+    let output = run_with_timeout(agy_usage_command(), std::time::Duration::from_secs(30));
     match output {
-        Ok(o) if o.status.success() => match serde_json::from_slice::<serde_json::Value>(&o.stdout)
-        {
-            Ok(v) => {
-                out.windows = antigravity_windows(&v);
-                if out.windows.is_empty() {
-                    out.unavailable = Some("agy returned no usage buckets".into());
+        Ok((status, stdout)) if status.success() => {
+            match serde_json::from_slice::<serde_json::Value>(&stdout) {
+                Ok(v) => {
+                    out.windows = antigravity_windows(&v);
+                    if out.windows.is_empty() {
+                        out.unavailable = Some("agy returned no usage buckets".into());
+                    }
                 }
+                Err(_) => out.unavailable = Some("agy returned invalid usage JSON".into()),
             }
-            Err(_) => out.unavailable = Some("agy returned invalid usage JSON".into()),
-        },
+        }
         Ok(_) => out.unavailable = Some("agy /usage failed or requires sign-in".into()),
         Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
             out.unavailable = Some("agy /usage timed out after 30 seconds".into())
@@ -734,17 +844,23 @@ pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, 
     let Ok(data) = serde_json::from_slice::<ClaudeStatus>(body) else {
         return (400, b"{\"error\":\"invalid statusLine JSON\"}".to_vec());
     };
-    let reading = claude_reading(&data);
-    if let Some(id) = &data.session_id {
-        crate::append_bram_trace_line(
-            app,
-            "limits",
-            &format!("op=claude-post provider=claude session={}", id),
-        );
-    }
-    if !reading.windows.is_empty() {
-        publish(app, &reading, false);
-    }
+    let fresh = claude_reading(&data);
+    crate::append_bram_trace_line(
+        app,
+        "limits",
+        &format!(
+            "op=claude-post provider=claude session={} windows={}",
+            data.session_id.as_deref().unwrap_or("-"),
+            fresh.windows.len()
+        ),
+    );
+    let reading = if fresh.windows.is_empty() {
+        fresh
+    } else {
+        let merged = merge_claude(read_shared("claude").as_ref(), fresh, now_ms());
+        publish(app, &merged, false);
+        merged
+    };
     (200, serde_json::to_vec(&reading).unwrap_or_default())
 }
 

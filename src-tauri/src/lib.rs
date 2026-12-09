@@ -27665,21 +27665,28 @@ fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
         if launch.provider == "claude" {
             let root = project_root(Some(&launch.app));
             let user_statusline = root.as_deref().and_then(claude_user_statusline_command);
-            launch.command =
-                claude_limits_launch_command(&launch.command, user_statusline.as_deref());
+            let relayed = claude_limits_launch_for(
+                &launch.command,
+                user_statusline.as_deref(),
+                root.as_deref(),
+            );
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     &launch.app,
                     "limits",
                     &format!(
-                        "op=launch-flag provider=claude chained={}",
+                        "op=launch-flag provider=claude chained={} relay={}",
                         if user_statusline.is_some() {
                             "yes"
                         } else {
                             "no"
-                        }
+                        },
+                        if relayed.is_some() { "yes" } else { "no" }
                     ),
                 );
+            }
+            if let Some(command) = relayed {
+                launch.command = command;
             }
         }
         run_agent_launch(launch)
@@ -32617,8 +32624,8 @@ fn claude_user_statusline_command(project: &Path) -> Option<String> {
 /// that lands in the wrong command, so the relay never starts and no Claude
 /// reading is ever stored. Falls back to appending when the command doesn't
 /// start with a bare `claude` word (an env prefix or a wrapper script).
-fn with_claude_settings(command: &str, settings: &str) -> String {
-    let flag = format!("--settings {}", shell_single_quote(settings));
+fn with_claude_settings(command: &str, quoted_value: &str) -> String {
+    let flag = format!("--settings {quoted_value}");
     match command.trim_start().strip_prefix("claude") {
         Some("") => format!("claude {flag}"),
         Some(rest) if rest.starts_with(char::is_whitespace) => format!("claude {flag}{rest}"),
@@ -32626,24 +32633,73 @@ fn with_claude_settings(command: &str, settings: &str) -> String {
     }
 }
 
-fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) -> String {
+/// The statusLine command Claude Code runs after each reply: post its input
+/// to this window's Limits route in the background, then hand the same input
+/// to the user's own statusLine. It is POSIX shell on every platform: Claude
+/// Code runs statusLine commands through its own shell (Git Bash on Windows),
+/// not through the terminal Bram typed the launch into.
+fn claude_limits_statusline_command(user_statusline: Option<&str>) -> String {
     let mut statusline_command = String::from(
         "input=$(cat); (printf '%s' \"$input\" | curl -4 -s -m 2 -X POST --data-binary @- \"http://127.0.0.1:${BRAM_PORT}/__limits/claude\") >/dev/null 2>&1 &",
     );
     if let Some(user_command) = user_statusline {
-        // Through `sh -c`, so a command with `;`, `&&` or `|` gets the
-        // input as a whole, not only in its first part.
-        statusline_command.push_str("; printf '%s' \"$input\" | sh -c ");
+        // A newline, not `;`, after the backgrounded relay: `&;` is a syntax
+        // error, and then neither the relay nor the user's line runs (PR
+        // #524 review, finding 1). Through `sh -c`, so a command with `;`,
+        // `&&` or `|` gets the input as a whole, not only its first part.
+        statusline_command.push_str("\nprintf '%s' \"$input\" | sh -c ");
         statusline_command.push_str(&shell_single_quote(user_command));
     }
-    let settings = serde_json::json!({
+    statusline_command
+}
+
+fn claude_limits_settings_json(user_statusline: Option<&str>) -> String {
+    serde_json::json!({
         "statusLine": {
             "type": "command",
-            "command": statusline_command,
+            "command": claude_limits_statusline_command(user_statusline),
         }
     })
-    .to_string();
-    with_claude_settings(command, &settings)
+    .to_string()
+}
+
+/// macOS and Linux: the settings inline, single-quoted for the POSIX shell
+/// the launch is typed into.
+fn claude_limits_launch_command(command: &str, user_statusline: Option<&str>) -> String {
+    let settings = claude_limits_settings_json(user_statusline);
+    with_claude_settings(command, &shell_single_quote(&settings))
+}
+
+/// Windows: the terminal is PowerShell, which neither reads POSIX quoting
+/// nor reliably passes a JSON argument's double quotes to a native program
+/// (PR #524 review, finding 2). So the settings go in a file, and the launch
+/// names its path, single-quoted the PowerShell way (`'` doubled).
+fn claude_limits_file_launch_command(command: &str, settings_path: &str) -> String {
+    let quoted = format!("'{}'", settings_path.replace('\'', "''"));
+    with_claude_settings(command, &quoted)
+}
+
+/// The launch command with Bram's statusLine relay added. On Windows the
+/// settings are written to `<state>/claude-statusline-settings.json`; if
+/// that write fails, the launch goes ahead without the relay rather than
+/// with a flag PowerShell would mangle.
+fn claude_limits_launch_for(
+    command: &str,
+    user_statusline: Option<&str>,
+    root: Option<&Path>,
+) -> Option<String> {
+    if cfg!(windows) {
+        let dir = bram_state_dir(root?);
+        std::fs::create_dir_all(&dir).ok()?;
+        let path = dir.join("claude-statusline-settings.json");
+        atomic_write_text(&path, &claude_limits_settings_json(user_statusline)).ok()?;
+        Some(claude_limits_file_launch_command(
+            command,
+            &path.to_string_lossy(),
+        ))
+    } else {
+        Some(claude_limits_launch_command(command, user_statusline))
+    }
 }
 
 // Resume a specific past session for `provider`, using each CLI's own
@@ -32837,7 +32893,8 @@ fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider 
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
-        claude_limits_launch_command, fresh_session_at_launch, merge_settings_into_config,
+        claude_limits_file_launch_command, claude_limits_launch_command,
+        claude_limits_statusline_command, fresh_session_at_launch, merge_settings_into_config,
         new_session_launch_command, provider_identity_for_policy_none,
         resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
         startup_policy_from_shell, AgentStartupPolicy, FolderModeState, ProjectConfig,
@@ -33056,6 +33113,41 @@ mod agent_startup_policy_tests {
         assert!(launch.contains("--verbose; echo done"));
         assert_eq!(launch.matches("--settings").count(), 1);
         assert!(launch.find("--settings").unwrap() < launch.find("echo done").unwrap());
+    }
+
+    // PR #524 review, finding 1: `&;` after the backgrounded relay was a
+    // syntax error, so neither the relay nor the user's statusLine ran. A
+    // substring test can't see that; the shell's own parser can.
+    #[cfg(unix)]
+    #[test]
+    fn claude_limits_commands_parse_as_shell() {
+        let parses = |script: &str| {
+            std::process::Command::new("/bin/sh")
+                .args(["-n", "-c", script])
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        for user in [None, Some("my-statusline --color blue; echo done")] {
+            let statusline = claude_limits_statusline_command(user);
+            assert!(parses(&statusline), "statusLine: {statusline}");
+            let launch = claude_limits_launch_command("claude --continue", user);
+            assert!(parses(&launch), "launch: {launch}");
+        }
+    }
+
+    // Finding 2: on Windows the launch is typed into PowerShell, so the
+    // settings travel as a file path, quoted the PowerShell way.
+    #[test]
+    fn claude_limits_windows_launch_names_a_powershell_quoted_settings_file() {
+        let launch = claude_limits_file_launch_command(
+            "claude --resume abc",
+            r"C:\Users\O'Brien\proj\.bram\claude-statusline-settings.json",
+        );
+        assert_eq!(
+            launch,
+            r"claude --settings 'C:\Users\O''Brien\proj\.bram\claude-statusline-settings.json' --resume abc"
+        );
+        assert!(!launch.contains("'\\''"));
     }
 
     #[test]
@@ -114095,6 +114187,8 @@ fn opencode_note_failure<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms
         .and_then(|c| opencode_failure_text_in(&c, sid))
         .unwrap_or_else(|| "unknown: the model call failed".to_string());
     agent_note_api_error(app, "opencode", &text, at_ms);
+    // A limit hit fails the turn: tell every window's Limits reading.
+    limits::opencode_turn_ended(app);
 }
 
 fn opencode_note_delivered_prompt<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str) {
@@ -114161,6 +114255,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
     opencode_set_retry(app, None);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
     token_accounting::sample_opencode_turn_end(app, sid);
+    limits::opencode_turn_ended(app);
     emit_session_context_changed(app);
     clear_opencode_prompt_claims(app, "opencode-turn-ended", None);
     // search-index-opencode-sessions: no watcher sees OpenCode's database, so

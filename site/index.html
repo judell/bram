@@ -54,6 +54,13 @@
   table.links td { padding: 6px 12px 6px 0; vertical-align: top; }
   table.links td.date { white-space: nowrap; color: var(--muted); font-variant-numeric: tabular-nums; }
   table.links td.src { color: var(--muted); font-style: italic; overflow-wrap: anywhere; padding-right: 0; text-align: right; }
+  /* A video link's duration, "(3m)", opens with Lucide's tv-minimal-play,
+     inside the parentheses, drawn in the link's own color (a mask over
+     currentColor; an <img> couldn't take it). */
+  .video::before { content: ""; display: inline-block; width: 1em; height: 1em;
+    margin-right: 0.25em; vertical-align: -0.15em; background-color: currentColor;
+    -webkit-mask: url(icons/tv-minimal-play.svg) center / contain no-repeat;
+    mask: url(icons/tv-minimal-play.svg) center / contain no-repeat; }
   @media (max-width: 560px) { table.links col.src { width: 0; } table.links td.src { padding: 0; font-size: 0; } }</style>
 </head>
 <body>
@@ -79,15 +86,17 @@
     <colgroup><col class="date"><col><col class="src"></colgroup>
 
     <tbody>
+      <tr><td class="date">2026-12-07</td><td><a href="https://blog.jonudell.net/2026/12/07/bram-studio-is-a-user-innovation-toolkit/">A user innovation toolkit for podcast editing</a></td><td class="src">jonudell.net</td></tr>
+      <tr><td class="date">2026-12-07</td><td><a href="https://jonudell.info/video/user-innovation-toolkit.mp4">Bram Studio is a user innovation toolkit (<span class="video">3m</span>)</a></td><td class="src">jonudell.info</td></tr>
       <tr><td class="date">2026-12-01</td><td><a href="https://blog.jonudell.net/2026/12/01/say-no-to-autocompaction-yes-to-intentional-compaction/">Say no to autocompaction, yes to intentional compaction</a></td><td class="src">jonudell.net</td></tr>
       <tr><td class="date">2026-11-11</td><td><a href="https://qmacro.org/blog/posts/2026/11/11/github-affordances-as-human-agent-conveyances/">GitHub affordances as human-agent conveyances</a></td><td class="src">qmacro.org</td></tr>
       <tr><td class="date">2026-11-11</td><td><a href="https://blog.jonudell.net/2026/11/11/bram-as-a-research-instrument/">Bram as a research instrument?</a></td><td class="src">jonudell.net</td></tr>
       <tr><td class="date">2026-11-05</td><td><a href="https://arxiv.org/html/2611.08456v1">Cognitive Tours: Making Understanding a Deliverable in AI-Assisted Development</a></td><td class="src">arxiv</td></tr>
-      <tr><td class="date">2026-10-16</td><td><a href="https://jonudell.info/video/entanglement.mp4">Align worklist items with commits (2.5m)</a></td><td class="src">jonudell.info</td></tr>
-      <tr><td class="date">2026-10-14</td><td><a href="https://jonudell.info/video/github-agent-coordination.mp4">Bram in Bram Studio and Bram in XMLUI (5m)</a></td><td class="src">jonudell.info</td></tr>
+      <tr><td class="date">2026-10-16</td><td><a href="https://jonudell.info/video/entanglement.mp4">Align worklist items with commits (<span class="video">2.5m</span>)</a></td><td class="src">jonudell.info</td></tr>
+      <tr><td class="date">2026-10-14</td><td><a href="https://jonudell.info/video/github-agent-coordination.mp4">Bram in Bram Studio and Bram in XMLUI (<span class="video">5m</span>)</a></td><td class="src">jonudell.info</td></tr>
       <tr><td class="date">2026-10-14</td><td><a href="https://www.infoworld.com/article/4232736/screencasting-in-the-ai-era.html">Screencasting in the AI era</a></td><td class="src">InfoWorld</td></tr>
-      <tr><td class="date">2026-10-12</td><td><a href="https://jonudell.info/video/claude-and-codex.mp4">Use Codex to review Claude’s work (3m)</a></td><td class="src">jonudell.info</td></tr>
-      <tr><td class="date">2026-10-05</td><td><a href="https://jonudell.info/video/bram-demo-01.mp4">Pick up and resolve a GitHub issue (6m)</a></td><td class="src">jonudell.info</td></tr>
+      <tr><td class="date">2026-10-12</td><td><a href="https://jonudell.info/video/claude-and-codex.mp4">Use Codex to review Claude’s work (<span class="video">3m</span>)</a></td><td class="src">jonudell.info</td></tr>
+      <tr><td class="date">2026-10-05</td><td><a href="https://jonudell.info/video/bram-demo-01.mp4">Pick up and resolve a GitHub issue (<span class="video">6m</span>)</a></td><td class="src">jonudell.info</td></tr>
       <tr><td class="date">2026-09-22</td><td><a href="https://www.infoworld.com/article/4224587/the-agent-coordination-protocol-hiding-in-plain-sight-github-issues.html">The agent coordination protocol hiding in plain sight: GitHub issues</a></td><td class="src">InfoWorld</td></tr>
       <tr><td class="date">2026-08-26</td><td><a href="https://www.infoworld.com/article/4211198/when-an-ai-agent-goes-off-the-rails-file-a-bug-to-fix-the-documentation-then-test-the-fix.html">When an AI agent goes off the rails, file a bug to fix the documentation – then test the fix</a></td><td class="src">InfoWorld</td></tr>
       <tr><td class="date">2026-08-01</td><td><a href="https://blog.jonudell.net/2026/08/01/make-agent-memory-searchable/">Make agent memory searchable</a></td><td class="src">jonudell.net</td></tr>

@@ -687,6 +687,7 @@ document
   const apply = (hidden, source) => {
     const wasHidden = document.body.classList.contains("terminal-hidden");
     document.body.classList.toggle("terminal-hidden", hidden);
+    setPaneButtonLabel(btn, hidden ? "hidden" : "shown", "terminal");
     if (!hidden) {
       // Re-measure xterm.js once the layout settles.
       scheduleTerminalFit();
@@ -817,11 +818,30 @@ const LEFT_SPLITTER_KEY = "bram.splitter.left";
   });
 })();
 
-// Horizontal splitter resizes the tools drawer (only operative when drawer
-// is open; the splitter is `display: none` when the .hidden class is set).
-// Persists the chosen flexBasis percentage to localStorage as
-// `bram.splitter.shell` and rehydrates it on startup.
-const SHELL_SPLITTER_KEY = "bram.splitter.shell";
+// #h-splitter sits between the agent pane (left) and the target app
+// (right); it shows only while ui.showTargetApp is on. It persists the
+// agent pane's share of the column WIDTH, as a percentage, under
+// `bram.splitter.toolsWidth`; the showTargetApp driver below restores it
+// when the app is shown. (The stacked layout's key, `bram.splitter.shell`,
+// held a share of the column height; it is retired rather than read as a
+// width.)
+// The top bar's pane buttons (terminal, bram, app) mark their state: a
+// filled box while the pane shows, an empty box while it's hidden, and an
+// arrow on app when it opens the browser instead (Jon, 2026-12-04).
+function setPaneButtonLabel(btn, state, name) {
+  if (!btn) return;
+  const mark = state === "shown" ? "\u25A0" : state === "external" ? "\u2197" : "\u25A1";
+  btn.textContent = mark + " " + name;
+}
+const SHELL_SPLITTER_KEY = "bram.splitter.toolsWidth";
+function savedToolsWidthPct() {
+  try {
+    const pct = parseFloat(localStorage.getItem(SHELL_SPLITTER_KEY));
+    return !isNaN(pct) && pct > 0 && pct < 100 ? pct : null;
+  } catch {
+    return null;
+  }
+}
 const TOOLS_ROUTE_KEY = "bram.tools.route";
 const LEGACY_TOOLS_ROUTE_KEY = "xmlui-desktop.tools.route";
 const TOOLS_ROUTE_POLL_MS = 500;
@@ -872,15 +892,6 @@ const tracePaneReload = (stage, fields = {}) => {
 };
 
 (() => {
-  const tools = document.getElementById("tools-pane");
-  if (!tools) return;
-  const raw = localStorage.getItem(SHELL_SPLITTER_KEY);
-  const pct = parseFloat(raw);
-  if (!isNaN(pct) && pct > 0 && pct < 100) {
-    tools.style.flexBasis = pct + "%";
-  }
-})();
-(() => {
   const hSplitter = document.getElementById("h-splitter");
   const column = document.querySelector(".right-column");
   if (!hSplitter || !column) return;
@@ -902,16 +913,17 @@ const tracePaneReload = (stage, fields = {}) => {
     let lastPct = null;
     const onMove = (ev) => {
       const rect = column.getBoundingClientRect();
-      // Drawer height = distance from pointer to bottom of column.
-      let h = rect.bottom - ev.clientY;
-      const max = rect.height - MIN_PX - hSplitter.offsetHeight;
-      if (h < MIN_PX) h = MIN_PX;
-      if (h > max) h = max;
-      // Store as percentage of the column height so window resizes
-      // preserve the user's chosen proportion. Absolute pixels (h +
-      // "px") locked the drawer to a fixed height and left a gap or
-      // overshoot when the Tauri window grew or shrank.
-      lastPct = (h / rect.height) * 100;
+      // Agent pane width = distance from the column's left edge to the
+      // pointer; at least MIN_PX is left for each side.
+      let w = ev.clientX - rect.left;
+      const max = rect.width - MIN_PX - hSplitter.offsetWidth;
+      if (w < MIN_PX) w = MIN_PX;
+      if (w > max) w = max;
+      // Store as percentage of the column width so window resizes
+      // preserve the user's chosen proportion. Absolute pixels locked
+      // the pane to a fixed size and left a gap or overshoot when the
+      // Tauri window grew or shrank.
+      lastPct = (w / rect.width) * 100;
       tools.style.flexBasis = lastPct + "%";
     };
     const onUp = (ev) => {
@@ -2362,37 +2374,185 @@ listen("pty-send-sent", (e) => {
 // browser — so Bram ships with the pane hidden. When showTargetApp is
 // absent or false, #right-pane and the h-splitter get display:none and
 // the agent-tools pane grows to fill the right column (overriding its
-// CSS `flex: 0 0 240px`). True restores the normal vertical split.
+// CSS `flex: 0 0 50%`). True restores the side-by-side split: agent pane
+// left, app right, at the width the user last dragged to.
+//
+// app-in-one-place: the top bar's App button (#toggle-app) acts by the same
+// setting. On, it hides or shows the pane for this window's life (hidden,
+// the app stays loaded, so it comes back where the user left it; turning
+// the setting on in Settings shows it again). Off, it opens the app in the
+// browser. The app shows in one place at a time; launch skips the browser
+// open while it shows inside (launch_open_app in lib.rs).
 (() => {
+  let setting = false;
+  let hiddenByUser = false;
   let shown = false;
+  // bram-button-hides-agent-pane: the top bar's bram button hides the agent
+  // pane so the app fills the window. For this window's life only, never
+  // saved (a saved hidden drawer was the 2026-08-07 blank-pane outage). Only
+  // while the app shows: hiding the app brings Bram back, so the window is
+  // never empty. The pane asks for Bram back when something needs the user
+  // (a "bram-reveal" message: a plan, an agent permission menu).
+  let bramHidden = false;
+  const appBtn = document.getElementById("toggle-app");
+  const bramBtn = document.getElementById("toggle-bram");
+  const traceAs = (subkind) => (op, fields) =>
+    invoke("log_from_right_pane", {
+      payload: Object.assign({ kind: "iframe-trace", subkind, op }, fields || {}),
+    }).catch(() => {});
+  const trace = traceAs("app-button");
+  const traceBram = traceAs("bram-button");
+  function labelButton() {
+    if (appBtn) {
+      setPaneButtonLabel(appBtn, !setting ? "external" : shown ? "shown" : "hidden", "app");
+      appBtn.title = setting
+        ? shown
+          ? "Hide the app"
+          : "Show the app"
+        : "Open the app in your browser";
+    }
+    if (bramBtn) {
+      setPaneButtonLabel(bramBtn, shown && bramHidden ? "hidden" : "shown", "bram");
+      bramBtn.title = !shown ? "Show the app first" : bramHidden ? "Show Bram" : "Hide Bram";
+    }
+  }
   function apply() {
+    shown = setting && !hiddenByUser;
+    if (!shown && bramHidden) {
+      bramHidden = false;
+      traceBram("reveal", { cause: "app-hidden" });
+    }
+    labelButton();
     const right = document.getElementById("right-pane");
     const hSplitter = document.getElementById("h-splitter");
     const tools = document.getElementById("tools-pane");
     if (!right || !hSplitter || !tools) return;
     right.style.display = shown ? "" : "none";
-    hSplitter.style.display = shown ? "" : "none";
+    hSplitter.style.display = shown && !bramHidden ? "" : "none";
+    tools.style.display = bramHidden ? "none" : "";
     // Hidden: grow the tools pane to fill the column. Shown: clear the
-    // overrides so CSS (flex: 0 0 240px) and the h-splitter drag handler
-    // take over again.
+    // grow/shrink overrides and restore the saved width, falling back to
+    // the CSS default (flex: 0 0 50%) when none is saved. Clearing
+    // flexBasis outright used to discard the saved share at every launch.
+    const pct = shown ? savedToolsWidthPct() : null;
     tools.style.flexGrow = shown ? "" : "1";
     tools.style.flexShrink = shown ? "" : "1";
-    tools.style.flexBasis = shown ? "" : "0";
+    tools.style.flexBasis = shown ? (pct !== null ? pct + "%" : "") : "0";
   }
+  // Shown only when the project has a defined app (fresh-clone-asks-again:
+  // a homepage index.html alone is offered in the pane, not assumed here);
+  // bram also not in Bram's own source repo, where Bram is the main show.
+  function refreshAppButtons() {
+    if (!appBtn) return;
+    fetch("/__right-pane-info", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((info) => {
+        const defined = !!(info && info.appDefined);
+        appBtn.hidden = !defined;
+        if (bramBtn) bramBtn.hidden = !(defined && !info.isBramSource);
+      })
+      .catch(() => {});
+  }
+  let started = false;
   function set(next) {
-    shown = !!next;
+    const was = setting;
+    setting = !!next;
+    // The setting turning on in Settings means "show it": clear a hide
+    // from the button. Not at startup, where the launch state decides.
+    if (started && setting && !was) hiddenByUser = false;
     apply();
     // #275: display and load are separate concerns. Hiding the pane used to
-    // leave it loading; showing it has to actually start it.
-    if (window.__bramSetTargetPaneEnabled) window.__bramSetTargetPaneEnabled(shown);
+    // leave it loading; showing it has to actually start it. Loading follows
+    // the setting, not the button, so a hidden app keeps its state.
+    if (window.__bramSetTargetPaneEnabled) window.__bramSetTargetPaneEnabled(setting);
   }
-  fetch("/__settings")
+  // open-at-launch-governs-both: "Open the app at launch" decides whether
+  // the app appears when Bram starts; "Show the app inside Bram" decides
+  // where. Off: start hidden, and the App button shows it. A failed read
+  // keeps the app shown, so a fetch error never hides it.
+  // repo-declares-app-first: a repo's launch.appFirst makes the app the
+  // main show. With no local "Open the app at launch" it counts as at
+  // launch, and when the app then shows inside, Bram starts hidden.
+  const launchState = fetch("/__companion-app", { cache: "no-store" })
     .then((r) => r.json())
-    .then((v) => set(v && v.ui && v.ui.showTargetApp))
-    .catch(() => {});
+    .then((c) => {
+      const open = (c && c.openApp) || {};
+      const mode = (open.value && open.value.mode) || "off";
+      const appFirst = !!(c && c.appFirst && c.appFirst.value);
+      const atLaunch = mode !== "off" || (appFirst && open.source === "default");
+      return { mode, appFirst, atLaunch };
+    })
+    .catch(() => null);
+  Promise.all([
+    fetch("/__settings")
+      .then((r) => r.json())
+      .catch(() => null),
+    launchState,
+  ]).then(([v, ls]) => {
+    hiddenByUser = ls ? !ls.atLaunch : false;
+    set(v && v.ui && v.ui.showTargetApp);
+    if (ls && ls.appFirst && shown) {
+      bramHidden = true;
+      apply();
+    }
+    started = true;
+    trace("launch-state", {
+      shown,
+      openApp: ls ? ls.mode : "unknown",
+      appFirst: !!(ls && ls.appFirst),
+      bramHidden,
+    });
+  });
   listen("settings-changed", (e) => {
     const v = e && e.payload;
     set(v && v.ui && v.ui.showTargetApp);
+    // fresh-clone-asks-again: a choice (Show my app, the Settings switch)
+    // or a set-up server can define the app mid-session.
+    refreshAppButtons();
+  });
+  // The pane asks for Bram back when something arrives that needs the user.
+  // Only from the agent pane's own window; each sender dedupes per arrival.
+  window.addEventListener("message", (e) => {
+    const d = e && e.data;
+    if (!d || d.type !== "bram-reveal") return;
+    const tools = document.getElementById("tools-pane");
+    if (!tools || e.source !== tools.contentWindow) return;
+    if (!bramHidden) return;
+    bramHidden = false;
+    apply();
+    traceBram("reveal", { cause: String(d.cause || "") });
+  });
+  if (bramBtn) {
+    bramBtn.addEventListener("click", () => {
+      if (!shown) {
+        traceBram("refuse", { reason: "app-not-shown" });
+        return;
+      }
+      bramHidden = !bramHidden;
+      apply();
+      traceBram(bramHidden ? "hide" : "show");
+    });
+  }
+  if (!appBtn) return;
+  refreshAppButtons();
+  appBtn.addEventListener("click", () => {
+    if (setting) {
+      hiddenByUser = !hiddenByUser;
+      apply();
+      trace(hiddenByUser ? "hide" : "show");
+      return;
+    }
+    // The address is read at click time: a project server can move.
+    fetch("/__right-pane-info", { cache: "no-store" })
+      .then((r) => r.json())
+      .then((info) => {
+        const url = info && info.browserUrl;
+        if (!url) return trace("open-external", { ok: false, reason: "no-url" });
+        return invoke("open_url", { url })
+          .then(() => trace("open-external", { ok: true }))
+          .catch((e) => trace("open-external", { ok: false, reason: String(e) }));
+      })
+      .catch((e) => trace("open-external", { ok: false, reason: String(e) }));
   });
 })();
 

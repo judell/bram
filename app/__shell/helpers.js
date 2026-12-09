@@ -1368,6 +1368,7 @@ function __bramSwitchAgentNow(provider) {
     source(function (snapshot) {
       latest = (snapshot && snapshot.payload) || null;
       notify((latest && latest.outcome) || "outcome");
+      window.__bramKickoffAfterFreshAutostart(latest);
     });
   };
 
@@ -2023,7 +2024,7 @@ function __bramCreateNewSessionNow(provider, title, pairWith) {
 // goes out as a plain toTurn, which the host's boot hold delivers as the new
 // session's first turn. Plain, so a ticked Worklist row can't turn it into
 // item feedback (the prototype's first run did).
-window.__bramNewSessionBrief = function (words, predecessor) {
+window.__bramNewSessionBrief = function (words, predecessor, decisions) {
   var prev = predecessor && predecessor.id
     ? "the session I just left (" + String(predecessor.provider || "") + " " + predecessor.id +
       (predecessor.title ? ', "' + predecessor.title + '"' : "") + ")"
@@ -2035,17 +2036,112 @@ window.__bramNewSessionBrief = function (words, predecessor) {
     prev += ", whose latest turns Bram wrote to `" + predecessor.digest +
       "` in its state folder (`.bram/`; the header names the full transcript if you need more)";
   }
+  var ds = Array.isArray(decisions) ? decisions : [];
+  var decisionLines = [];
+  if (ds.length) {
+    decisionLines.push("Decision notes to record now (chosen when the last session ended; record each as your conventions' decision-notes rule describes):");
+    ds.forEach(function (d) {
+      decisionLines.push("");
+      decisionLines.push("### " + String(d.title || ""));
+      decisionLines.push(d.kind === "update" ? "Kind: update to `" + String(d.note || "") + "`" : "Kind: new note");
+      decisionLines.push("");
+      decisionLines.push(String(d.brief || ""));
+    });
+    decisionLines.push("");
+  }
   return [
     "You're starting a new session for this line of work, in my words:",
     "",
     String(words || "").trim(),
     "",
+  ].concat(decisionLines, [
     "Before anything else, build your context for it. Search the project history (/__search; the port is in .bram/.bram-port) for what bears on it, and read " + prev + " where it's relevant.",
     "",
-    "Then tell me what you found, with citations; what you looked for and didn't find; and what you think should frame this work. Don't change files or propose worklist items yet. We'll settle the framing together first.",
-  ].join("\n");
+    "Then tell me what you found, with citations; what you looked for and didn't find; and what you think should frame this work. " + (ds.length
+      ? "Don't change files or propose other worklist items yet; record the decision notes above now. We'll settle the framing together first."
+      : "Don't change files or propose worklist items yet. We'll settle the framing together first."),
+  ]).join("\n");
 };
-window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor) {
+// new-session-form-decision-candidates: pure helpers for the dialog's candidate list.
+// Jon, 2026-12-04: nothing is ticked for him ("It's my choice"), and a
+// candidate an existing note already covers isn't shown at all.
+window.__bramShownDecisions = function (decisions) {
+  return (decisions || []).filter(function (d) { return d && d.kind !== "covered"; });
+};
+window.__bramDecisionTicksFor = function (decisions) {
+  return (decisions || []).map(function () { return false; });
+};
+window.__bramSetTick = function (ticks, i, on) {
+  return (ticks || []).map(function (t, j) { return j === i ? !!on : t; });
+};
+window.__bramTickedDecisions = function (decisions, ticks) {
+  return (decisions || []).filter(function (d, i) { return d && !!(ticks && ticks[i]); });
+};
+// The agent's brief is shown read-only; what the user types goes in its own
+// box and is appended, so the agent's words and the user's stay distinct.
+window.__bramComposeNext = function (suggested, agentBrief, mine) {
+  var own = String(mine || "").trim();
+  if (!suggested) return own;
+  var brief = String(agentBrief || "").trim();
+  if (!own) return brief;
+  return brief + "\n\nFrom me:\n\n" + own;
+};
+window.__bramNewSessionMinePlaceholder = function (suggested) {
+  return suggested
+    ? "Anything to add to the agent's brief? (optional, in your own words)"
+    : "What's next? (optional, in your own words)";
+};
+// Looking for decisions is optional and on request (Jon, 2026-12-04: "it
+// takes a while to generate this form now ... it's my call"). The dialog's
+// button asks the session being left, which is still running; its answer
+// arrives as a second suggestion that fills only the candidate list.
+window.__bramDecisionCandidatesTurn = function () {
+  return (
+    "decision-candidates: I'd like decision candidates for the session I'm " +
+    "leaving. List them as the conventions say (§Suggest a fresh session, " +
+    "step 2) and post them to /__sessions/suggest with the same name and " +
+    "brief you suggested. Don't rewrite the brief, and post even if you find " +
+    "none (no decisions field), so the dialog can say so."
+  );
+};
+window.__bramRequestDecisionCandidates = function () {
+  try { window.__bramIframeTrace("new-session-client", { op: "decisions-requested" }); } catch (e) {}
+  if (typeof window.toTurn === "function") window.toTurn(window.__bramDecisionCandidatesTurn());
+  return true;
+};
+// The first turn of a new session the user started with nothing typed. All
+// of it is one `[bram: …]` note, so the agent reads it as the host's (the
+// seeded conventions say so) and the Transcript shows it as a quiet Bram line
+// with no You row; a note followed by text put the instruction under "You"
+// (Jon, 2026-12-08, screenshot 1796762029229). No `]` inside: the note ends
+// at the first one.
+window.__bramNewSessionKickoff =
+  "[bram: this session just started, and the user hasn't written anything yet. " +
+  "Greet the user in one or two sentences: say you're ready, and what they can do next here " +
+  "(ask you something, or use an offer on the pane). Don't explore or run tools yet; wait for their reply.]";
+// new-session-agent-speaks-first: a session Bram started fresh on its own at
+// launch (a first run, or the "new session" launch policy) gets the same
+// kickoff, so it doesn't sit silent either (Jon, 2026-12-08: "yes", to
+// extending it). Once per launch: the outcome is replayable, so a pane
+// reload re-delivers it; the handled launch's time is kept in sessionStorage
+// (focus state, per project), and an outcome older than two minutes is a
+// replay, not a launch. Every provider alike: the send waits for the agent
+// to boot like any other.
+window.__bramKickoffAfterFreshAutostart = function (outcome) {
+  var o = outcome || {};
+  if (o.outcome !== "confirmed" || o.source !== "autostart" || o.fresh !== true) return;
+  var at = Number(o.atMs) || 0;
+  if (!at || Date.now() - at > 120000) return;
+  var key = window.__bramProjectScopedKey("bram.kickoffSentAt");
+  if (!key) return;
+  try {
+    if (window.sessionStorage.getItem(key) === String(at)) return;
+    window.sessionStorage.setItem(key, String(at));
+  } catch (e) { return; }
+  try { window.__bramIframeTrace("new-session-client", { op: "kickoff-queued", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
+  window.toTurn(window.__bramNewSessionKickoff);
+};
+window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor, decisions, offeredDecisions) {
   var said = String(words || "").trim();
   // provider-session-pair-offer: a dialog opened from the pair offer creates
   // a session that goes with the offered one, and its brief points there.
@@ -2069,8 +2165,25 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
     try { if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript(); } catch (e) {}
   };
   window.__bramCreateNewSession(provider, name, offer, onGo).then(function () {
-    if (!said) return;
-    var brief = window.__bramNewSessionBrief(said, predecessor);
+    if (!said) {
+      // new-session-agent-speaks-first: with nothing of the user's to send,
+      // a stock kickoff, so the agent speaks first and the user sees it's
+      // waiting for them (Jon, 2026-12-08: "if the new session awaits your
+      // input, it's unclear that that is the case"). Same send as a brief,
+      // so the same hold and the same path for every provider.
+      window.__bramIframeTrace("new-session-client", {
+        op: "kickoff-queued",
+        provider: String(provider || ""),
+      });
+      window.toTurn(window.__bramNewSessionKickoff);
+      return;
+    }
+    var ticked = Array.isArray(decisions) ? decisions : [];
+    var offeredList = Array.isArray(offeredDecisions) ? offeredDecisions : [];
+    var offered = offeredList.length;
+    var tickedTitles = ticked.map(function (d) { return d.title; });
+    var unticked = offeredList.map(function (d) { return d.title; }).filter(function (t) { return tickedTitles.indexOf(t) < 0; });
+    var brief = window.__bramNewSessionBrief(said, predecessor, ticked);
     window.__bramIframeTrace("new-session-client", {
       op: "first-message-queued",
       provider: String(provider || ""),
@@ -2078,6 +2191,14 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
       briefLength: brief.length,
       predecessor: (predecessor && predecessor.id) || "",
     });
+    if (offered > 0) {
+      window.__bramIframeTrace("new-session-client", {
+        op: "decisions-sent",
+        ticked: ticked.length,
+        offered: offered,
+        unticked: unticked,
+      });
+    }
     window.toTurn(brief);
   }).catch(function (e) {
     if (window.__bramIsEndWorkCancel(e)) return;
@@ -2581,6 +2702,63 @@ window.__bramMarkOrientSent = function () {
   try { window.localStorage.setItem(key, "1"); } catch (e) {}
 };
 
+// first-launch-offers-app-setup: Set up my app hides once clicked or
+// dismissed in this project, like Orient me (a decision, so localStorage).
+window.__bramAppSetupSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appSetupSent");
+  if (!key) return false;
+  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
+};
+window.__bramMarkAppSetupSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appSetupSent");
+  if (!key) return;
+  try { window.localStorage.setItem(key, "1"); } catch (e) {}
+};
+
+// fresh-clone-asks-again: Show my app, the offer for a repo that already
+// has an app (Jon, 2026-12-08: "what about index.html as offered app?").
+// Hides once clicked or dismissed in this project, like the rows above.
+window.__bramAppShowSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appShowSent");
+  if (!key) return false;
+  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
+};
+window.__bramMarkAppShowSent = function () {
+  var key = window.__bramProjectScopedKey("bram.appShowSent");
+  if (!key) return;
+  try { window.localStorage.setItem(key, "1"); } catch (e) {}
+};
+// Turns on "Show the app inside Bram" for this computer, the setting the
+// Settings switch writes; the parent window shows the app on the
+// settings-changed event (decision 2026-12-05-app-setup-defaults-inside-bram).
+window.__bramShowMyApp = function () {
+  window.__bramMarkAppShowSent();
+  try { window.__bramIframeTrace("offer-row", { op: "click", key: "appShow" }); } catch (e) {}
+  return window
+    .fetch("/__settings", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ ui: { showTargetApp: true } }),
+    })
+    .catch(function () {});
+};
+// The host forgot a stale record this run (a fresh clone, or .bram/ deleted):
+// forget this project's marks once per value, so a pane reload doesn't clear
+// an offer the user has since used. True when it forgot. Focus state, so
+// sessionStorage.
+window.__bramForgetStaleMarks = function (forgotAtMs) {
+  if (!forgotAtMs) return false;
+  var key = window.__bramProjectScopedKey("bram.staleForgotHandled");
+  if (!key) return false;
+  try {
+    if (window.sessionStorage.getItem(key) === String(forgotAtMs)) return false;
+    window.sessionStorage.setItem(key, String(forgotAtMs));
+  } catch (e) { return false; }
+  var n = window.__bramForgetProjectMarks();
+  try { window.__bramIframeTrace("folder-mode", { op: "forget-marks", cause: "stale-record", count: n }); } catch (e) {}
+  return true;
+};
+
 // message-box-on-draft-editor-pattern: the message box's unsent draft is
 // saved by the host, like the Queue. POST /__draft/save writes
 // resources/.bram-message-draft.json in this project, so it's per project by
@@ -3049,11 +3227,10 @@ window.__bramSubmitFeedbackForSelection = function (box) {
 // sent with an item ticked, the sender unsure where it went — are why the
 // destination is shown before sending instead of inferred silently.
 window.__bramComposerEnterSubmit = function (box, toChat) {
-  // misaddressed-feedback-resends-as-chat: a new send answers the offer.
-  window.__bramMisaddressedDismiss();
   // composer-cmd-enter-just-do-it: ⌘Enter / Ctrl+Enter (noted by the keydown
   // listener below) sends a direct request, whatever is ticked.
   if (window.__bramComposerTakeDirectEnter()) {
+    window.__bramMisaddressedOnSend(false);
     window.__bramIframeTrace("composer-send", { to: "just-do-it", selected: (window.__bramW2Selection || []).length });
     // The return value is `multiAsk` (below), not whether it sent: a sent
     // ⌘Enter returning true showed "Feedback to 0 items" (2026-12-01).
@@ -3078,6 +3255,7 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
     window.__bramIframeTrace("composer-send", { to: "ask", selected: sel.length });
     return true;
   }
+  window.__bramMisaddressedOnSend(feedback);
   window.__bramIframeTrace("composer-send", { to: feedback ? "feedback" : "chat", override: !!(toChat && sel.length > 0), selected: sel.length });
   if (feedback) {
     window.__bramSubmitFeedbackForSelection(box);
@@ -3093,6 +3271,7 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
 window.__bramComposerMultiSend = function (box, choice) {
   var sel = window.__bramW2Selection || [];
   var asFeedback = choice === "feedback";
+  window.__bramMisaddressedOnSend(asFeedback);
   window.__bramIframeTrace("composer-send", { to: asFeedback ? "feedback" : "chat", override: !asFeedback, multi: true, selected: sel.length });
   if (asFeedback) window.__bramSubmitFeedbackForSelection(box);
   else window.__bramSubmitMessageAgentComposer(box, "");
@@ -3286,7 +3465,8 @@ window.__bramDismissForgeItem = function (ds, id, marker) {
 // op=flag), the composer shows "Not about <item>? Resend as chat". One click
 // unticks, sends the same text as chat through the composer's own chat path,
 // and the host notes on the feedback record that it was resent. Ignoring the
-// offer is fine: the next Enter send dismisses it.
+// offer is fine: the next send dismisses it (except a chat follow-up to a
+// "Resend as feedback" offer; see __bramMisaddressedOnSend).
 window.__bramMisaddressedPending = null;
 // The DataSource's transformResult: keeps a mirror for the Enter path.
 window.__bramMisaddressedAccept = function (d) {
@@ -3416,6 +3596,23 @@ window.__bramMisaddressedDismiss = function () {
   if (!window.__bramMisaddressedPending) return;
   window.__bramMisaddressedPending = null;
   __bramMisaddressedPost({ op: "dismiss" });
+};
+// resend-offer-survives-follow-up-chat: a send answers the offer, except a
+// follow-up sent as chat while the offer is "Resend as feedback". That reply
+// continues the same conversation, and nothing in it says where the flagged
+// message belongs, so the offer stays until the user acts on it (Jon,
+// 2026-12-04: "if i have to think about it we have lost the ui game";
+// docs/decisions/2026-12-04-pane-explains-itself.md). A feedback send still
+// clears it, and so does any send while a "Resend as chat" or "Resend to"
+// offer is showing.
+window.__bramMisaddressedOnSend = function (asFeedback) {
+  var p = window.__bramMisaddressedPending;
+  if (!p) return;
+  if (!asFeedback && p.kind === "chat") {
+    window.__bramIframeTrace("misaddressed", { op: "kept", cause: "follow-up-chat", item: String(p.itemId || "") });
+    return;
+  }
+  window.__bramMisaddressedDismiss();
 };
 // misaddressed-offer-dismissable (Jon, 2026-11-08: "should be dismissable"):
 // the offer's ×. Declines the resend and nothing else; the flag stays on
@@ -4233,7 +4430,7 @@ window.settingsInfoBodies = {
   page:
     "Settings for this project. They're saved on this computer in `.bram/settings.json`, over the repo's committed `.bram.json`, so changing one here affects only you.\n\nMost changes save as soon as you make them; agent and retention changes need **Save**.\n\nEach section opens when you click its name. The **i** buttons explain each section and setting.",
   companionApp:
-    "The app this repo is, or carries: Bram Studio's editor, a sketch IDE, or Bram's own site preview. Its settings split in two.\n\n## From the repo\n\nWhat the app's makers set for everyone who clones it, in the committed `.bram.json`: its **name** (`greeting.name`), its first-run **greeting** file and whether it offers **Orient me** (`greeting.file`, `greeting.orientMe`), the **prompts** a page can stage in the message box (`prompts`), and the **launch command** and **stop command** (`launch.run`, `launch.stop`). Each says where it came from. They aren't edited here: **Propose a change…** puts a request in the message box, and the agent proposes a Worklist item changing `.bram.json`, which you commit like any change. A value that comes from this computer's `.bram/settings.json` says so.\n\nThe launch command runs once each time Bram opens, from the project folder, and Bram doesn't stop it when it quits; it should return quickly and reuse what's already running. Its output goes to `.bram/bram-traces/launch-run.log`, and Status shows how its last run went. The stop command runs when you turn the run switch off, to stop what the launch command started.\n\n## For this computer\n\nYour preferences, saved in `.bram/settings.json` over the repo's defaults; each says the repo's default when you've changed it.\n\n**Run the launch command each time Bram opens.** Turning it on also allows the command on this computer and runs it right away; off, it never runs, and turning it off runs the stop command if there is one. When a repo's command hasn't been allowed here yet, Bram asks once with a banner; **Don't allow** turns this off. *Default: on when the repo names a command.*\n\n**Start Bram minimized** (`launch.minimized`). *Default: off.*\n\n**Show the app inside Bram** (`ui.showTargetApp`): the embedded preview pane. *Default: off.*\n\n**Open the app when Bram opens** (`launch.openApp`): off, the app's home page, or a specific page, typed as its path (`/architecture`). *Default: off.*\n\n**Make room for the app's window** (`launch.placement`): Bram fills the left or right half of its screen when it opens the app in your browser. It doesn't move the browser's window. *Default: off.*",
+    "The app this repo is, or carries: Bram Studio's editor, a sketch IDE, or Bram's own site preview. Its settings split in two.\n\n## From the repo\n\nWhat the app's makers set for everyone who clones it, in the committed `.bram.json`: its **name** (`greeting.name`), its first-run **greeting** file and whether it offers **Orient me** (`greeting.file`, `greeting.orientMe`), the **prompts** a page can stage in the message box (`prompts`), whether the app is the main show (`launch.appFirst`: the app shows inside Bram at launch with Bram hidden, unless this computer says otherwise), and the **launch command** and **stop command** (`launch.run`, `launch.stop`). Each says where it came from. They aren't edited here: **Propose a change…** puts a request in the message box, and the agent proposes a Worklist item changing `.bram.json`, which you commit like any change. A value that comes from this computer's `.bram/settings.json` says so.\n\nThe launch command runs once each time Bram opens, from the project folder; it should return quickly and reuse what's already running. Bram doesn't stop what it started when it quits, unless the repo sets `launch.stopAtQuit`: then Bram runs the stop command as it quits, waits up to 5 seconds, and quits either way. Its output goes to `.bram/bram-traces/launch-run.log`, and Status shows how its last run went. The stop command runs when you turn the run switch off (and at quit, with `launch.stopAtQuit`), to stop what the launch command started.\n\n## For this computer\n\nYour preferences, saved in `.bram/settings.json` over the repo's defaults; each says the repo's default when you've changed it.\n\n**Run the launch command each time Bram opens.** Turning it on also allows the command on this computer and runs it right away; off, it never runs, and turning it off runs the stop command if there is one. When a repo's command hasn't been allowed here yet, Bram asks once with a banner; **Don't allow** turns this off. *Default: on when the repo names a command.*\n\n**Start Bram minimized** (`launch.minimized`). *Default: off.*\n\n**Show the app inside Bram** (`ui.showTargetApp`): where the app opens, in Bram's window or in your browser. *Default: off.*\n\n**Open the app when Bram opens** (`launch.openApp`): off, the app's home page, or a specific page, typed as its path (`/architecture`). Whether the app appears when Bram starts, in the place **Show the app inside Bram** picks; Off, it doesn't, and the **app** button in the top bar opens it. *Default: off.*\n\n**Make room for the app's window** (`launch.placement`): Bram fills the left or right half of its screen when it opens the app in your browser. It doesn't move the browser's window. *Default: off.*",
   shell:
     "## Agent\n\nThe default agent used by agent-scoped launch choices and as the fallback when no valid last-active Bram session exists.\n\n*Project setting, saved in `.bram.json` as `shell.agent` and shared with everyone who works in this repo. Default: Claude.*\n\n## On Bram launch\n\n**Resume selected agent's most recent session** uses the Agent selection above.\n\n**Resume most-recently-active agent's session** reopens the exact Claude or Codex session Bram was actually using before shutdown.\n\n**Start a new session** starts the selected Agent fresh.\n\n*Project setting, saved in `.bram.json` as `shell.startupPolicy` and shared with everyone who works in this repo. Default: Resume selected agent's most recent session.*\n\n## Launch arguments\n\nExtra CLI flags for the agent. They apply whichever startup choice is used.\n\n*Project setting, saved in `.bram.json` as `shell.args` and shared with everyone who works in this repo. Default: empty.*\n\n## First command\n\nSent to the agent's TUI after startup, whichever startup choice is used.\n\n*Project setting, saved in `.bram.json` as `shell.firstCommand` and shared with everyone who works in this repo. Default: empty.*",
   sessions:
@@ -6823,7 +7020,7 @@ window.__bramWorklist2Strip = function (item, claim, items, attribution, agentSt
   // and the way out.
   if (item.strandedApproval) {
     return withCloses(
-      "Approved — agent not yet notified · tell the agent to proceed, or select the item and send a note",
+      "Green-lit — agent not yet notified · tell the agent to proceed, or select the item and send a note",
     );
   }
   return withCloses("With the agent · nothing to do");
@@ -8089,7 +8286,7 @@ window.__bramItemStatusText = function (claim, item, echoItemId, echoKind, tick)
   var inflight = window.__bramItemInflightText(claim, id, echoItemId, echoKind, tick);
   if (inflight) return inflight;
   var auth = item && item.activeAuthorization;
-  if (auth) return (auth === "drop" ? "DROP" : "APPROVED") + " · awaiting agent";
+  if (auth) return (auth === "drop" ? "DROP" : "GREEN-LIT") + " · awaiting agent";
   return "";
 };
 
@@ -8271,6 +8468,7 @@ window.__bramSetupReasonText = function (code) {
     "opencode-instructions-missing": "OpenCode isn't configured to load the Bram instructions",
     "antigravity-hook-missing": "Antigravity's Bram hooks are missing or out of date",
     "antigravity-rules-stale": "Antigravity's Bram rule files are missing or out of date",
+    "reference-docs-stale": "This project's Bram reference files are out of date",
   };
   return m[code] || code;
 };
@@ -8288,6 +8486,7 @@ window.__bramSetupReasonCost = function (code) {
     "opencode-instructions-missing": "Until then OpenCode works without Bram's instructions.",
     "antigravity-hook-missing": "Until then the Worklist isn't enforced for Antigravity.",
     "antigravity-rules-stale": "Until then Antigravity works without current Bram instructions.",
+    "reference-docs-stale": "Until then the agent works from older instructions.",
   };
   return m[code] || "";
 };
@@ -8296,7 +8495,7 @@ window.__bramSetupReasonCost = function (code) {
 // step with __bramSetupReasonText and __bramSetupReasonCost.
 window.__bramSetupInfoMarkdown = function () {
   return [
-    "Bram sets up this repo so AI agents share the Worklist: agents propose changes, and you approve them. Setup installs a small set of files, and running it again is safe.",
+    "Bram sets up this repo so AI agents share the Worklist: agents propose changes, and you start and commit them. Setup installs a small set of files, and running it again is safe.",
     "",
     "**Why this banner appears**",
     "",
@@ -8312,7 +8511,7 @@ window.__bramSetupInfoMarkdown = function () {
     "",
     "**What Setup writes**",
     "",
-    "- `.worklist-authorization.json` in Bram's state folder (`.bram/`, or `resources/` before 0.8.4), the approval record every agent's guard reads.",
+    "- `.worklist-authorization.json` in Bram's state folder (`.bram/`, or `resources/` before 0.8.4), the record of your Start, Commit and Drop clicks that every agent's guard reads.",
     "- The conventions file, `.claude/bram-conventions.md`, and its reference files.",
     "- **Claude:** an import in `CLAUDE.md`, and the worklist-guard and permission hooks.",
     "- **Codex:** a block in `AGENTS.md`, plus `developer_instructions` and hooks in `~/.codex/config.toml`.",
@@ -8506,7 +8705,7 @@ window.__bramModeInfoBodies = {
   guardHooks: {
     title: "Guard hooks",
     body:
-      "Guard hooks are small checks that run inside the agent before it edits a file, runs a command or commits. They refuse an edit that no Worklist item covers, a commit you didn't approve, and a few unsafe shell patterns. You can use the \"just do it\" escape for small things that commit directly.\n\nBecause they run inside the agent, they work even when Bram's window is closed."
+      "Guard hooks are small checks that run inside the agent before it edits a file, runs a command or commits. They refuse an edit that no Worklist item covers, a commit you didn't click Commit for, and a few unsafe shell patterns. You can use the \"just do it\" escape for small things that commit directly.\n\nBecause they run inside the agent, they work even when Bram's window is closed."
   },
   worklistGate: {
     title: "The Worklist",
@@ -8579,6 +8778,105 @@ window.__bramOrientOfferAllowed = function (status) {
   // this process (a freestyle folder upgraded in a later launch never sees
   // the greeting again, and still deserves the tour; 2026-11-22).
   return !!s.startupGreetingVisible || !!(s.lastSetup && s.lastSetup.source === "mode");
+};
+// first-launch-offers-app-setup: the Set up my app row shows when Orient me
+// could (same timing: workflow mode, an agent running, after Setup), also in
+// a repo the workflow choice just created (it may be where the app starts),
+// and only while the project has no app (/__right-pane-info hasTargetApp
+// false) and isn't Bram's own source. Reads only its arguments.
+// first-launch-offers-app-setup: the Transcript's offer rows (Orient me, Set
+// up my app, First commit) each send a turn, which the host refuses while
+// the agent shows a prompt (its folder-trust prompt on a first launch) and
+// puts back in the message box. So they wait while the host reports a
+// prompt shape on screen (terminal-attention, whether or not the terminal
+// is visible). Reads only its argument.
+window.__bramAgentPromptShowing = function (attention) {
+  return !!(attention && attention.shape);
+};
+// A refused send (send-restore) that is one of those offers' messages:
+// which offer, or null. The prefixes match the rows' toTurn text in
+// Transcript.xmlui. A replay (pane mount) is history, not a refusal.
+// Reads only its argument.
+var __bramOfferTurns = [
+  { key: "orient", prefix: "Orient in this repo:", label: "Orient me", mark: "bram.orientSent" },
+  { key: "appSetup", prefix: "Set up this repo’s app in Bram:", label: "Set up my app", mark: "bram.appSetupSent" },
+  { key: "firstCommit", prefix: "Propose the first commit of this new repo", label: "First commit", mark: null },
+];
+window.__bramRefusedOffer = function (evtValue) {
+  var p = evtValue && evtValue.payload;
+  if (!p || !p.text || p.aborted || (evtValue && evtValue.replayed)) return null;
+  for (var i = 0; i < __bramOfferTurns.length; i++) {
+    if (String(p.text).indexOf(__bramOfferTurns[i].prefix) !== -1) return __bramOfferTurns[i];
+  }
+  return null;
+};
+window.__bramRefusedOfferKey = function (evtValue) {
+  var o = window.__bramRefusedOffer(evtValue);
+  return o ? o.key : "";
+};
+// A refused offer was never sent: forget its per-project "used" mark, so
+// the row is offered again on the next load. Called from the Transcript's
+// listener only while that row's click is pending (a re-delivered old
+// refusal after a remount finds nothing pending and is ignored).
+window.__bramUnmarkOffer = function (key) {
+  for (var i = 0; i < __bramOfferTurns.length; i++) {
+    var o = __bramOfferTurns[i];
+    if (o.key !== key || !o.mark) continue;
+    var k = window.__bramProjectScopedKey(o.mark);
+    if (k) { try { window.localStorage.removeItem(k); } catch (e) {} }
+  }
+  try { window.__bramIframeTrace("offer-row", { op: "refused", key: key }); } catch (e) {}
+};
+// fresh-clone-asks-again: Show my app offers a repo's existing app (a root
+// index.html counts) on a first run: the greeting is up or the mode was
+// chosen this run, the app isn't defined yet (no server block, no choice of
+// where it shows: /__right-pane-info appDefined), and this isn't Bram's own
+// source. No turn is sent, so it needn't wait for the agent, and freestyle
+// gets it too. Reads only its arguments.
+window.__bramAppShowOfferAllowed = function (status, rp) {
+  if (!rp || rp.hasTargetApp !== true || rp.appDefined || rp.isBramSource) return false;
+  var s = status || {};
+  if (s.mode !== "workflow" && s.mode !== "freestyle") return false;
+  return !!s.startupGreetingVisible || !!(s.lastSetup && s.lastSetup.source === "mode");
+};
+// One choice at a time (Jon, 2026-11-22; a standing rule, 2026-12-08:
+// "should not offer two choices at once ... new session must come first").
+// The Transcript's offer rows ask this which of them shows now, in order:
+// the app (Set up my app or Show my app; never both), then Orient me, then
+// First commit. The app comes first (app-offer-before-orient, Jon,
+// 2026-12-08): Show my app is one instant click, where an Orient me left
+// unanswered held it back for good (Codex run in ~/declarelang).
+// Nothing shows while Setup's "Start a new session" banner
+// is asking (the last Setup postdates the running agent). A row the user
+// clicked or dismissed counts as answered, so the next can come; the
+// clicked row itself stays, dimmed, by its own `clicked` var. Returns the
+// row's key, or "". Reads only its arguments.
+window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked) {
+  var orientDone = !!(orientSent || orientClicked);
+  var appSetupDone = !!(appSetupSent || appSetupClicked);
+  var appShowDone = !!appShowSent;
+  var firstCommitDone = !!(firstCommitSent || firstCommitClicked);
+  var s = status || {};
+  var launched = s.agentLaunchedAtMs || 0;
+  // The agent question, when there is one, comes first; then Setup's ask.
+  if (launched === 0) return "";
+  if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) return "";
+  if (!appSetupDone && window.__bramAppSetupOfferAllowed(s, rp)) return "appSetup";
+  if (!appShowDone && window.__bramAppShowOfferAllowed(s, rp)) return "appShow";
+  if (!orientDone && s.startupGreetingOrientMe && window.__bramOrientOfferAllowed(s)) return "orient";
+  if (!firstCommitDone && window.__bramFirstCommitOfferAllowed(s)) return "firstCommit";
+  return "";
+};
+// A row shows when it is the offer now, or when its click is still
+// pending (dimmed, so a refusal can bring it back). Reads only its arguments.
+window.__bramOfferRowShows = function (key, now, clicked) {
+  return !!clicked || now === key;
+};
+window.__bramAppSetupOfferAllowed = function (status, rp) {
+  if (!rp || rp.hasTargetApp !== false || rp.isBramSource) return false;
+  var s = status || {};
+  if (s.modeCreatedRepo) s = Object.assign({}, s, { modeCreatedRepo: false });
+  return window.__bramOrientOfferAllowed(s);
 };
 // The first-commit offer: the repo the workflow choice just created has no
 // commits, so the Transcript offers the first one through the Worklist, the
@@ -10153,6 +10451,22 @@ function __bramEmitMenuTrace(subkind, fields) {
   window.logToHost(payload);
 }
 
+// bram-button-hides-agent-pane: something arrived that needs the user, so
+// ask the window to show Bram if the top bar's bram button hid it. Only from
+// the agent pane (/tools/); callers dedupe per arrival.
+window.__bramRevealBram = function (cause) {
+  try {
+    if (window.location.pathname.indexOf("/tools/") === -1) return;
+    if (window.parent && window.parent !== window) {
+      window.parent.postMessage({ type: "bram-reveal", cause: String(cause || "") }, "*");
+    }
+  } catch (e) {}
+};
+// repo-declares-app-first: reveal when a pane surface that needs the user
+// appears (a ChangeListener's new value turning truthy).
+window.__bramRevealWhen = function (shownNow, cause) {
+  if (shownNow) window.__bramRevealBram(cause);
+};
 window.__bramApplyAgentMenu = function (menu, suppressFallback, source) {
   var hostMs = __bramAgentMenuHostMs(menu);
   var stale = !!(hostMs && window.bramAgentMenuLastHostMs && hostMs < window.bramAgentMenuLastHostMs);
@@ -10182,6 +10496,7 @@ window.__bramApplyAgentMenu = function (menu, suppressFallback, source) {
       var __menuRowKey = window.__bramMenuRowKey(window.bramAgentMenu);
       if (__menuRowKey !== window.__bramMenuRowTraceLastKey) {
         window.__bramMenuRowTraceLastKey = __menuRowKey;
+        if (menu) window.__bramRevealBram("agent-menu");
         window.__bramTraceMenuRow(window.bramAgentMenu, "source");
       }
     }
@@ -12871,7 +13186,7 @@ window.__bramFormatLocalLinkPreview = function (preview) {
   if (!preview) return "";
   if (preview.error) return preview.error;
   var content = preview.content == null ? "" : String(preview.content);
-  if (preview.renderMode === "markdown") return __bramStripMarkdownComments(content);
+  if (preview.renderMode === "markdown") return window.__bramDetailsToMarkdown(__bramStripMarkdownComments(content));
   return window.__bramFenceMarkdown(content, preview.language || "");
 };
 // more-files-tree-view: a Markdown file previews as prose, so it wraps
@@ -12884,22 +13199,15 @@ window.__bramLocalLinkPreviewOverflow = function (preview) {
 // With allowHtml="false" an HTML comment (Bram's <!-- bram:start --> markers)
 // renders as literal text. Drop comments outside fenced code; a comment shown
 // inside a code sample stays.
-// files-preview-details-summary: the same goes for <details> / <summary>
-// (README's collapsible sections, Jon 2026-11-10: "Stray /details?"). Outside
-// fenced code, a line that is only <details …> or </details> is dropped, and
-// <summary>X</summary> (with or without <b>…</b> inside) becomes a bold line,
-// so the section reads as an open section under a heading. The preview keeps
-// allowHtml="false": file contents are data
+// file-preview-folds-details: <details> / <summary> (README's collapsible
+// sections) fold in the preview the way they do in the issue view
+// (issue-view-details-summary-folds): window.__bramDetailsToMarkdown turns
+// them into `> [!DETAILS] summary` blockquote folds, outside fenced code. This
+// partly reverses files-preview-details-summary, which flattened them to an
+// open bold heading: the "no stray tags" outcome still holds, but sections
+// now fold instead of opening. The preview keeps allowHtml="false": file
+// contents are data
 // (https://www.xmlui.org/docs/reference/components/Markdown#allowhtml).
-function __bramPreviewDetailsLine(line) {
-  if (/^\s*<\/?details(\s[^>]*)?>\s*$/i.test(line)) return null;
-  var m = line.match(/^\s*<summary(?:\s[^>]*)?>([\s\S]*?)<\/summary>\s*$/i);
-  if (m) {
-    var title = m[1].replace(/<\/?b>/gi, "").replace(/<\/?strong>/gi, "").trim();
-    return title ? "**" + title + "**" : null;
-  }
-  return line;
-}
 // files-preview-links-and-images: the README's demo poster
 // (<a href><img alt src></a>) printed as raw tags too (Jon, 2026-11-10:
 // "different prob now"). Outside inline code, <a href="X">inner</a> becomes
@@ -12937,12 +13245,7 @@ function __bramStripMarkdownComments(text) {
   var buf = [];
   var flush = function () {
     if (buf.length) {
-      var kept = [];
-      for (var j = 0; j < buf.length; j++) {
-        var l = __bramPreviewDetailsLine(buf[j]);
-        if (l !== null) kept.push(l);
-      }
-      out.push(__bramPreviewInlineHtml(kept.join("\n").replace(/<!--[\s\S]*?-->/g, "")));
+      out.push(__bramPreviewInlineHtml(buf.join("\n").replace(/<!--[\s\S]*?-->/g, "")));
     }
     buf = [];
   };
@@ -14171,6 +14474,7 @@ window.__bramWorklistPaneOnPlan = function (board, open) {
   var KEY = "bram.worklistPaneOpenedForPlan";
   if (__bramReadSS(KEY, "") === String(at)) return open;
   __bramWriteSS(KEY, String(at));
+  window.__bramRevealBram("plan");
   if (open) return open;
   return window.__bramSetWorklistPaneOpen(true, "plan");
 };
@@ -17079,7 +17383,12 @@ window.__bramLiveTranscriptEvents = function (payload, menu, turnEnd) {
       var split = ncache && ncache.get(ev);
       if (split === undefined || split === null) {
         var sp = window.__bramSplitHostNotes(ev.text);
-        split = sp.notes.length ? Object.assign({}, ev, { text: sp.text, hostNotes: sp.notes }) : false;
+        // doorway-say-in-assistant-voice: a doorway message renders as the
+        // assistant's words above the reply, not as a quiet Bram line.
+        var ds = sp.notes.length ? window.__bramSplitDoorwaySays(sp.notes) : null;
+        split = sp.notes.length
+          ? Object.assign({}, ev, { text: sp.text, hostNotes: ds.rest, doorwaySays: ds.says })
+          : false;
         if (ncache) ncache.set(ev, split);
       }
       if (split) events[i] = split;
@@ -17539,9 +17848,13 @@ window.__bramCountOccurrences = function (text, needle) {
 // feeds to FindableList as `data` (undecorated — __bramFindPlan owns the search
 // decoration). Head block (message + stats) then one per file diff. Stable `id`
 // keys the inner List in the no-search pass-through.
-window.__bramCommitBlockRows = function (commit) {
+// commit-detail-forge-link-opens: the forge URL rides on the head row, as
+// IssueDetail's does, because the row template's click handler can't reach
+// CommitDetail's $props.
+window.__bramCommitBlockRows = function (commit, url) {
   var rows = [{
     id: "head", kind: "head",
+    url: url || "",
     message: (commit && commit.message) || "",
     stats: (commit && commit.stats) || null,
     filesCount: ((commit && commit.files) || []).length,
@@ -19276,7 +19589,7 @@ window.__bramSendLedgerNotice = function (payload, dismissedKey) {
     if (/^approved:/.test(String(latest.preview || "")))
       // The host marks the item begun when the approval is recorded, before
       // the turn is delivered, so after the Esc its gate button reads Resume.
-      return "Response interrupted, which withdrew your approval. To run it, tick the item and click Resume.";
+      return "Response interrupted, which withdrew your Start. To run it, tick the item and click Resume.";
     // A gate line's preview is wire JSON, so name it instead of quoting it.
     var what = /^iterate:/.test(String(latest.preview || "")) ? "your feedback" : "your message" + label;
     return "Response interrupted. The agent has " + what + "; Go on gets its answer.";
@@ -19398,6 +19711,9 @@ window.__bramApplyDoorwayStage = function (evtValue, box) {
   if (stageKey) {
     try { window.sessionStorage.setItem(stageKey, String(stageTs)); } catch (e) {}
   }
+  // repo-declares-app-first: a staged prompt needs the user; show Bram if
+  // the top bar's bram button (or the repo's appFirst) hid it.
+  window.__bramRevealBram("prompt");
   try {
     window.__bramIframeTrace("doorway-stage", {
       path: replayed ? "replay" : "live",
@@ -19456,6 +19772,122 @@ window.__bramApplyDoorwayStage = function (evtValue, box) {
   }, 300);
 };
 
+// doorway-say-in-assistant-voice: a page Bram serves showed a repo message
+// in the assistant's voice (/__doorway/say). The host keeps it as a pending
+// note and emits `doorway-say` {pending, app, text}; delivery with the
+// user's next message emits {pending: false}. What the composer shows above
+// the box: the payload while pending, else null. Pure over its argument.
+window.__bramDoorwaySayPending = function (evtValue) {
+  var p = evtValue && evtValue.payload;
+  return p && p.pending === true && p.text ? p : null;
+};
+
+// The Transcript's rows with the waiting message among them, shown as
+// the agent's words (Jon, 2026-12-04: "in the transcript as a message from
+// the agent, not in the footer"). Added in the pane, never to the host's
+// projection, whose windows the pane splices by index. Not in a subagent's
+// view. Cached on its two inputs so an unchanged transcript keeps one array.
+// doorway-say-row-stays-where-it-arrived: the row sits where the message
+// arrived, before the first turn that began after `postedAtMs`, so turns
+// sent while it waits (Worklist sends don't deliver it) render below it.
+// No `postedAtMs` (an older host) or no later turn: the end, as before.
+var __bramDoorwaySayRowsCache = { all: null, say: null, out: null };
+window.__bramDoorwaySayIndex = function (events, postedAtMs) {
+  var list = events || [];
+  var at = Number(postedAtMs) || 0;
+  if (!at) return list.length;
+  for (var i = 0; i < list.length; i++) {
+    var ts = list[i] && list[i].turnTs;
+    if (ts && ts > at) return i;
+  }
+  return list.length;
+};
+window.__bramWithDoorwaySay = function (all, evtValue, agentId) {
+  var src = all || [];
+  var say = agentId ? null : window.__bramDoorwaySayPending(evtValue);
+  if (!say) return src;
+  var c = __bramDoorwaySayRowsCache;
+  if (c.all === src && c.say === say) return c.out;
+  var idx = window.__bramDoorwaySayIndex(src, say.postedAtMs);
+  var out = src.slice(0, idx).concat([{
+    kind: "doorway-say",
+    id: "doorway-say-pending",
+    app: say.app,
+    text: say.text,
+  }], src.slice(idx));
+  __bramDoorwaySayRowsCache = { all: src, say: say, out: out };
+  return out;
+};
+
+// A message that just arrived (not a replay on mount or reload): the pane
+// goes to the Transcript so it is in view, once per arrival.
+window.__bramDoorwaySayArrivedLive = function (evtValue) {
+  return !!(window.__bramDoorwaySayPending(evtValue) && !(evtValue && evtValue.replayed));
+};
+
+// The label above the message: the app that showed it.
+window.__bramDoorwaySayLabel = function (say) {
+  return "From " + ((say && say.app) || "this project");
+};
+
+// A message arriving needs the user: bring Bram back if it is hidden and
+// focus the empty message box, as a stage does. A replay (pane mount or
+// reload) only redisplays: the reveal and focus happen once per message,
+// guarded like a stage's replay by a project-scoped sessionStorage time.
+window.__bramApplyDoorwaySay = function (evtValue, box) {
+  var p = window.__bramDoorwaySayPending(evtValue);
+  if (!p) return;
+  var replayed = !!(evtValue && evtValue.replayed);
+  var key = null;
+  try { key = window.__bramProjectScopedKey("doorwaySayApplied"); } catch (e) { key = null; }
+  var ts = replayed ? Number(evtValue.tsMs) || 0 : Date.now();
+  if (replayed) {
+    var last = 0;
+    try { last = key ? Number(window.sessionStorage.getItem(key)) || 0 : Infinity; } catch (e) { last = Infinity; }
+    if (!(ts > last)) {
+      try { window.__bramIframeTrace("doorway-say", { path: "replay-shown", message: p.message || "" }); } catch (e) {}
+      return;
+    }
+  }
+  if (key) {
+    try { window.sessionStorage.setItem(key, String(ts)); } catch (e) {}
+  }
+  window.__bramRevealBram("doorway-say");
+  try {
+    window.__bramIframeTrace("doorway-say", {
+      path: replayed ? "replay" : "live",
+      message: p.message || "",
+      chars: String(p.text).length,
+    });
+  } catch (e) {}
+  if (!box) return;
+  setTimeout(function () {
+    try {
+      try { window.focus(); } catch (e) {}
+      if (typeof box.focus === "function") box.focus();
+    } catch (e) {}
+  }, 300);
+};
+
+// The note the host prepends to the user's reply, back into its parts, so
+// the Transcript shows it as the assistant's words again. Keep the phrase
+// equal to DOORWAY_SAY_NOTE_PHRASE in lib.rs. Null for any other note.
+window.__bramParseDoorwaySayNote = function (note) {
+  var m = /^([\s\S]*?) showed the user this message in your voice, just before they wrote what follows: «([\s\S]*)»$/.exec(String(note == null ? "" : note));
+  return m ? { app: m[1], text: m[2] } : null;
+};
+
+// Split a user event's host notes into doorway messages and the rest.
+window.__bramSplitDoorwaySays = function (notes) {
+  var says = [];
+  var rest = [];
+  (notes || []).forEach(function (n) {
+    var s = window.__bramParseDoorwaySayNote(n);
+    if (s) says.push(s); else rest.push(n);
+  });
+  return { says: says, rest: rest };
+};
+
 // pane-send-refuses-bare-shell: `toastApi` is XMLUI's toast()
 // (https://www.xmlui.org/docs/howto/show-toast-notifications-from-code), used
 // to say why a refused send came back (p.reason === "shell-foreground").
@@ -19479,6 +19911,21 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   if (window.__bramSequenceQuestion && text.indexOf(window.__bramSequenceQuestion) === 0) {
     try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "sequence-question" }); } catch (e) {}
     if (typeof toastApi === "function") toastApi("The agent wasn't ready, so What's my next move? wasn't sent. Click it again in a moment.");
+    return;
+  }
+  // first-launch-offers-app-setup: a Transcript offer row's message (Orient
+  // me, Set up my app, First commit) is the pane's words too. Refused, it
+  // stays out of the box; the row comes back (the Transcript's listener) and
+  // the toast says to click it again.
+  var offer = window.__bramRefusedOffer(snapshot);
+  if (offer) {
+    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "offer-" + offer.key }); } catch (e) {}
+    if (typeof toastApi === "function") {
+      var waiting = p.reason === "prompt-on-screen" ? " is waiting on a prompt in the terminal" : " isn't ready";
+      var agent = window.__bramProviderKey(p.provider) ? window.__bramProviderLabel(p.provider) : "The agent";
+      toastApi(agent + waiting + ", so " + offer.label + " wasn't sent. " +
+        (p.reason === "prompt-on-screen" ? "Answer it there, then click " : "Click ") + offer.label + " again.");
+    }
     return;
   }
   var existing = "";
@@ -21217,6 +21664,188 @@ window.__bramLaunchRunDecide = function (choice) {
     .catch(function (e) { trace("failed", { error: String(e) }); });
 };
 
+// bram-uninstall: Settings › Bram in this repo › Uninstall. The dialog's
+// words, from /__uninstall/plan (before) or its report (after). Pure: reads
+// only its arguments.
+window.__bramUninstallText = function (plan) {
+  var p = plan || {};
+  var steps = p.steps || [];
+  var list = function (kind) {
+    return steps.filter(function (s) { return s.kind === kind; })
+      .map(function (s) {
+        // A path in code font; a description (no slash or dot) in words.
+        var name = /[\/.]/.test(s.path) ? "`" + s.path + "`" : s.path;
+        return "- " + name + ": " + s.what;
+      }).join("\n");
+  };
+  var mb = ((p.historyBytes || 0) / 1048576).toFixed(1) + " MB";
+  var dir = "`" + (p.stateDir || ".bram") + "/`";
+  var out = [];
+  if (p.refusals && p.refusals.length) {
+    out.push("**Not now:**\n\n" + p.refusals.map(function (r) { return "- " + r; }).join("\n"));
+    return out.join("\n\n");
+  }
+  if (p.done) {
+    out.push("**Bram is uninstalled from this repo.** Click **Quit Bram** to finish: Bram's history in " + dir + " is deleted as it quits.");
+    if (p.errors && p.errors.length) {
+      out.push("**These couldn't be changed; do them by hand:**\n\n" +
+        p.errors.map(function (e) { return "- " + e; }).join("\n"));
+    }
+  } else {
+    out.push("Uninstall takes out what Setup wrote in this repo, for every agent, and nothing of yours. " +
+      "Nothing is committed: changes to files git tracks show up as a diff for you to review.");
+  }
+  var removed = list("remove"), edited = list("edit"), kept = list("keep");
+  if (removed) out.push("**" + (p.done ? "Removed" : "Removes") + ":**\n\n" + removed);
+  if (edited) out.push("**" + (p.done ? "Edited" : "Edits") + ", keeping your text:**\n\n" + edited);
+  if (kept) out.push("**Left as they are:**\n\n" + kept);
+  if (p.done) return out.join("\n\n");
+  // Jon, 2026-12-08: "just wipe history, the safekeeping / restore can
+  // bring it back" (a keep-history switch was too much to weigh).
+  out.push("**Bram's history goes too** (" + dir + ", " + mb + ": the worklist history, feedback and traces), when Bram quits. A safekeeping copy keeps it.");
+  if (p.userFiles && p.userFiles.length) {
+    out.push("**Your untracked files stay:**\n\n" + p.userFiles.map(function (f) { return "- `" + f + "`"; }).join("\n") +
+      (p.userFilesMore ? "\n- …and " + p.userFilesMore + " more" : ""));
+  }
+  out.push("Then Bram quits, because a running Bram rewrites its folder. The next time you open this repo, Bram asks how you want to work, as for a new folder.");
+  return out.join("\n\n");
+};
+// The dialog's hedge: a safekeeping copy before uninstalling (Jon,
+// 2026-12-08: "uninstall should offer safekeeping as a hedge before
+// proceeding"). Reads /__safekeeping's view. Pure: reads only its arguments.
+window.__bramUninstallHedgeText = function (sk) {
+  var v = sk || {};
+  if (v.running) return "**Copying to safekeeping…** Uninstall waits for the copy to finish.";
+  if (!v.folder || v.problem || !v.folderExists) {
+    return "**Keep a copy first?** Choose a folder under **Safekeeping** on this page, copy, then come back. " +
+      "A copy holds your untracked files and Bram's history for this repo.";
+  }
+  if (!v.last) return "**Keep a copy first?** This repo hasn't been copied to " + v.copyPath + " yet.";
+  if (v.changedSince === false && !v.last.failedCount) {
+    return "**A safekeeping copy is current** (" + v.copyPath + ", " + new Date(v.last.atMs).toLocaleString() + ").";
+  }
+  return "**Keep a copy first?** Some files have changed since the last copy to " + v.copyPath + ".";
+};
+// Which of the dialog's controls apply. Pure: reads only its arguments.
+// `sk` is /__safekeeping's view: Uninstall waits while a copy runs.
+window.__bramUninstallCan = function (plan, what, sk) {
+  var p = plan || null;
+  if (what === "choose") return !!(p && !p.done && !(p.refusals && p.refusals.length));
+  if (what === "run") return window.__bramUninstallCan(plan, "choose") && !(sk && sk.running);
+  if (what === "hedge") return window.__bramUninstallCan(plan, "choose");
+  if (what === "quit") return !!(p && p.done);
+  if (what === "cancel") return !(p && p.done);
+  return false;
+};
+// Uninstall: POST, then forget this repo in the pane too (Orient me, Set up
+// my app: marks scoped to the project in localStorage, which no host file
+// holds; Jon, 2026-12-08: the welcome "did not" lead into them after a hand
+// cleanup), then show the report.
+window.__bramUninstallRun = function (source, toastApi) {
+  try { window.__bramIframeTrace("uninstall", { op: "click" }); } catch (e) {}
+  return window
+    .fetch("/__uninstall", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
+    .then(function (r) {
+      if (r.ok) window.__bramForgetProjectMarks();
+      else if (toastApi && typeof toastApi.error === "function") toastApi.error("Uninstall didn't run: something is still in progress. The dialog says what.");
+      if (source && typeof source.refetch === "function") source.refetch();
+    })
+    .catch(function (e) {
+      if (toastApi && typeof toastApi.error === "function") toastApi.error("Uninstall didn't run: " + String((e && e.message) || e));
+    });
+};
+window.__bramUninstallQuit = function () {
+  try { window.__bramIframeTrace("uninstall", { op: "quit" }); } catch (e) {}
+  return window.fetch("/__uninstall/quit", { method: "POST" }).catch(function () {});
+};
+// Every localStorage key scoped to this project (__bramProjectScopedKey's
+// "<base>:<project>" form).
+window.__bramForgetProjectMarks = function () {
+  var projectKey = "";
+  try { projectKey = String((window.parent && window.parent.__bramProjectKey) || ""); } catch (e) {}
+  if (!projectKey) return 0;
+  var suffix = ":" + projectKey, gone = [];
+  try {
+    for (var i = 0; i < window.localStorage.length; i++) {
+      var k = window.localStorage.key(i);
+      if (k && k.length > suffix.length && k.slice(-suffix.length) === suffix) gone.push(k);
+    }
+    gone.forEach(function (k) { window.localStorage.removeItem(k); });
+  } catch (e) {}
+  try { window.__bramIframeTrace("uninstall", { op: "forget-marks", count: gone.length }); } catch (e) {}
+  return gone.length;
+};
+
+// settings-safekeeping: Settings › Safekeeping, modeled on Bram Studio's.
+// The words for /__safekeeping's view. Pure: reads only its arguments.
+window.__bramSafekeepingText = function (view, field) {
+  var v = view || {};
+  if (field === "folder") return v.folder || "";
+  if (field === "about") {
+    return "Files git doesn't track (untracked files) live only on this computer. " +
+      "Copy now puts them, and Bram's history for this repo, in a folder you choose, " +
+      "such as a OneDrive or iCloud folder. Each repo gets its own subfolder, laid out " +
+      "as the repo is. A later copy skips files that haven't changed and never deletes " +
+      "anything there. Build output git ignores, such as node_modules, stays out.";
+  }
+  if (field !== "status") return "";
+  if (!v.folder) return "No folder yet. Type one above and click Save.";
+  if (v.problem) return v.problem + ".";
+  if (!v.folderExists) return "There's no folder at " + v.folder + " yet. Make it, or type another.";
+  if (v.running) return "Copying to " + v.copyPath + "…";
+  var last = v.last;
+  if (!last) return "Copies of this repo go to " + v.copyPath + ". Not copied yet.";
+  var when = new Date(last.atMs).toLocaleString();
+  var mb = last.bytes >= 1048576 ? (last.bytes / 1048576).toFixed(1) + " MB" : Math.ceil(last.bytes / 1024) + " KB";
+  var line = "Last copied " + when + " to " + last.to + ": " + last.copied + " of " + last.files +
+    " files needed copying (" + mb + ").";
+  if (last.failedCount) {
+    line += " " + last.failedCount + (last.failedCount === 1 ? " file" : " files") +
+      " couldn't be copied, first " + (last.failed && last.failed[0] ? last.failed[0] : "") +
+      ". Copy now tries again.";
+  }
+  if (v.changedSince === true) line += " Some files have changed since. Copy now brings the copy up to date.";
+  else if (v.changedSince === false) line += " Nothing has changed since.";
+  return line;
+};
+// Which Safekeeping buttons apply. Pure: reads only its arguments.
+window.__bramSafekeepingCan = function (view, what) {
+  var v = view || {};
+  if (what === "make") return !!(v.folder && !v.problem && !v.folderExists);
+  // Copy now dims when there's nothing new to copy (Jon, 2026-12-08: "copy
+  // now should dim when no changes"), but not after a copy with failures,
+  // so a retry stays one click away.
+  if (what === "copy") {
+    var nothingNew = v.changedSince === false && !(v.last && v.last.failedCount);
+    return !!(v.folder && !v.problem && v.folderExists && !v.running && !nothingNew);
+  }
+  if (what === "running") return !!v.running;
+  return false;
+};
+// Save (create false) and Make the folder (create true). A refusal (not a
+// full path, inside the repo) comes back as a toast in plain words.
+window.__bramSafekeepingSave = function (folder, create, source, toastApi) {
+  return window.__bramSafekeepingPost("/__safekeeping/folder", { folder: String(folder || ""), create: !!create }, source, toastApi);
+};
+window.__bramSafekeepingCopy = function (source, toastApi) {
+  return window.__bramSafekeepingPost("/__safekeeping/copy", {}, source, toastApi);
+};
+window.__bramSafekeepingPost = function (url, body, source, toastApi) {
+  try { window.__bramIframeTrace("safekeeping", { op: "click", url: url }); } catch (e) {}
+  var fail = function (msg) {
+    if (toastApi && typeof toastApi.error === "function") toastApi.error(msg);
+  };
+  return window
+    .fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) })
+    .then(function (r) {
+      return r.json().catch(function () { return {}; }).then(function (j) {
+        if (!r.ok) fail((j && j.error) || "Safekeeping didn't work (" + r.status + ").");
+        if (source && typeof source.refetch === "function") source.refetch();
+      });
+    })
+    .catch(function (e) { fail("Safekeeping didn't work: " + String((e && e.message) || e)); });
+};
+
 // launch-run-setting: the Settings switch. On is Allow (this computer's
 // consent for the command shown, and it runs now); off is Decline. Sends
 // nothing when the host already has that state, so a programmatic setValue
@@ -21321,10 +21950,10 @@ window.__bramCompanionText = function (view, key, extra) {
     return "Bram's window starts minimized: for repos whose app is the main thing you use, with Bram working in the background.\n\n" + whose(v.minimized, onOff) + saved("launch.minimized");
   }
   if (key === "showAppInfo") {
-    return "Shows the app in a pane beside Bram's terminal" + (base ? ", loaded from " + base : "") + ". Off, you use the app in your own browser.\n\n" + whose(v.showTargetApp, onOff) + saved("ui.showTargetApp");
+    return "Where the app opens. On, it shows inside Bram's window, beside the agent pane" + (base ? ", loaded from " + base : "") + ". Off, it opens in your own browser. **Open the app at launch** decides whether it appears when Bram starts; the **app** button in the top bar opens or hides it any time.\n\n" + whose(v.showTargetApp, onOff) + saved("ui.showTargetApp");
   }
   if (key === "openAppInfo") {
-    return "Opens the app in your default browser when Bram starts, once it's being served.\n\n- **Off**: nothing opens.\n- **Home page**: " + (base || "the app's address") + ".\n- **A specific page**: a path on that address, such as `/architecture`" + (base ? " (" + base.replace(/\/$/, "") + "/architecture)" : "") + ".\n\n" + whose(v.openApp, openWords) + saved("launch.openApp");
+    return "Whether the app appears when Bram starts: inside Bram's window when **Show the app inside Bram** is on, otherwise in your default browser once it's being served. It never shows in both.\n\n- **Off**: it doesn't appear at launch; the **app** button in the top bar opens it.\n- **Home page**: " + (base || "the app's address") + ".\n- **A specific page**: a path on that address, such as `/architecture`" + (base ? " (" + base.replace(/\/$/, "") + "/architecture)" : "") + ".\n\n" + whose(v.openApp, openWords) + saved("launch.openApp");
   }
   if (key === "placementInfo") {
     return "Makes room for the app beside Bram when Bram opens it in your browser: Bram fills the left or right half of its screen, leaving the other half free. Bram doesn't move the browser's window; drag it to the free half \u2014 on macOS 15 and later it tiles there, on Windows Snap does. Skipped when Bram starts minimized.\n\n" + whose(v.placement, function (x) { return x || "off"; }) + saved("launch.placement");
@@ -21380,17 +22009,29 @@ window.__bramCompanionAuthored = function (view) {
     line: "Prompts: " + (ps.length ? ps.map(function (p) { return p.name + " → " + (p.file || "(no file)"); }).join(", ") + (ps.every(function (p) { return p.source === "repo"; }) ? " (from the repo)" : " (some from this computer)") : "none"),
     info: "Named requests the app's own pages can put in Bram's message box, such as a **Get me going** button that hands a new user to the agent. Each is read from its file; the user sees it in the message box and sends it." + key("prompts.<name>.file"),
   });
+  var af = v.appFirst || {};
+  rows.push({
+    title: "App first",
+    line: "App first: " + (af.value ? "yes" + src(af) : "no" + (af.source === "default" ? "" : src(af))),
+    info: "Whether the app is the main show (repo-declares-app-first). Yes: the app shows inside Bram's window at launch, and Bram starts hidden; the **bram** button in the top bar brings Bram back, and Bram comes back by itself when something needs you (a prompt from the app, a plan, a permission request). This computer's **Show the app inside Bram** and **Open the app at launch** still win." + key("launch.appFirst"),
+  });
   var r = v.run || {};
   rows.push({
     title: "Launch command",
     line: "Launch command: " + (r.value || "none") + (r.value ? src(r) : ""),
-    info: "What Bram runs from the project folder when it opens, typically to start the app's back end. Bram doesn't own it, so whatever it starts outlives Bram. Whether it runs on this computer is your choice, under **For this computer**." + key("launch.run"),
+    info: "What Bram runs from the project folder when it opens, typically to start the app's back end. Bram doesn't own it, so whatever it starts outlives Bram, unless the repo asks Bram to run its stop command at quit (**Stop at quit**). Whether it runs on this computer is your choice, under **For this computer**." + key("launch.run"),
   });
   var st = v.stop || {};
   rows.push({
     title: "Stop command",
     line: "Stop command: " + (st.value || "none") + (st.value ? src(st) : ""),
     info: "What Bram runs when you turn the launch command off, to stop what it started; it runs only once the launch command has been allowed on this computer. Without one, turning the launch command off leaves running whatever is already running." + key("launch.stop"),
+  });
+  var sq = v.stopAtQuit || {};
+  rows.push({
+    title: "Stop at quit",
+    line: "Stop at quit: " + (sq.value ? "yes" + src(sq) : "no" + (sq.source === "default" ? "" : src(sq))),
+    info: "Whether Bram also runs the stop command when it quits (launch-stop-at-quit). Yes: as Bram quits it runs the stop command once, waits up to 5 seconds, and quits either way; a stop command that refuses (say, while an export is under way) leaves its server running, and the next launch reuses it. No: what the launch command started outlives Bram. It runs only once the launch command has been allowed on this computer." + key("launch.stopAtQuit"),
   });
   return rows;
 };
@@ -21418,6 +22059,32 @@ window.__bramSettingsOpenGroup = function (key, worklistGroup, uiGroup, aiGroup,
     : key === "suggestAtContextShare" ? sessionsGroup
     : null;
   try { if (group && typeof group.expand === "function") group.expand(); } catch (e) {}
+};
+
+// settings-expand-all-switch: the header's "Expand all" switch. DECISION,
+// per-user and unscoped (localStorage 'bram.settingsExpandAll', default off):
+// how Settings opens holds in any project. The switch calls expand() /
+// collapse() on each group ref
+// (https://www.xmlui.org/docs/reference/components/ExpandableItem#exposed-methods).
+window.__bramSettingsExpandAllInitial = function () {
+  return __bramReadLS('bram.settingsExpandAll', '0') === '1';
+};
+// A group's initiallyExpanded. Pure: reads only its arguments.
+window.__bramSettingsGroupInitiallyOpen = function (expandAll, highlightKey, key) {
+  return !!expandAll || (!!key && highlightKey === key);
+};
+// An event handler, not a binding.
+window.__bramSettingsExpandAll = function (on) {
+  __bramWriteLS('bram.settingsExpandAll', on ? '1' : '0');
+  for (var i = 1; i < arguments.length; i++) {
+    var g = arguments[i];
+    try {
+      if (g && typeof (on ? g.expand : g.collapse) === "function") {
+        if (on) g.expand(); else g.collapse();
+      }
+    } catch (e) {}
+  }
+  try { window.__bramIframeTrace("settings", { op: "expand-all", on: !!on }); } catch (e) {}
 };
 
 // "Propose a change…": the host stages the request in the message box
@@ -21451,7 +22118,7 @@ window.__bramLaunchRunText = function (view, key) {
     return "This repo asks Bram to run " + cmd + " each time it opens. Allow it on this computer?";
   }
   if (key === "where") {
-    return "Runs from " + (v.projectRoot || "the project folder") + ". Output goes to " + (v.logPath || "the launch log") + ". Bram doesn't stop it when it quits.";
+    return "Runs from " + (v.projectRoot || "the project folder") + ". Output goes to " + (v.logPath || "the launch log") + (v.stopAtQuit ? ". When Bram quits it runs the repo's stop command." : ". Bram doesn't stop it when it quits.");
   }
   if (key === "line") {
     var verdict = d === "allow" ? "on, and allowed on this computer"
@@ -21801,6 +22468,27 @@ window.__bramQueueRemove = function (entries, idx, suppressTrace) {
   __bramQueueScheduleSave(next, retained);
   return next;
 };
+// queue-voice-stops-on-leaving-entry (Jon, 2026-12-05): leaving a queue
+// note mid-dictation orphaned the recording. A pointer or focus landing
+// outside the recording note's whole entry (automationId queue-entry-<id>)
+// stops it through the same path as Send: the transcript still lands in
+// the note. The entry, not the TextArea: its own ⏹, Send as and Send sit
+// outside the TextArea, so a TextArea blur would stop before the ⏹ click
+// stopped again. A tab click is outside the entry, so leaving the Queue is
+// covered too. Clicks in the terminal (the parent window) don't reach this
+// document and don't stop it.
+function __bramQueueVoiceLeaveCheck(ev) {
+  var target = window._voiceSessionTarget || "";
+  if (!window._voiceSession || target.indexOf("queue-item:") !== 0) return;
+  var id = target.slice("queue-item:".length);
+  var el = ev.target && ev.target.closest ? ev.target : null;
+  var entry = el && el.closest('[data-automation-id="queue-entry-' + id + '"]');
+  if (entry) return;
+  try { window.__bramIframeTrace("voice-trace", { stage: "leave-entry-stop", target: target, via: ev.type }); } catch (e) {}
+  window.__bramVoiceStopOnSend(target);
+}
+document.addEventListener("pointerdown", __bramQueueVoiceLeaveCheck, true);
+document.addEventListener("focusin", __bramQueueVoiceLeaveCheck, true);
 // __bramQueueReorder: persist a drag-reordered entries array. newOrder comes
 // from DndItems' onReorder (the same entry objects, reordered), so we adopt it
 // as the new order and save it the same way every other queue mutation does.
@@ -23305,7 +23993,10 @@ window.__bramSessionContextNewSessionTurn = function () {
     "new-session: I clicked Start a new session. Hand the work over as the " +
     "conventions say (§Suggest a fresh session, hand-over step): write your " +
     "handoff brief into each begun Worklist item's draft, then post the New " +
-    "session suggestion. Don't start the work here."
+    "session suggestion. Write the brief fresh, not from an earlier post, " +
+    "and format it with white space and lists (§Suggest a fresh session, " +
+    "step 3). Don't look for decision candidates now; I'll ask from the " +
+    "dialog if I want them. Don't start the work here."
   );
 };
 window.__bramSessionContextNewSession = function (ctx, title) {
@@ -23313,17 +24004,26 @@ window.__bramSessionContextNewSession = function (ctx, title) {
     try { window.__bramIframeTrace("new-session-client", { op: "brief-requested" }); } catch (e) {}
     window.toTurn(window.__bramSessionContextNewSessionTurn());
     window.__bramGateGoTranscript();
-    return;
+    // The footer dims its button until the suggestion arrives (Jon,
+    // 2026-12-04: "the Start new session button should dim when clicked").
+    return Date.now();
   }
   try { window.__bramIframeTrace("new-session-client", { op: "brief-fallback" }); } catch (e) {}
   var name = "continue: " + (title || "this session");
-  return window
+  // No agent turn: the dialog opens at once, so the button needn't dim.
+  window
     .fetch("/__sessions/suggest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ name: name, whatsNext: "" }),
     })
     .catch(function () {});
+  return 0;
+};
+// The footer's button label while the agent writes the brief. Reads only
+// its argument (check-bound-helpers).
+window.__bramNewSessionButtonLabel = function (requestedAt) {
+  return requestedAt ? "Writing the brief…" : "Start a new session";
 };
 
 // context-dialog-measured-compaction-range (Jon, 2026-11-23): the context
@@ -23417,6 +24117,17 @@ window.__bramEnforcementUpdate = function (paused) {
 // pane reload or replayed event never re-opens a consumed suggestion.
 window.__bramSessionSuggestPending = null;
 window.__bramSessionSuggestSubscribers = new Set();
+window.__bramSessionSuggestArrivedSubscribers = new Set();
+// One factory, returned every time (see __bramSessionSuggestFactory below
+// for why a fresh function per call resubscribes on every render).
+window.__bramSessionSuggestArrivedFactory = function (emit) {
+  var fire = function (v) { emit(v); };
+  window.__bramSessionSuggestArrivedSubscribers.add(fire);
+  return function () { window.__bramSessionSuggestArrivedSubscribers.delete(fire); };
+};
+window.__bramSubscribeSessionSuggestArrived = function () {
+  return window.__bramSessionSuggestArrivedFactory;
+};
 window.__bramSessionSuggestLastAt = 0;
 window.__bramSessionSuggestIngest = function (payload) {
   try {
@@ -23425,11 +24136,24 @@ window.__bramSessionSuggestIngest = function (payload) {
     if (!at || Date.now() - at > 60000 || at <= window.__bramSessionSuggestLastAt) return;
     window.__bramSessionSuggestLastAt = at;
     var sug = { at: at, name: String(p.name || ""), whatsNext: String(p.whatsNext || "") };
+    // new-session-form-decision-candidates: decisions ride along when the host sends any.
+    if (Array.isArray(p.decisions) && p.decisions.length) {
+      sug.decisions = p.decisions.map(function (d) {
+        d = d || {};
+        return { title: String(d.title || ""), kind: String(d.kind || "new"), note: String(d.note || ""), brief: String(d.brief || "") };
+      });
+    }
     var delivered = false;
     window.__bramSessionSuggestSubscribers.forEach(function (fn) {
       try { fn(sug); delivered = true; } catch (e) {}
     });
     if (!delivered) window.__bramSessionSuggestPending = sug;
+    // Tell the footer a suggestion arrived, so its dimmed button comes back.
+    // A separate set: a listener in __bramSessionSuggestSubscribers would
+    // count as delivery and the Sessions tab would lose a held suggestion.
+    window.__bramSessionSuggestArrivedSubscribers.forEach(function (fn) {
+      try { fn({ at: at }); } catch (e) {}
+    });
     if (String(window.location.hash || "").indexOf("/sessions") < 0) window.location.hash = "#/sessions";
   } catch (e) {}
 };
@@ -24413,7 +25137,7 @@ window.__bramStoryTell = (function () {
       if (!queued) queued = kind === "general" && snd && qsends.some(function (q) { return Math.abs(q - snd.t) < 2000; });
       var why;
       if (kind === "general") why = "for your " + (queued ? "queued" : "chat") + " message" + quote;
-      else if (kind === "approved") why = "for your approval";
+      else if (kind === "approved") why = "for your Start or Commit";
       else if (kind === "iterate") why = "for your feedback";
       else why = "I can't trace back to a message (often a background task waking it)";
       var on = ids.length ? " on " + names(ids) : (n && n !== "0" ? " on " + n + " item(s)" : "");
@@ -24462,7 +25186,7 @@ window.__bramStoryTell = (function () {
         var m = /expired \((\d+) ms old, TTL (\d+) ms\)/.exec(rest);
         var what = kv(rest, "mutate_op") || "request", ids = idsOf(rest);
         if (m) {
-          simple(t, "refusal", "I refused to " + what + " " + names(ids) + ": the approval was " + dur(+m[1] / 1000) +
+          simple(t, "refusal", "I refused to " + what + " " + names(ids) + ": the click was " + dur(+m[1] / 1000) +
             " old and they expire after " + dur(+m[2] / 1000) + ". That's the rule working; it needs a fresh Start.");
         } else {
           var dm = /detail=(.*?) ids=/.exec(rest);
@@ -24501,7 +25225,7 @@ window.__bramStoryTell = (function () {
       var who = ids.length ? linked(ids) : (d.count ? plural(d.count, "item") : "an item");
       if (tg === null) {
         if (!d.recorded) return;
-        s = "An approval for " + who + " was recorded, but I saw no click on Start, Commit or Drop for it" +
+        s = "A Start or Commit for " + who + " was recorded in the authorization file, but I saw no click on Start, Commit or Drop for it" +
           (d.handed ? "; the turn was handed to Claude" : "") + ".";
       } else if (tg === "drop") {
         s = "You clicked Drop on " + who + ".";
@@ -24646,7 +25370,7 @@ window.__bramStoryTell = (function () {
       var i = d.reason.indexOf(":"), base = i < 0 ? d.reason : d.reason.slice(0, i), arg = i < 0 ? "" : d.reason.slice(i + 1);
       var works = " That's the rule working.", s, surprising = false;
       if (base === "stale-worklist-version") s = "I refused Claude's " + d.tool + " of" + at + ": it was written against an old worklist version. It has to re-read and retry." + works;
-      else if (base === "no-coverage-no-opt-out") s = "I refused Claude's " + d.tool + at + ": no approved item covers it and you hadn't said 'just do it'." + works;
+      else if (base === "no-coverage-no-opt-out") s = "I refused Claude's " + d.tool + at + ": no started item covers it and you hadn't said 'just do it'." + works;
       else if (base === "crossboundary-unsigned") s = "I refused a forge post because it lacked the agent signature line." + works;
       else if (base === "crossboundary-stale-version") s = "I refused a forge post: its signature named Bram " + arg + ", which isn't the running version." + works;
       else if (base === "crossboundary-unparsed") s = "I refused a forge post because I couldn't check it (" + (arg || "unparsed") + ")." + works;
@@ -25494,7 +26218,7 @@ window.__bramCostInfoText = function (key, rates) {
   if (key === "listPrices") return window.__bramTokenListPricesText(rates);
   if (key === "sessionColumns") return window.__bramColumnInfoText("costSessions");
   if (key === "itemColumns") return window.__bramColumnInfoText("costItems");
-  if (key === "itemCredit") return "Each call an agent made while an item was being worked is credited to that item; nothing is estimated. Main thread and subagents are added together.\n\n- **Calls**: a call is one request to the model; the agent makes one for your message and one more after each tool result it reads. **Tokens sent** adds up the context of every call: each call sends the whole conversation again, mostly as cache reads, so it grows with calls, not just with size.\n- Discussion outside any item's claim counts as **chat (no item)**, so a conversation about an item before it was started is not credited to it.\n- When one approval covers several items at once, every item in that window is credited the same full amount, so those rows overlap and adding the rows double-counts.\n- Subagents are credited by time: a subagent's calls go to the item that was being worked when it ran, because a subagent does not say which item it serves.";
+  if (key === "itemCredit") return "Each call an agent made while an item was being worked is credited to that item; nothing is estimated. Main thread and subagents are added together.\n\n- **Calls**: a call is one request to the model; the agent makes one for your message and one more after each tool result it reads. **Tokens sent** adds up the context of every call: each call sends the whole conversation again, mostly as cache reads, so it grows with calls, not just with size.\n- Discussion outside any item's claim counts as **chat (no item)**, so a conversation about an item before it was started is not credited to it.\n- When one Start covers several items at once, every item in that window is credited the same full amount, so those rows overlap and adding the rows double-counts.\n- Subagents are credited by time: a subagent's calls go to the item that was being worked when it ran, because a subagent does not say which item it serves.";
   return "";
 };
 

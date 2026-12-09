@@ -133,6 +133,27 @@ and the browser reproduction in the pinned-header worklist draft. Transcript
 retains its measured List height; Search retains a sticky heading in its
 bounded route scroller.
 
+### Rows wrap
+
+Text in a row wraps (Jon, 2026-12-04: "The candidate rows don't wrap.
+They should. And this needs to be a standing rule because I constantly
+need to make that correction.").
+
+- **Give the long text the row's remaining width.** In an `HStack`, the
+  text that can be long (a title, a description, a path) gets
+  `width="*"`, or sits in a `width="*"` column with its controls under
+  it. A `Text` without it takes its content's width and runs off the
+  edge, pushing the controls after it off screen. See
+  [layout](https://www.xmlui.org/docs/layout) and
+  [wrap long text](https://www.xmlui.org/docs/howto/wrap-long-text-in-a-link).
+- **Truncate only on purpose,** with `maxLines` and a way to see the
+  whole value
+  ([truncate with expand](https://www.xmlui.org/docs/howto/truncate-text-with-expand-on-demand)).
+- **Check it with a long value** before asking Jon to look.
+
+The case that prompted it: the New session dialog's decision candidates
+(`new-session-form-decision-candidates`).
+
 ### Back controls
 
 A page reached from somewhere else (a tip, a session link, a deep link)
@@ -242,6 +263,33 @@ on there").
 The pattern is ce94b0cd: a posted plan opens the Worklist pane
 (`__bramWorklistPaneOnPlan`, traced `transcript-worklist op=open
 cause=plan`).
+
+## One choice at a time
+
+The pane puts one choice in front of the user at a time: a banner, an
+offer row, a dialog that asks. The next waits until the current one is
+answered, by a click, a dismiss, or its condition clearing (Jon,
+2026-11-22: "one ask at a time"; 2026-12-08: "should not offer two
+choices at once ... new session must come first").
+
+- **The first-run order:** workflow or freestyle; which agent; Setup's
+  **Start a new session**; the app (**Show my app** or **Set up my
+  app**); **Orient me**; **First commit**.
+- **One sequencer, not per-row waits.** The Transcript's offers ask
+  `__bramOfferNow` (`helpers.js`) which of them shows. A new offer joins
+  its order instead of carrying its own wait: per-row waits are how
+  **Show my app** came to sit beside Setup's banner.
+- **An unanswered choice blocks the ones after it,** so put the quick
+  ones first (the app offer went ahead of **Orient me** for this,
+  `daac5f18`).
+- **Information isn't a choice.** A note with nothing to decide can sit
+  beside the current choice.
+- **What the pane says matches what's offered.** Text that names a
+  button names the one on screen now (the greeting points at **Start a
+  new session** while Setup's banner is asking).
+- **Check it on a first run** of a demo folder before asking Jon to look.
+
+Why → [2026-12-08-one-choice-at-a-time.md](decisions/2026-12-08-one-choice-at-a-time.md).
 
 ## Rust: typed data, not hand-read JSON
 

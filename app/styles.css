@@ -69,23 +69,28 @@ body {
   box-sizing: border-box;
 }
 
+/* The agent pane and the target app sit side by side: agent pane left,
+   app right, #h-splitter between them (it keeps its id; it now drags
+   sideways). */
 .right-column {
   flex: 1 1 0;
   display: flex;
-  flex-direction: column;
+  flex-direction: row;
   min-width: 0;
   height: 100%;
 }
 
 .pane-project {
   flex: 1 1 0;
-  min-height: 0;
+  min-width: 0;
+  height: 100%;
   background: #fff;
 }
 
 .pane-tools {
-  flex: 0 0 240px;
-  min-height: 0;
+  flex: 0 0 50%;
+  min-width: 0;
+  height: 100%;
   background: #fff;
 }
 
@@ -105,7 +110,7 @@ iframe.pane-tools {
 .h-splitter {
   flex: 0 0 6px;
   background: #333;
-  cursor: row-resize;
+  cursor: col-resize;
   user-select: none;
 }
 

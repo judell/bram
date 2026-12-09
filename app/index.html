@@ -19,7 +19,19 @@
         &#x1F50D; devtools
       </button>
       <button id="toggle-terminal" title="Toggle the terminal">
-        &#x25A2; terminal
+        &#x25A1; terminal
+      </button>
+      <!-- bram-button-hides-agent-pane: hides Bram's agent pane so the app
+           fills the window. Hidden when there is no app, and in Bram's own
+           source repo, where Bram is the main show. -->
+      <button id="toggle-bram" title="Hide Bram" hidden>
+        &#x25A1; bram
+      </button>
+      <!-- app-in-one-place: shows or hides the app inside Bram, or opens it
+           in the browser, by the "Show the app inside Bram" setting
+           (ui.showTargetApp). Hidden until Bram knows there is an app. -->
+      <button id="toggle-app" title="The app" hidden>
+        &#x25A1; app
       </button>
       <button id="font-smaller" title="Decrease terminal font size (Cmd+-)">
         A&minus;
@@ -31,23 +43,27 @@
     <div class="split">
       <div id="terminal" class="pane pane-left"></div>
       <div id="splitter" class="splitter" role="separator" aria-orientation="vertical"></div>
+      <!-- The agent pane sits beside the target app, never above it
+           (Jon, 2026-12-04: "beside is always what's wanted"). -->
       <div class="right-column">
         <iframe
-          id="right-pane"
-          class="pane pane-project"
+          id="tools-pane"
+          class="pane pane-tools"
+          src="about:blank"
           allow="clipboard-write; clipboard-read"
         ></iframe>
         <div
           id="h-splitter"
           class="h-splitter"
           role="separator"
-          aria-orientation="horizontal"
+          aria-orientation="vertical"
         ></div>
+        <!-- microphone: an app in the pane may dictate, as it can in a
+             browser (pane-microphone). -->
         <iframe
-          id="tools-pane"
-          class="pane pane-tools"
-          src="about:blank"
-          allow="clipboard-write; clipboard-read"
+          id="right-pane"
+          class="pane pane-project"
+          allow="microphone; clipboard-write; clipboard-read"
         ></iframe>
       </div>
     </div>

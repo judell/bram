@@ -17,12 +17,22 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 **Decision:** what we chose.
 
-**Evidence:** the numbers and where they came from (a report, a trace query, a commit).
+<details>
+<summary><b>Evidence</b></summary>
 
-**Alternatives:** each option not taken, and why.
+- the numbers and where they came from (a report, a trace query, a commit)
+</details>
+
+<details>
+<summary><b>Alternatives</b></summary>
+
+- each option not taken, and why
+</details>
 
 **Revisit when:** the condition that should reopen it, if any.
 ```
+
+Evidence and Alternatives are folded: the reader comes for the question, the decision and when to revisit it, and opens the folds when the decision is questioned (Jon, 2026-12-06).
 
 **Superseding.** Don't rewrite an old note. Write a new one, and change the old one's status line to `Status: superseded by <file> (YYYY-MM-DD)`. The history of why is the point.
 
@@ -30,6 +40,19 @@ Status: decided YYYY-MM-DD · revisit <when>
 
 ## Index
 
+- [2026-12-08 — The pane offers one choice at a time; Setup's new session comes first](2026-12-08-one-choice-at-a-time.md)
+- [2026-12-08 — Uninstall always deletes Bram's history; a safekeeping copy is how to keep it](2026-12-08-uninstall-deletes-history.md)
+- [2026-12-08 — Safekeeping copies untracked files and Bram's history, as plain files, to one folder you choose](2026-12-08-safekeeping-copies-plain-files.md)
+- [2026-12-07 — Tooltips wrap, in Markdown: a standing rule, seeded to every project](2026-12-07-tooltips-wrap-in-markdown.md)
+- [2026-12-06 — The user's act is named by its button: Start and Commit, not Approve](2026-12-06-start-not-approve.md)
+- [2026-12-05 — Setting up a repo's app turns on "Show the app inside Bram" for this computer](2026-12-05-app-setup-defaults-inside-bram.md)
+- [2026-12-04 — Text in a pane row wraps; the long text gets `width="*"`](2026-12-04-pane-rows-wrap.md)
+- [2026-12-04 — Prose the pane shows is formatted Markdown, never one long paragraph](2026-12-04-pane-prose-is-formatted.md)
+- [2026-12-04 — Decision candidates are offered at the hand-over, and only on request](2026-12-04-decision-candidates-on-request.md)
+- [2026-12-04 — What counts as a decision candidate: a broad test, not a list of kinds](2026-12-04-decision-candidates-broad-test.md)
+- [2026-12-04 — Agents keep a running list of settled decisions during the session](2026-12-04-decision-candidates-running-list.md)
+- [2026-12-04 — A hand-over brief is written fresh each time, never patched from an earlier post](2026-12-04-handover-brief-written-fresh.md)
+- [2026-12-04 — What the pane puts in front of the user explains itself; if it's unclear what to do, the pane has failed](2026-12-04-pane-explains-itself.md)
 - [2026-11-24 — The pane-idle flush is retired whole; nothing replaces it](2026-11-24-retire-pane-idle-flush.md)
 - [2026-11-23 — Session size on disk is information; live context is the cost, and the trigger for a fresh session](2026-11-23-session-size-is-data-context-is-the-trigger.md)
 - [2026-11-22 — Bram asks how you want to work when it wakes up somewhere new: workflow or freestyle](2026-11-22-workflow-or-freestyle-at-launch.md)

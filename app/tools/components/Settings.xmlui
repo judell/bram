@@ -2,7 +2,9 @@
   name="Settings"
   var.infoTitle="{''}"
   var.infoBody="{''}"
-  var.highlightKey="{$queryParams.highlight || ''}">
+  var.uninstallAsked="{false}"
+  var.highlightKey="{$queryParams.highlight || ''}"
+  var.expandAll="{window.__bramSettingsExpandAllInitial()}">
 
   <APICall
     id="saveSettings"
@@ -62,16 +64,24 @@
     <BackLink when="{$queryParams.from === 'tip'}" />
     <!-- The page's blurb sits behind an info button, like each setting's
          (companion-app-settings, Jon 2026-11-17). -->
-    <HStack verticalAlignment="center" gap="$space-1">
+    <HStack verticalAlignment="center" gap="$space-1" width="100%">
       <Button icon="info" size="xs" variant="ghost" tooltip="About Settings"
         onClick="infoTitle = 'Settings'; infoBody = window.settingsInfoBodies.page; settingInfoDialog.open()" />
       <Heading level="h2">Settings</Heading>
+      <SpaceFiller />
+      <!-- settings-expand-all-switch: opens or closes the eight groups and
+           is remembered (https://www.xmlui.org/docs/reference/components/ExpandableItem#exposed-methods). -->
+      <Switch
+        label="Expand all"
+        labelPosition="end"
+        initialValue="{window.__bramSettingsExpandAllInitial()}"
+        onDidChange="(v) => window.__bramSettingsExpandAll(v, settingsGroupAgent, settingsGroupCompanion, settingsGroupSessions, settingsGroupWorklist, settingsGroupUi, settingsGroupAi, settingsGroupTraces, settingsGroupSearch, settingsGroupSafekeeping, settingsGroupUninstall)" />
     </HStack>
      </VStack>
     </property>
     <VStack when="{settingsValue}" gap="$space-5">
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupAgent" initiallyExpanded="{false}" iconPosition="start" summary="Agent · which agent, and how it starts">
+        <ExpandableItem id="settingsGroupAgent" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Agent · which agent, and how it starts">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -187,7 +197,7 @@
       <ChangeListener listenTo="{launchRunSettingsEvt.value &amp;&amp; launchRunSettingsEvt.value.tick}"
         onDidChange="window.__bramRefetchOnLiveEvent(launchRunSettingsEvt.value, launchRunSettings)" />
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupCompanion" initiallyExpanded="{false}" iconPosition="start" summary="Companion App · the app that comes with this repo">
+        <ExpandableItem id="settingsGroupCompanion" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Companion App · the app that comes with this repo">
       <VStack gap="$space-3">
         <HStack>
           <Button
@@ -336,7 +346,7 @@
            through window.__bramSuggestSetting so the defaults (true/true/false)
            live in one place. https://www.xmlui.org/docs/reference/components/Checkbox -->
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupSessions" initiallyExpanded="{highlightKey === 'suggestAtContextShare'}" iconPosition="start" summary="Suggest a fresh session · when the agent offers one">
+        <ExpandableItem id="settingsGroupSessions" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'suggestAtContextShare')}" iconPosition="start" summary="Suggest a fresh session · when the agent offers one">
       <VStack gap="$space-2">
         <HStack>
           <Button
@@ -446,7 +456,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupWorklist" initiallyExpanded="{highlightKey === 'worklistEnforcement'}" iconPosition="start" summary="Worklist · issue comments, enforcement">
+        <ExpandableItem id="settingsGroupWorklist" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'worklistEnforcement')}" iconPosition="start" summary="Worklist · issue comments, enforcement">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -493,7 +503,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupUi" initiallyExpanded="{highlightKey === 'tipsDismissInterval'}" iconPosition="start" summary="UI · terminal, reloads, tips, sounds">
+        <ExpandableItem id="settingsGroupUi" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'tipsDismissInterval')}" iconPosition="start" summary="UI · terminal, reloads, tips, sounds">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -583,7 +593,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupAi" initiallyExpanded="{highlightKey === 'describeCommands'}" iconPosition="start" summary="AI · describing what commands do">
+        <ExpandableItem id="settingsGroupAi" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, 'describeCommands')}" iconPosition="start" summary="AI · describing what commands do">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -612,7 +622,7 @@
 
 
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupTraces" initiallyExpanded="{false}" iconPosition="start" summary="Traces · logging and retention">
+        <ExpandableItem id="settingsGroupTraces" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Traces · logging and retention">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -690,7 +700,7 @@
            `search`; the host clamps at read time and each indexing pass
            reads them fresh, so a change applies on the next pass. -->
       <Theme paddingLeft-summary-ExpandableItem="0">
-        <ExpandableItem id="settingsGroupSearch" initiallyExpanded="{false}" iconPosition="start" summary="Search · how much history is indexed">
+        <ExpandableItem id="settingsGroupSearch" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Search · how much history is indexed">
       <VStack gap="$space-4">
         <HStack>
           <Button
@@ -743,6 +753,80 @@
         </ExpandableItem>
       </Theme>
 
+      <!-- settings-safekeeping: copies of what git doesn't hold, modeled on
+           Bram Studio's Safekeeping (~/bram-studio/components/Settings.xmlui).
+           The folder is the user's (~/.bram/safekeeping.json), each repo
+           copies into <folder>/<repo folder name>. GET /__safekeeping,
+           refetched on safekeeping-changed (a save, a copy's start and end)
+           and on agent-turn-end, since an agent's turn is what usually
+           changes files, so Copy now (dim with nothing new) lights again. -->
+      <DataSource id="safekeeping" url="/__safekeeping" />
+      <PushSource id="safekeepingEvt" initial="{null}"
+        subscribe="{window.bramSubscribeTauriEvent('safekeeping-changed')}" />
+      <ChangeListener listenTo="{safekeepingEvt.value &amp;&amp; safekeepingEvt.value.tick}"
+        onDidChange="window.__bramRefetchOnLiveEvent(safekeepingEvt.value, safekeeping)" />
+      <PushSource id="safekeepingTurnEvt" initial="{null}"
+        subscribe="{window.bramSubscribeTauriEvent('agent-turn-end')}" />
+      <ChangeListener listenTo="{safekeepingTurnEvt.value &amp;&amp; safekeepingTurnEvt.value.tick}"
+        onDidChange="window.__bramRefetchOnLiveEvent(safekeepingTurnEvt.value, safekeeping)" />
+      <Theme paddingLeft-summary-ExpandableItem="0">
+        <ExpandableItem id="settingsGroupSafekeeping" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Safekeeping · copies of untracked files">
+      <VStack gap="$space-3" when="{safekeeping.loaded}">
+        <Text width="*" value="{window.__bramSafekeepingText(safekeeping.value, 'about')}" />
+        <HStack verticalAlignment="center">
+          <TextBox
+            id="safekeepingFolderBox"
+            automationId="settings-safekeeping-folder"
+            width="*"
+            initialValue="{window.__bramSafekeepingText(safekeeping.value, 'folder')}"
+            placeholder="A folder for copies, such as ~/OneDrive/Bram" />
+          <Button
+            label="Save"
+            variant="outlined"
+            size="sm"
+            onClick="window.__bramSafekeepingSave(safekeepingFolderBox.value, false, safekeeping, toast)" />
+        </HStack>
+        <Text width="*" color="$textColor-secondary" value="{window.__bramSafekeepingText(safekeeping.value, 'status')}" />
+        <HStack verticalAlignment="center">
+          <Button
+            when="{window.__bramSafekeepingCan(safekeeping.value, 'make')}"
+            label="Make the folder"
+            variant="outlined"
+            size="sm"
+            onClick="window.__bramSafekeepingSave(safekeepingFolderBox.value, true, safekeeping, toast)" />
+          <Button
+            automationId="settings-safekeeping-copy"
+            label="Copy now"
+            size="sm"
+            enabled="{window.__bramSafekeepingCan(safekeeping.value, 'copy')}"
+            onClick="window.__bramSafekeepingCopy(safekeeping, toast)" />
+          <Spinner when="{window.__bramSafekeepingCan(safekeeping.value, 'running')}" />
+        </HStack>
+      </VStack>
+        </ExpandableItem>
+      </Theme>
+
+      <!-- bram-uninstall: take this repo back out of Bram. The dialog reads
+           GET /__uninstall/plan only once asked (DataSource `when`,
+           https://www.xmlui.org/docs/howto/hide-an-element-until-its-datasource-is-ready),
+           since the plan walks the state folder. -->
+      <DataSource id="uninstallPlan" url="/__uninstall/plan" when="{uninstallAsked}" />
+      <Theme paddingLeft-summary-ExpandableItem="0">
+        <ExpandableItem id="settingsGroupUninstall" initiallyExpanded="{window.__bramSettingsGroupInitiallyOpen(expandAll, highlightKey, '')}" iconPosition="start" summary="Bram in this repo · uninstall">
+      <VStack gap="$space-3">
+        <Text width="*" value="Uninstall takes out everything Setup wrote in this repo, for every agent, and leaves your own files and text. It shows you the list first, then Bram quits." />
+        <HStack>
+          <Button
+            automationId="settings-uninstall-open"
+            label="Uninstall Bram from this repo…"
+            variant="outlined"
+            size="sm"
+            onClick="uninstallAsked = true; uninstallDialog.open()" />
+        </HStack>
+      </VStack>
+        </ExpandableItem>
+      </Theme>
+
     </VStack>
 
     <Text
@@ -760,6 +844,47 @@
         <Markdown content="{infoBody}" />
         <HStack>
           <Button label="Got it" onClick="settingInfoDialog.close()" />
+        </HStack>
+      </VStack>
+    </ModalDialog>
+
+    <ModalDialog id="uninstallDialog" title="Uninstall Bram from this repo">
+      <VStack gap="$space-3" padding="$space-2" paddingTop="0">
+        <Text when="{!uninstallPlan.loaded}" value="Reading what Setup wrote here…" />
+        <Markdown
+          when="{uninstallPlan.loaded}"
+          content="{window.__bramUninstallText(uninstallPlan.value)}" />
+        <!-- The hedge: a safekeeping copy first (Jon, 2026-12-08). Uses the
+             page's safekeeping DataSource, refetched on safekeeping-changed. -->
+        <VStack when="{window.__bramUninstallCan(uninstallPlan.value, 'hedge')}" gap="$space-2">
+          <Markdown content="{window.__bramUninstallHedgeText(safekeeping.value)}" />
+          <HStack verticalAlignment="center">
+            <Button
+              when="{window.__bramSafekeepingCan(safekeeping.value, 'copy')}"
+              label="Copy to safekeeping first"
+              variant="outlined"
+              size="sm"
+              onClick="window.__bramSafekeepingCopy(safekeeping, toast)" />
+            <Spinner when="{window.__bramSafekeepingCan(safekeeping.value, 'running')}" />
+          </HStack>
+        </VStack>
+        <HStack>
+          <Button
+            automationId="settings-uninstall-run"
+            when="{window.__bramUninstallCan(uninstallPlan.value, 'choose')}"
+            enabled="{window.__bramUninstallCan(uninstallPlan.value, 'run', safekeeping.value)}"
+            label="Uninstall"
+            themeColor="attention"
+            onClick="window.__bramUninstallRun(uninstallPlan, toast)" />
+          <Button
+            when="{window.__bramUninstallCan(uninstallPlan.value, 'quit')}"
+            label="Quit Bram"
+            onClick="window.__bramUninstallQuit()" />
+          <Button
+            when="{window.__bramUninstallCan(uninstallPlan.value, 'cancel')}"
+            label="Cancel"
+            variant="outlined"
+            onClick="uninstallDialog.close()" />
         </HStack>
       </VStack>
     </ModalDialog>

@@ -1,0 +1,863 @@
+//! Settings › Bram in this repo › Uninstall (worklist item `bram-uninstall`):
+//! undo what Setup wrote in this repo, for every provider, and say what it did.
+//!
+//! - **One list with Setup.** The seeded entries of `BRAM_OWNED_ENTRIES` in
+//!   `lib.rs` (the `.claude/`, `.opencode/`, `.agents/` files Setup writes)
+//!   are what's removed or edited here, so the two can't drift. Each is
+//!   handled the way Setup owns it: a whole-file bundle goes; a file the user
+//!   can also own (`.claude/settings.json`, `.opencode/opencode.json`,
+//!   `.agents/hooks.json`) loses only Bram's entries, and goes only if
+//!   nothing else is left; a skill, plugin or rule goes only when it carries
+//!   Bram's marker; a self-ignore `.gitignore` goes only when it's Bram's.
+//! - **Instruction files** (`CLAUDE.md`, `AGENTS.md`) lose only the text
+//!   between Bram's markers. A start marker without its end is left alone and
+//!   reported, never cut to the end of the file (the #396 truncation).
+//! - **Shared, outside the repo, stays:** the `bram-guard` link and Codex's
+//!   home config serve every repo, and the guard is inert in a folder with no
+//!   marker (#466).
+//! - **What brings Setup back is removed:** the repo's entry in
+//!   `~/.bram/folders.json` (the workflow-or-freestyle choice) and, in the
+//!   state folder, the runtime dot files, whose authorization record alone
+//!   reads as workflow (`resolve_folder_mode`). Jon, 2026-12-08, declarelang:
+//!   after a hand cleanup the next launch "skipped the welcome, and ran
+//!   workflow Setup".
+//! - **The state folder goes at quit,** because a running Bram rewrites it.
+//!   History goes with it: Safekeeping is how to keep a copy (Jon,
+//!   2026-12-08: "just wipe history, the safekeeping / restore can bring it
+//!   back"). That also removes the runtime dot files whose authorization
+//!   record alone reads as workflow (`resolve_folder_mode`).
+//! - **Nothing is committed.** Edits to tracked files are left as a diff.
+//! - **Refused** while an item is started or applied, while a turn holds a
+//!   claim, and in Bram's own source repo.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+/// Hooks whose command names one of these are Bram's (the guard link, and the
+/// retired Python hooks older Setups wrote).
+const BRAM_HOOK_NEEDLES: &[&str] = &[
+    "bram-guard",
+    "worklist-guard.py",
+    "permission-menu-hook.py",
+    "proposal-guard.py",
+];
+/// Files older Setups wrote that current Setup no longer does.
+const LEGACY_FILES: &[&str] = &[
+    ".claude/hooks/claude-worklist-guard.py",
+    ".claude/hooks/claude-permission-menu-hook.py",
+    ".claude/hooks/proposal-guard.py",
+    ".claude/xmlui-desktop-conventions.md",
+];
+/// Folders Setup may have made; removed after the rest only when empty.
+const MAYBE_EMPTY_DIRS: &[&str] = &[
+    ".claude/skills",
+    ".claude/hooks",
+    ".claude",
+    ".opencode/plugins",
+    ".opencode",
+    ".agents/rules",
+    ".agents",
+];
+const USER_FILES_SHOWN: usize = 20;
+
+static UNINSTALLED: AtomicBool = AtomicBool::new(false);
+static STATE_RETIRED: AtomicBool = AtomicBool::new(false);
+static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
+/// The uninstall's report, which the plan route answers with afterwards.
+static LAST_REPORT: Mutex<Option<Plan>> = Mutex::new(None);
+
+struct Pending {
+    state_dir: PathBuf,
+    /// Bram's records of this repo kept outside it, under its app folders.
+    outside: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum StepKind {
+    Remove,
+    Edit,
+    Keep,
+}
+
+/// One line of the dialog: a path, what happens to it, and why in words.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Step {
+    pub path: String,
+    pub kind: StepKind,
+    pub what: String,
+}
+
+/// GET /__uninstall/plan, and POST /__uninstall's report.
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Plan {
+    pub steps: Vec<Step>,
+    /// Why it can't run now, in words, each with its way out.
+    pub refusals: Vec<String>,
+    /// Untracked files that are the user's own: they stay.
+    pub user_files: Vec<String>,
+    pub user_files_more: usize,
+    pub state_dir: String,
+    pub history_bytes: u64,
+    /// After an uninstall: what failed.
+    pub errors: Vec<String>,
+    pub done: bool,
+}
+
+/// After an uninstall in this window, its report; the dialog shows it.
+pub(crate) fn last_report() -> Option<Plan> {
+    LAST_REPORT.lock().ok()?.clone()
+}
+
+pub(crate) fn is_uninstalled() -> bool {
+    UNINSTALLED.load(Ordering::SeqCst)
+}
+
+/// True once the state folder is being retired at quit: trace writes stop,
+/// so they can't recreate it.
+pub(crate) fn state_retired() -> bool {
+    STATE_RETIRED.load(Ordering::SeqCst)
+}
+
+struct Ctx<'a> {
+    root: &'a Path,
+    apply: bool,
+    steps: Vec<Step>,
+    errors: Vec<String>,
+}
+
+impl Ctx<'_> {
+    fn step(&mut self, rel: &str, kind: StepKind, what: &str) {
+        self.steps.push(Step {
+            path: rel.to_string(),
+            kind,
+            what: what.to_string(),
+        });
+    }
+
+    fn remove(&mut self, rel: &str, what: &str) {
+        let p = self.root.join(rel);
+        let Ok(meta) = std::fs::symlink_metadata(&p) else {
+            return;
+        };
+        self.step(rel, StepKind::Remove, what);
+        if self.apply {
+            let r = if meta.is_dir() {
+                std::fs::remove_dir_all(&p)
+            } else {
+                std::fs::remove_file(&p)
+            };
+            if let Err(e) = r {
+                self.errors.push(format!("{rel}: {e}"));
+            }
+        }
+    }
+
+    fn write(&mut self, rel: &str, text: &str, what: &str) {
+        self.step(rel, StepKind::Edit, what);
+        if self.apply {
+            if let Err(e) = std::fs::write(self.root.join(rel), text) {
+                self.errors.push(format!("{rel}: {e}"));
+            }
+        }
+    }
+}
+
+fn read(root: &Path, rel: &str) -> Option<String> {
+    std::fs::read_to_string(root.join(rel)).ok()
+}
+
+fn is_bram_hook(cmd: &str) -> bool {
+    BRAM_HOOK_NEEDLES.iter().any(|n| cmd.contains(n))
+}
+
+/// Bram's loopback permissions: Setup's list, and the older spellings that
+/// all name a `127.0.0.1…__route`.
+fn is_bram_allow(s: &str) -> bool {
+    crate::CLAUDE_CURL_ALLOW_PATTERNS.contains(&s)
+        || (s.starts_with("Bash(curl") && s.contains("127.0.0.1") && s.contains("__"))
+}
+
+fn object_is_empty(v: &Value) -> bool {
+    v.as_object().is_some_and(|o| o.is_empty())
+}
+
+/// Takes Bram's permissions and hooks out of a Claude settings document,
+/// then whatever that leaves empty. True when anything changed.
+pub(crate) fn strip_claude_settings(v: &mut Value) -> bool {
+    let Some(root) = v.as_object_mut() else {
+        return false;
+    };
+    let mut changed = false;
+    if let Some(perms) = root.get_mut("permissions").and_then(|p| p.as_object_mut()) {
+        if let Some(allow) = perms.get_mut("allow").and_then(|a| a.as_array_mut()) {
+            let before = allow.len();
+            allow.retain(|e| !e.as_str().is_some_and(is_bram_allow));
+            changed |= allow.len() != before;
+            if allow.is_empty() {
+                perms.remove("allow");
+            }
+        }
+    }
+    if root.get("permissions").is_some_and(object_is_empty) {
+        root.remove("permissions");
+    }
+    if let Some(hooks) = root.get_mut("hooks").and_then(|h| h.as_object_mut()) {
+        for (_, event) in hooks.iter_mut() {
+            let Some(entries) = event.as_array_mut() else {
+                continue;
+            };
+            entries.retain_mut(|entry| {
+                let Some(hs) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
+                    return true;
+                };
+                let before = hs.len();
+                hs.retain(|h| {
+                    !h.get("command")
+                        .and_then(|c| c.as_str())
+                        .is_some_and(is_bram_hook)
+                });
+                changed |= hs.len() != before;
+                !hs.is_empty()
+            });
+        }
+        hooks.retain(|_, event| !event.as_array().is_some_and(|a| a.is_empty()));
+    }
+    if root.get("hooks").is_some_and(object_is_empty) {
+        root.remove("hooks");
+    }
+    changed
+}
+
+/// Removes every well-formed `start … end` block. A start with no end after
+/// it is an error, never "to the end of the file". Ok(None): nothing to cut.
+pub(crate) fn strip_blocks(text: &str, pairs: &[(&str, &str)]) -> Result<Option<String>, String> {
+    let mut out = text.to_string();
+    let mut changed = false;
+    for (start, end) in pairs {
+        while let Some(s) = out.find(start) {
+            let Some(e_off) = out[s..].find(end) else {
+                return Err(format!("its {start} has no {end} after it"));
+            };
+            let mut cut = s + e_off + end.len();
+            if out.as_bytes().get(cut) == Some(&b'\n') {
+                cut += 1;
+            }
+            out.replace_range(s..cut, "");
+            // Setup set the block off with a blank line: don't leave two.
+            while out[s..].starts_with('\n') && (s == 0 || out[..s].ends_with("\n\n")) {
+                out.remove(s);
+            }
+            // ...nor a blank line at the end, when the block closed the file.
+            if s == out.len() && out.ends_with("\n\n") {
+                let kept = out.trim_end_matches('\n').len();
+                out.truncate(kept);
+                out.push('\n');
+            }
+            changed = true;
+        }
+    }
+    Ok(changed.then_some(out))
+}
+
+/// A `.gitignore` Setup wrote in a shared folder (`self_ignore_bytes`): it
+/// ignores itself first, and every line is a rooted path.
+pub(crate) fn is_bram_self_ignore(text: &str) -> bool {
+    let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+    lines.first() == Some(&"/.gitignore") && lines.iter().all(|l| l.starts_with('/'))
+}
+
+fn git_tracked(root: &Path, rel: &str) -> bool {
+    crate::hidden_command("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "--error-unmatch", "--", rel])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn json_doc(
+    ctx: &mut Ctx,
+    rel: &str,
+    edit: impl Fn(&mut Value) -> bool,
+    empty: impl Fn(&Value) -> bool,
+) {
+    let Some(text) = read(ctx.root, rel) else {
+        return;
+    };
+    let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
+        ctx.step(
+            rel,
+            StepKind::Keep,
+            "not plain JSON, so Bram's entries can't be found: check it by hand",
+        );
+        return;
+    };
+    if !edit(&mut v) {
+        return;
+    }
+    if empty(&v) {
+        ctx.remove(rel, "only Bram's entries were in it");
+    } else {
+        let body = serde_json::to_string_pretty(&v).unwrap_or_default() + "\n";
+        ctx.write(rel, &body, "Bram's entries taken out; yours stay");
+    }
+}
+
+fn marked_file(ctx: &mut Ctx, rel: &str, marker: &str, what: &str) {
+    if read(ctx.root, rel).is_some_and(|t| t.contains(marker)) {
+        ctx.remove(rel, what);
+    }
+}
+
+fn plan_repo_files(ctx: &mut Ctx) {
+    let root = ctx.root;
+    // Whole-file and whole-folder bundles.
+    ctx.remove(crate::ENHANCE_SIDECAR_REL, "Bram's conventions for agents");
+    ctx.remove(
+        crate::ENHANCE_REFERENCE_DIR_REL,
+        "Bram's reference files for agents",
+    );
+    for rel in LEGACY_FILES {
+        ctx.remove(rel, "left by an older Bram");
+    }
+    // Skills: only those carrying Bram's marker.
+    if let Ok(entries) = std::fs::read_dir(root.join(".claude/skills")) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        for name in names {
+            let rel = format!(".claude/skills/{name}");
+            if read(root, &format!("{rel}/SKILL.md"))
+                .is_some_and(|t| t.contains(crate::BRAM_SKILL_MARKER))
+            {
+                ctx.remove(&rel, "a skill Bram added");
+            }
+        }
+    }
+    // Shared Claude settings: Bram's entries only.
+    for rel in [
+        crate::ENHANCE_SETTINGS_REL,
+        crate::ENHANCE_SETTINGS_LOCAL_REL,
+    ] {
+        json_doc(ctx, rel, strip_claude_settings, object_is_empty);
+    }
+    // OpenCode.
+    marked_file(
+        ctx,
+        crate::ENHANCE_OPENCODE_PLUGIN_REL,
+        crate::OPENCODE_PLUGIN_MARKER,
+        "Bram's OpenCode plugin",
+    );
+    json_doc(
+        ctx,
+        crate::ENHANCE_OPENCODE_CONFIG_REL,
+        |v| {
+            let Some(o) = v.as_object_mut() else {
+                return false;
+            };
+            let Some(list) = o.get_mut("instructions").and_then(|l| l.as_array_mut()) else {
+                return false;
+            };
+            let before = list.len();
+            list.retain(|e| {
+                !e.as_str().is_some_and(|s| {
+                    crate::opencode_instruction_paths(false).contains(&s)
+                        || crate::opencode_instruction_paths(true).contains(&s)
+                })
+            });
+            let changed = list.len() != before;
+            if list.is_empty() {
+                o.remove("instructions");
+            }
+            changed
+        },
+        |v| {
+            v.as_object()
+                .is_some_and(|o| o.keys().all(|k| k == "$schema"))
+        },
+    );
+    // Antigravity.
+    json_doc(
+        ctx,
+        crate::ENHANCE_ANTIGRAVITY_HOOKS_REL,
+        |v| {
+            v.as_object_mut()
+                .is_some_and(|o| o.remove(crate::ANTIGRAVITY_HOOKS_GROUP).is_some())
+        },
+        object_is_empty,
+    );
+    if let Ok(entries) = std::fs::read_dir(root.join(crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL)) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.starts_with(crate::ANTIGRAVITY_RULE_STEM) && n.ends_with(".md"))
+            .collect();
+        names.sort();
+        for name in names {
+            let rel = format!("{}/{name}", crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL);
+            marked_file(
+                ctx,
+                &rel,
+                crate::ANTIGRAVITY_RULE_MARKER,
+                "Bram's conventions, as an Antigravity rule",
+            );
+        }
+    }
+    // Each shared folder's self-ignore file, when it's Bram's.
+    for folder in [".claude", ".opencode", ".agents"] {
+        let rel = format!("{folder}/.gitignore");
+        if read(root, &rel).is_some_and(|t| is_bram_self_ignore(&t)) {
+            ctx.remove(&rel, "Bram's ignore list for its own files here");
+        }
+    }
+    // Instruction files: the text between Bram's markers.
+    let pairs = [
+        (crate::ENHANCE_MARKER_START, crate::ENHANCE_MARKER_END),
+        (
+            crate::ENHANCE_LEGACY_MARKER_START,
+            crate::ENHANCE_LEGACY_MARKER_END,
+        ),
+    ];
+    for rel in ["CLAUDE.md", crate::ENHANCE_CODEX_AGENTS_REL] {
+        let Some(text) = read(root, rel) else {
+            continue;
+        };
+        match strip_blocks(&text, &pairs) {
+            Ok(None) => {}
+            Ok(Some(rest)) if rest.trim().is_empty() => {
+                ctx.remove(rel, "only Bram's block was in it")
+            }
+            Ok(Some(rest)) => ctx.write(rel, &rest, "Bram's block taken out; your text stays"),
+            Err(e) => ctx.step(
+                rel,
+                StepKind::Keep,
+                &format!("{e}, so it's left as it is: remove Bram's block by hand"),
+            ),
+        }
+    }
+    // The app-server config: the repo's own once it's committed.
+    if root.join(".bram.json").is_file() {
+        if git_tracked(root, ".bram.json") {
+            ctx.step(
+                ".bram.json",
+                StepKind::Keep,
+                "committed, so it's this repo's own app settings",
+            );
+        } else {
+            ctx.remove(".bram.json", "how Bram runs this repo's app");
+        }
+    }
+    if ctx.apply {
+        for rel in MAYBE_EMPTY_DIRS {
+            let _ = std::fs::remove_dir(root.join(rel)); // fails, harmlessly, unless empty
+        }
+    }
+}
+
+fn refusals(root: &Path, state_dir: &Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Item {
+        id: String,
+        #[serde(default)]
+        status: String,
+        #[serde(default, rename = "begunAtMs")]
+        begun_at_ms: Option<i64>,
+    }
+    #[derive(Deserialize)]
+    struct Worklist {
+        #[serde(default)]
+        items: Vec<Item>,
+    }
+    let mut out = Vec::new();
+    if root.join(crate::ENHANCE_SOURCE_BUNDLE_REL).exists() {
+        out.push("This is Bram's own source repo, which Bram can't be uninstalled from.".into());
+        return out;
+    }
+    let worklist = std::fs::read(state_dir.join("worklist.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Worklist>(&b).ok());
+    for item in worklist.map(|w| w.items).unwrap_or_default() {
+        if item.status == "applied" || item.begun_at_ms.is_some() {
+            out.push(format!(
+                "{} is started. Commit or Drop it on the Worklist first.",
+                item.id
+            ));
+        }
+    }
+    let claim =
+        std::fs::read_to_string(state_dir.join(crate::INFLIGHT_CLAIM_REL)).unwrap_or_default();
+    if !claim.trim().is_empty() {
+        out.push("A turn is working on an item. Wait for it to end, or stop it.".into());
+    }
+    out
+}
+
+fn dir_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|e| match e.file_type() {
+            Ok(t) if t.is_dir() => dir_bytes(&e.path()),
+            Ok(_) => e.metadata().map(|m| m.len()).unwrap_or(0),
+            Err(_) => 0,
+        })
+        .sum()
+}
+
+/// The user's untracked files: what stays, shown so nobody wonders.
+fn user_files(root: &Path, steps: &[Step]) -> (Vec<String>, usize) {
+    let Ok(o) = crate::hidden_command("git")
+        .arg("-C")
+        .arg(root)
+        .args(["ls-files", "-z", "--others", "--exclude-standard"])
+        .output()
+    else {
+        return (Vec::new(), 0);
+    };
+    if !o.status.success() {
+        return (Vec::new(), 0);
+    }
+    let gone = |rel: &str| {
+        rel.starts_with(".bram")
+            || steps
+                .iter()
+                .filter(|s| s.kind == StepKind::Remove)
+                .any(|s| rel == s.path || rel.starts_with(&format!("{}/", s.path)))
+    };
+    let all: Vec<String> = o
+        .stdout
+        .split(|b| *b == 0)
+        .filter(|r| !r.is_empty())
+        .map(|r| String::from_utf8_lossy(r).to_string())
+        .filter(|r| !gone(r))
+        .collect();
+    let more = all.len().saturating_sub(USER_FILES_SHOWN);
+    (all.into_iter().take(USER_FILES_SHOWN).collect(), more)
+}
+
+/// What an uninstall would do (apply false), or does (apply true). Applying
+/// a plan with refusals does nothing.
+/// `outside`: Bram's records of this repo under its app folders (the
+/// worklist state, the last session, the startup greeting, the spending
+/// ledger), which only the caller can locate. They go at quit with the state
+/// folder, so a later launch finds nothing of this repo's past.
+pub(crate) fn run(root: &Path, state_dir: &Path, outside: &[PathBuf], apply: bool) -> Plan {
+    let refusals = refusals(root, state_dir);
+    let mut ctx = Ctx {
+        root,
+        apply: apply && refusals.is_empty(),
+        steps: Vec::new(),
+        errors: Vec::new(),
+    };
+    plan_repo_files(&mut ctx);
+    if outside.iter().any(|p| p.exists()) {
+        ctx.steps.push(Step {
+            path: "Bram's records of this repo outside it".into(),
+            kind: StepKind::Remove,
+            what: "its worklist state, last session, startup greeting and spending history, \
+                   kept in Bram's app folders; deleted when Bram quits"
+                .into(),
+        });
+    }
+    let (user_files, user_files_more) = user_files(root, &ctx.steps);
+    let applied = ctx.apply;
+    if applied {
+        forget_folder_mode(root, &mut ctx.errors);
+        if let Ok(mut p) = PENDING.lock() {
+            *p = Some(Pending {
+                state_dir: state_dir.to_path_buf(),
+                outside: outside.to_vec(),
+            });
+        }
+        UNINSTALLED.store(true, Ordering::SeqCst);
+    }
+    let plan = Plan {
+        steps: ctx.steps,
+        refusals,
+        user_files,
+        user_files_more,
+        state_dir: state_dir
+            .strip_prefix(root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_default(),
+        history_bytes: dir_bytes(state_dir),
+        errors: ctx.errors,
+        done: applied,
+    };
+    if applied {
+        if let Ok(mut last) = LAST_REPORT.lock() {
+            *last = Some(plan.clone());
+        }
+    }
+    plan
+}
+
+/// The repo's entry in `~/.bram/folders.json`: without it the next launch
+/// asks, as for a new folder, instead of running Setup again. Also used at
+/// launch for a stale record (`forget_stale_folder_record`).
+pub(crate) fn forget_folder_mode(root: &Path, errors: &mut Vec<String>) {
+    let Some(path) = crate::folder_modes_path() else {
+        return;
+    };
+    let mut modes = crate::read_folder_modes(&path);
+    if modes
+        .folders
+        .remove(&crate::folder_mode_key(root))
+        .is_none()
+    {
+        return;
+    }
+    let text = serde_json::to_string_pretty(&modes).map(|t| t + "\n");
+    if let Err(e) = text
+        .map_err(|e| e.to_string())
+        .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()))
+    {
+        errors.push(format!("~/.bram/folders.json: {e}"));
+    }
+}
+
+/// At quit, after everything Bram started has stopped: delete the state
+/// folder. Runs once; later exit paths find nothing pending.
+pub(crate) fn finish_at_exit() -> Option<String> {
+    let pending = PENDING.lock().ok()?.take()?;
+    STATE_RETIRED.store(true, Ordering::SeqCst);
+    let dir = &pending.state_dir;
+    let mut report = match std::fs::remove_dir_all(dir) {
+        Ok(()) => format!("state folder {}: deleted", dir.display()),
+        Err(e) => format!("state folder {}: {e}", dir.display()),
+    };
+    let (gone, failed) = remove_outside(&pending.outside);
+    report.push_str(&format!(" outside_deleted={gone}"));
+    for f in failed {
+        report.push_str(&format!(" outside_failed={f}"));
+    }
+    Some(report)
+}
+
+/// Delete each record, with a database's `-wal` and `-shm` beside it. A
+/// record that isn't there is fine. Returns how many went, and what failed.
+pub(crate) fn remove_outside(paths: &[PathBuf]) -> (usize, Vec<String>) {
+    let mut gone = 0;
+    let mut failed = Vec::new();
+    for p in paths {
+        let mut all = vec![p.clone()];
+        if p.extension().is_some_and(|e| e == "db") {
+            for side in ["-wal", "-shm"] {
+                let mut s = p.clone().into_os_string();
+                s.push(side);
+                all.push(PathBuf::from(s));
+            }
+        }
+        for f in all {
+            match std::fs::remove_file(&f) {
+                Ok(()) => gone += 1,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => failed.push(format!("{}: {e}", f.display())),
+            }
+        }
+    }
+    (gone, failed)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn claude_settings_lose_only_brams_entries() {
+        let mut v = json!({
+            "permissions": {"allow": [crate::CLAUDE_CURL_ALLOW_PATTERNS[0], "Bash(npm test)",
+                "Bash(curl -sS \"http://127.0.0.1*__worklist*)"]},
+            "hooks": {
+                "PreToolUse": [
+                    {"matcher": "Edit", "hooks": [{"type": "command", "command": "\"/Users/x/.bram/bram-guard\" guard claude-worklist"}]},
+                    {"matcher": "Bash", "hooks": [{"type": "command", "command": "my-linter"}]}
+                ],
+                "PermissionRequest": [
+                    {"hooks": [{"type": "command", "command": "\"/Users/x/.bram/bram-guard\" guard claude-permission-menu"}]}
+                ]
+            },
+            "model": "opus"
+        });
+        assert!(strip_claude_settings(&mut v));
+        assert_eq!(
+            v,
+            json!({
+                "permissions": {"allow": ["Bash(npm test)"]},
+                "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "my-linter"}]}]},
+                "model": "opus"
+            })
+        );
+        let mut only_bram =
+            json!({"permissions": {"allow": [crate::CLAUDE_CURL_ALLOW_PATTERNS[1]]}});
+        assert!(strip_claude_settings(&mut only_bram));
+        assert!(object_is_empty(&only_bram));
+    }
+
+    #[test]
+    fn blocks_go_and_an_unterminated_one_is_refused() {
+        let pairs = [("<!-- bram:start -->", "<!-- bram:end -->")];
+        let t = "<!-- bram:start -->\n@x\n<!-- bram:end -->\n\n# Mine\nkeep\n";
+        assert_eq!(strip_blocks(t, &pairs).unwrap().unwrap(), "# Mine\nkeep\n");
+        let mid = "# Mine\n\n<!-- bram:start -->\n@x\n<!-- bram:end -->\n\nmore\n";
+        assert_eq!(
+            strip_blocks(mid, &pairs).unwrap().unwrap(),
+            "# Mine\n\nmore\n"
+        );
+        assert_eq!(strip_blocks("# Mine\n", &pairs).unwrap(), None);
+        assert!(strip_blocks("# Mine\n<!-- bram:start -->\nlost end\n", &pairs).is_err());
+    }
+
+    #[test]
+    fn self_ignore_is_recognized_and_a_users_is_not() {
+        assert!(is_bram_self_ignore(
+            "/.gitignore\n/bram-conventions.md\n/bram-reference/\n"
+        ));
+        assert!(!is_bram_self_ignore("node_modules\n"));
+        assert!(!is_bram_self_ignore("/.gitignore\nsecrets.txt\n"));
+    }
+
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn plan_then_apply_removes_setups_files_and_keeps_the_users() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let root = s.0.join("repo");
+        let state = root.join(".bram");
+        write(&s.0, "cache/worklist-state/repo.db", "db");
+        let outside = vec![s.0.join("cache/worklist-state/repo.db")];
+        write(&root, ".bram/worklist.json", "{\"items\":[]}");
+        write(&root, ".claude/bram-conventions.md", "c");
+        write(&root, ".claude/bram-reference/environment.md", "r");
+        write(
+            &root,
+            ".claude/skills/loose-ends/SKILL.md",
+            "<!-- bram-managed: skill -->\n",
+        );
+        write(&root, ".claude/skills/mine/SKILL.md", "my skill\n");
+        write(
+            &root,
+            ".claude/.gitignore",
+            "/.gitignore\n/bram-conventions.md\n",
+        );
+        write(
+            &root,
+            ".claude/settings.json",
+            &json!({"permissions": {"allow": [crate::CLAUDE_CURL_ALLOW_PATTERNS[0]]}}).to_string(),
+        );
+        write(
+            &root,
+            "CLAUDE.md",
+            "# Mine\n\n<!-- bram:start -->\n@.claude/bram-conventions.md\n<!-- bram:end -->\n",
+        );
+        write(
+            &root,
+            "AGENTS.md",
+            "<!-- bram:start -->\nonly bram\n<!-- bram:end -->\n",
+        );
+        write(
+            &root,
+            ".opencode/opencode.json",
+            &json!({"$schema": "x", "instructions": [crate::ENHANCE_SIDECAR_REL]}).to_string(),
+        );
+        write(&root, "notes.md", "mine");
+
+        let plan = run(&root, &state, &outside, false);
+        assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
+        assert!(!plan.done);
+        assert!(
+            root.join(".claude/bram-conventions.md").exists(),
+            "a plan changes nothing"
+        );
+        let removed: Vec<&str> = plan
+            .steps
+            .iter()
+            .filter(|s| s.kind == StepKind::Remove)
+            .map(|s| s.path.as_str())
+            .collect();
+        assert!(removed.contains(&".claude/skills/loose-ends"));
+        assert!(!removed.contains(&".claude/skills/mine"));
+        assert!(removed.contains(&"Bram's records of this repo outside it"));
+        assert!(outside[0].exists(), "outside records wait for quit");
+
+        let report = run(&root, &state, &outside, true);
+        assert!(
+            report.done && report.errors.is_empty(),
+            "{:?}",
+            report.errors
+        );
+        assert!(!root.join(".claude/bram-conventions.md").exists());
+        assert!(!root.join(".claude/bram-reference").exists());
+        assert!(!root.join(".claude/settings.json").exists());
+        assert!(!root.join(".claude/.gitignore").exists());
+        assert!(!root.join("AGENTS.md").exists());
+        assert!(!root.join(".opencode").exists());
+        assert!(root.join(".claude/skills/mine/SKILL.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),
+            "# Mine\n"
+        );
+        assert!(root.join("notes.md").exists());
+        UNINSTALLED.store(false, Ordering::SeqCst);
+        let _ = PENDING.lock().unwrap().take();
+        let _ = LAST_REPORT.lock().unwrap().take();
+    }
+
+    #[test]
+    fn outside_records_go_with_their_database_sidecars() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        write(&s.0, "worklist-state/repo.db", "db");
+        write(&s.0, "worklist-state/repo.db-wal", "w");
+        write(&s.0, "last-active-session/repo.json", "{}");
+        let paths = vec![
+            s.0.join("worklist-state/repo.db"),
+            s.0.join("last-active-session/repo.json"),
+            s.0.join("token-ledger/repo.db"),
+        ];
+        let (gone, failed) = remove_outside(&paths);
+        assert_eq!((gone, failed.len()), (3, 0), "{failed:?}");
+        assert!(!s.0.join("worklist-state/repo.db-wal").exists());
+        assert!(s.0.join("worklist-state").exists(), "only the records go");
+    }
+
+    #[test]
+    fn a_started_item_refuses() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let root = s.0.join("repo");
+        write(
+            &root,
+            ".bram/worklist.json",
+            "{\"items\":[{\"id\":\"x\",\"status\":\"proposed\",\"begunAtMs\":1}]}",
+        );
+        write(&root, ".claude/bram-conventions.md", "c");
+        let report = run(&root, &root.join(".bram"), &[], true);
+        assert_eq!(report.refusals.len(), 1);
+        assert!(!report.done);
+        assert!(root.join(".claude/bram-conventions.md").exists());
+    }
+}

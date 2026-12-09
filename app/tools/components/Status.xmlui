@@ -97,9 +97,10 @@
     <VStack when="{window.__bramLaunchRunText(launchRunView.value, 'configured')}" gap="$space-2">
       <Heading level="h3">Launch command</Heading>
       <!-- launch-run-setting: the switch and the command live in Settings. -->
-      <Text
-        value="{window.__bramLaunchRunText(launchRunView.value, 'line')}"
-        tooltip="{window.__bramLaunchRunText(launchRunView.value, 'where')}" />
+      <Tooltip maxWidth="44ch" markdown="{window.__bramLaunchRunText(launchRunView.value, 'where')}">
+        <Text
+          value="{window.__bramLaunchRunText(launchRunView.value, 'line')}" />
+      </Tooltip>
 
     </VStack>
     <VStack when="{stateDirPlan.value}" gap="$space-2">
@@ -117,13 +118,14 @@
         <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'warn')}" fontWeight="$fontWeight-bold" color="$color-warn-700" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'line')}" />
         <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'why')}" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'why')}" />
         <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'obstacle')}" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'obstacle')}" />
-        <Button
-          when="{window.__bramStateDirLeftover(stateDirPlan.value, 'offer')}"
-          label="Migrate and relaunch"
-          variant="outlined"
-          size="xs"
-          tooltip="{window.__bramStateDirLeftover(stateDirPlan.value, 'tip')}"
-          onClick="window.__bramStateMigrateRelaunch()" />
+        <Tooltip maxWidth="44ch" markdown="{window.__bramStateDirLeftover(stateDirPlan.value, 'tip')}">
+          <Button
+            when="{window.__bramStateDirLeftover(stateDirPlan.value, 'offer')}"
+            label="Migrate and relaunch"
+            variant="outlined"
+            size="xs"
+            onClick="window.__bramStateMigrateRelaunch()" />
+        </Tooltip>
       </VStack>
       <!-- status-reports-a-completed-move: once moved, say what happened;
            the dry run below describes a move that is done, so it hides. -->
@@ -135,13 +137,14 @@
       <Text value="{window.__bramStateDirPlanLiveClaimLine(stateDirPlan.value)}" />
       <HStack when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'pending')}" verticalAlignment="center" wrapContent="true" gap="$space-2">
         <Text value="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'text')}" />
-        <Button
-          when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'offer')}"
-          label="Move at next launch"
-          variant="outlined"
-          size="xs"
-          tooltip="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'stays')}"
-          onClick="window.__bramStateMoveDecide('move')" />
+        <Tooltip maxWidth="44ch" markdown="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'stays')}">
+          <Button
+            when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'offer')}"
+            label="Move at next launch"
+            variant="outlined"
+            size="xs"
+            onClick="window.__bramStateMoveDecide('move')" />
+        </Tooltip>
       </HStack>
       <VStack when="{!window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" gap="$space-2">
         <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'wouldMove')}" />

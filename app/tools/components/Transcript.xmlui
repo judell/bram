@@ -1,6 +1,11 @@
 <Component name="Transcript"
   var.orientSent="{window.__bramOrientSent()}"
+  var.appSetupSent="{window.__bramAppSetupSent()}"
+  var.appShowSent="{window.__bramAppShowSent()}"
   var.firstCommitSent="{false}"
+  var.orientClicked="{false}"
+  var.appSetupClicked="{false}"
+  var.firstCommitClicked="{false}"
   var.freestyleNoteSeen="{window.__bramFreestyleNoteSeen()}"
   var.fullscreenImage="{null}">
   <!-- (#427: the List now sits at height="100%" inside the measured
@@ -68,6 +73,13 @@
     id="turnsEvt"
     initial="{null}"
     subscribe="{window.bramSubscribeProjectedTurns()}" />
+  <!-- doorway-say-in-assistant-voice: a message a page showed in the
+       assistant's voice, waiting for the user's reply; the last row while
+       it waits (__bramWithDoorwaySay). Replay on, so a reload shows it. -->
+  <PushSource
+    id="doorwaySayEvt"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-say')}" />
   <PushSource
     id="transcriptFindClearEvt"
     initial="{null}"
@@ -153,7 +165,7 @@
     onUnmount="window.__bramTranscriptUnmount(atBottom, events.length, $props.agentId)"
     var.allEvents="{window.__bramLiveTranscriptEvents($props.agentId ? subagentTurns.value : turnsEvt.value, null, (turnEndEvt.value &amp;&amp; turnEndEvt.value.tick) || 0)}"
     var.youOnly="{window.__bramYouOnlyInitial()}"
-    var.events="{window.__bramShownTranscriptEvents(allEvents, youOnly)}"
+    var.events="{window.__bramShownTranscriptEvents(window.__bramWithDoorwaySay(allEvents, doorwaySayEvt.value, $props.agentId), youOnly)}"
     var.youTick="{''}"
     var.youStepSeq="{0}"
     var.youNav="{window.__bramYouNavState(events, youTick + ':' + youStepSeq)}"
@@ -264,8 +276,38 @@
     <ChangeListener
       listenTo="{orientStatusEvt.value}"
       onDidChange="() => orientStatus.refetch()" />
+    <!-- fresh-clone-asks-again: the host forgot a stale record for this path
+         at launch (a fresh clone, or .bram/ deleted), so the offers' marks
+         from the old clone go too, once per value; the vars read them at
+         mount, so they are reset here as well.
+         https://www.xmlui.org/docs/reference/components/ChangeListener -->
+    <ChangeListener
+      listenTo="{orientStatus.value &amp;&amp; orientStatus.value.staleForgotAtMs}"
+      onDidChange="(c) => { if (window.__bramForgetStaleMarks(c.newValue)) { orientSent = false; appSetupSent = false; appShowSent = false; } }" />
+    <!-- first-launch-offers-app-setup: the offer rows below send a turn
+         (each click dims its button BEFORE toTurn: a refusal arrives within a
+         millisecond and must land after it. The row stays, dimmed, until the
+         next load, where the per-project mark hides it; a refusal re-enables
+         the button only while that click is pending, so the last event
+         re-delivered to a remounted Transcript does nothing),
+         which the host refuses while the agent shows a prompt (a first
+         launch's folder trust). They wait while the host reports one
+         (offerAttention), and a refused offer comes back (offerRestore; the
+         composer keeps it out of the message box and toasts why). Every
+         provider: both signals are the host's. -->
+    <PushSource
+      id="offerAttention"
+      initial="{null}"
+      subscribe="{window.bramSubscribeTerminalAttention()}" />
+    <PushSource
+      id="offerRestore"
+      initial="{null}"
+      subscribe="{window.bramSubscribeTauriEvent('send-restore')}" />
+    <ChangeListener
+      listenTo="{offerRestore.value &amp;&amp; offerRestore.value.tick}"
+      onDidChange="() => { const k = window.__bramRefusedOfferKey(offerRestore.value); if (k === 'orient' &amp;&amp; orientClicked) { orientClicked = false; window.__bramUnmarkOffer(k); } if (k === 'appSetup' &amp;&amp; appSetupClicked) { appSetupClicked = false; window.__bramUnmarkOffer(k); } if (k === 'firstCommit' &amp;&amp; firstCommitClicked) { firstCommitClicked = false; window.__bramUnmarkOffer(k); } }" />
     <HStack
-      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; orientStatus.value &amp;&amp; orientStatus.value.startupGreetingOrientMe &amp;&amp; window.__bramOrientOfferAllowed(orientStatus.value)}"
+      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('orient', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), orientClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <!-- width="*": the text takes the row's remainder and wraps, so the
@@ -273,13 +315,46 @@
            (https://www.xmlui.org/docs/howto/keep-a-star-sized-element-from-collapsing). -->
       <Text fontSize="$fontSize-sm" width="*"
         value="{window.__bramOrientOfferText(orientStatus.value)}" />
-      <Button label="Orient me" size="sm"
-        onClick="toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md'); orientSent = true; window.__bramMarkOrientSent(); emitEvent('openWorklist')" />
+      <Button label="Orient me" size="sm" enabled="{!orientClicked}"
+        onClick="orientClicked = true; window.__bramMarkOrientSent(); emitEvent('openWorklist'); toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md')" />
       <!-- orient-me-dismiss-x: hide without orienting; remembered per project
            like the click above. -->
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="orientSent = true; window.__bramMarkOrientSent()" />
+    </HStack>
+    <!-- first-launch-offers-app-setup: while the project has no app (no
+         `server` block, no root index.html), offer to set one up. Same shape
+         and timing as Orient me; the turn names the seeded recipe, and the
+         agent proposes the setup as a Worklist item, so the click opens it.
+         Gone once the app exists (hasTargetApp), or once clicked or ✕'d. -->
+    <DataSource id="appSetupRp" url="/__right-pane-info" />
+    <HStack
+      when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('appSetup', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), appSetupClicked)}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4">
+      <Text fontSize="$fontSize-sm" width="*"
+        value="Building a web app here? Bram can start it when it opens and show it beside this pane. The agent works out how this repo runs and proposes the setup as a Worklist item." />
+      <Button label="Set up my app" size="sm" enabled="{!appSetupClicked}"
+        onClick="appSetupClicked = true; window.__bramMarkAppSetupSent(); emitEvent('openWorklist'); toTurn('Set up this repo’s app in Bram: read and follow .claude/bram-reference/environment.md §Setting up the target app')" />
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Hide this; nothing is sent"
+        onClick="appSetupSent = true; window.__bramMarkAppSetupSent()" />
+    </HStack>
+    <!-- fresh-clone-asks-again: the repo already has an app (a root
+         index.html counts; Jon, 2026-12-08), so offer to show it, inside
+         Bram, as app setup would (decision 2026-12-05). Sends no turn. -->
+    <HStack
+      when="{!$props.agentId &amp;&amp; !appShowSent &amp;&amp; window.__bramOfferRowShows('appShow', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), false)}"
+      width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
+      paddingHorizontal="$space-4">
+      <Text fontSize="$fontSize-sm" width="*"
+        value="This repo has an app. Bram can show it beside this pane, now and whenever you open this repo. Settings can turn that off." />
+      <Button label="Show my app" size="sm"
+        onClick="appShowSent = true; window.__bramShowMyApp()" />
+      <Button label="✕" variant="ghost" size="sm"
+        tooltip="Hide this; nothing changes"
+        onClick="appShowSent = true; window.__bramMarkAppShowSent()" />
     </HStack>
     <!-- freestyle-mode-pane: the repo the workflow choice just created has
          no commits. Offer the first one through the Worklist, as Orient me
@@ -291,13 +366,13 @@
          (first-commit-offer-waits-for-user-content, Jon 2026-11-24: in a
          folder with no files of their own the agent proposed Setup's 19). -->
     <HStack
-      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; window.__bramFirstCommitOfferAllowed(orientStatus.value)}"
+      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('firstCommit', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), firstCommitClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"
         value="This repo has no commits yet. Make the first one through the Worklist: the agent proposes it as an item, you read what it will commit, and you click Start &amp; commit." />
-      <Button label="First commit" size="sm"
-        onClick="toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.'); firstCommitSent = true; emitEvent('openWorklist')" />
+      <Button label="First commit" size="sm" enabled="{!firstCommitClicked}"
+        onClick="firstCommitClicked = true; emitEvent('openWorklist'); toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.')" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="firstCommitSent = true" />
@@ -363,6 +438,29 @@
           value="Nothing to show." />
       </property>
       <VStack gap="$space-1" paddingVertical="$space-1" paddingHorizontal="$space-4">
+        <!-- doorway-say-in-assistant-voice: the waiting message, the last
+             row until the user replies; it then renders above the reply
+             (the block below). Same label and Markdown, so it reads the same
+             before and after. -->
+        <VStack when="{$item.kind === 'doorway-say'}" gap="$space-0_5">
+          <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{window.__bramDoorwaySayLabel($item)}" />
+          <Markdown interpolateBindings="false" allowHtml="false" content="{$item.text}" />
+        </VStack>
+        <!-- doorway-say-in-assistant-voice: a message a page showed in the
+             assistant's voice went to the agent as a note on this reply;
+             it renders as the assistant's text did above the box, under a
+             quiet label naming the app. Same Items shape as the host notes
+             below. https://www.xmlui.org/docs/reference/components/Items -->
+        <VStack
+          when="{$item.kind === 'user' &amp;&amp; $item.doorwaySays &amp;&amp; $item.doorwaySays.length}"
+          gap="$space-1">
+          <Items data="{$item.doorwaySays}">
+            <VStack gap="$space-0_5">
+              <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{window.__bramDoorwaySayLabel($item)}" />
+              <Markdown interpolateBindings="false" allowHtml="false" content="{$item.text}" />
+            </VStack>
+          </Items>
+        </VStack>
         <!-- transcript-host-notes-render-as-bram: host notes that were
              prepended to the user's message render as quiet "Bram" lines
              above the You row (they were shown at the same weight as what

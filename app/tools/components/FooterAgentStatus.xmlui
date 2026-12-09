@@ -50,14 +50,15 @@
       backgroundColor="$color-warn-50"
       border="1px solid $color-warn-200"
       borderRadius="$borderRadius">
-      <Text
-        width="*"
-        fontSize="$fontSize-sm"
-        color="$color-warn-700"
-        maxLines="1"
-        overflowMode="ellipsis"
-        tooltip="The terminal is suspiciously silent and might need attention."
-        value="The terminal is suspiciously silent and might need attention." />
+      <Tooltip maxWidth="44ch" markdown="The terminal is suspiciously silent and might need attention.">
+        <Text
+          width="*"
+          fontSize="$fontSize-sm"
+          color="$color-warn-700"
+          maxLines="1"
+          overflowMode="ellipsis"
+          value="The terminal is suspiciously silent and might need attention." />
+      </Tooltip>
       <Button
         label="Open terminal"
         variant="outlined"
@@ -78,13 +79,14 @@
       width="*"
       gap="$space-1"
       verticalAlignment="center">
-      <Text
-        fontSize="$fontSize-lg"
-        fontStyle="italic"
-        maxLines="1"
-        overflowMode="ellipsis"
-        tooltip="{window.headerWorkingLabel(agentStatus.value, $props.enhanceStatus)}"
-        value="{window.headerWorkingLabel(agentStatus.value, $props.enhanceStatus)}" />
+      <Tooltip maxWidth="44ch" markdown="{window.headerWorkingLabel(agentStatus.value, $props.enhanceStatus)}">
+        <Text
+          fontSize="$fontSize-lg"
+          fontStyle="italic"
+          maxLines="1"
+          overflowMode="ellipsis"
+          value="{window.headerWorkingLabel(agentStatus.value, $props.enhanceStatus)}" />
+      </Tooltip>
     </HStack>
     <!-- surface-delegated-work-in-flight: $props.runningSubagentCount is
          computed in Main.xmlui from the footerAgents DataSource
@@ -98,14 +100,15 @@
       width="*"
       gap="$space-1"
       verticalAlignment="center">
-      <Text
-        fontSize="$fontSize-lg"
-        fontStyle="italic"
-        color="$textColor-secondary"
-        maxLines="1"
-        overflowMode="ellipsis"
-        tooltip="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, lastSeenVerb, $props.runningSubagentCount)}"
-        value="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, lastSeenVerb, $props.runningSubagentCount)}" />
+      <Tooltip maxWidth="44ch" markdown="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, lastSeenVerb, $props.runningSubagentCount)}">
+        <Text
+          fontSize="$fontSize-lg"
+          fontStyle="italic"
+          color="$textColor-secondary"
+          maxLines="1"
+          overflowMode="ellipsis"
+          value="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, lastSeenVerb, $props.runningSubagentCount)}" />
+      </Tooltip>
     </HStack>
   </HStack>
 </Component>

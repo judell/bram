@@ -79,7 +79,8 @@ interplay of Rust, the parent shell, XMLUI, two agent CLIs, and
 Markdown/Python-governed workflow. But the method is the same for a
 React app, a Python service or a CLI: when behavior is uncertain, offer
 to instrument before you fix. Add log lines, let the user run the app
-normally, read the log, and decide from it.
+normally, read the log, and decide from it. Say when you're proposing
+instrumentation instead of a fix; for a plain change, just make it.
 
 **The shape of a good log line.**
 
@@ -356,3 +357,91 @@ of the needs-setup banner; refresh is best-effort at Setup time. This
 is a Claude-only surface (Codex has no skills concept). Do not make
 functional edits in an installed `.claude/skills/` copy of a bundled
 skill; edit `app/skills/<name>/SKILL.md` in the Bram source.
+
+## When a stretch ends: what it obviated
+
+- **When a hard stretch ends**, ask what documentation would have
+  short-circuited it and what feature would have obviated the
+  workaround, and file each where it belongs. A workaround you land
+  carries the issue number it's waiting on. Its retirement is its own
+  worklist item (a reminder), except for a fix to XMLUI itself: the
+  XMLUI team moves xmlui main, so the issue number in the code is
+  enough.
+- **When a stretch of related commits ends**, or one item restructures a
+  mechanism the earlier ones fed, ask what the later work obviated. List
+  the stretch's commits and sort each earlier piece: removed by the later
+  work, narrowed by it, made removable by it, or still load-bearing.
+  Measure before answering (what the added lines are made of: mechanism,
+  tests, comments, moved code); don't estimate. Then propose the cleanup
+  as its own small item at once, with the measurement in its draft,
+  rather than leaving it to be noticed. (Bram, 2026-11-20: three subagent
+  commits in one evening; the third retired parts of the first two and of
+  a year-old compatibility layer, and nothing prompted the question until
+  the user asked it.)
+
+## Search-first: parameters and reading results
+
+Bram indexes the project's history (Claude and Codex session
+transcripts, commits with diffs, issues, worklist-history) in SQLite
+FTS5, served at `GET /__search`. **The drill:** before diagnosing a
+reported bug, proposing a worklist item, filing an issue, or asserting
+a fact about the project's past, query it and cite what it returns; the
+highest-value triggers are "has this recurred / been fixed?" and "have
+we done X / did we decide Y".
+
+- `q` defaults to **AND** across terms; double-quote it for an exact
+  phrase. `mode=` overrides: `and`, `phrase`, `prefix`, `raw` (raw FTS5
+  `OR` / `NEAR` / `NOT`); invalid syntax falls back to a phrase match.
+- `types=` filters buckets (`session` / `commit` / `issue` /
+  `worklist-history`); omit for all. `limit` defaults 50, clamps 1–500.
+- For a hit's full content, `GET /__search/doc`. Compact read: `… | jq
+  -r '.[] | "\(.type)\t\(.key)\t\(.snippet[0:140])"'`.
+
+## Search-first: proactive triggers and caveats
+
+**Proactive triggers.** Also search *before* acting whenever:
+
+- the user asks to "search the project" in any phrasing — `/__search`
+  leads, grep follows for current-tree state (the index covers history,
+  not the working tree);
+- you are about to reconstruct environment or infrastructure state —
+  remote pod/VM setup, which corpora/indexes/models exist and where
+  artifacts live, connection or proxy patterns;
+- you are about to re-derive an operational recipe the project has
+  plausibly run before — setup scripts, launch/detach patterns,
+  copy-back flows.
+
+The test: if you're groveling through the tree or asking the user for a
+fact a prior session likely established, the query was overdue.
+
+**Caveats.** FTS5 is keyword, not semantic: a miss means "nothing
+matched those terms", not proof of absence. A **503** (`{"error":"search index not ready","reason":"holding|initial-scan",…}`)
+means no index yet — never read it as absence of
+history. Scope is the current project; new issues take ~30s to appear.
+Commit diffs are indexed but bounded (long lines elided, 256 KB cap);
+`git log -S` / `git grep` remain the precision tools.
+
+## Evidence habits: on-disk evidence, remote reports, perf baselines
+
+- **A fix proposed without log evidence should say so.**
+- **Before writing "can't test from here" or "unverifiable"**, exhaust
+  on-disk evidence: rotated trace archives, `git log` / `git blame`,
+  Inspector exports, persisted tool results.
+- **A bug reported from another machine or user:** "not in my repo or
+  history" proves nothing about the remote case. Verify the mechanism
+  locally; say what can't be checked from here, never discredit the
+  report.
+- **Perf work:** baselines are commits — record the before with the
+  same trace line that will verify the after.
+
+## When the deliverable is something a person sees
+
+- **When the deliverable is something a person reads or sees** (a docs
+  page, a pane surface, a rendered table), the person looks and you
+  show: serve it, hand over the URL, and wait for their verdict. A
+  passing test verifies behavior, not communication — don't
+  render-check on their behalf. Specs, measurements and a liveness
+  check are fine; judging how it looks is theirs. **When you
+  delegate**, tell the subagent to report where to look, not to
+  render-check.
+

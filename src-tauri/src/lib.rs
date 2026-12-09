@@ -26,6 +26,14 @@ mod context_stack;
 // authorization-step-0-grant-semantics: the target grant lifecycle (docs/authorization.md, "Target grant semantics"). Pure and not yet called; migration step 1 is its first caller.
 mod grant_lifecycle;
 
+// settings-safekeeping: Settings › Safekeeping copies the repo's untracked
+// files and Bram's history to a folder the user names, modeled on Studio's.
+mod safekeeping;
+
+// bram-uninstall: Settings › Bram in this repo › Uninstall undoes what Setup
+// wrote here, and the state folder at quit.
+mod uninstall;
+
 use include_dir::{include_dir, Dir};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tauri::{http, ipc::Channel, AppHandle, Emitter, Manager, State};
@@ -364,6 +372,17 @@ struct ProjectConfig {
     // the message box, by name. The words live in committed repo files.
     #[serde(default)]
     prompts: Option<std::collections::BTreeMap<String, PromptConfig>>,
+    // doorway-say-in-assistant-voice: messages a page can show in the
+    // assistant's voice (BramDoorway.say), by name. The words live in
+    // committed repo files.
+    #[serde(default)]
+    messages: Option<std::collections::BTreeMap<String, MessageConfig>>,
+}
+
+#[derive(Clone, Default, serde::Deserialize)]
+struct MessageConfig {
+    #[serde(default)]
+    file: Option<String>,
 }
 
 #[derive(Clone, Default, serde::Deserialize)]
@@ -677,13 +696,42 @@ struct LaunchConfig {
     run_at_launch: Option<bool>,
     // launch-stop-command: run when the switch goes off, to stop what `run`
     // started (Bram can't: the command is unowned and detaches). Only after
-    // this computer allowed `run`; never at quit.
+    // this computer allowed `run`; at quit only with `stopAtQuit`.
     #[serde(default)]
     stop: Option<String>,
+    // launch-stop-at-quit: also run `stop` once as Bram quits. Off by
+    // default, so a server meant to outlive Bram keeps doing so. The repo's
+    // call, shown read-only in Settings.
+    #[serde(default, rename = "stopAtQuit")]
+    stop_at_quit: Option<bool>,
     // issue-499: which half of its screen Bram takes when it opens the app
     // in the browser: "left" or "right"; absent or false is off.
     #[serde(default)]
     placement: Option<serde_json::Value>,
+    // repo-declares-app-first: the repo's app is the main show. Defaults
+    // "Show the app inside Bram" on and, in the pane, starts Bram hidden with
+    // the app showing. Under the team key `launch` so the startup fold keeps
+    // it; this computer's own settings still win.
+    #[serde(default, rename = "appFirst")]
+    app_first: Option<bool>,
+}
+
+// repo-declares-app-first: whether the app shows inside Bram. This
+// computer's (or the repo's) ui.showTargetApp when set, else on when the
+// repo declares launch.appFirst, else off. The one place it's decided.
+// fresh-clone-asks-again: the project defines its app: it was set up (a
+// `server` block), the user chose where it shows (a `ui.showTargetApp`,
+// either value), or the repo declares it the main show (`launch.appFirst`).
+fn project_says_app(c: &ProjectConfig) -> bool {
+    c.server.is_some()
+        || c.ui.as_ref().is_some_and(|u| u.show_target_app.is_some())
+        || c.launch.as_ref().and_then(|l| l.app_first) == Some(true)
+}
+
+fn effective_show_target_app(ui: Option<&UiConfig>, launch: Option<&LaunchConfig>) -> bool {
+    ui.and_then(|u| u.show_target_app)
+        .or_else(|| launch.and_then(|l| l.app_first).filter(|b| *b))
+        .unwrap_or(false)
 }
 
 // issue-499: the half of the screen Bram fills, leaving the other for the
@@ -827,6 +875,20 @@ fn resolved_open_app(cli: &LaunchOpts, cfg: &LaunchConfig) -> Option<Option<Stri
     })
 }
 
+// app-in-one-place: the app shows in one place at a time (Jon, 2026-12-04).
+// While it shows inside Bram (ui.showTargetApp), launch opens no browser
+// copy, however the open was asked for (config or CLI).
+fn launch_open_app(
+    open_app: Option<Option<String>>,
+    show_target_app: bool,
+) -> Option<Option<String>> {
+    if show_target_app {
+        None
+    } else {
+        open_app
+    }
+}
+
 // issue-500: Stage Manager puts Bram and the externally opened app in
 // separate stage groups, so switching to one hides the other.
 fn stage_manager_splits_companion(
@@ -873,8 +935,7 @@ fn stage_manager_splits_companion_now(root: Option<&Path>) -> bool {
     }
     let show_target_app = root
         .and_then(load_project_config)
-        .and_then(|c| c.ui)
-        .and_then(|u| u.show_target_app)
+        .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
         .unwrap_or(false);
     stage_manager_splits_companion(cfg!(target_os = "macos"), opened, opened, show_target_app)
 }
@@ -936,12 +997,19 @@ fn place_main_window<R: tauri::Runtime>(app: &AppHandle<R>, side: Placement) {
 
 fn apply_launch_options<R: tauri::Runtime>(app: &AppHandle<R>, root: Option<&Path>) {
     let cli = CLI_LAUNCH.get().cloned().unwrap_or_default();
-    let cfg = root
-        .and_then(load_project_config)
-        .and_then(|c| c.launch)
-        .unwrap_or_default();
+    let project = root.and_then(load_project_config);
+    let show_target_app = project
+        .as_ref()
+        .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
+        .unwrap_or(false);
+    let cfg = project.and_then(|c| c.launch).unwrap_or_default();
     let minimized = cli.minimized.or(cfg.minimized).unwrap_or(false);
-    let open_app = resolved_open_app(&cli, &cfg);
+    let asked = resolved_open_app(&cli, &cfg);
+    let open_app = launch_open_app(asked.clone(), show_target_app);
+    if asked.is_some() && open_app.is_none() {
+        // Placement goes with it: no browser window to make room for.
+        append_bram_trace_line(app, "launch", "op=open-app skipped=shown-inside");
+    }
     // issue-499: minimized wins; a minimized window can't be placed.
     let placement = if minimized {
         None
@@ -4464,7 +4532,9 @@ fn prepare_bram_trace_log<R: tauri::Runtime>(app: &AppHandle<R>) {
 // validate — the caller is expected to use a token from the spec, and
 // `category` is checked in code review, not at runtime.
 fn append_bram_trace_line<R: tauri::Runtime>(app: &AppHandle<R>, category: &str, body: &str) {
-    if !bram_trace_enabled() {
+    // bram-uninstall: once the state folder is retired at quit, a trace line
+    // would recreate it.
+    if !bram_trace_enabled() || uninstall::state_retired() {
         return;
     }
     let Some(path) = bram_trace_log_file(app) else {
@@ -24070,7 +24140,9 @@ fn pty_spawn(
         );
         return Ok(());
     }
-    let first_unmanaged_launch = arm_repo_startup_greeting_if_needed(&app);
+    let greeting_armed = arm_repo_startup_greeting_if_needed(&app);
+    let mode = folder_mode(&determine_project_root());
+    let first_unmanaged_launch = fresh_session_at_launch(greeting_armed, mode);
     // first-run-sequence-greeting-vs-setup: Setup runs here, AFTER the
     // greeting is armed (arming checks project_is_managed, which auto-setup
     // is about to flip) and BEFORE the agent autostart below — so the agent's
@@ -24366,7 +24438,26 @@ fn startup_agent_pick_for(app: &AppHandle, startup_policy: AgentStartupPolicy) -
     {
         return StartupAgentPick::Configured;
     }
-    startup_agent_pick(false, installed_agent_flags(), session_flags(app))
+    // new-folder-asks-which-agent: in a folder new to Bram (mode undecided),
+    // the agents' sessions under its path aren't this folder's history: a
+    // fresh clone's are the old clone's (Jon, 2026-12-08, ~/declarelang: "I
+    // missed the choose your agent choice, and so it seems to have assumed
+    // Claude"). They aren't resumed there (fresh_session_at_launch), so they
+    // don't answer the question either. Every provider alike.
+    let undecided = folder_mode(&determine_project_root()) == FolderModeState::Undecided;
+    startup_agent_pick(
+        false,
+        installed_agent_flags(),
+        session_evidence(session_flags(app), undecided),
+    )
+}
+
+fn session_evidence(has_sessions: [bool; 4], folder_undecided: bool) -> [bool; 4] {
+    if folder_undecided {
+        [false; 4]
+    } else {
+        has_sessions
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -24483,11 +24574,28 @@ fn choose_startup_agent(app: AppHandle, provider: String) -> Result<(), String> 
 
 #[cfg(test)]
 mod startup_agent_pick_tests {
-    use super::{provider_slot, startup_agent_pick, SessionProvider, StartupAgentPick};
+    use super::{
+        provider_slot, session_evidence, startup_agent_pick, SessionProvider, StartupAgentPick,
+    };
 
     // Slots: Claude, Codex, OpenCode, Antigravity.
     const ALL_INSTALLED: [bool; 4] = [true, true, true, true];
     const NO_SESSIONS: [bool; 4] = [false, false, false, false];
+
+    // new-folder-asks-which-agent: an undecided folder's sessions (a fresh
+    // clone's, from the old clone) don't answer; a decided folder's still do.
+    #[test]
+    fn an_undecided_folder_asks_despite_one_agents_sessions() {
+        let claude_only = [true, false, false, false];
+        assert_eq!(
+            startup_agent_pick(false, ALL_INSTALLED, session_evidence(claude_only, true)),
+            StartupAgentPick::Ask
+        );
+        assert_eq!(
+            startup_agent_pick(false, ALL_INSTALLED, session_evidence(claude_only, false)),
+            StartupAgentPick::Evidence(SessionProvider::Claude)
+        );
+    }
 
     // Antigravity is now the fourth startup slot, after the established trio.
     #[test]
@@ -26623,8 +26731,12 @@ fn host_notes_without(notes: Vec<HostNote>, delivered: &[String]) -> Vec<HostNot
 //   state-folder-moved    fact: where Bram's state lives now
 //   tracked-settings-dirty fact: the settings file's current state
 //   issue-close-withdrawn  event: one per withdrawn close; never merged
+//   doorway-say            fact: the message a page showed, awaiting a reply
 fn host_note_kind_replaces(kind: &str) -> bool {
-    matches!(kind, STATE_MOVED_NOTE_KIND | SETTINGS_NOTE_KIND)
+    matches!(
+        kind,
+        STATE_MOVED_NOTE_KIND | SETTINGS_NOTE_KIND | DOORWAY_SAY_NOTE_KIND
+    )
 }
 
 // Pure: the note list after queuing `note`. For a fact kind, pending notes of
@@ -26676,6 +26788,31 @@ fn drop_state_moved_notes_for_new_session<R: tauri::Runtime>(app: &AppHandle<R>)
             &format!(
                 "op=dropped kind={} reason=new-session ids={}",
                 STATE_MOVED_NOTE_KIND,
+                dropped.join(",")
+            ),
+        );
+    }
+}
+
+// doorway-say-in-assistant-voice: a message a page showed and the user never
+// answered belongs to that sitting; at the next launch it is dropped, not
+// delivered to whatever the user writes days later.
+fn drop_doorway_say_notes_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(path) = host_notes_file(app) else {
+        return;
+    };
+    let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
+    let (kept, dropped) = host_notes_dropping_kind(read_host_notes(&path), DOORWAY_SAY_NOTE_KIND);
+    if dropped.is_empty() {
+        return;
+    }
+    if write_host_notes(&path, &kept).is_ok() {
+        append_bram_trace_line(
+            app,
+            "host-note",
+            &format!(
+                "op=dropped kind={} reason=launch ids={}",
+                DOORWAY_SAY_NOTE_KIND,
                 dropped.join(",")
             ),
         );
@@ -26897,6 +27034,14 @@ fn write_pty_turn_intent<R: tauri::Runtime>(
     let sent = inject_turn_payload(app, state, data);
     if sent.is_ok() && !pending_notes.is_empty() {
         clear_delivered_host_notes(app, &pending_notes);
+        // doorway-say-in-assistant-voice: the message went with this turn;
+        // the pane stops showing it above the box.
+        if pending_notes
+            .iter()
+            .any(|n| n.kind == DOORWAY_SAY_NOTE_KIND)
+        {
+            emit_replayable_payload(app, "doorway-say", serde_json::json!({ "pending": false }));
+        }
     }
     sent
 }
@@ -27618,6 +27763,9 @@ fn emit_launch_outcome<R: tauri::Runtime>(
             "status": status,
             "tail": tail,
             "notFound": not_found,
+            // new-session-agent-speaks-first: a fresh launch (nothing resumed),
+            // so the pane can kick off a session Bram started itself.
+            "fresh": l.fresh,
             "atMs": unix_now_ms(),
         }),
     );
@@ -32585,6 +32733,16 @@ fn startup_policy_from_shell(shell: Option<&ShellConfig>) -> AgentStartupPolicy 
     }
 }
 
+// The launch starts the agent fresh (never resuming) on the greeting's first
+// launch, and, fresh-clone-asks-again, whenever the folder's mode is still
+// undecided: such a folder is new to Bram, so the sessions an agent keeps
+// for its path (an old clone's, a pre-uninstall demo's) aren't Bram's to
+// resume (Jon, 2026-12-08: "the new session wasnt empty why not?"). Provider-
+// neutral: the policy is settled before any provider's command is built.
+fn fresh_session_at_launch(greeting_armed: bool, mode: FolderModeState) -> bool {
+    greeting_armed || mode == FolderModeState::Undecided
+}
+
 fn startup_policy_for_repo(
     configured: AgentStartupPolicy,
     first_unmanaged_launch: bool,
@@ -32679,9 +32837,10 @@ fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider 
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
-        claude_limits_launch_command, merge_settings_into_config, new_session_launch_command,
-        provider_identity_for_policy_none, resolve_agent_startup_launch, settings_view_from_config,
-        startup_policy_for_repo, startup_policy_from_shell, AgentStartupPolicy, ProjectConfig,
+        claude_limits_launch_command, fresh_session_at_launch, merge_settings_into_config,
+        new_session_launch_command, provider_identity_for_policy_none,
+        resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
+        startup_policy_from_shell, AgentStartupPolicy, FolderModeState, ProjectConfig,
         SessionProvider, ShellConfig,
     };
 
@@ -32762,6 +32921,17 @@ mod agent_startup_policy_tests {
             startup_policy_from_shell(Some(&config)),
             AgentStartupPolicy::LastActive
         );
+    }
+
+    // fresh-clone-asks-again: an undecided folder starts fresh even after
+    // its greeting was used (the 19:58 declarelang relaunch resumed the old
+    // clone's session); a decided one resumes unless the greeting is armed.
+    #[test]
+    fn an_undecided_folder_starts_the_agent_fresh() {
+        assert!(fresh_session_at_launch(false, FolderModeState::Undecided));
+        assert!(fresh_session_at_launch(true, FolderModeState::Workflow));
+        assert!(!fresh_session_at_launch(false, FolderModeState::Workflow));
+        assert!(!fresh_session_at_launch(false, FolderModeState::Freestyle));
     }
 
     #[test]
@@ -33363,6 +33533,7 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
     ) = match config {
         Some(c) => {
             let traces = c.traces;
+            let show_target_app = effective_show_target_app(c.ui.as_ref(), c.launch.as_ref());
             let ui = c.ui;
             let menus = c.menus;
             let shell = c.shell;
@@ -33386,8 +33557,9 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
                 c.worklist
                     .and_then(|w| w.batch_commit_actions)
                     .unwrap_or(false),
-                // Default OFF — the embedded target app is opt-in.
-                ui.as_ref().and_then(|u| u.show_target_app).unwrap_or(false),
+                // Default OFF — the embedded target app is opt-in, or the
+                // repo's launch.appFirst (effective_show_target_app).
+                show_target_app,
                 // Default OFF — only explicit `true` enables.
                 ui.as_ref()
                     .and_then(|u| u.tools_pane_hot_reload)
@@ -44733,6 +44905,13 @@ fn project_is_managed(dir: &Path) -> bool {
 }
 
 const REPO_STARTUP_GREETING: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before. You can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
+// fresh-clone-asks-again: the same greetings while Setup's "Start a new
+// session" banner is asking. The pane offers one choice at a time, so the
+// button these copies name waits behind that banner; the greeting points at
+// the banner first (Jon, 2026-12-08: "the message should tell you to click
+// start a new session").
+const REPO_STARTUP_GREETING_AFTER_SETUP: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before, and Setup is done. Click Start a new session at the top of this pane so I load its instructions. Then you can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
+const FOLDER_STARTUP_GREETING_NEW_REPO_AFTER_SETUP: &str = "Hello, this is Bram. This repository is brand new, and Setup is done. Click Start a new session at the top of this pane so I load its instructions. Then its first job is its first commit: click First commit and I'll propose it as a Worklist item for you to approve. You can also just ask me to look around.";
 // freestyle-mode-host (decision 2026-11-22): the first wake in a folder with
 // no mode chosen yet. The chooser at the top of the pane is the next step;
 // Orient me appears only after the workflow choice, in a repo that already
@@ -44849,14 +45028,40 @@ fn doorway_prompt_name_ok(name: &str) -> bool {
 // The text of the repo-declared prompt `name`, or the refusal reason. Pure
 // over the project folder: reads `.bram.json` (merged config) and the file.
 fn doorway_prompt_text(root: &Path, name: &str) -> Result<String, &'static str> {
+    doorway_declared_text(root, name, "unknown-prompt", |c| {
+        c.prompts
+            .as_ref()
+            .and_then(|p| p.get(name))
+            .and_then(|p| p.file.clone())
+    })
+}
+
+// doorway-say-in-assistant-voice: the text of the repo-declared message
+// `name`, with the same checks as a prompt.
+fn doorway_message_text(root: &Path, name: &str) -> Result<String, &'static str> {
+    doorway_declared_text(root, name, "unknown-message", |c| {
+        c.messages
+            .as_ref()
+            .and_then(|m| m.get(name))
+            .and_then(|m| m.file.clone())
+    })
+}
+
+// A prompt's or a message's file, read with one set of checks: the name's
+// spelling, the greeting's containment, the 4 KB cap, UTF-8, non-empty.
+fn doorway_declared_text(
+    root: &Path,
+    name: &str,
+    unknown: &'static str,
+    file_of: impl Fn(&ProjectConfig) -> Option<String>,
+) -> Result<String, &'static str> {
     if !doorway_prompt_name_ok(name) {
         return Err("bad-name");
     }
     let file = load_project_config(root)
-        .and_then(|c| c.prompts)
-        .and_then(|p| p.get(name).cloned())
-        .and_then(|p| p.file)
-        .ok_or("unknown-prompt")?;
+        .as_ref()
+        .and_then(|c| file_of(c))
+        .ok_or(unknown)?;
     if greeting_rel_path_refusal(&file).is_some() {
         return Err("refused-path");
     }
@@ -44870,6 +45075,142 @@ fn doorway_prompt_text(root: &Path, name: &str) -> Result<String, &'static str> 
         return Err("empty");
     }
     Ok(text)
+}
+
+// The raise doorway-focus-test proved brings Bram's window in front of the
+// browser, minimized or covered. Whether all three calls returned ok.
+fn raise_main_window<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
+    app.get_webview_window("main")
+        .map(|w| {
+            let a = w.unminimize().is_ok();
+            let b = w.show().is_ok();
+            let c = w.set_focus().is_ok();
+            a && b && c
+        })
+        .unwrap_or(false)
+}
+
+// doorway-say-in-assistant-voice: the app's name for the label and the note:
+// `.bram.json` greeting.name, else the folder's name.
+fn doorway_app_name(root: &Path) -> String {
+    load_project_config(root)
+        .and_then(|c| c.greeting)
+        .and_then(|g| g.name)
+        .map(|n| n.trim().to_string())
+        .filter(|n| !n.is_empty())
+        .or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()))
+        .unwrap_or_else(|| "this project".to_string())
+}
+
+// doorway-say-in-assistant-voice: a host note is one `[bram: …]` line whose
+// end the pane finds at the first `]` before whitespace
+// (__bramSplitHostNotes), and the provider may flatten its line breaks. So
+// the message is folded to one line and a closing bracket before whitespace
+// becomes a full-width one. The pane shows this same folded text before and
+// after the user replies.
+fn doorway_say_fold(text: &str) -> String {
+    let one_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = one_line.replace("] ", "］ ");
+    if out.ends_with(']') {
+        out.pop();
+        out.push('］');
+    }
+    out
+}
+
+const DOORWAY_SAY_NOTE_KIND: &str = "doorway-say";
+// The pane matches this phrase (__bramParseDoorwaySayNote): keep them equal.
+const DOORWAY_SAY_NOTE_PHRASE: &str =
+    "showed the user this message in your voice, just before they wrote what follows:";
+
+fn doorway_say_note_text(app_name: &str, folded: &str) -> String {
+    format!(
+        "{} {} «{}»",
+        app_name.replace(']', ")"),
+        DOORWAY_SAY_NOTE_PHRASE,
+        folded
+    )
+}
+
+// doorway-say-in-assistant-voice: `POST /__doorway/say?message=<name>`. A
+// page Bram serves names a message its repo declared. Bram comes forward
+// and shows it above the message box in the assistant's voice, labelled
+// with the app's name; nothing goes to the agent and the box is left empty.
+// The message waits as a host note, so the agent sees exactly what the user
+// saw, prepended to their next plain message; a newer message replaces it.
+fn handle_doorway_say<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    query: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    const JSON: &str = "application/json; charset=utf-8";
+    let name = query
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("message="))
+        .unwrap_or("")
+        .to_string();
+    let result = project_root(Some(app))
+        .ok_or("no-project")
+        .and_then(|root| Ok((doorway_message_text(&root, &name)?, doorway_app_name(&root))));
+    let (text, app_name) = match result {
+        Ok(v) => v,
+        Err(reason) => {
+            append_bram_trace_line(
+                app,
+                "doorway",
+                &format!(
+                    "op=refused reason={} message={}",
+                    reason,
+                    bram_trace_preview(&name, 60)
+                ),
+            );
+            return (
+                404,
+                JSON,
+                serde_json::json!({ "ok": false, "reason": reason })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    };
+    let folded = doorway_say_fold(&text);
+    queue_host_note(
+        app,
+        DOORWAY_SAY_NOTE_KIND,
+        doorway_say_note_text(&app_name, &folded),
+    );
+    let raised = raise_main_window(app);
+    // Replayable, so a pane that mounts or reloads while the message waits
+    // still shows it; delivery replaces it with {pending: false}.
+    // doorway-say-row-stays-where-it-arrived: `postedAtMs` anchors the row
+    // in the Transcript, so later turns render below it.
+    emit_replayable_payload(
+        app,
+        "doorway-say",
+        serde_json::json!({
+            "pending": true,
+            "message": name,
+            "app": app_name,
+            "text": folded,
+            "postedAtMs": unix_now_ms(),
+        }),
+    );
+    append_bram_trace_line(
+        app,
+        "doorway",
+        &format!(
+            "op=say message={} bytes={} raised={}",
+            name,
+            folded.len(),
+            raised
+        ),
+    );
+    (
+        200,
+        JSON,
+        serde_json::json!({ "ok": true, "message": name })
+            .to_string()
+            .into_bytes(),
+    )
 }
 
 // doorway-stage-a-repo-prompt: `POST /__doorway/stage?prompt=<name>`. A page
@@ -44931,15 +45272,7 @@ fn handle_doorway_stage<R: tauri::Runtime>(
             );
         }
     };
-    let raised = app
-        .get_webview_window("main")
-        .map(|w| {
-            let a = w.unminimize().is_ok();
-            let b = w.show().is_ok();
-            let c = w.set_focus().is_ok();
-            a && b && c
-        })
-        .unwrap_or(false);
+    let raised = raise_main_window(app);
     // Replayable: a stage posted before the pane's composer subscribed is
     // remembered and replayed to it (doorway-stage-survives-late-pane).
     emit_replayable_payload(
@@ -45372,6 +45705,8 @@ fn repo_startup_greeting_turn() -> serde_json::Value {
     // the chooser instead of a button that isn't there.
     let root = determine_project_root();
     let created_repo = folder_mode_record(&root).map_or(false, |r| r.created_repo);
+    // The banner's own test: the last Setup postdates the running agent.
+    let setup_ask = last_setup().is_some_and(|s| s.at_ms > agent_launched_at_ms());
     let default_copy = match folder_mode(&root) {
         // A repo the workflow choice just created has nothing to orient in;
         // its first job is the first commit, offered below the greeting once
@@ -45379,7 +45714,11 @@ fn repo_startup_greeting_turn() -> serde_json::Value {
         FolderModeState::Workflow if created_repo && folder_only_bram(&root) => {
             FOLDER_STARTUP_GREETING_NEW_REPO_ONLY_BRAM
         }
+        FolderModeState::Workflow if created_repo && setup_ask => {
+            FOLDER_STARTUP_GREETING_NEW_REPO_AFTER_SETUP
+        }
         FolderModeState::Workflow if created_repo => FOLDER_STARTUP_GREETING_NEW_REPO,
+        FolderModeState::Workflow if setup_ask => REPO_STARTUP_GREETING_AFTER_SETUP,
         FolderModeState::Workflow => REPO_STARTUP_GREETING,
         FolderModeState::Freestyle => FOLDER_STARTUP_GREETING_FREESTYLE,
         FolderModeState::Undecided
@@ -46052,6 +46391,8 @@ struct LaunchRunView {
     run_at_launch: bool,
     // launch-stop-command: what turning the switch off runs, if anything.
     stop_command: Option<String>,
+    // launch-stop-at-quit: whether the stop command also runs at quit.
+    stop_at_quit: bool,
     project_root: String,
     log_path: String,
     last_run: Option<LaunchRunOutcome>,
@@ -46123,6 +46464,33 @@ fn launch_run_stop_to_run(before: LaunchRunDecision, stop: Option<&str>) -> Opti
     stop.map(str::trim)
         .filter(|c| !c.is_empty())
         .map(str::to_string)
+}
+
+fn launch_stop_at_quit_of(cfg: Option<&ProjectConfig>) -> bool {
+    cfg.and_then(|c| c.launch.as_ref())
+        .and_then(|l| l.stop_at_quit)
+        .unwrap_or(false)
+}
+
+// launch-stop-at-quit: the stop command to run as Bram quits, or the reason
+// it doesn't. Same rule as launch_run_stop_to_run: only an allowed run
+// command earns its stop. With the switch off the stop already ran when it
+// went off, and the decision isn't Allow.
+fn launch_stop_at_quit_to_run(
+    stop_at_quit: bool,
+    decision: LaunchRunDecision,
+    stop: Option<&str>,
+) -> Result<String, &'static str> {
+    if !stop_at_quit {
+        return Err("off-by-repo");
+    }
+    if decision != LaunchRunDecision::Allow {
+        return Err("not-allowed");
+    }
+    stop.map(str::trim)
+        .filter(|c| !c.is_empty())
+        .map(str::to_string)
+        .ok_or("no-stop-command")
 }
 
 fn launch_run_at_launch_of(cfg: Option<&ProjectConfig>) -> bool {
@@ -46214,6 +46582,7 @@ fn launch_run_view<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Launch
         command,
         run_at_launch,
         stop_command,
+        stop_at_quit: launch_stop_at_quit_of(cfg.as_ref()),
         project_root: root_str,
         log_path: LAUNCH_RUN_LOG_DISPLAY.to_string(),
         last_run,
@@ -46466,12 +46835,408 @@ fn start_launch_run_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
+static LAUNCH_STOP_AT_QUIT_DONE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+const LAUNCH_STOP_AT_QUIT_WAIT_MS: u128 = 5_000;
+
+// launch-stop-at-quit: run the repo's launch.stop once as Bram quits, on
+// whichever exit path comes first. Waits at most LAUNCH_STOP_AT_QUIT_WAIT_MS
+// and quits whatever happens: a stop that refuses (Studio's, while an export
+// runs) is logged, and one still running is left alone, never killed. Not
+// through run_launch_command, which updates the pane's Status and emits to a
+// window that may be gone.
+fn stop_launch_run_at_quit<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
+    if LAUNCH_STOP_AT_QUIT_DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let Some(root) = project_root(Some(app)) else {
+        return;
+    };
+    let view = launch_run_view(app, &root);
+    if view.command.is_none() {
+        return;
+    }
+    let stop = match launch_stop_at_quit_to_run(
+        view.stop_at_quit,
+        view.decision,
+        view.stop_command.as_deref(),
+    ) {
+        Ok(s) => s,
+        Err(reason) => {
+            trace_launch_run(
+                app,
+                &format!("op=quit-stop via={} decision=skip reason={}", via, reason),
+            );
+            return;
+        }
+    };
+    trace_launch_run(
+        app,
+        &format!(
+            "op=quit-stop via={} decision=run cmd={}",
+            via,
+            bram_trace_preview(&stop, 160)
+        ),
+    );
+    let started = std::time::Instant::now();
+    let log_path = resource_relative_path(&root, LAUNCH_RUN_LOG_REL);
+    if let Some(parent) = log_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let opened = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+        .and_then(|log| log.try_clone().map(|log2| (log, log2)));
+    let (mut log, log2) = match opened {
+        Ok(pair) => pair,
+        Err(e) => {
+            trace_launch_run(
+                app,
+                &format!(
+                    "op=quit-stop-exit status=spawn-failed error={}",
+                    bram_trace_preview(&format!("open {}: {}", log_path.display(), e), 160)
+                ),
+            );
+            return;
+        }
+    };
+    {
+        use std::io::Write;
+        let _ = writeln!(
+            log,
+            "[{}] run (quit): {}",
+            format_iso_utc_ms(unix_now_ms()),
+            stop
+        );
+    }
+    let mut note = log.try_clone().ok();
+    let mut child = match launch_run_process(&stop, &root, log, log2).spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            trace_launch_run(
+                app,
+                &format!(
+                    "op=quit-stop-exit status=spawn-failed error={}",
+                    bram_trace_preview(&e.to_string(), 160)
+                ),
+            );
+            return;
+        }
+    };
+    let (status, line) = loop {
+        match child.try_wait() {
+            Ok(Some(s)) => {
+                let status = s
+                    .code()
+                    .map(|c| c.to_string())
+                    .unwrap_or_else(|| "signal".to_string());
+                let line = if s.success() {
+                    "stopped".to_string()
+                } else {
+                    format!("the stop command exited {}; Bram quit anyway", status)
+                };
+                break (status, line);
+            }
+            Ok(None) if started.elapsed().as_millis() < LAUNCH_STOP_AT_QUIT_WAIT_MS => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                break (
+                    "timeout".to_string(),
+                    format!(
+                        "the stop command was still running after {} ms; Bram quit and left it running",
+                        LAUNCH_STOP_AT_QUIT_WAIT_MS
+                    ),
+                );
+            }
+            Err(e) => break ("wait-failed".to_string(), format!("couldn't wait: {}", e)),
+        }
+    };
+    if let Some(f) = note.as_mut() {
+        use std::io::Write;
+        let _ = writeln!(f, "[{}] quit: {}", format_iso_utc_ms(unix_now_ms()), line);
+    }
+    trace_launch_run(
+        app,
+        &format!(
+            "op=quit-stop-exit status={} ms={}",
+            status,
+            started.elapsed().as_millis()
+        ),
+    );
+}
+
 // POST /__launch-run/decision {"choice": "allow" | "decline"}. The banner
 // and the Settings switch both come here.
 // - allow: the switch on (local launch.runAtLaunch), this command allowed on
 //   this computer, and run now, so nobody has to relaunch to get it.
 // - decline: the switch off. The command never runs and the banner never
 //   asks, until the switch goes back on.
+// settings-safekeeping: the user's record (`~/.bram/safekeeping.json`).
+fn safekeeping_record_path() -> Option<PathBuf> {
+    user_state_dir().map(|d| d.join(safekeeping::RECORD_LEAF))
+}
+
+// GET /__safekeeping: the folder, this repo's copy folder, its last copy and
+// whether anything kept has changed since.
+fn safekeeping_view(root: &Path) -> safekeeping::View {
+    let record = safekeeping_record_path()
+        .map(|p| safekeeping::read_record(&p))
+        .unwrap_or_default();
+    let copy_path = safekeeping::copy_path(&record.folder, root);
+    let last = record
+        .repos
+        .get(&folder_mode_key(root))
+        .filter(|l| !copy_path.is_empty() && l.to == copy_path)
+        .cloned();
+    let changed_since = last.as_ref().map(|l| {
+        let files = safekeeping::keep_files(root, &bram_state_dir(root));
+        safekeeping::changed_since(&files, l.at_ms)
+    });
+    safekeeping::View {
+        folder_exists: !record.folder.is_empty() && Path::new(&record.folder).is_dir(),
+        problem: safekeeping::folder_problem(&record.folder, root).unwrap_or_default(),
+        folder: record.folder,
+        copy_path,
+        last,
+        changed_since,
+        running: safekeeping::is_running(),
+    }
+}
+
+fn safekeeping_json(status: u16, value: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
+    (
+        status,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&value).unwrap_or_default(),
+    )
+}
+
+// POST /__safekeeping/folder {folder, create}: Save, and "Make the folder".
+// A folder that isn't there yet is saved anyway; the page says so and offers
+// to make it. Refused (400, in words): not a full path, inside this repo, or
+// on top of it.
+fn handle_safekeeping_folder<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    body: &[u8],
+) -> (u16, &'static str, Vec<u8>) {
+    let req: safekeeping::FolderRequest = match serde_json::from_slice(body) {
+        Ok(r) => r,
+        Err(e) => {
+            return safekeeping_json(
+                400,
+                serde_json::json!({ "error": format!("bad request: {e}") }),
+            )
+        }
+    };
+    let folder = match safekeeping::expand_folder(&req.folder, home_dir().as_deref()) {
+        Ok(f) => f,
+        Err(e) => return safekeeping_json(400, serde_json::json!({ "error": e })),
+    };
+    if let Some(problem) = safekeeping::folder_problem(&folder, root) {
+        return safekeeping_json(400, serde_json::json!({ "error": problem }));
+    }
+    if req.create && !folder.is_empty() {
+        if let Err(e) = std::fs::create_dir_all(&folder) {
+            return safekeeping_json(
+                400,
+                serde_json::json!({ "error": format!("Couldn't make {folder}: {e}") }),
+            );
+        }
+    }
+    let Some(path) = safekeeping_record_path() else {
+        return safekeeping_json(
+            500,
+            serde_json::json!({ "error": "Your home folder is unknown here" }),
+        );
+    };
+    let mut record = safekeeping::read_record(&path);
+    record.folder = folder.clone();
+    if let Err(e) = safekeeping::write_record(&path, &record) {
+        return safekeeping_json(
+            500,
+            serde_json::json!({ "error": format!("Couldn't save the setting: {e}") }),
+        );
+    }
+    append_bram_trace_line(
+        app,
+        "safekeeping",
+        &format!("op=folder set={} create={}", !folder.is_empty(), req.create),
+    );
+    emit_replayable_signal(app, "safekeeping-changed");
+    safekeeping_json(
+        200,
+        serde_json::to_value(safekeeping_view(root)).unwrap_or_default(),
+    )
+}
+
+// POST /__safekeeping/copy: Copy now. The copy runs off the request thread;
+// the page hears safekeeping-changed when it starts and when it ends. 409
+// while a copy runs, 400 with no usable folder.
+fn handle_safekeeping_copy<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+) -> (u16, &'static str, Vec<u8>) {
+    let view = safekeeping_view(root);
+    if view.folder.is_empty() {
+        return safekeeping_json(
+            400,
+            serde_json::json!({ "error": "Choose a safekeeping folder first" }),
+        );
+    }
+    if !view.problem.is_empty() {
+        return safekeeping_json(400, serde_json::json!({ "error": view.problem }));
+    }
+    if !view.folder_exists {
+        return safekeeping_json(
+            400,
+            serde_json::json!({ "error": format!("There's no folder at {} yet. Make it, or choose another", view.folder) }),
+        );
+    }
+    if !safekeeping::try_begin() {
+        return safekeeping_json(
+            409,
+            serde_json::json!({ "error": "A copy is already running" }),
+        );
+    }
+    emit_replayable_signal(app, "safekeeping-changed");
+    let app2 = app.clone();
+    let root = root.to_path_buf();
+    let dest = PathBuf::from(&view.copy_path);
+    std::thread::spawn(move || {
+        let started = unix_now_ms();
+        let files = safekeeping::keep_files(&root, &bram_state_dir(&root));
+        let mut out = safekeeping::copy_all(&files, &dest);
+        out.at_ms = started;
+        append_bram_trace_line(
+            &app2,
+            "safekeeping",
+            &format!(
+                "op=copy files={} copied={} bytes={} failed={} ms={}",
+                out.files,
+                out.copied,
+                out.bytes,
+                out.failed_count,
+                unix_now_ms() - started
+            ),
+        );
+        if let Some(path) = safekeeping_record_path() {
+            let mut record = safekeeping::read_record(&path);
+            record.repos.insert(folder_mode_key(&root), out);
+            if let Err(e) = safekeeping::write_record(&path, &record) {
+                append_bram_trace_line(
+                    &app2,
+                    "safekeeping",
+                    &format!("op=record-failed error={e}"),
+                );
+            }
+        }
+        safekeeping::finish();
+        emit_replayable_signal(&app2, "safekeeping-changed");
+    });
+    safekeeping_json(202, serde_json::json!({ "started": true }))
+}
+
+// bram-uninstall: Bram's records of this repo kept under its app folders,
+// keyed by the repo's path. Without them gone, a reinstall at the same path
+// would pick up the old worklist state, last session and greeting mark (the
+// 2026-12-08 demo found all six surviving). The search index stays: it is a
+// cache, and Restore's question.
+fn uninstall_outside_records<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    out.extend(worklist_state_db_path(app));
+    out.extend(pending_advance_state_path(app).ok());
+    out.extend(last_active_session_path(app).ok());
+    out.extend(active_agent_hint_path(app).ok());
+    if let Ok(cache) = app.path().app_cache_dir() {
+        out.push(repo_startup_greeting_marker_path(&cache, root));
+    }
+    if let Ok(data) = app.path().app_local_data_dir() {
+        out.push(token_accounting::ledger_db_path_in(&data, root));
+    }
+    out
+}
+
+// fresh-clone-asks-again: when this run forgot a stale record, the pane
+// forgets its marks for the project once per value (`staleForgotAtMs`).
+static STALE_FORGOT_AT_MS: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+
+// fresh-clone-asks-again: a workflow record with no marker in the folder is
+// stale. Setup always writes the marker, and choosing workflow records the
+// mode only after Setup has run, so a missing one means Bram's state is gone:
+// a fresh clone at a path Bram has seen, or `.bram/` deleted by hand (Jon,
+// 2026-12-08, ~/declarelang: "it is a fresh clone"). Forget what Bram knew
+// about the path, as Uninstall does, so this launch is a first run. A
+// freestyle record has no marker to compare, so it stands.
+fn folder_record_is_stale(recorded: Option<FolderMode>, has_marker: bool) -> bool {
+    recorded == Some(FolderMode::Workflow) && !has_marker
+}
+
+fn forget_stale_folder_record<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) {
+    let recorded = folder_mode_record(root).map(|r| r.mode);
+    let has_marker = resource_relative_path(root, WORKLIST_AUTH_REL).exists();
+    if !folder_record_is_stale(recorded, has_marker) {
+        return;
+    }
+    let mut errors = Vec::new();
+    uninstall::forget_folder_mode(root, &mut errors);
+    let (gone, failed) = uninstall::remove_outside(&uninstall_outside_records(app, root));
+    errors.extend(failed);
+    let _ = STALE_FORGOT_AT_MS.set(unix_now_ms());
+    append_bram_trace_line(
+        app,
+        "folder-mode",
+        &format!(
+            "op=forget-stale reason=no-marker outside_deleted={gone} errors={}",
+            errors.join("; ")
+        ),
+    );
+}
+
+// POST /__uninstall: undo Setup's files now; the state folder goes at
+// quit. 409 with the refusals when work is in flight.
+fn handle_uninstall<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+) -> (u16, &'static str, Vec<u8>) {
+    let outside = uninstall_outside_records(app, root);
+    let report = uninstall::run(root, &bram_state_dir(root), &outside, true);
+    append_bram_trace_line(
+        app,
+        "uninstall",
+        &format!(
+            "op=run done={} steps={} refusals={} errors={}",
+            report.done,
+            report.steps.len(),
+            report.refusals.len(),
+            report.errors.len()
+        ),
+    );
+    let status = if report.done { 200 } else { 409 };
+    safekeeping_json(status, serde_json::to_value(&report).unwrap_or_default())
+}
+
+// POST /__uninstall/quit: the dialog's Quit Bram, after an uninstall. Quits
+// off the request thread so the answer gets back first.
+fn handle_uninstall_quit<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
+    if !uninstall::is_uninstalled() {
+        return safekeeping_json(
+            409,
+            serde_json::json!({ "error": "Nothing was uninstalled" }),
+        );
+    }
+    append_bram_trace_line(app, "uninstall", "op=quit");
+    let app2 = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        shutdown_children(&app2, "uninstall");
+        app2.exit(0);
+    });
+    safekeeping_json(202, serde_json::json!({ "quitting": true }))
+}
+
 fn handle_launch_run_decision<R: tauri::Runtime>(
     app: &AppHandle<R>,
     root: &Path,
@@ -46612,6 +47377,7 @@ mod launch_run_tests {
             command: Some("./start.sh".to_string()),
             run_at_launch: decision != LaunchRunDecision::Off,
             stop_command: None,
+            stop_at_quit: false,
             project_root: "/Users/me/studio".to_string(),
             log_path: LAUNCH_RUN_LOG_DISPLAY.to_string(),
             last_run: last,
@@ -46992,6 +47758,10 @@ struct CompanionAppView {
     open_app: CompanionField<OpenAppChoice>,
     placement: CompanionField<PlacementMode>,
     show_target_app: CompanionField<bool>,
+    // repo-declares-app-first: the repo's declaration, read-only in Settings.
+    app_first: CompanionField<bool>,
+    // launch-stop-at-quit: the repo's declaration, read-only in Settings.
+    stop_at_quit: CompanionField<bool>,
 }
 
 fn companion_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a serde_json::Value> {
@@ -47149,14 +47919,50 @@ fn companion_app_view_from(
             companion_placement,
             PlacementMode::Off,
         ),
-        show_target_app: companion_field(
+        show_target_app: companion_show_target_app(root, local),
+        app_first: companion_field(
             root,
             local,
-            "/ui/showTargetApp",
+            "/launch/appFirst",
+            |v| v.as_bool().unwrap_or(false),
+            false,
+        ),
+        stop_at_quit: companion_field(
+            root,
+            local,
+            "/launch/stopAtQuit",
             |v| v.as_bool().unwrap_or(false),
             false,
         ),
     }
+}
+
+// repo-declares-app-first: "Show the app inside Bram" as effective_show_target_app
+// decides it, labelled for Settings: an unset value under the repo's
+// launch.appFirst reads as on, from the repo.
+fn companion_show_target_app(
+    root: &serde_json::Value,
+    local: &serde_json::Value,
+) -> CompanionField<bool> {
+    let field = companion_field(
+        root,
+        local,
+        "/ui/showTargetApp",
+        |v| v.as_bool().unwrap_or(false),
+        false,
+    );
+    let app_first = companion_at(local, "/launch/appFirst")
+        .or_else(|| companion_at(root, "/launch/appFirst"))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if field.source == ConfigSource::Default && app_first {
+        return CompanionField {
+            value: true,
+            source: ConfigSource::Repo,
+            repo: None,
+        };
+    }
+    field
 }
 
 // The two files, read apart: the committed root (.bram.json, or the legacy
@@ -47359,6 +48165,113 @@ mod companion_app_tests {
             json!({"name": "get-me-going", "file": "docs/get-me-going-prompt.md", "source": "repo"})
         );
         assert_eq!(w["stop"], json!({"value": null, "source": "default"}));
+        assert_eq!(w["appFirst"], json!({"value": false, "source": "default"}));
+        assert_eq!(
+            w["stopAtQuit"],
+            json!({"value": false, "source": "default"})
+        );
+        let repo = json!({ "launch": { "stop": "./start.sh --stop", "stopAtQuit": true } });
+        let w = serde_json::to_value(companion_app_view_from(&repo, &json!({}), "x")).unwrap();
+        assert_eq!(w["stopAtQuit"], json!({"value": true, "source": "repo"}));
+    }
+
+    // launch-stop-at-quit: the stop runs at quit only when the repo asks,
+    // this computer allowed the run command, and there is a stop command.
+    #[test]
+    fn launch_stop_at_quit_gate() {
+        let allow = LaunchRunDecision::Allow;
+        assert_eq!(
+            launch_stop_at_quit_to_run(true, allow, Some(" ./start.sh --stop ")),
+            Ok("./start.sh --stop".to_string())
+        );
+        assert_eq!(
+            launch_stop_at_quit_to_run(false, allow, Some("./s --stop")),
+            Err("off-by-repo")
+        );
+        for d in [
+            LaunchRunDecision::Off,
+            LaunchRunDecision::Ask,
+            LaunchRunDecision::NotConfigured,
+        ] {
+            assert_eq!(
+                launch_stop_at_quit_to_run(true, d, Some("./s --stop")),
+                Err("not-allowed")
+            );
+        }
+        assert_eq!(
+            launch_stop_at_quit_to_run(true, allow, Some("  ")),
+            Err("no-stop-command")
+        );
+        assert_eq!(
+            launch_stop_at_quit_to_run(true, allow, None),
+            Err("no-stop-command")
+        );
+    }
+
+    // repo-declares-app-first: launch.appFirst turns "Show the app inside
+    // Bram" on, from the repo, unless a ui.showTargetApp says otherwise.
+    #[test]
+    fn app_first_defaults_the_app_inside() {
+        let repo = json!({ "launch": { "appFirst": true, "openApp": "/" } });
+        let v = companion_app_view_from(&repo, &json!({}), "studio");
+        let w = serde_json::to_value(&v).unwrap();
+        assert_eq!(w["appFirst"], json!({"value": true, "source": "repo"}));
+        assert_eq!(w["showTargetApp"], json!({"value": true, "source": "repo"}));
+        let local_off = json!({ "ui": { "showTargetApp": false } });
+        let v = companion_app_view_from(&repo, &local_off, "studio");
+        let w = serde_json::to_value(&v).unwrap();
+        assert_eq!(w["showTargetApp"]["value"], json!(false));
+        assert_eq!(w["showTargetApp"]["source"], json!("local"));
+    }
+
+    // fresh-clone-asks-again: a homepage alone isn't a defined app; a set-up
+    // server, a showTargetApp choice either way, or appFirst is.
+    #[test]
+    fn project_says_app_cases() {
+        let cfg = |v: serde_json::Value| serde_json::from_value::<ProjectConfig>(v).unwrap();
+        assert!(!project_says_app(&cfg(json!({}))));
+        assert!(!project_says_app(&cfg(
+            json!({ "ui": { "toolsPaneHotReload": true } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "ui": { "showTargetApp": false } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "ui": { "showTargetApp": true } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "launch": { "appFirst": true } })
+        )));
+        assert!(!project_says_app(&cfg(
+            json!({ "launch": { "appFirst": false } })
+        )));
+        assert!(project_says_app(&cfg(
+            json!({ "server": { "command": "npm start", "port": 3000 } })
+        )));
+    }
+
+    #[test]
+    fn effective_show_target_app_cases() {
+        let ui = |b: Option<bool>| UiConfig {
+            show_target_app: b,
+            tools_pane_hot_reload: None,
+        };
+        let launch = |b: Option<bool>| LaunchConfig {
+            app_first: b,
+            ..Default::default()
+        };
+        assert!(!effective_show_target_app(None, None));
+        assert!(effective_show_target_app(None, Some(&launch(Some(true)))));
+        assert!(!effective_show_target_app(None, Some(&launch(Some(false)))));
+        assert!(!effective_show_target_app(
+            Some(&ui(Some(false))),
+            Some(&launch(Some(true)))
+        ));
+        assert!(effective_show_target_app(Some(&ui(Some(true))), None));
+        assert!(effective_show_target_app(
+            Some(&ui(None)),
+            Some(&launch(Some(true)))
+        ));
     }
 }
 
@@ -53040,7 +53953,17 @@ fn st_tag_value(text: &str, tag: &str) -> String {
 // correct, since a slash command is not a user turn.
 //
 // Only matched at the START of a record, so a user who legitimately types
-// `<command-name>` in prose is untouched.
+// `<command-name>` in prose is untouched. The frame comes in two orders:
+// built-ins lead with `<command-name>`, skill invocations lead with
+// `<command-message>` (then `<command-name>`, `<command-args>`); the
+// message-first form counts only when it also carries a command-name pair.
+fn st_starts_command_frame(t: &str) -> bool {
+    t.starts_with("<command-name>")
+        || (t.starts_with("<command-message>")
+            && t.contains("<command-name>")
+            && t.contains("</command-name>"))
+}
+
 fn st_command_frame_value(text: &str, tag: &str) -> Option<String> {
     let open = format!("<{}>", tag);
     let close = format!("</{}>", tag);
@@ -53054,15 +53977,75 @@ fn st_command_frame_value(text: &str, tag: &str) -> Option<String> {
 // untouched. Shared by the transcript parse and `compute_claude_turn_stats`.
 fn st_is_local_command_text(text: &str) -> bool {
     let t = text.trim_start();
-    t.starts_with("<command-name>")
+    st_starts_command_frame(t)
         || t.starts_with("<local-command-stdout>")
         || t.starts_with("<local-command-stderr>")
         || t.starts_with("<local-command-caveat>")
 }
 
+fn st_command_note(display: String) -> serde_json::Value {
+    serde_json::json!({
+        "role": "system",
+        "notification": true,
+        "command": true,
+        "text": display,
+        "entries": [ { "kind": "text", "text": display } ],
+        "images": [],
+    })
+}
+
+// transcript-shell-command-note: a `!` command typed in Claude Code is
+// written as a user record `<bash-input>cmd</bash-input>`, then one holding
+// `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>`. Same treatment
+// as a slash command: a quiet command note, never a "You" bubble. The format
+// is Claude Code's own; no other provider's session records the user's
+// shell commands, so there is nothing to reclassify for them.
+fn st_shell_command_turn(text: &str) -> Option<serde_json::Value> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<bash-input>") {
+        return None;
+    }
+    let cmd = st_command_frame_value(trimmed, "bash-input")?;
+    if cmd.is_empty() {
+        return None;
+    }
+    Some(st_command_note(format!("! {}", cmd)))
+}
+
+const ST_SHELL_OUTPUT_CAP: usize = 200;
+
+// The output half, folded into the command note by the same path as
+// slash-command stdout. Claude Code's empty-output placeholder reads as no
+// output. A `!` command can print pages, so the note keeps the first
+// ST_SHELL_OUTPUT_CAP characters; the full text stays in the session file.
+fn st_shell_output_text(text: &str) -> Option<String> {
+    let trimmed = text.trim_start();
+    if !trimmed.starts_with("<bash-stdout>") && !trimmed.starts_with("<bash-stderr>") {
+        return None;
+    }
+    let parts: Vec<String> = ["bash-stdout", "bash-stderr"]
+        .iter()
+        .filter_map(|tag| st_command_frame_value(trimmed, tag))
+        .map(|raw| st_clean_command_output(&raw))
+        .filter(|s| !s.is_empty() && s != "(Bash completed with no output)")
+        .collect();
+    let joined = parts.join(" ");
+    if joined.chars().count() > ST_SHELL_OUTPUT_CAP {
+        let cut: String = joined.chars().take(ST_SHELL_OUTPUT_CAP).collect();
+        Some(format!("{}\u{2026}", cut.trim_end()))
+    } else {
+        Some(joined)
+    }
+}
+
+fn st_clean_command_output(raw: &str) -> String {
+    let cleaned = String::from_utf8_lossy(&strip_ansi(raw.as_bytes())).to_string();
+    cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn st_slash_command_turn(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim_start();
-    if !trimmed.starts_with("<command-name>") {
+    if !st_starts_command_frame(trimmed) {
         return None;
     }
     let name = st_command_frame_value(trimmed, "command-name")?;
@@ -53075,14 +54058,7 @@ fn st_slash_command_turn(text: &str) -> Option<serde_json::Value> {
     } else {
         format!("{} {}", name, args)
     };
-    Some(serde_json::json!({
-        "role": "system",
-        "notification": true,
-        "command": true,
-        "text": display,
-        "entries": [ { "kind": "text", "text": display } ],
-        "images": [],
-    }))
+    Some(st_command_note(display))
 }
 
 // The stdout half. Deliberately OPAQUE: two observed forms differ entirely --
@@ -53097,9 +54073,7 @@ fn st_command_stdout_text(text: &str) -> Option<String> {
         return None;
     }
     let raw = st_command_frame_value(trimmed, "local-command-stdout")?;
-    let cleaned = String::from_utf8_lossy(&strip_ansi(raw.as_bytes())).to_string();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    Some(collapsed)
+    Some(st_clean_command_output(&raw))
 }
 
 // The notification envelope test, factored out of `st_notification_turn` so
@@ -54256,7 +55230,11 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
             }
             // issue-377: the stdout record folds into the command it belongs
             // to, so one slash command renders as ONE entry rather than two.
-            if let Some(out) = st_command_stdout_text(&text_joined) {
+            // transcript-shell-command-note: a `!` command's output folds the
+            // same way, into the `! cmd` note before it.
+            if let Some(out) =
+                st_command_stdout_text(&text_joined).or_else(|| st_shell_output_text(&text_joined))
+            {
                 let folded = turns
                     .last_mut()
                     .filter(|t| t.get("command").and_then(|v| v.as_bool()) == Some(true))
@@ -54275,18 +55253,16 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                     continue;
                 }
                 // Orphaned stdout (its command record scrolled out of the
-                // window): still a system note, never a "You" bubble.
-                turns.push(serde_json::json!({
-                    "role": "system",
-                    "notification": true,
-                    "command": true,
-                    "text": out,
-                    "entries": [ { "kind": "text", "text": out } ],
-                    "images": [],
-                }));
+                // window): still a system note, never a "You" bubble. An
+                // orphan with no output has nothing to show.
+                if !out.is_empty() {
+                    turns.push(st_command_note(out));
+                }
                 continue;
             }
-            if let Some(cturn) = st_slash_command_turn(&text_joined) {
+            if let Some(cturn) =
+                st_slash_command_turn(&text_joined).or_else(|| st_shell_command_turn(&text_joined))
+            {
                 turns.push(cturn);
                 continue;
             }
@@ -54784,7 +55760,14 @@ fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
         // substring match, since unrelated notification kinds (e.g.
         // artifact-auto-react) share the outer tag family without a
         // <task-id> of their own.
-        let back_start = abs.saturating_sub(8192);
+        // subagent-roster-lookback-char-boundary: 8192 back is a byte
+        // offset; snap forward to a char boundary so non-ASCII text before
+        // the notice can't panic the slice (and with it /__agents). `abs`
+        // starts an ASCII marker, so the loop stops at or before it.
+        let mut back_start = abs.saturating_sub(8192);
+        while !session_text.is_char_boundary(back_start) {
+            back_start += 1;
+        }
         if let Some(open_rel) = session_text[back_start..abs].rfind("<task-notification>") {
             let open_abs = back_start + open_rel;
             if let Some(close_rel) = session_text[open_abs..].find("</task-notification>") {
@@ -55397,6 +56380,21 @@ mod subagent_state_tests {
     fn interim_notification_is_not_finished() {
         let text = interim_notification_record("a1");
         assert!(!st_parent_agent_task_finished(&text, "a1"));
+    }
+
+    // subagent-roster-lookback-char-boundary: the 8192-byte lookback can
+    // land inside a multi-byte char in the text before the notice; that
+    // panicked the slice and made /__agents answer 500 (2026-12-05).
+    #[test]
+    fn lookback_landing_mid_char_does_not_panic() {
+        let notice = notification_record("a1", "completed");
+        let k = notice.find("<task-id>a1</task-id>").unwrap();
+        let arrows = "→".repeat(4000); // 12000 bytes, 3 per char
+        let text = (0..3)
+            .map(|p| format!("{}{}{}", "x".repeat(p), arrows, notice))
+            .find(|t| !t.is_char_boundary(t.len() - notice.len() + k - 8192))
+            .expect("one padding puts the lookback mid-char");
+        assert!(st_parent_agent_task_finished(&text, "a1"));
     }
 
     #[test]
@@ -60211,9 +61209,56 @@ mod repo_startup_greeting_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    // doorway-say-in-assistant-voice: messages resolve under `messages`, with
+    // the prompts' checks, and never from `prompts`.
+    #[test]
+    fn doorway_message_resolves_only_declared_messages() {
+        use super::{doorway_app_name, doorway_message_text};
+        let root = std::env::temp_dir().join(format!("bram-doorway-say-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("docs")).unwrap();
+        std::fs::write(
+            root.join(".bram.json"),
+            r#"{"greeting":{"name":" Studio "},
+                "prompts":{"go":{"file":"docs/go.md"}},
+                "messages":{"ask":{"file":"docs/ask.md"},"escape":{"file":"../x.md"}}}"#,
+        )
+        .unwrap();
+        std::fs::write(root.join("docs/go.md"), "Go.").unwrap();
+        std::fs::write(root.join("docs/ask.md"), "\n Ask me anything.\n").unwrap();
+        assert_eq!(
+            doorway_message_text(&root, "ask"),
+            Ok("Ask me anything.".to_string())
+        );
+        assert_eq!(doorway_message_text(&root, "go"), Err("unknown-message"));
+        assert_eq!(doorway_message_text(&root, "escape"), Err("refused-path"));
+        assert_eq!(doorway_message_text(&root, "Ask"), Err("bad-name"));
+        assert_eq!(doorway_app_name(&root), "Studio");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    // The note survives __bramSplitHostNotes: one line, and no `]` before
+    // whitespace to end it early.
+    #[test]
+    fn doorway_say_note_is_one_safe_line() {
+        use super::{doorway_say_fold, doorway_say_note_text, DOORWAY_SAY_NOTE_PHRASE};
+        assert_eq!(
+            doorway_say_fold("Ask me\n\nabout [this] now [x]"),
+            "Ask me about [this］ now [x］"
+        );
+        assert_eq!(doorway_say_fold("see [a](b) ok"), "see [a](b) ok");
+        let note = doorway_say_note_text("Bram [Studio]", "Hi.");
+        assert_eq!(
+            note,
+            format!("Bram [Studio) {} «Hi.»", DOORWAY_SAY_NOTE_PHRASE)
+        );
+        assert!(!note.contains('\n'));
+    }
+
     #[test]
     fn prompts_is_a_team_settings_key() {
         assert!(super::TEAM_SETTINGS_KEYS.contains(&"prompts"));
+        assert!(super::TEAM_SETTINGS_KEYS.contains(&"messages"));
     }
 
     // A committed `.bram.json` must not suppress the greeting it declares;
@@ -62468,7 +63513,7 @@ fn format_worklist_payload_text<R: tauri::Runtime>(
                     display_verb = Some(match (verb, gate) {
                         ("approved", "to commit") => "Committing",
                         ("approved", "apply-and-commit") => "Committing",
-                        ("approved", _) => "Approving",
+                        ("approved", _) => "Starting",
                         ("drop", _) => "Dropping",
                         ("iterate", _) => "Refining",
                         _ => verb,
@@ -62574,6 +63619,14 @@ fn project_user_text<R: tauri::Runtime>(
     app: &AppHandle<R>,
     text: &str,
 ) -> Option<(String, Option<Vec<String>>)> {
+    // transcript-unwrap-pasted-content: Claude Code 2.1.333+ records a long
+    // bracketed paste wrapped in <pasted_content id="N"> tags. Resolve the
+    // inner text so a wrapped gate line still formats. Shared projection and
+    // inert for Codex/OpenCode/Antigravity, which record pastes as plain text.
+    let unwrapped_text = unwrap_pasted_content(text);
+    let unwrapped = unwrapped_text.is_some();
+    let text = unwrapped_text.unwrap_or(text);
+    let inner = text;
     // 1) Outbound turn envelope frame (canonical, schema v1).
     if let Some(envelope) = read_outbound_turn_frame(app, text) {
         let source = outbound_turn_display_source(&envelope);
@@ -62602,16 +63655,114 @@ fn project_user_text<R: tauri::Runtime>(
         ));
     }
     // 3) Inline worklist payload (current send path).
-    format_worklist_payload_text(app, text).map(|(display, fb_images)| {
-        (
-            display,
-            if fb_images.is_empty() {
-                None
-            } else {
-                Some(fb_images)
-            },
-        )
-    })
+    format_worklist_payload_text(app, inner)
+        .map(|(display, fb_images)| {
+            (
+                display,
+                if fb_images.is_empty() {
+                    None
+                } else {
+                    Some(fb_images)
+                },
+            )
+        })
+        .or_else(|| unwrapped.then(|| (inner.to_string(), None)))
+}
+
+// transcript-unwrap-pasted-content: the inner text of a user turn that is
+// exactly one `<pasted_content id="N">…</pasted_content id="N">` block (ids
+// optional, but equal when both tags carry one). None for anything else.
+fn unwrap_pasted_content(text: &str) -> Option<&str> {
+    const OPEN: &str = "<pasted_content";
+    const CLOSE: &str = "</pasted_content";
+    let t = text.trim();
+    let after_open = t.strip_prefix(OPEN)?;
+    let open_end = after_open.find('>')?;
+    let open_attrs = &after_open[..open_end];
+    let body = &after_open[open_end + 1..];
+    let close_at = body.rfind(CLOSE)?;
+    let inner = &body[..close_at];
+    let close_rest = &body[close_at + CLOSE.len()..];
+    let close_end = close_rest.find('>')?;
+    if !close_rest[close_end + 1..].trim().is_empty() {
+        return None;
+    }
+    let close_attrs = &close_rest[..close_end];
+    let open_id = open_attrs.trim();
+    let close_id = close_attrs.trim();
+    // Attributes must be empty or an id="N"; a bare `<pasted_contentX>` is not ours.
+    let id_ok =
+        |a: &str| a.is_empty() || (a.starts_with("id=\"") && a.ends_with('"') && a.len() > 5);
+    if !open_attrs.is_empty() && !open_attrs.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !close_attrs.is_empty() && !close_attrs.starts_with(char::is_whitespace) {
+        return None;
+    }
+    if !id_ok(open_id) || !id_ok(close_id) {
+        return None;
+    }
+    if !open_id.is_empty() && !close_id.is_empty() && open_id != close_id {
+        return None;
+    }
+    if inner.contains(OPEN) {
+        return None;
+    }
+    Some(inner.trim())
+}
+
+#[cfg(test)]
+mod unwrap_pasted_content_tests {
+    use super::unwrap_pasted_content;
+
+    const GATE: &str = r#"approved: {"items":[{"id":"issue-3961-list-scroll-align","feedback":"1. Yes, not worried","gate":"to apply"}]}"#;
+
+    #[test]
+    fn real_shape_wrapped_gate_line_unwraps() {
+        let t =
+            format!("\n\n<pasted_content id=\"5086\">\n{GATE}\n</pasted_content id=\"5086\">\n");
+        assert_eq!(unwrap_pasted_content(&t), Some(GATE));
+    }
+
+    #[test]
+    fn wrapped_plain_text_unwraps() {
+        let t = "<pasted_content id=\"7\">\nhello\nworld\n</pasted_content id=\"7\">";
+        assert_eq!(unwrap_pasted_content(t), Some("hello\nworld"));
+        assert_eq!(
+            unwrap_pasted_content("<pasted_content>\nhi\n</pasted_content>"),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn mismatched_ids_are_none() {
+        let t = "<pasted_content id=\"1\">\nx\n</pasted_content id=\"2\">";
+        assert_eq!(unwrap_pasted_content(t), None);
+    }
+
+    #[test]
+    fn text_outside_the_block_is_none() {
+        let a = "before <pasted_content id=\"1\">x</pasted_content id=\"1\">";
+        let b = "<pasted_content id=\"1\">x</pasted_content id=\"1\"> after";
+        assert_eq!(unwrap_pasted_content(a), None);
+        assert_eq!(unwrap_pasted_content(b), None);
+    }
+
+    #[test]
+    fn tag_in_the_middle_or_a_second_block_is_none() {
+        assert_eq!(
+            unwrap_pasted_content("approved: x <pasted_content id=\"1\"> y"),
+            None
+        );
+        let two = "<pasted_content id=\"1\">a</pasted_content id=\"1\"> <pasted_content id=\"2\">b</pasted_content id=\"2\">";
+        assert_eq!(unwrap_pasted_content(two), None);
+    }
+
+    #[test]
+    fn unwrapped_text_is_none() {
+        assert_eq!(unwrap_pasted_content(GATE), None);
+        assert_eq!(unwrap_pasted_content(""), None);
+    }
 }
 
 // context-you-block-transcludes-turn: the Context tab's "you" blocks get the
@@ -67236,11 +68387,10 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     // one. A stray sidecar that somehow appears (or drifts) is now
     // genuinely detected instead of hidden behind an unconditional `true`.
     let sidecar_exists = sidecar.exists() || sidecar_legacy.exists();
-    // conventions-core-and-reference-split: the core and its seeded
-    // reference files are one convention set; either stale means stale.
-    let claude_sidecar_current = sidecar.exists()
-        && sidecar_matches_seeded(app, &sidecar)
-        && reference_docs_current(app, proj);
+    // Claude's own seeded file only. The reference files every provider
+    // reads are checked once, provider-neutrally, in the needs-setup verdict
+    // (reference-staleness-every-provider).
+    let claude_sidecar_current = sidecar.exists() && sidecar_matches_seeded(app, &sidecar);
     // AGENTS.md: same genuine-shape reasoning as CLAUDE.md above -- the
     // source repo's AGENTS.md really does carry this hand-authored prose,
     // never a Setup-managed marker block.
@@ -67966,6 +69116,9 @@ struct SetupReasonInputs {
     antigravity_wanted: bool,
     antigravity_hooks_ok: bool,
     antigravity_rules_current: bool,
+    // reference-staleness-every-provider: the seeded .claude/bram-reference/
+    // copies match the bundle.
+    reference_docs_current: bool,
     is_source_repo: bool,
 }
 
@@ -67975,15 +69128,17 @@ fn setup_reasons(active: Option<SessionProvider>, i: SetupReasonInputs) -> Vec<&
     let opencode = matches!(active, None | Some(SessionProvider::Opencode));
     let antigravity = matches!(active, None | Some(SessionProvider::Antigravity));
     let mut out = Vec::new();
-    // core_installed gates every provider's verdict (OpenCode and Antigravity
-    // only where wanted).
-    if !i.core_installed
-        && (claude
-            || codex
-            || (opencode && i.opencode_wanted)
-            || (antigravity && i.antigravity_wanted))
-    {
+    // What Setup installs for every provider at once gates every provider's
+    // verdict (OpenCode and Antigravity only where wanted), so its reasons are
+    // named the same way for all of them.
+    let any_consulted =
+        claude || codex || (opencode && i.opencode_wanted) || (antigravity && i.antigravity_wanted);
+    if !i.core_installed && any_consulted {
         out.push("not-installed");
+    }
+    // reference-staleness-every-provider
+    if !i.reference_docs_current && !i.is_source_repo && any_consulted {
+        out.push("reference-docs-stale");
     }
     if claude {
         if !i.claude_hook_registered {
@@ -68177,7 +69332,16 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // / codex_docs_current still runs for real and reports its true result —
     // see the Status tab's "Source repo" section — this only decides whether
     // that result gates the banner.
-    let claude_needs_setup = !core_installed
+    // reference-staleness-every-provider: what Setup installs for every
+    // provider at once. The approval record, and the seeded
+    // .claude/bram-reference/ files that every provider's agent reads
+    // through the core's pointers. One term, used the same way in each
+    // provider's verdict below; only the provider-specific checks differ.
+    // The reference copies don't count in the source repo: build.rs syncs
+    // them on every cargo build, and the Status row says "Rebuild Bram".
+    let reference_current = is_source_repo || reference_docs_current(app, &proj);
+    let shared_ok = core_installed && reference_current;
+    let claude_needs_setup = !shared_ok
         || !hook_registered
         || !menu_hook_registered
         || (!is_source_repo && !claude_docs_current);
@@ -68193,7 +69357,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
             .unwrap_or(false),
     ) || (codex_hook_block_current && codex_instr_current);
     let codex_needs_setup =
-        !core_installed || !codex_home_ok || (!is_source_repo && !codex_docs_current);
+        !shared_ok || !codex_home_ok || (!is_source_repo && !codex_docs_current);
     // opencode-worklist-guard: OpenCode's install is the project plugin plus
     // the `instructions` entry in .opencode/opencode.json
     // (opencode-signature-and-conventions). Only where OpenCode can run;
@@ -68204,7 +69368,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     let opencode_plugin_custom = opencode_plugin_state == OpencodePluginState::Custom;
     let opencode_instructions_current = opencode_instructions_current(&proj, is_source_repo);
     let opencode_needs_setup = opencode_plugin_wanted(app, &proj)
-        && (!core_installed
+        && (!shared_ok
             || !(opencode_plugin_current || opencode_plugin_custom)
             || !opencode_instructions_current);
     // antigravity-worklist-guard: agy's install is Bram's group in
@@ -68223,15 +69387,21 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         antigravity_hooks,
         AntigravityHooksState::Missing | AntigravityHooksState::Stale
     );
-    let antigravity_needs_setup = antigravity_wanted
-        && (!core_installed || !antigravity_rules_current || !antigravity_hooks_ok);
-    let provider_needs_setup = provider_needs_setup_for(
-        active_provider,
-        claude_needs_setup,
-        codex_needs_setup,
-        opencode_needs_setup,
-        antigravity_needs_setup,
-    );
+    let antigravity_needs_setup =
+        antigravity_wanted && (!shared_ok || !antigravity_rules_current || !antigravity_hooks_ok);
+    // bram-uninstall: once this window has uninstalled Bram, Setup's files
+    // are gone on purpose and Setup is refused, so nothing needs setting up.
+    // Reporting it would send the pane to its Setup banner, away from the
+    // dialog's Quit Bram (Jon, 2026-12-08: "lands awkwardly here").
+    let uninstalled = uninstall::is_uninstalled();
+    let provider_needs_setup = !uninstalled
+        && provider_needs_setup_for(
+            active_provider,
+            claude_needs_setup,
+            codex_needs_setup,
+            opencode_needs_setup,
+            antigravity_needs_setup,
+        );
     let setup_reasons_list = setup_reasons(
         active_provider,
         SetupReasonInputs {
@@ -68248,6 +69418,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
             antigravity_wanted,
             antigravity_hooks_ok,
             antigravity_rules_current,
+            reference_docs_current: reference_current,
             is_source_repo,
         },
     );
@@ -68432,6 +69603,9 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     body["runningVersion"] = json!(running_version);
     body["checkoutVersion"] = json!(checkout_version_str);
     body["processOlderThanCheckout"] = json!(process_older_than_checkout);
+    // Outside the json! literal above, which is at the macro's recursion limit.
+    body["uninstalled"] = serde_json::json!(uninstalled);
+    body["staleForgotAtMs"] = serde_json::json!(STALE_FORGOT_AT_MS.get().copied());
     body["providerSetupKind"] = if process_older_than_checkout && provider_needs_setup {
         json!("restart-older-process")
     } else if matches!(active_provider, Some(SessionProvider::Codex)) && codex_install_stale_only {
@@ -69125,9 +70299,19 @@ fn handle_mode_choice<R: tauri::Runtime>(
 #[cfg(test)]
 mod folder_mode_tests {
     use super::{
-        read_folder_modes, resolve_folder_mode, write_folder_mode, FolderMode, FolderModeRecord,
-        FolderModeState,
+        folder_record_is_stale, read_folder_modes, resolve_folder_mode, write_folder_mode,
+        FolderMode, FolderModeRecord, FolderModeState,
     };
+
+    // fresh-clone-asks-again: only a workflow record without the marker
+    // Setup always writes is stale; freestyle has no marker to compare.
+    #[test]
+    fn a_workflow_record_without_the_marker_is_stale() {
+        assert!(folder_record_is_stale(Some(FolderMode::Workflow), false));
+        assert!(!folder_record_is_stale(Some(FolderMode::Workflow), true));
+        assert!(!folder_record_is_stale(Some(FolderMode::Freestyle), false));
+        assert!(!folder_record_is_stale(None, false));
+    }
 
     #[test]
     fn the_record_wins_then_the_marker_then_undecided() {
@@ -69575,6 +70759,11 @@ mod home_scaffold_tests {
 }
 
 fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec<u8>, String> {
+    // bram-uninstall: Setup must not put back what an uninstall just removed
+    // while this window finishes; the next launch asks first.
+    if uninstall::is_uninstalled() {
+        return Err("Bram was uninstalled from this repo. Quit Bram to finish.".into());
+    }
     let proj = project_root(Some(app)).ok_or("no project root")?;
     // issue-448: Setup only in a project folder, the root of a git repo.
     match project_folder() {
@@ -72816,9 +74005,10 @@ const SETTINGS_NOTE_REL: &str = ".settings-note";
 // for every clone, so they belong in the committed root file and never in
 // private `.bram/settings.json`. `launch` (#414) and `greeting`
 // (repo-authored-first-run-greeting) joined `server`, then `prompts`
-// (doorway-stage-a-repo-prompt); the fold and the settings note share this
-// one list.
-const TEAM_SETTINGS_KEYS: &[&str] = &["server", "launch", "greeting", "prompts"];
+// (doorway-stage-a-repo-prompt), then `messages`
+// (doorway-say-in-assistant-voice); the fold and the settings note share
+// this one list.
+const TEAM_SETTINGS_KEYS: &[&str] = &["server", "launch", "greeting", "prompts", "messages"];
 const SETTINGS_NOTE_HEAD: &str =
     "This project's tracked .bram.json differs from HEAD. Since 0.8.4 \
 Bram keeps personal settings in .bram/settings.json and never writes the root file.";
@@ -80206,6 +81396,32 @@ mod notification_turn_boundary_tests {
     }
 
     #[test]
+    fn a_message_first_skill_command_after_an_ended_turn_is_not_working() {
+        let content = format!(
+            "{}{}\n",
+            ended_turn_then_model_command(),
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.000Z","message":{"role":"user","content":"<command-message>foo</command-message>\n<command-name>/foo</command-name>\n<command-args>x</command-args>"}}"#
+        );
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(!stats.is_working, "a skill command frame opens no turn");
+    }
+
+    // transcript-shell-command-note: the model answers a `!` command (Claude
+    // Code 2.1.337, demo 2026-12-06 02:17Z; also sessions 2139a94e, 32e1acc8),
+    // so its records open a turn, unlike a slash command's.
+    #[test]
+    fn a_shell_command_after_an_ended_turn_is_working() {
+        let content = format!(
+            "{}{}\n{}\n",
+            ended_turn_then_model_command(),
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.000Z","message":{"role":"user","content":"<bash-input>ls</bash-input>"}}"#,
+            r#"{"type":"user","timestamp":"2026-11-10T03:11:30.100Z","message":{"role":"user","content":"<bash-stdout>a b</bash-stdout><bash-stderr></bash-stderr>"}}"#
+        );
+        let stats = compute_claude_turn_stats(content.as_bytes()).expect("turn stats");
+        assert!(stats.is_working, "the model answers a ! command");
+    }
+
+    #[test]
     fn prose_mentioning_a_command_tag_is_still_a_boundary() {
         let content = format!(
             "{}{}\n",
@@ -86726,7 +87942,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                         "seen": trace["lastGuard"].as_str().unwrap_or(""),
                     },
                     {
-                        "signal": "Stale approvals",
+                        "signal": "Stale clicks",
                         "level": if stale_reject_warn { "none" } else { "ok" },
                         "state": format!("{} rejected stale", trace["staleRejects"].as_i64().unwrap_or(0)),
                         "detail": if trace["staleRejects"].as_i64().unwrap_or(0) > 0 { "Resolve staleness appeared in recent trace" } else { "No rejected_stale resolve records in recent trace" },
@@ -91135,6 +92351,84 @@ fn parse_sessions_suggest_body(body: &[u8]) -> Result<(String, String), &'static
     Ok((name, field("whatsNext")))
 }
 
+// sessions-suggest-decision-candidates: the body may also carry `decisions`,
+// candidate decision notes the agent proposes recording. The pane's New
+// session dialog shows them (new-session-form-decision-candidates) and the
+// hand-over recipe produces them (handover-decision-candidates-recipe).
+// One route for every provider; nothing here branches.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DecisionKind {
+    New,
+    Update,
+    Covered,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DecisionCandidate {
+    title: String,
+    kind: DecisionKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    note: Option<String>,
+    brief: String,
+}
+
+const DECISION_TITLE_MAX: usize = 200;
+const DECISION_BRIEF_MAX: usize = 20_000;
+const DECISION_MAX: usize = 20;
+
+// Candidates parse one by one so a malformed one is dropped, not the body.
+fn parse_decision_candidates(body: &[u8]) -> Vec<DecisionCandidate> {
+    let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) else {
+        return Vec::new();
+    };
+    let Some(arr) = parsed.get("decisions").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let cap = |s: &str, max: usize| s.trim().chars().take(max).collect::<String>();
+    arr.iter()
+        .filter_map(|raw| serde_json::from_value::<DecisionCandidate>(raw.clone()).ok())
+        .filter_map(|c| {
+            let title = cap(&c.title, DECISION_TITLE_MAX);
+            let brief = cap(&c.brief, DECISION_BRIEF_MAX);
+            let note = c
+                .note
+                .map(|n| n.trim().to_string())
+                .filter(|n| !n.is_empty());
+            let needs_note = c.kind != DecisionKind::New;
+            if title.is_empty() || brief.is_empty() || (needs_note && note.is_none()) {
+                return None;
+            }
+            Some(DecisionCandidate {
+                title,
+                kind: c.kind,
+                note,
+                brief,
+            })
+        })
+        .take(DECISION_MAX)
+        .collect()
+}
+
+// The emitted payload: `decisions` only when non-empty, so a body without
+// them yields the same {name, whatsNext, atMs} as before.
+fn sessions_suggest_payload(
+    name: &str,
+    text: &str,
+    decisions: &[DecisionCandidate],
+    at_ms: i64,
+) -> serde_json::Value {
+    let mut payload = serde_json::json!({
+        "name": name,
+        "whatsNext": text,
+        "atMs": at_ms,
+    });
+    if !decisions.is_empty() {
+        payload["decisions"] = serde_json::json!(decisions);
+    }
+    payload
+}
+
 // POST /__sessions/suggest {name, whatsNext} (suggest-fresh-session): the
 // agent asks the pane to open its New session dialog pre-filled. Nothing is
 // created here; the user still edits and clicks Create. The emit is a plain
@@ -91154,20 +92448,22 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
             )
         }
     };
+    let decisions = parse_decision_candidates(body);
+    let count = |k: DecisionKind| decisions.iter().filter(|c| c.kind == k).count();
     append_bram_trace_line(
         app,
         "session-suggest",
         &format!(
-            "op=posted name_len={} text_len={}",
+            "op=posted name_len={} text_len={} decisions={} new={} update={} covered={}",
             name.chars().count(),
-            text.chars().count()
+            text.chars().count(),
+            decisions.len(),
+            count(DecisionKind::New),
+            count(DecisionKind::Update),
+            count(DecisionKind::Covered)
         ),
     );
-    let payload = serde_json::json!({
-        "name": name,
-        "whatsNext": text,
-        "atMs": unix_now_ms(),
-    });
+    let payload = sessions_suggest_payload(&name, &text, &decisions, unix_now_ms());
     trace_emit_payload(app, "session-suggest", &payload);
     let _ = app.emit("session-suggest", payload);
     (
@@ -91179,7 +92475,10 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
 
 #[cfg(test)]
 mod sessions_suggest_tests {
-    use super::parse_sessions_suggest_body;
+    use super::{
+        parse_decision_candidates, parse_sessions_suggest_body, sessions_suggest_payload,
+        DecisionCandidate, DecisionKind,
+    };
 
     #[test]
     fn valid_body_is_trimmed() {
@@ -91210,6 +92509,81 @@ mod sessions_suggest_tests {
     #[test]
     fn invalid_json_is_rejected() {
         assert_eq!(parse_sessions_suggest_body(b"nope"), Err("invalid json"));
+    }
+
+    #[test]
+    fn body_without_decisions_has_none() {
+        assert!(parse_decision_candidates(br#"{"name":"a","whatsNext":"x"}"#).is_empty());
+        assert!(parse_decision_candidates(br#"{"name":"a","decisions":"nope"}"#).is_empty());
+    }
+
+    #[test]
+    fn mixed_candidates_keep_only_valid() {
+        let body = br#"{"name":"a","decisions":[
+            {"title":" T1 ","kind":"new","brief":" b1 "},
+            {"title":"T2","kind":"bogus","brief":"b"},
+            {"title":"T3","kind":"update","brief":"b"},
+            {"title":"T4","kind":"update","note":"  ","brief":"b"},
+            {"title":"  ","kind":"new","brief":"b"},
+            {"title":"T6","kind":"new","brief":"  "},
+            {"title":"T7","kind":"covered","note":" see x ","brief":"b7"},
+            "junk",
+            {"title":"T9","kind":"update","note":"n","brief":"b9"}
+        ]}"#;
+        let got = parse_decision_candidates(body);
+        let titles: Vec<&str> = got.iter().map(|c| c.title.as_str()).collect();
+        assert_eq!(titles, vec!["T1", "T7", "T9"]);
+        assert_eq!(got[0].brief, "b1");
+        assert_eq!(got[0].kind, DecisionKind::New);
+        assert_eq!(got[1].note.as_deref(), Some("see x"));
+        assert_eq!(got[2].kind, DecisionKind::Update);
+    }
+
+    #[test]
+    fn caps_apply() {
+        let many: Vec<String> = (0..21)
+            .map(|i| format!(r#"{{"title":"t{i}","kind":"new","brief":"b"}}"#))
+            .collect();
+        let body = format!(r#"{{"name":"a","decisions":[{}]}}"#, many.join(","));
+        assert_eq!(parse_decision_candidates(body.as_bytes()).len(), 20);
+
+        let body = format!(
+            r#"{{"name":"a","decisions":[{{"title":"{}","kind":"new","brief":"{}"}}]}}"#,
+            "é".repeat(300),
+            "x".repeat(20_500)
+        );
+        let got = parse_decision_candidates(body.as_bytes());
+        assert_eq!(got[0].title.chars().count(), 200);
+        assert_eq!(got[0].brief.chars().count(), 20_000);
+    }
+
+    #[test]
+    fn serialized_candidate_omits_none_note() {
+        let c = DecisionCandidate {
+            title: "t".into(),
+            kind: DecisionKind::New,
+            note: None,
+            brief: "b".into(),
+        };
+        assert_eq!(
+            serde_json::to_string(&c).unwrap(),
+            r#"{"title":"t","kind":"new","brief":"b"}"#
+        );
+    }
+
+    #[test]
+    fn payload_omits_decisions_when_empty() {
+        let p = sessions_suggest_payload("n", "w", &[], 5);
+        assert_eq!(p.to_string(), r#"{"atMs":5,"name":"n","whatsNext":"w"}"#);
+        let c = DecisionCandidate {
+            title: "t".into(),
+            kind: DecisionKind::Covered,
+            note: Some("n".into()),
+            brief: "b".into(),
+        };
+        let p = sessions_suggest_payload("n", "w", &[c], 5);
+        assert_eq!(p["decisions"][0]["kind"], "covered");
+        assert_eq!(p["decisions"][0]["note"], "n");
     }
 }
 
@@ -92844,22 +94218,22 @@ fn stranded_approval_row<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::V
             let mut sorted: Vec<String> = ids.into_iter().collect();
             sorted.sort();
             serde_json::json!({
-                "signal": "Stranded approval",
+                "signal": "Stranded click",
                 "level": "warn",
                 "action": "Tell the agent to proceed, or select the item and send it a message",
-                "state": format!("{} approved, agent not notified", sorted.join(", ")),
+                "state": format!("{} green-lit, agent not notified", sorted.join(", ")),
                 "detail": format!(
-                    "An approved authorization ({}s old) has no inflight claim and no agent activity since it was issued — the click's turn never reached the agent. Tell the agent to proceed, or select the item and send it a message; the approval is still valid.",
+                    "A click on Start or Commit ({}s ago) never reached the agent: no claim and no agent activity since. Tell the agent to proceed, or select the item and send it a message; the click still counts.",
                     age_ms / 1000
                 ),
                 "seen": "",
             })
         }
         None => serde_json::json!({
-            "signal": "Stranded approval",
+            "signal": "Stranded click",
             "level": "none",
             "state": "none",
-            "detail": "No approved authorization is waiting without a claim and without agent activity (#350's stranded signature).",
+            "detail": "No click on Start or Commit is waiting without a claim and without agent activity (#350's stranded signature).",
             "seen": "",
         }),
     }
@@ -97869,15 +99243,35 @@ fn route_request<R: tauri::Runtime>(
             default_right_pane: &'a str,
             spawned: Option<&'a ServerConfig>,
             // issue-414: the browser-safe address (or null), and whether the
-            // project has a target app at all, for the header's Open app ↗.
+            // project has a target app at all, for the top bar's app button.
             #[serde(rename = "browserUrl")]
             browser_url: Option<String>,
             #[serde(rename = "hasTargetApp")]
             has_target_app: bool,
+            // bram-button-hides-agent-pane: whether this is Bram's own source
+            // repo (Setup's test), where Bram is the main show and the top
+            // bar offers no button to hide it.
+            #[serde(rename = "isBramSource")]
+            is_bram_source: bool,
+            // fresh-clone-asks-again: the app exists AND the project says
+            // something about it (a server block, a showTargetApp choice
+            // either way, a repo's appFirst). The top bar's bram and app
+            // buttons wait for this; a homepage index.html alone is offered
+            // (Show my app), not assumed (Jon, 2026-12-08: "the bram icon
+            // only makes sense when there is a defined target app").
+            #[serde(rename = "appDefined")]
+            app_defined: bool,
         }
         // Computed before taking the locks below: it takes them itself.
         let browser_url = target_app_browser_url(app);
         let has_target_app = browser_url.is_some();
+        let app_defined = has_target_app
+            && project_root(Some(app))
+                .and_then(|r| load_project_config(&r))
+                .is_some_and(|c| project_says_app(&c));
+        let is_bram_source = project_root(Some(app))
+            .map(|p| p.join(ENHANCE_SOURCE_BUNDLE_REL).exists())
+            .unwrap_or(false);
         let pane_state = app.state::<PaneUrlsState>();
         let urls = pane_state.0.lock().unwrap();
         let spawn_state = app.state::<SpawnedServerState>();
@@ -97888,6 +99282,8 @@ fn route_request<R: tauri::Runtime>(
             spawned: spawned_guard.as_ref().map(|s| &s.config),
             browser_url,
             has_target_app,
+            is_bram_source,
+            app_defined,
         };
         let body = serde_json::to_vec(&info).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
@@ -99780,6 +101176,41 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
+    // /__uninstall/plan — bram-uninstall: what Uninstall would do, for the
+    // dialog. Read-only.
+    if path == "__uninstall/plan" {
+        let Some(root) = project_root(Some(app)) else {
+            return (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            );
+        };
+        let plan = uninstall::last_report().unwrap_or_else(|| {
+            let outside = uninstall_outside_records(app, &root);
+            uninstall::run(&root, &bram_state_dir(&root), &outside, false)
+        });
+        return match serde_json::to_vec(&plan) {
+            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
+        };
+    }
+
+    // /__safekeeping — settings-safekeeping: Settings › Safekeeping's view.
+    if path == "__safekeeping" {
+        let Some(root) = project_root(Some(app)) else {
+            return (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            );
+        };
+        return match serde_json::to_vec(&safekeeping_view(&root)) {
+            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
+        };
+    }
+
     // /__state-dir/plan — judell/bram#469: what the 0.8.4 state-folder move
     // would do here. Read-only; the Status tab's "State folder" section.
     if path == "__state-dir/plan" {
@@ -100646,6 +102077,63 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
 //           iterate-begin | iterate-end | worklist-end
 // Result shape:  {"nonce": "...", "ok": <bool>, "status": <u16>,
 //                 "result"|"error": <json>, "completedAtMs": <ms>}
+// The newest `<ms>-turn.json` in outbound-turns/, as (ms, stem).
+fn newest_outbound_turn(dir: &Path) -> Option<(u64, String)> {
+    std::fs::read_dir(dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let n = e.file_name().to_string_lossy().to_string();
+            let stem = n.strip_suffix(".json")?.to_string();
+            let ms: u64 = stem.strip_suffix("-turn")?.parse().ok()?;
+            Some((ms, stem))
+        })
+        .max_by_key(|(ms, _)| *ms)
+}
+
+// flag-chat-ref-optional: the newest send, from the send ledger's entries
+// (injected ms, id) and the newest outbound turn (ms, ref). None when
+// nothing has been sent.
+fn misaddressed_newest_send(
+    ledger: &[(i64, String)],
+    turn: Option<(i64, String)>,
+) -> Option<String> {
+    ledger
+        .iter()
+        .cloned()
+        .chain(turn)
+        .max_by_key(|(ms, _)| *ms)
+        .map(|(_, id)| id)
+}
+
+// codex-misaddressed-file-transport: the ops the intent file may carry to
+// /__worklist/misaddressed. The agent flags; only the user resends or
+// dismisses, from the pane.
+const MISADDRESSED_INTENT_OPS: [&str; 3] = ["flag", "flag-chat", "flag-item"];
+
+#[derive(serde::Deserialize, Default)]
+struct MisaddressedIntentBody {
+    #[serde(default)]
+    op: String,
+}
+
+// None when the intent's op may pass to the handler; otherwise the error body.
+fn misaddressed_intent_refusal(body: &serde_json::Value) -> Option<String> {
+    let parsed: MisaddressedIntentBody = serde_json::from_value(body.clone()).unwrap_or_default();
+    if MISADDRESSED_INTENT_OPS.contains(&parsed.op.as_str()) {
+        return None;
+    }
+    Some(
+        serde_json::json!({
+            "error": format!(
+                "op not allowed over the intent file: {:?} (only flag, flag-chat, flag-item)",
+                parsed.op
+            )
+        })
+        .to_string(),
+    )
+}
+
 fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(intent_path) = worklist_intent_file(app) else {
         return;
@@ -100697,6 +102185,17 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
                 let (s, _m, b) = handle_iterate_end(app, &body_bytes);
                 (s, b)
             }
+            // codex-misaddressed-file-transport: Codex's sandbox refuses
+            // loopback, so its flags come through this file. Only the agent's
+            // ops pass; the resends and dismiss are the user's clicks, which
+            // the pane sends over HTTP.
+            "worklist-misaddressed" => match misaddressed_intent_refusal(&body_val) {
+                Some(err) => (400, err.into_bytes()),
+                None => {
+                    let (s, _m, b) = handle_worklist_misaddressed(app, "POST", &body_bytes);
+                    (s, b)
+                }
+            },
             other => (
                 400,
                 format!("{{\"error\":\"unknown route: {}\"}}", other).into_bytes(),
@@ -103065,11 +104564,37 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             )
         }
         "flag-chat" => {
-            let turn_ref = req
+            let mut turn_ref = req
                 .get("turnRef")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // flag-chat-ref-optional: no turnRef means the newest send. An
+            // inline send's ref is only in the in-memory ledger, which an agent
+            // without loopback (Codex) can't read. The checks below still
+            // require the message to be the newest send, sent as chat.
+            if turn_ref.is_empty() {
+                let ledger: Vec<(i64, String)> = send_ledger_cell()
+                    .lock()
+                    .ok()
+                    .map(|l| l.iter().map(|e| (e.injected_at_ms, e.id.clone())).collect())
+                    .unwrap_or_default();
+                let turn = outbound_turns_dir(app)
+                    .as_deref()
+                    .and_then(newest_outbound_turn)
+                    .map(|(ms, stem)| (ms as i64, stem));
+                match misaddressed_newest_send(&ledger, turn) {
+                    Some(r) => turn_ref = r,
+                    None => {
+                        trace("op=flag-chat-refused reason=no-send ref=".to_string());
+                        return misaddressed_json(
+                            409,
+                            serde_json::json!({ "error": "no message has been sent to flag" }),
+                        );
+                    }
+                }
+                trace(format!("op=flag-chat-ref-filled ref={}", turn_ref));
+            }
             let item_id = req
                 .get("id")
                 .and_then(|v| v.as_str())
@@ -103125,20 +104650,9 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     })
                     .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok());
                 let newest = dir
-                    .as_ref()
-                    .and_then(|d| std::fs::read_dir(d).ok())
-                    .map(|rd| {
-                        rd.filter_map(|e| e.ok())
-                            .filter_map(|e| {
-                                let n = e.file_name().to_string_lossy().to_string();
-                                let stem = n.strip_suffix(".json")?.to_string();
-                                let ms: u64 = stem.strip_suffix("-turn")?.parse().ok()?;
-                                Some((ms, stem))
-                            })
-                            .max_by_key(|(ms, _)| *ms)
-                            .map(|(_, stem)| stem)
-                    })
-                    .unwrap_or(None);
+                    .as_deref()
+                    .and_then(newest_outbound_turn)
+                    .map(|(_, stem)| stem);
                 // None when the ledger can't be read: don't refuse on this ground.
                 let newer_send = send_ledger_cell()
                     .lock()
@@ -103407,6 +104921,55 @@ mod misaddressed_feedback_tests {
         misaddressed_flag_item_verdict, misaddressed_item_note, misaddressed_note,
         misaddressed_ref_item, misaddressed_ref_items, misaddressed_turn_ref_ok,
     };
+
+    #[test]
+    fn missing_ref_means_the_newest_send() {
+        use super::misaddressed_newest_send;
+        // flag-chat-ref-optional.
+        let ledger = vec![
+            (100, "100-inline".to_string()),
+            (300, "300-inline".to_string()),
+        ];
+        assert_eq!(
+            misaddressed_newest_send(&ledger, Some((200, "200-turn".to_string()))),
+            Some("300-inline".to_string())
+        );
+        assert_eq!(
+            misaddressed_newest_send(&ledger, Some((400, "400-turn".to_string()))),
+            Some("400-turn".to_string())
+        );
+        assert_eq!(
+            misaddressed_newest_send(&[], Some((5, "5-turn".to_string()))),
+            Some("5-turn".to_string())
+        );
+        assert_eq!(misaddressed_newest_send(&[], None), None);
+    }
+
+    #[test]
+    fn intent_file_carries_only_the_agents_flags() {
+        use super::misaddressed_intent_refusal;
+        // codex-misaddressed-file-transport.
+        for op in ["flag", "flag-chat", "flag-item"] {
+            let body = serde_json::json!({"op": op, "turnRef": "1-turn", "id": "a"});
+            assert_eq!(misaddressed_intent_refusal(&body), None, "{op}");
+        }
+        for op in [
+            "resend",
+            "resend-as-feedback",
+            "resend-to-item",
+            "dismiss",
+            "",
+        ] {
+            let body = serde_json::json!({"op": op});
+            let err = misaddressed_intent_refusal(&body).expect(op);
+            assert!(
+                err.contains("op not allowed over the intent file"),
+                "{op}: {err}"
+            );
+        }
+        assert!(misaddressed_intent_refusal(&serde_json::json!({})).is_some());
+        assert!(misaddressed_intent_refusal(&serde_json::json!("flag")).is_some());
+    }
 
     fn ids(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
@@ -103864,12 +105427,14 @@ fn worklist_auth_freshness_ok(
             .and_then(|v| v.as_i64())
             .is_some()
     {
-        return Err("authorization was interrupted; re-approve to proceed".to_string());
+        return Err(
+            "authorization was interrupted; click Start or Commit again to proceed".to_string(),
+        );
     }
     let issued = auth.get("issuedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
     if issued > 0 && now_ms - issued > WORKLIST_AUTH_TTL_MS {
         return Err(format!(
-            "authorization expired ({} ms old, TTL {} ms); re-approve to proceed",
+            "authorization expired ({} ms old, TTL {} ms); click Start or Commit again to proceed",
             now_ms - issued,
             WORKLIST_AUTH_TTL_MS
         ));
@@ -116817,6 +118382,14 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
                 .read_to_end(&mut buf);
             handle_doorway_stage(app, query, &buf)
         }
+    } else if path == "__doorway/say" {
+        // doorway-say-in-assistant-voice: no body; the message is named in
+        // the query.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else {
+            handle_doorway_say(app, query)
+        }
     } else if path == "__trace/pane" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -116931,6 +118504,41 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let mut buf = Vec::new();
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_launch_run_decision(app, &root, &buf)
+        } else {
+            (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            )
+        }
+    } else if path == "__uninstall" || path == "__uninstall/quit" {
+        // bram-uninstall: the dialog's Uninstall, then its Quit Bram.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if path == "__uninstall/quit" {
+            handle_uninstall_quit(app)
+        } else if let Some(root) = project_root(Some(app)) {
+            handle_uninstall(app, &root)
+        } else {
+            (
+                500,
+                "text/plain; charset=utf-8",
+                b"no project root".to_vec(),
+            )
+        }
+    } else if path == "__safekeeping/folder" || path == "__safekeeping/copy" {
+        // settings-safekeeping: Settings › Safekeeping's Save, Make the
+        // folder, and Copy now.
+        if method != "POST" {
+            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
+        } else if let Some(root) = project_root(Some(app)) {
+            if path == "__safekeeping/copy" {
+                handle_safekeeping_copy(app, &root)
+            } else {
+                let mut buf = Vec::new();
+                let _ = request.as_reader().read_to_end(&mut buf);
+                handle_safekeeping_folder(app, &root, &buf)
+            }
         } else {
             (
                 500,
@@ -117191,14 +118799,33 @@ const READ_ONLY_POST_PATHS: &[&str] = &["query"];
 // doorway is: a request can only NAME a prompt the repo declared in
 // committed `.bram.json`, and the text is staged in the message box, never
 // sent. Hand-kept like its siblings above.
-const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage"];
+//
+// pane-doorway-stage: the target pane's origin (TARGET_ORIGIN) counts as a
+// page this Bram serves too, so an app shown inside Bram's window can do
+// what the same app in a browser tab already can. Any app, any provider:
+// nothing here names one. The pane's scheme handler passes these paths, and
+// only these, through to the loopback (handle_target_scheme).
+//
+// doorway-say-in-assistant-voice: `say` is safe on the same terms: a page
+// can only NAME a message the repo declared, and it is shown, never sent;
+// it reaches the agent only as a note on a message the user chose to send.
+const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage", "__doorway/say"];
 
 fn page_origin_allowed(request_origin: Option<&str>, port: Option<u16>) -> bool {
     let (Some(origin), Some(port)) = (request_origin, port) else {
         return false;
     };
     let origin = origin.trim().to_ascii_lowercase();
-    origin == format!("http://127.0.0.1:{port}") || origin == format!("http://localhost:{port}")
+    origin == format!("http://127.0.0.1:{port}")
+        || origin == format!("http://localhost:{port}")
+        || origin == TARGET_ORIGIN
+}
+
+// pane-doorway-stage: whether the target pane's scheme handler passes this
+// request through to the loopback rather than refusing it. POST only, and
+// only the page-origin routes the loopback gate admits from a page.
+fn target_scheme_passes_page_post(method: &str, rel: &str) -> bool {
+    method == "POST" && PAGE_ORIGIN_POST_PATHS.contains(&rel)
 }
 
 // issue-469-retire-resources step 2: the routes that may still change
@@ -117883,7 +119510,7 @@ mod file_serve_tests {
 mod cors_origin_tests {
     use super::{
         cors_allowed_origin, loopback_gate_refusal, loopback_host_allowed,
-        state_change_origin_allowed, SHELL_ORIGIN,
+        state_change_origin_allowed, target_scheme_passes_page_post, SHELL_ORIGIN, TARGET_ORIGIN,
     };
 
     #[test]
@@ -117983,20 +119610,34 @@ mod cors_origin_tests {
         );
         // doorway-stage-a-repo-prompt: the doorway accepts this Bram's own
         // page origin, at this port only; nothing else widens.
-        for own in ["http://127.0.0.1:5000", "http://localhost:5000"] {
+        // pane-doorway-stage: and the target pane's own origin, so an app
+        // inside Bram's window can do what it can in a browser tab.
+        for own in [
+            "http://127.0.0.1:5000",
+            "http://localhost:5000",
+            TARGET_ORIGIN,
+        ] {
             assert_eq!(
                 loopback_gate_refusal("POST", "__doorway/stage", Some(own), h, p),
                 None,
                 "{own}"
             );
         }
+        // The other platform's spelling of the pane origin is not this
+        // platform's pane.
+        let other_pane = if TARGET_ORIGIN == "bramapp://localhost" {
+            "http://bramapp.localhost"
+        } else {
+            "bramapp://localhost"
+        };
         for other in [
             "http://127.0.0.1:5001",
             "http://localhost:57373",
             "https://127.0.0.1:5000",
             "https://evil.example",
-            "bramapp://localhost",
-            "http://bramapp.localhost",
+            other_pane,
+            "bramapp://localhost:5000",
+            "bramapp://evil",
             "null",
             "",
         ] {
@@ -118017,6 +119658,44 @@ mod cors_origin_tests {
             Some("foreign-origin"),
             "the page origin opens only the doorway"
         );
+        for route in ["__worklist/reorder", "__worklist/mutate", "__self-update"] {
+            assert_eq!(
+                loopback_gate_refusal("POST", route, Some(TARGET_ORIGIN), h, p),
+                Some("foreign-origin"),
+                "the pane origin opens only the doorway: {route}"
+            );
+        }
+        // pane-doorway-stage: the pane's scheme handler passes only a POST
+        // to a page-origin route; every other host route stays refused.
+        assert!(target_scheme_passes_page_post("POST", "__doorway/stage"));
+        assert!(target_scheme_passes_page_post("POST", "__doorway/say"));
+        for own in ["http://127.0.0.1:5000", TARGET_ORIGIN] {
+            assert_eq!(
+                loopback_gate_refusal("POST", "__doorway/say", Some(own), h, p),
+                None,
+                "{own}"
+            );
+        }
+        assert_eq!(
+            loopback_gate_refusal("POST", "__doorway/say", Some("https://evil.example"), h, p),
+            Some("foreign-origin")
+        );
+        for (method, rel) in [
+            ("GET", "__doorway/stage"),
+            ("GET", "__doorway/say"),
+            ("POST", "__doorway/say/x"),
+            ("POST", "__doorway/stage/x"),
+            ("POST", "__settings"),
+            ("POST", "__worklist/mutate"),
+            ("POST", "__worklist/commit"),
+            ("GET", "__file"),
+            ("POST", "query"),
+        ] {
+            assert!(
+                !target_scheme_passes_page_post(method, rel),
+                "{method} {rel}"
+            );
+        }
         assert_eq!(
             loopback_gate_refusal("POST", "__doorway/stage", None, h, p),
             None
@@ -118199,6 +119878,32 @@ fn handle_target_scheme<R: tauri::Runtime>(
         // loopback endpoints that read files, mutate git, or drive the PTY. The
         // origin boundary is the primary isolation; this is defense in depth.
         if rel.starts_with("__vendor/") || rel.starts_with("__shell/") {
+            return proxy_to_target(loopback_origin, rel, uri.query(), request);
+        }
+        // pane-doorway-stage: the page-origin POST routes (the doorway) pass
+        // through, as they do for the same page in a browser tab. Only
+        // frames in Bram's own webview reach this handler, so the request
+        // is the pane's: forward it with the pane's origin, whatever WebKit
+        // put in the header (a custom scheme may send "null"), and let the
+        // loopback gate decide as it does for any page.
+        if target_scheme_passes_page_post(request.method().as_str(), rel) {
+            let sent = request
+                .headers()
+                .get("origin")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("-")
+                .to_string();
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "target-scheme",
+                    &format!("op=pass rel={} origin-sent={}", rel, sent),
+                );
+            }
+            let mut request = request;
+            if let Ok(v) = http::HeaderValue::from_str(TARGET_ORIGIN) {
+                request.headers_mut().insert("origin", v);
+            }
             return proxy_to_target(loopback_origin, rel, uri.query(), request);
         }
         if bram_trace_enabled() {
@@ -118521,8 +120226,7 @@ pub fn run() {
     // about a consequence that cannot occur.
     let target_pane_enabled = cfg
         .as_ref()
-        .and_then(|c| c.ui.as_ref())
-        .and_then(|u| u.show_target_app)
+        .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
         .unwrap_or(false);
     if target_pane_enabled && !initial_proj.join("index.html").exists() {
         eprintln!(
@@ -118712,6 +120416,11 @@ pub fn run() {
                 }
             }
             if let Some(proj) = startup_project_root.as_ref() {
+                // fresh-clone-asks-again: before the greeting is armed and
+                // auto-setup reads the mode (both at agent autostart).
+                forget_stale_folder_record(app.handle(), proj);
+            }
+            if let Some(proj) = startup_project_root.as_ref() {
                 if let Some(line) = fold_untracked_root_settings(proj) {
                     append_bram_trace_line(app.handle(), "state-migrate", &line);
                 }
@@ -118731,6 +120440,8 @@ pub fn run() {
             // issue-498-launch-run-command: the repo's launch command, if
             // it has one and the user allowed it here.
             start_launch_run_at_launch(app.handle());
+            // doorway-say-in-assistant-voice: last sitting's unanswered message.
+            drop_doorway_say_notes_at_launch(app.handle());
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app.handle(),
@@ -120133,6 +121844,8 @@ pub fn run() {
 // `kill` orphaned everything below). Each part take()s its state, so
 // whichever path runs first does the work and the rest are no-ops.
 fn shutdown_children<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
+    // launch-stop-at-quit: first, while the project and its log are intact.
+    stop_launch_run_at_quit(app, via);
     {
         let state = app.state::<WhisperState>();
         let mut guard = state.0.lock().unwrap();
@@ -120188,6 +121901,10 @@ fn shutdown_children<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
         }
     }
     hangup_pty_jobs(app, via);
+    // bram-uninstall: last, once nothing Bram started can write there.
+    if let Some(report) = uninstall::finish_at_exit() {
+        eprintln!("[uninstall] op=state-at-exit via={} {}", via, report);
+    }
 }
 
 // issue-405: the terminal's jobs outlived Bram. On macOS the OS does not
@@ -120441,6 +122158,135 @@ mod slash_command_turn_tests {
         assert_eq!(
             st_command_stdout_text(kept).unwrap(),
             "Kept model as Opus 5"
+        );
+    }
+
+    #[test]
+    fn a_message_first_skill_frame_is_a_system_note_with_args() {
+        let raw = "<command-message>mattpocock-skills:grill-me</command-message>\n<command-name>/mattpocock-skills:grill-me</command-name>\n<command-args>as a demo of grill-me</command-args>";
+        let t = st_slash_command_turn(raw).expect("should reclassify");
+        assert_eq!(t.get("role").and_then(|v| v.as_str()), Some("system"));
+        assert_eq!(
+            t.get("text").and_then(|v| v.as_str()),
+            Some("/mattpocock-skills:grill-me as a demo of grill-me")
+        );
+        assert!(super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn a_message_first_skill_frame_without_args() {
+        let raw = "<command-message>foo</command-message>\n<command-name>/foo</command-name>\n<command-args></command-args>";
+        let t = st_slash_command_turn(raw).unwrap();
+        assert_eq!(t.get("text").and_then(|v| v.as_str()), Some("/foo"));
+        assert!(super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn command_message_prose_without_a_name_is_left_alone() {
+        let prose = "<command-message>foo</command-message> and some prose";
+        assert!(st_slash_command_turn(prose).is_none());
+        assert!(!super::st_is_local_command_text(prose));
+    }
+
+    // transcript-shell-command-note: the `!` command records.
+    #[test]
+    fn a_shell_input_record_is_a_command_note() {
+        let raw = "<bash-input> rm -rf /tmp/demo</bash-input>";
+        let t = super::st_shell_command_turn(raw).expect("should reclassify");
+        assert_eq!(t.get("role").and_then(|v| v.as_str()), Some("system"));
+        assert_eq!(t.get("command").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            t.get("text").and_then(|v| v.as_str()),
+            Some("! rm -rf /tmp/demo")
+        );
+        // Not a local command for turn stats: the model answers it.
+        assert!(!super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn the_empty_output_placeholder_reads_as_no_output() {
+        let raw =
+            "<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>";
+        assert_eq!(super::st_shell_output_text(raw).as_deref(), Some(""));
+        assert!(!super::st_is_local_command_text(raw));
+    }
+
+    #[test]
+    fn shell_output_joins_stdout_and_stderr_ansi_stripped() {
+        let raw = "<bash-stdout>hi\n\u{1b}[1mthere\u{1b}[22m</bash-stdout><bash-stderr>warn: x</bash-stderr>";
+        assert_eq!(
+            super::st_shell_output_text(raw).as_deref(),
+            Some("hi there warn: x")
+        );
+        let err_only = "<bash-stdout></bash-stdout><bash-stderr>ls: /nope: No such file or directory</bash-stderr>";
+        assert_eq!(
+            super::st_shell_output_text(err_only).as_deref(),
+            Some("ls: /nope: No such file or directory")
+        );
+    }
+
+    #[test]
+    fn long_shell_output_is_capped_on_a_char_boundary() {
+        let raw = format!(
+            "<bash-stdout>{}</bash-stdout><bash-stderr></bash-stderr>",
+            "→".repeat(500)
+        );
+        let got = super::st_shell_output_text(&raw).unwrap();
+        assert_eq!(got.chars().count(), super::ST_SHELL_OUTPUT_CAP + 1);
+        assert!(got.ends_with('\u{2026}'));
+    }
+
+    #[test]
+    fn shell_tags_mid_prose_are_left_alone() {
+        let prose = "the record starts <bash-input>ls</bash-input> like that";
+        assert!(super::st_shell_command_turn(prose).is_none());
+        assert!(super::st_shell_output_text(prose).is_none());
+        assert!(!super::st_is_local_command_text(prose));
+    }
+
+    fn shell_record(content: &str) -> String {
+        serde_json::json!({
+            "type": "user",
+            "timestamp": "2026-12-05T20:00:00.000Z",
+            "message": { "role": "user", "content": content },
+        })
+        .to_string()
+    }
+
+    // The screenshot's case: two "You" rows become one quiet note.
+    #[test]
+    fn a_shell_command_and_its_output_parse_to_one_note() {
+        let jsonl = format!(
+            "{}\n{}\n{}\n{}\n",
+            shell_record("<bash-input>rm -rf /tmp/demo</bash-input>"),
+            shell_record("<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>"),
+            shell_record("<bash-input>echo hi</bash-input>"),
+            shell_record("<bash-stdout>hi</bash-stdout><bash-stderr></bash-stderr>"),
+        );
+        let turns = super::st_parse_lines_to_turns(&jsonl);
+        let texts: Vec<&str> = turns
+            .iter()
+            .map(|t| t.get("text").and_then(|v| v.as_str()).unwrap_or(""))
+            .collect();
+        assert_eq!(texts, vec!["! rm -rf /tmp/demo", "! echo hi \u{2192} hi"]);
+        assert!(turns
+            .iter()
+            .all(|t| t.get("role").and_then(|v| v.as_str()) == Some("system")));
+    }
+
+    #[test]
+    fn orphaned_shell_output_is_a_note_and_empty_orphans_vanish() {
+        let jsonl = format!(
+            "{}\n{}\n",
+            shell_record("<bash-stdout>(Bash completed with no output)</bash-stdout><bash-stderr></bash-stderr>"),
+            shell_record("<bash-stdout>out</bash-stdout><bash-stderr></bash-stderr>"),
+        );
+        let turns = super::st_parse_lines_to_turns(&jsonl);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0].get("text").and_then(|v| v.as_str()), Some("out"));
+        assert_eq!(
+            turns[0].get("role").and_then(|v| v.as_str()),
+            Some("system")
         );
     }
 
@@ -122479,6 +124325,7 @@ mod setup_reason_tests {
             antigravity_wanted: true,
             antigravity_hooks_ok: true,
             antigravity_rules_current: true,
+            reference_docs_current: true,
             is_source_repo: false,
         }
     }
@@ -122486,6 +124333,53 @@ mod setup_reason_tests {
     #[test]
     fn healthy_project_has_no_reasons() {
         assert!(setup_reasons(None, healthy()).is_empty());
+    }
+
+    // reference-staleness-every-provider
+    #[test]
+    fn stale_reference_is_named_the_same_for_every_provider() {
+        let i = SetupReasonInputs {
+            reference_docs_current: false,
+            ..healthy()
+        };
+        for p in [
+            SessionProvider::Claude,
+            SessionProvider::Codex,
+            SessionProvider::Opencode,
+            SessionProvider::Antigravity,
+        ] {
+            assert_eq!(setup_reasons(Some(p), i), vec!["reference-docs-stale"]);
+        }
+        assert_eq!(setup_reasons(None, i), vec!["reference-docs-stale"]);
+    }
+
+    #[test]
+    fn stale_reference_and_stale_claude_file_are_separate_reasons() {
+        let i = SetupReasonInputs {
+            reference_docs_current: false,
+            claude_docs_current: false,
+            ..healthy()
+        };
+        assert_eq!(
+            setup_reasons(Some(SessionProvider::Claude), i),
+            vec!["reference-docs-stale", "claude-instructions-stale"]
+        );
+    }
+
+    #[test]
+    fn stale_reference_is_not_a_reason_in_the_source_repo_or_where_unwanted() {
+        let source = SetupReasonInputs {
+            reference_docs_current: false,
+            is_source_repo: true,
+            ..healthy()
+        };
+        assert!(setup_reasons(Some(SessionProvider::Codex), source).is_empty());
+        let unwanted = SetupReasonInputs {
+            reference_docs_current: false,
+            opencode_wanted: false,
+            ..healthy()
+        };
+        assert!(setup_reasons(Some(SessionProvider::Opencode), unwanted).is_empty());
     }
 
     #[test]
@@ -126705,6 +128599,26 @@ mod stage_manager_tests {
             None
         );
         assert_eq!(resolved_open_app(&cli, &cfg_open(None)), None);
+    }
+
+    // app-in-one-place: no browser copy while the app shows inside Bram.
+    #[test]
+    fn launch_opens_no_browser_copy_while_the_app_shows_inside() {
+        let home = Some(None);
+        let path = Some(Some("/architecture".to_string()));
+        assert_eq!(launch_open_app(home.clone(), false), home);
+        assert_eq!(launch_open_app(path.clone(), false), path);
+        assert_eq!(launch_open_app(home, true), None);
+        assert_eq!(launch_open_app(path, true), None);
+        assert_eq!(launch_open_app(None, false), None);
+        // A CLI --open-app is skipped too: resolved first, then gated.
+        let cli = LaunchOpts {
+            open_app: Some(Some("/cli".to_string())),
+            ..Default::default()
+        };
+        let asked = resolved_open_app(&cli, &cfg_open(None));
+        assert!(asked.is_some());
+        assert_eq!(launch_open_app(asked, true), None);
     }
 }
 

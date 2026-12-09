@@ -251,10 +251,11 @@
         <Checkbox
           initialValue="{$item.close}"
           onDidChange="(v) => gateCloseTick = window.__bramGateCloseToggle($item.itemId, $item.number, v, $item.closesIssues)" />
-        <Text
-          value="{'closes #' + $item.number}"
-          fontSize="$fontSize-sm"
-          tooltip="{$item.title}" />
+        <Tooltip maxWidth="44ch" markdown="{$item.title}">
+          <Text
+            value="{'closes #' + $item.number}"
+            fontSize="$fontSize-sm" />
+        </Tooltip>
         <!-- issue-328 single surface: the closing comment lives HERE, beside
              the consent it annotates — the row expansion's closes block is
              gone ("i thought we got rid of the double closer"). Same shared
@@ -371,25 +372,27 @@
            gateStopAsked holds the agent ids already asked about, so a second
            click can't send a second message.
            https://www.xmlui.org/docs/reference/components/Button -->
-      <Button
-        when="{window.__bramDelegatedStopShown(gateClaim.value, gateSel.value, gateAgents.value)}"
-        size="xs"
-        variant="outlined"
-        label="{window.__bramDelegatedStopLabel(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)}"
-        enabled="{!window.__bramDelegatedStopPending(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)}"
-        tooltip="Asks Claude to stop the subagent with TaskStop, which ends its command. The item unlocks by itself when it does."
-        onClick="gateStopAsked = window.__bramDelegatedStopClick(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)" />
+      <Tooltip maxWidth="44ch" markdown="Asks Claude to stop the subagent with TaskStop, which ends its command. The item unlocks by itself when it does.">
+        <Button
+          when="{window.__bramDelegatedStopShown(gateClaim.value, gateSel.value, gateAgents.value)}"
+          size="xs"
+          variant="outlined"
+          label="{window.__bramDelegatedStopLabel(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)}"
+          enabled="{!window.__bramDelegatedStopPending(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)}"
+          onClick="gateStopAsked = window.__bramDelegatedStopClick(gateStopAsked, gateClaim.value, gateSel.value, gateAgents.value)" />
+      </Tooltip>
       <!-- delegated-release-warns-while-subagent-runs: while the roster says
            the bound subagent is still running, Release asks first, inline (no
            browser dialog). gateReleaseAsk holds the agent ids asked about.
            https://www.xmlui.org/docs/howto/communicate-between-sibling-components -->
-      <Button
-        when="{window.__bramDelegatedReleasable(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
-        size="xs"
-        variant="outlined"
-        label="Release"
-        tooltip="{window.__bramDelegatedReleaseTip(gateClaim.value, gateSel.value, gateAgents.value)}"
-        onClick="gateReleaseAsk = window.__bramDelegatedReleaseClick(gateClaim.value, gateSel.value, gateAgents.value)" />
+      <Tooltip maxWidth="44ch" markdown="{window.__bramDelegatedReleaseTip(gateClaim.value, gateSel.value, gateAgents.value)}">
+        <Button
+          when="{window.__bramDelegatedReleasable(gateClaim.value, gateSel.value) &amp;&amp; !window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"
+          size="xs"
+          variant="outlined"
+          label="Release"
+          onClick="gateReleaseAsk = window.__bramDelegatedReleaseClick(gateClaim.value, gateSel.value, gateAgents.value)" />
+      </Tooltip>
     </HStack>
     <VStack
       when="{window.__bramDelegatedReleaseAskLive(gateReleaseAsk, gateClaim.value, gateSel.value, gateAgents.value)}"

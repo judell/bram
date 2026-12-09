@@ -86,6 +86,17 @@
   <ChangeListener
     listenTo="{enhanceStatus.value &amp;&amp; (enhanceStatus.value.firstRun || enhanceStatus.value.startupGreetingVisible)}"
     onDidChange="() => { if (window.__bramFirstRunLanding(enhanceStatus.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript') }" />
+  <!-- doorway-say-in-assistant-voice: a page's message in the assistant's
+       voice is the Transcript's last row, so a live arrival goes there, as
+       the first-run landing above does. A replay (pane reload) doesn't move
+       the user. -->
+  <PushSource
+    id="doorwaySayLanding"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-say')}" />
+  <ChangeListener
+    listenTo="{doorwaySayLanding.value &amp;&amp; doorwaySayLanding.value.tick}"
+    onDidChange="() => { if (window.__bramDoorwaySayArrivedLive(doorwaySayLanding.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript') }" />
   <!-- update-banner-visible-on-transcript: on the Transcript the pinned
        update banner yields to the Transcript's own pinned heading, so a
        launch that opens there with an update pending lands on the Worklist
@@ -509,26 +520,28 @@
         color="$textColor-secondary">
         Updating… ({selfUpdate.value.phase})
       </Text>
-      <Text
-        when="{selfUpdate.value.state === 'failed'}"
-        fontSize="$fontSize-sm"
-        color="$color-danger-500"
-        maxLines="1"
-        tooltip="{(selfUpdate.value.tail || []).join('\n').slice(0, 1000)}">
-        Update failed: {selfUpdate.value.error}
-      </Text>
+      <Tooltip maxWidth="44ch" markdown="{(selfUpdate.value.tail || []).join('\n\n').slice(0, 1000)}">
+        <Text
+          when="{selfUpdate.value.state === 'failed'}"
+          fontSize="$fontSize-sm"
+          color="$color-danger-500"
+          maxLines="1">
+          Update failed: {selfUpdate.value.error}
+        </Text>
+      </Tooltip>
       <Text
         when="{selfUpdate.value.state === 'done'}"
         fontSize="$fontSize-sm">
         Installed {selfUpdate.value.target_version} to {selfUpdate.value.installed_to} — takes effect next launch; no rush.
       </Text>
-      <Button
-        when="{selfUpdate.value.state === 'done'}"
-        label="Relaunch now"
-        size="xs"
-        variant="outlined"
-        tooltip="Optional: quit this Bram and start the freshly installed one. Dismiss to keep working — the update applies whenever you next launch."
-        onClick="window.__bramSelfUpdateRelaunch()" />
+      <Tooltip maxWidth="44ch" markdown="Optional: quit this Bram and start the freshly installed one. Dismiss to keep working — the update applies whenever you next launch.">
+        <Button
+          when="{selfUpdate.value.state === 'done'}"
+          label="Relaunch now"
+          size="xs"
+          variant="outlined"
+          onClick="window.__bramSelfUpdateRelaunch()" />
+      </Tooltip>
     </HStack>
     <!-- Row 3 — dismiss, with its message as text instead of a floating ✕
          (the SpaceFiller-pushed ✕ wrapped into an orphan line on narrow
@@ -597,23 +610,25 @@
         <!-- issue-389: under "Do not start an agent" the switcher could only
              ever produce a refusal, so it is replaced by a label saying why
              (a vanished control reads as a bug — cf. judell/bram#380). -->
-        <Text
-          when="{window.__bramStartupPolicyIsNone(headerSettingsEvt.value, footerTipSettings.value)}"
-          variant="secondary"
-          value="Agent managed externally"
-          tooltip="Settings → On Bram launch is set to “Do not start an agent”, so Bram won’t start, switch, or type into the terminal’s agent." />
+        <Tooltip maxWidth="44ch" markdown="Settings → On Bram launch is set to “Do not start an agent”, so Bram won’t start, switch, or type into the terminal’s agent.">
+          <Text
+            when="{window.__bramStartupPolicyIsNone(headerSettingsEvt.value, footerTipSettings.value)}"
+            variant="secondary"
+            value="Agent managed externally" />
+        </Tooltip>
         <!-- issue-466-pause-install-uninstall (v1): a light, always-visible
              sign that Claude's Worklist enforcement is paused, linking to the
              switch: the standard pause glyph (icon.circle-pause, as on stopped
              Worklist rows), just before the provider selector. Same pushed-settings source as the label above.
              https://www.xmlui.org/docs/reference/components/Link -->
-        <Link
-          when="{window.__bramEnforcementPausedFrom(headerSettingsEvt.value, footerTipSettings.value)}"
-          to="/settings?highlight=worklistEnforcement"
-          noIndicator="{true}"
-          tooltip="Worklist enforcement is paused for Claude in this repo. Click to open the setting.">
-          <Icon name="circle-pause" size="md" />
-        </Link>
+        <Tooltip maxWidth="44ch" markdown="Worklist enforcement is paused for Claude in this repo. Click to open the setting.">
+          <Link
+            when="{window.__bramEnforcementPausedFrom(headerSettingsEvt.value, footerTipSettings.value)}"
+            to="/settings?highlight=worklistEnforcement"
+            noIndicator="{true}">
+            <Icon name="circle-pause" size="md" />
+          </Link>
+        </Tooltip>
         <!-- top-banner-wraps: back to a dropdown (Jon, 2026-11-01). Four radio
              options were what pushed this row off the edge. Select has the
              same setValue / value API, so the helpers are unchanged.
@@ -670,16 +685,8 @@
           <ToneSwitch
             tooltip="Switch between light and dark tone" />
         </Theme>
-        <!-- issue-414: opening the target app in a browser was three clicks
-             deep (ⓘ, then Open in browser). The usual case, since the
-             target pane is off by default. Tooltip shows the address. -->
-        <Button
-          when="{rpInfo.value &amp;&amp; rpInfo.value.hasTargetApp}"
-          label="Open app ↗"
-          variant="ghost"
-          size="sm"
-          tooltip="{'Open the target app in your browser: ' + rpInfo.value.browserUrl}"
-          onClick="openExternal(rpInfo.value.browserUrl)" />
+        <!-- app-in-one-place: the one-click way to the app (issue-414) is
+             the App button in Bram's top bar (app/index.html), not here. -->
         <Theme fontSize-Button="$fontSize-lg">
           <Button
             label="ⓘ"
@@ -1195,6 +1202,11 @@
     subscribe="{window.bramSubscribeTauriEvent('launch-run-changed')}" />
   <ChangeListener listenTo="{launchRunEvt.value &amp;&amp; launchRunEvt.value.tick}"
     onDidChange="window.__bramRefetchOnLiveEvent(launchRunEvt.value, launchRun)" />
+  <!-- repo-declares-app-first: the launch-command banner needs the user;
+       show Bram if it's hidden when the banner appears.
+       https://www.xmlui.org/docs/reference/components/ChangeListener -->
+  <ChangeListener listenTo="{window.__bramLaunchRunText(launchRun.value, 'show')}"
+    onDidChange="(v) => window.__bramRevealWhen(v.newValue, 'launch-consent')" />
   <HStack
     when="{window.__bramLaunchRunText(launchRun.value, 'show')}"
     backgroundColor="$color-warn-100"
@@ -1202,16 +1214,18 @@
     gap="$space-3"
     wrapContent="true"
     verticalAlignment="center">
-    <Text
-      fontSize="$fontSize-sm"
-      value="{window.__bramLaunchRunText(launchRun.value, 'text')}"
-      tooltip="{window.__bramLaunchRunText(launchRun.value, 'where')}" />
+    <Tooltip maxWidth="44ch" markdown="{window.__bramLaunchRunText(launchRun.value, 'where')}">
+      <Text
+        fontSize="$fontSize-sm"
+        value="{window.__bramLaunchRunText(launchRun.value, 'text')}" />
+    </Tooltip>
     <SpaceFiller />
-    <Button
-      label="Allow"
-      size="xs"
-      tooltip="{window.__bramLaunchRunText(launchRun.value, 'where')}"
-      onClick="window.__bramLaunchRunDecide('allow')" />
+    <Tooltip maxWidth="44ch" markdown="{window.__bramLaunchRunText(launchRun.value, 'where')}">
+      <Button
+        label="Allow"
+        size="xs"
+        onClick="window.__bramLaunchRunDecide('allow')" />
+    </Tooltip>
     <Button
       label="Don't allow"
       variant="ghost"
@@ -1240,23 +1254,39 @@
     gap="$space-3"
     wrapContent="true"
     verticalAlignment="center">
-    <Text
-      fontSize="$fontSize-sm"
-      value="{window.__bramStateMoveBanner(stateMovePlan.value, 'text')}"
-      tooltip="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}" />
+    <Tooltip maxWidth="44ch" markdown="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}">
+      <Text
+        fontSize="$fontSize-sm"
+        value="{window.__bramStateMoveBanner(stateMovePlan.value, 'text')}" />
+    </Tooltip>
     <SpaceFiller />
-    <Button
-      when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
-      label="Move Bram's files"
-      size="xs"
-      tooltip="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}"
-      onClick="window.__bramStateMoveDecide('move')" />
+    <Tooltip maxWidth="44ch" markdown="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}">
+      <Button
+        when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
+        label="Move Bram's files"
+        size="xs"
+        onClick="window.__bramStateMoveDecide('move')" />
+    </Tooltip>
     <Button
       when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
       label="Not now"
       variant="ghost"
       size="xs"
       onClick="window.__bramStateMoveDecide('not-now')" />
+  </HStack>
+
+  <!-- bram-uninstall: after Uninstall, the one thing left is to quit, which
+       deletes .bram/. Shown here too in case the Settings dialog was closed
+       (Jon, 2026-12-08: "lands awkwardly here"). -->
+  <HStack
+    when="{enhanceStatus.value &amp;&amp; enhanceStatus.value.uninstalled}"
+    padding="$space-4"
+    gap="$space-3"
+    verticalAlignment="center"
+    backgroundColor="$color-info-50"
+    borderBottom="1px solid $color-info-200">
+    <Markdown width="*" content="**Bram is uninstalled from this repo.** Click **Quit Bram** to finish: Bram's history in `.bram/` is deleted as it quits." />
+    <Button label="Quit Bram" onClick="window.__bramUninstallQuit()" />
   </HStack>
 
   <!-- issue-320: gate on providerNeedsSetup ALONE, not activeProvider. The
@@ -1273,12 +1303,13 @@
     borderBottom="1px solid $color-info-200">
 <HStack verticalAlignment="center" gap="$space-2">
   <Heading level="h3">{window.__bramSetupBanner(enhanceStatus.value, 'heading')}</Heading>
-  <Button
-    label="ⓘ"
-    variant="ghost"
-    size="sm"
-    tooltip="{window.__bramSetupBanner(enhanceStatus.value, 'tooltip')}"
-    onClick="setupInfoDialog.open()" />
+  <Tooltip maxWidth="44ch" markdown="{window.__bramSetupBanner(enhanceStatus.value, 'tooltip')}">
+    <Button
+      label="ⓘ"
+      variant="ghost"
+      size="sm"
+      onClick="setupInfoDialog.open()" />
+  </Tooltip>
 </HStack>
 <Text fontSize="$fontSize-sm">{window.__bramSetupBanner(enhanceStatus.value, 'text')}</Text>
 <HStack when="{window.__bramSetupBanner(enhanceStatus.value, 'runnable')}">
@@ -1556,12 +1587,13 @@
             fontSize="$fontSize-sm"
             color="$color-warn-700"
             value="{launchFailure.value &amp;&amp; launchFailure.value.message}" />
-          <Button
-            label="{launchFailure.value &amp;&amp; launchFailure.value.actionLabel}"
-            tooltip="{launchFailure.value &amp;&amp; launchFailure.value.actionTooltip}"
-            variant="outlined"
-            size="xs"
-            onClick="window.__bramLaunchFailureAction(launchFailure.value, toast)" />
+          <Tooltip maxWidth="44ch" markdown="{launchFailure.value &amp;&amp; launchFailure.value.actionTooltip}">
+            <Button
+              label="{launchFailure.value &amp;&amp; launchFailure.value.actionLabel}"
+              variant="outlined"
+              size="xs"
+              onClick="window.__bramLaunchFailureAction(launchFailure.value, toast)" />
+          </Tooltip>
           <Button
             label="Dismiss"
             variant="ghost"
@@ -1599,12 +1631,13 @@
           width="*"
           fontSize="$fontSize-sm"
           value="{catchUpOffer.value &amp;&amp; catchUpOffer.value.message}" />
-        <Button
-          label="{catchUpOffer.value &amp;&amp; catchUpOffer.value.actionLabel}"
-          tooltip="{catchUpOffer.value &amp;&amp; catchUpOffer.value.actionTooltip}"
-          variant="outlined"
-          size="xs"
-          onClick="window.__bramCatchUpSend(catchUpOffer.value)" />
+        <Tooltip maxWidth="44ch" markdown="{catchUpOffer.value &amp;&amp; catchUpOffer.value.actionTooltip}">
+          <Button
+            label="{catchUpOffer.value &amp;&amp; catchUpOffer.value.actionLabel}"
+            variant="outlined"
+            size="xs"
+            onClick="window.__bramCatchUpSend(catchUpOffer.value)" />
+        </Tooltip>
         <Button
           label="Dismiss"
           variant="ghost"
@@ -1631,20 +1664,22 @@
           fontSize="$fontSize-sm"
           value="{pairOffer.value &amp;&amp; pairOffer.value.message}" />
         <HStack gap="$space-2" wrapContent="true" verticalAlignment="center">
-          <Button
-            label="{pairOffer.value &amp;&amp; pairOffer.value.keepLabel}"
-            tooltip="{pairOffer.value &amp;&amp; pairOffer.value.keepTooltip}"
-            size="xs"
-            onClick="window.__bramPairOfferKeep(pairOffer.value, toast)" />
+          <Tooltip maxWidth="44ch" markdown="{pairOffer.value &amp;&amp; pairOffer.value.keepTooltip}">
+            <Button
+              label="{pairOffer.value &amp;&amp; pairOffer.value.keepLabel}"
+              size="xs"
+              onClick="window.__bramPairOfferKeep(pairOffer.value, toast)" />
+          </Tooltip>
           <!-- new-session-switch-starts-fresh-partner: a fast Keep click once
                paired a new session with last release's (2026-10-08). The
                group's name now says what Add joins, so Add leads. -->
-          <Button
-            label="{pairOffer.value &amp;&amp; pairOffer.value.actionLabel}"
-            tooltip="{pairOffer.value &amp;&amp; pairOffer.value.actionTooltip}"
-            variant="outlined"
-            size="xs"
-            onClick="window.__bramPairOfferStart(pairOffer.value)" />
+          <Tooltip maxWidth="44ch" markdown="{pairOffer.value &amp;&amp; pairOffer.value.actionTooltip}">
+            <Button
+              label="{pairOffer.value &amp;&amp; pairOffer.value.actionLabel}"
+              variant="outlined"
+              size="xs"
+              onClick="window.__bramPairOfferStart(pairOffer.value)" />
+          </Tooltip>
           <Button
             label="Dismiss"
             variant="ghost"
@@ -1752,12 +1787,13 @@
                  included. Activity is the glyph (__bramAgentChipLabel,
                  __bramMainChipLabel), plus secondary color once finished.
                  https://www.xmlui.org/docs/reference/components/Button#variant -->
-            <Button
-              label="{window.__bramMainChipLabel(mainAgentStatus.value)}"
-              size="xs"
-              variant="{transcriptAgentId === '' ? 'solid' : 'outlined'}"
-              tooltip="{window.__bramMainChipTooltip ? window.__bramMainChipTooltip(sessionRoster) : 'Show the main conversation in the Transcript tab'}"
-              onClick="transcriptAgentId = ''; window.__bramSetVisibleRange(null); navigate('/transcript')" />
+            <Tooltip maxWidth="44ch" markdown="{window.__bramMainChipTooltip ? window.__bramMainChipTooltip(sessionRoster) : 'Show the main conversation in the Transcript tab'}">
+              <Button
+                label="{window.__bramMainChipLabel(mainAgentStatus.value)}"
+                size="xs"
+                variant="{transcriptAgentId === '' ? 'solid' : 'outlined'}"
+                onClick="transcriptAgentId = ''; window.__bramSetVisibleRange(null); navigate('/transcript')" />
+            </Tooltip>
             <!-- One continuous reverse-chron read: newest chip leftmost (after
                  Main), then the dropdown continues newest→oldest top-down. Each
                  chip pairs its label with a ghost ✕ that appends the agentId to
@@ -1767,19 +1803,21 @@
                  the dropdown takes a chip (__bramFooterChipAgents). -->
             <Items data="{window.__bramFooterChipAgents(sessionRoster, dismissedAgentIds, transcriptAgentId)}">
               <HStack gap="0" verticalAlignment="center">
-                <Button
-                  label="{window.__bramAgentChipLabel($item)}"
-                  size="xs"
-                  variant="{transcriptAgentId === $item.agentId ? 'solid' : 'outlined'}"
-                  themeColor="{$item.state === 'finished' ? 'secondary' : 'primary'}"
-                  tooltip="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}"
-                  onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
-                <Button
-                  label="✕"
-                  size="xs"
-                  variant="ghost"
-                  tooltip="Dismiss this subagent — restore it later from the hidden menu"
-                  onClick="dismissedAgentIds = window.__bramDismissAgent(dismissedAgentIds, $item.agentId)" />
+                <Tooltip maxWidth="44ch" markdown="{(window.__bramAgentChipTooltip || window.__bramAgentChipLabel)($item)}">
+                  <Button
+                    label="{window.__bramAgentChipLabel($item)}"
+                    size="xs"
+                    variant="{transcriptAgentId === $item.agentId ? 'solid' : 'outlined'}"
+                    themeColor="{$item.state === 'finished' ? 'secondary' : 'primary'}"
+                    onClick="transcriptAgentId = $item.agentId; window.__bramSetVisibleRange(null); navigate('/transcript')" />
+                </Tooltip>
+                <Tooltip maxWidth="44ch" markdown="Dismiss this subagent — restore it later from the hidden menu">
+                  <Button
+                    label="✕"
+                    size="xs"
+                    variant="ghost"
+                    onClick="dismissedAgentIds = window.__bramDismissAgent(dismissedAgentIds, $item.agentId)" />
+                </Tooltip>
               </HStack>
             </Items>
             <DropdownMenu
@@ -1846,13 +1884,14 @@
           verticalAlignment="center"
           animation="{transcriptUnseen.value > 0 &amp;&amp; window.__bramChipShouldPulse(mainAgentStatus.value) ? 'fadein' : ''}"
           animationOptions="{{ duration: 2000, reverse: true, loop: true }}">
-          <Button
-            when="{transcriptUnseen.value > 0}"
-            label="{'▼ ' + transcriptUnseen.value + ' new'}"
-            size="xs"
-            variant="outlined"
-            tooltip="New transcript content — jump to the live edge"
-            onClick="navigate(window.__bramUnseenChipClick())" />
+          <Tooltip maxWidth="44ch" markdown="New transcript content — jump to the live edge">
+            <Button
+              when="{transcriptUnseen.value > 0}"
+              label="{'▼ ' + transcriptUnseen.value + ' new'}"
+              size="xs"
+              variant="outlined"
+              onClick="navigate(window.__bramUnseenChipClick())" />
+          </Tooltip>
         </HStack>
       </HStack>
       <!-- Passive send-ledger note — in the sticky footer so it's always
@@ -1892,12 +1931,13 @@
           <!-- interrupted-notice-resend-button: Go on asks for the answer to
                an interrupted reply; the agent already has the message.
                https://www.xmlui.org/docs/reference/components/Button -->
-          <Button
-            when="{window.__bramSendLedgerNoticeGoOn(sendLedgerDs.value, sendNoticeDismissed)}"
-            label="Go on"
-            size="xs"
-            tooltip="Ask the agent to answer the message the Esc interrupted"
-            onClick="sendNoticeDismissed = window.__bramSendLedgerGoOn(sendLedgerDs.value)" />
+          <Tooltip maxWidth="44ch" markdown="Ask the agent to answer the message the Esc interrupted">
+            <Button
+              when="{window.__bramSendLedgerNoticeGoOn(sendLedgerDs.value, sendNoticeDismissed)}"
+              label="Go on"
+              size="xs"
+              onClick="sendNoticeDismissed = window.__bramSendLedgerGoOn(sendLedgerDs.value)" />
+          </Tooltip>
           <Button
             label="✕"
             variant="ghost"

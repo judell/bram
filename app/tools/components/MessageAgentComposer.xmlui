@@ -81,6 +81,19 @@
   <ChangeListener
     listenTo="{doorwayStage.value &amp;&amp; doorwayStage.value.tick}"
     onDidChange="() => window.__bramApplyDoorwayStage(doorwayStage.value, composerBox)" />
+  <!-- doorway-say-in-assistant-voice: a page Bram serves showed a repo
+       message in the assistant's voice (/__doorway/say). The message
+       itself shows in the Transcript as the agent's (Transcript.xmlui);
+       here the arrival brings Bram back and focuses the empty box. Same
+       PushSource + ChangeListener shape as doorway-stage above
+       (https://www.xmlui.org/docs/reference/components/PushSource). -->
+  <PushSource
+    id="doorwaySay"
+    initial="{null}"
+    subscribe="{window.bramSubscribeTauriEvent('doorway-say')}" />
+  <ChangeListener
+    listenTo="{doorwaySay.value &amp;&amp; doorwaySay.value.tick}"
+    onDidChange="() => window.__bramApplyDoorwaySay(doorwaySay.value, composerBox)" />
 
   <PushSource id="asyncQuestion" initial="{null}" subscribe="{window.bramSubscribeQuestionCard}" />
   <VStack when="{asyncQuestion.value &amp;&amp; $props.activeProvider === 'codex'}"
@@ -130,9 +143,10 @@
         value="{window.__bramMisaddressedLabel(misaddressed.value)}" />
       <!-- misaddressed-chat-resends-as-feedback: the same row serves both
            directions; the flag's kind picks the words. -->
-      <Button label="{window.__bramMisaddressedButton(misaddressed.value)}" variant="outlined" size="xs"
-        tooltip="{window.__bramMisaddressedTooltip(misaddressed.value)}"
-        onClick="window.__bramMisaddressedResend(misaddressed)" />
+      <Tooltip maxWidth="44ch" markdown="{window.__bramMisaddressedTooltip(misaddressed.value)}">
+        <Button label="{window.__bramMisaddressedButton(misaddressed.value)}" variant="outlined" size="xs"
+          onClick="window.__bramMisaddressedResend(misaddressed)" />
+      </Tooltip>
       <!-- misaddressed-offer-dismissable: × declines the offer without
            resending; the gate bar's plan line has the same ×. -->
       <Button label="×" variant="ghost" size="xs"
@@ -150,13 +164,15 @@
       verticalAlignment="center" paddingLeft="3rem">
       <Text fontSize="$fontSize-sm" color="$textColor-secondary"
         value="{window.__bramComposerMultiAskLabel(w2Sel.value || [])}" />
-      <Button label="{window.__bramComposerMultiFeedbackLabel(w2Sel.value || [])}"
-        variant="outlined" size="xs"
-        tooltip="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], false)}"
-        onClick="multiAsk = window.__bramComposerMultiSend(composerBox, 'feedback')" />
-      <Button label="Send as chat" variant="outlined" size="xs"
-        tooltip="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], true)}"
-        onClick="multiAsk = window.__bramComposerMultiSend(composerBox, 'chat')" />
+      <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], false)}">
+        <Button label="{window.__bramComposerMultiFeedbackLabel(w2Sel.value || [])}"
+          variant="outlined" size="xs"
+          onClick="multiAsk = window.__bramComposerMultiSend(composerBox, 'feedback')" />
+      </Tooltip>
+      <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], true)}">
+        <Button label="Send as chat" variant="outlined" size="xs"
+          onClick="multiAsk = window.__bramComposerMultiSend(composerBox, 'chat')" />
+      </Tooltip>
       <Button label="×" variant="ghost" size="xs"
         tooltip="Don't send yet; the message stays in the box"
         onClick="multiAsk = false" />
@@ -167,20 +183,22 @@
          items ticked, and holds only the chat/feedback toggle. -->
     <HStack when="{window.__bramComposerShowAddresseeLine(w2Sel.value || [])}"
       width="100%" gap="$space-2" verticalAlignment="center" paddingLeft="3rem">
-      <Button
-        when="{(w2Sel.value || []).length > 0 &amp;&amp; !toChat}"
-        label="Send as chat instead"
-        tooltip="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], toChat)}"
-        variant="ghost"
-        size="xs"
-        onClick="toChat = true" />
-      <Button
-        when="{(w2Sel.value || []).length > 0 &amp;&amp; toChat}"
-        label="Back to feedback"
-        tooltip="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], toChat)}"
-        variant="ghost"
-        size="xs"
-        onClick="toChat = false" />
+      <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], toChat)}">
+        <Button
+          when="{(w2Sel.value || []).length > 0 &amp;&amp; !toChat}"
+          label="Send as chat instead"
+          variant="ghost"
+          size="xs"
+          onClick="toChat = true" />
+      </Tooltip>
+      <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], toChat)}">
+        <Button
+          when="{(w2Sel.value || []).length > 0 &amp;&amp; toChat}"
+          label="Back to feedback"
+          variant="ghost"
+          size="xs"
+          onClick="toChat = false" />
+      </Tooltip>
     </HStack>
     <!-- composer-addressee-hugs-box: the gap under the addressee line was
          this row centering the box against a taller 6rem ▲/▼ column (found

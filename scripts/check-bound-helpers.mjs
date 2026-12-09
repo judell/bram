@@ -60,6 +60,7 @@ const READ_OK = {
   lastView: "memo keyed by the arguments",
   lastViewRaw: "memo keyed by the arguments",
   __bramYouRowsCache: "memo keyed by the arguments",
+  __bramDoorwaySayRowsCache: "memo keyed by the arguments",
   __bramTranscriptFindCache: "memo keyed by the arguments",
   __bramProjectedEventCache: "WeakMap memo keyed by the argument's turns",
   __bramHostNotesEventCache: "WeakMap memo keyed by the argument's events",

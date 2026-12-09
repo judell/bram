@@ -291,20 +291,22 @@
                    citing commit on the forge (404s until pushed, heals on push —
                    the History-tab convention) and carries the commit's subject
                    and date as the hover tooltip. Other tiers stay plain text. -->
-              <Link
-                when="{$item.bramStateCommit &amp;&amp; repoOrigin.value &amp;&amp; repoOrigin.value.htmlBase}"
-                noIndicator
-                automationId="row-control-cited-commit"
-                tooltip="{$item.bramStateDetail}"
-                onClick="openExternal(repoOrigin.value.htmlBase + '/commit/' + $item.bramStateCommit)">
-                <Text fontSize="$fontSize-sm" color="$textColor-secondary" maxLines="1"
+              <Tooltip maxWidth="44ch" markdown="{$item.bramStateDetail}">
+                <Link
+                  when="{$item.bramStateCommit &amp;&amp; repoOrigin.value &amp;&amp; repoOrigin.value.htmlBase}"
+                  noIndicator
+                  automationId="row-control-cited-commit"
+                  onClick="openExternal(repoOrigin.value.htmlBase + '/commit/' + $item.bramStateCommit)">
+                  <Text fontSize="$fontSize-sm" color="$textColor-secondary" maxLines="1"
+                    value="{$item.bramState}" />
+                </Link>
+              </Tooltip>
+              <Tooltip maxWidth="44ch" markdown="{$item.bramStateDetail}">
+                <Text
+                  when="{$item.bramState &amp;&amp; !($item.bramStateCommit &amp;&amp; repoOrigin.value &amp;&amp; repoOrigin.value.htmlBase)}"
+                  fontSize="$fontSize-sm" color="$textColor-secondary" maxLines="1"
                   value="{$item.bramState}" />
-              </Link>
-              <Text
-                when="{$item.bramState &amp;&amp; !($item.bramStateCommit &amp;&amp; repoOrigin.value &amp;&amp; repoOrigin.value.htmlBase)}"
-                fontSize="$fontSize-sm" color="$textColor-secondary" maxLines="1"
-                tooltip="{$item.bramStateDetail}"
-                value="{$item.bramState}" />
+              </Tooltip>
               <!-- issues-blank-bram-cell-starts-item: an open issue with no
                    lifecycle state offers the next step instead of a dead dash —
                    deep-links the Worklist's new-item composer with this issue

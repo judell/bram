@@ -34,10 +34,11 @@
                  button, on session hits. /__search carries provider and id;
                  ResultList's __bramRowClickHit skips BUTTON clicks, so this
                  doesn't also open the detail modal. -->
-            <Button when="{$item.type === 'session' &amp;&amp; !$item.sourceGone}"
-              icon="swap" variant="ghost" size="xs"
-              tooltip="Switch to this session (restarts the agent on it)"
-              onClick="window.__bramReloadAgentSessionClick($item.provider, $item.id, toast)" />
+            <Tooltip maxWidth="44ch" markdown="Switch to this session (restarts the agent on it)">
+              <Button when="{$item.type === 'session' &amp;&amp; !$item.sourceGone}"
+                icon="swap" variant="ghost" size="xs"
+                onClick="window.__bramReloadAgentSessionClick($item.provider, $item.id, toast)" />
+            </Tooltip>
           </HStack>
           <Text fontSize="$fontSize-xs" color="$textColor-secondary" value="{$item.dateLabel}" />
         </VStack>

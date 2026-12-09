@@ -5,12 +5,22 @@ The always-loaded conventions (`.claude/bram-conventions.md`) point
 here when one of these situations arises. Everything here binds when
 it applies; the core conventions stay authoritative for ordinary turns.
 
-`<state>/` below is Bram's state folder: `.bram/`.
+`<state>/` below is Bram's state folder: `.bram/`. Before 0.8.4 it was
+`resources/`; that path in older transcripts and issues means `.bram/`.
 
 ## Opt-out plumbing
 
 How the two direct-edit opt-outs ("just do it" and `skip-worklist:`)
 are honored. The user-facing contract is identical for every agent.
+
+**The iteration opt-outs in full.** *Correcting code you just wrote*: a
+typo or off-by-one from your last turn is iteration, not a fresh request.
+*Iterating on an uncommitted draft*: while you and the user bounce edits
+on a file not yet committed, direct edits keep the loop tight; once the
+draft is committed, fresh edits are change requests again. *Issue-only
+forge work*: creating, editing, commenting on, closing or reopening an
+issue with the forge CLI (`gh` on GitHub, `glab` on GitLab); if paired
+with repo changes, those still go through the worklist.
 
 `skip-worklist:` is in the same family as `approved:` / `drop:` /
 `iterate:`, but it authorizes a direct edit rather than a lifecycle
@@ -99,11 +109,11 @@ as an `iterate:` turn.
   from `feedback-drafts/` to `feedback-history/`, so drafts don't
   accumulate. Each draft write emits a `[feedback-draft] op=write` trace
   line with `feedback_id` and byte count.
-- Approve and Drop still use the inline `{id, feedback}` shape (their
+- `approved:` and `drop:` still use the inline `{id, feedback}` shape (their
   feedback is usually short).
 - The host detects the `iterate:` prefix on the `toTurn` write path and
   sets the inflight sentinel; the same turn-finished detectors that
-  clear approve/drop sentinels clear iterate's. There are no
+  clear `approved`/`drop` sentinels clear iterate's. There are no
   `/__iterate/begin` / `/__iterate/end` routes.
 
 ## The claim and the authorization
@@ -130,14 +140,14 @@ that overlap each other starts none. Nothing is written when refused.
 Commit or Drop the item in the way, or send the change to it as feedback.
 
 On the ordinary apply path, `resolve` is unnecessary because the host
-sets the claim at approval time. If the installed provider instructions
+sets the claim at authorization time. If the installed provider instructions
 require resolve, use that flow and capture its response. An approved
 resolve consumes the whole record for future resolver reads; mutate
 still validates the stored grant. Consumption and per-id retirement
 are different operations (see below).
 
 `worklist-commit` retires claims by the ids it resolves, whichever
-approval carried the click.
+authorization carried the click.
 
 `POST /__worklist/end` is an **explicit early release** — use it to
 unlock the board mid-turn when you know you're done holding it. It is
@@ -205,7 +215,10 @@ Committing **one of N** is what can absorb a neighbour's work; the gate
 refuses it rather than guess. Don't split a shared file by hand to get
 around the refusal unless the user asks for separate commits.
 
-**Commit-gate requirements.** The host verifies approved auth, requires
+**Commit-gate requirements.** On the apply-and-commit paths do **not**
+`mutate op:"advance"`: make any remaining edits, then one
+`worklist-commit { ids, message }` (one request when items land
+together). The host verifies approved auth, requires
 every requested id to be `applied` (relaxed to also accept `proposed`
 only when the click's `commitToo` auth is set — the apply-and-commit
 path, `allow_proposed`), stages only those items' files, refuses
@@ -217,7 +230,7 @@ accepts.
 
 ## Commit timeouts: never re-POST
 
-`worklist-commit` is single-shot per approval. A large commit takes as
+`worklist-commit` is single-shot per authorization. A large commit takes as
 long as `git` takes, and can run past a caller's tool timeout; a
 blocked HTTP request looks identical to a wedged one. It is not wedged,
 and the retry is the dangerous move: a timeout tells you nothing about
@@ -227,7 +240,7 @@ returned into a socket nobody was reading.
 So when the call times out, **check `git log` first** and treat what you
 find there as the answer. The route serializes against itself, so a
 re-POST queues behind the in-flight commit rather than racing its `git`
-invocations, and the approval is consumed exactly once, so a second
+invocations, and the authorization is consumed exactly once, so a second
 request can't produce a second commit. It returns instead an error
 naming the completed commit ("this commit ALREADY RAN … verify with git
 log"); read that as success, not failure. Watch the phases in
@@ -243,6 +256,25 @@ whose nonce matches your original request is still coming, and the
 commit it describes may already exist.
 
 ## Claude transport: flag rationale and stale ports
+
+The exact shapes (put the literal port from `<state>/.bram-port`, plain
+decimal, where `61455` appears; read it once):
+
+```
+curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \
+  "http://127.0.0.1:61455/__worklist/resolve"
+```
+
+POST routes (`/__worklist/mutate`, `/__worklist/commit`) must keep this
+exact shape or they prompt (literal `-X POST`; build the JSON body in a
+separate Bash call, `jq … > /tmp/body.json`; apostrophes and quotes in
+commit messages belong in that body-building step):
+
+```
+curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \
+  -H "Content-Type: application/json" --data @/tmp/body.json \
+  "http://127.0.0.1:61455/__worklist/commit"
+```
 
 The literal port matches the `.claude/settings.json` allowlist and runs
 without a prompt. `$BRAM_PORT` won't work — Claude Code's permission
@@ -268,7 +300,7 @@ Flag rationale:
   without `--retry N`, and curl has no flag for "retry connection errors
   but not server errors". So on any 5xx the transport re-POSTs three
   more times, beneath the agent, silently. Read *single-shot per
-  approval, never re-POST* as a rule for the AGENT, not a guarantee the
+  authorization, never re-POST* as a rule for the AGENT, not a guarantee the
   transport upholds. Refusal-shaped failures return 4xx, which curl
   doesn't retry, so a 5xx from a Bram route is genuinely a server fault,
   and seeing one repeat four times is expected rather than a second bug.
@@ -321,12 +353,18 @@ sentinel, and the auth checks are identical.
    ```
 
    `route` is one of `worklist-resolve`, `worklist-mutate`,
-   `worklist-commit`, or `worklist-end`. `body` matches the HTTP route:
+   `worklist-commit`, `worklist-end`, or `worklist-misaddressed`. `body`
+   matches the HTTP route:
    - `worklist-resolve` — omit, or `{ "ids": [...] }` to filter.
    - `worklist-mutate` — `{ "op": "advance", "ids": [...], "status": "applied" }`
      or `{ "op": "prune", "ids": [...] }`.
    - `worklist-commit` — `{ "ids": [...], "message": "..." }`.
    - `worklist-end` — `{ "ids": [...] }`, explicit early claim release.
+   - `worklist-misaddressed` — the flag bodies of `/__worklist/misaddressed`
+     only: `{ "op": "flag", ... }`, `{ "op": "flag-chat", ... }` or
+     `{ "op": "flag-item", ... }`, as in §Flagging feedback that drifts
+     from its item and §Chat that should have been feedback. The resends
+     and `dismiss` are the user's clicks and are refused here.
 
    There is no `issue-close` route: closing is fully automatic on the
    user's next Push. The agent never writes a close intent.
@@ -355,7 +393,7 @@ for Claude. Trace each drain by grepping `[worklist-intent]` in
 
 ## Incremental claim and authorization retirement
 
-A claim can cover more than one id — approving several items that share no file
+A claim can cover more than one id — starting several items that share no file
 in one click writes one claim listing all of them. Resolving just
 one of those ids is normal, not refused: `mutate op:"advance"`,
 `op:"prune"`, and `worklist-commit` (which delegates a prune to the same
@@ -372,7 +410,7 @@ An unconsumed authorization record retires by the same named subset. Until the
 last id resolves it keeps `consumedAtMs` empty, removes the completed
 ids and their embedded bodies, and traces
 `[auth-record] op=consume-shrink resolved=[...] remaining=[...]`. Named-subset
-retirement still serves sequential commits of one plural approval. The original `issuedAtMs` and
+retirement still serves sequential commits of one plural authorization. The original `issuedAtMs` and
 interrupt flag remain unchanged: TTL still bounds the whole sequence,
 and an interruption blocks publication while allowing reconciliation.
 If an approved resolve has already consumed the whole record, the
@@ -488,7 +526,7 @@ Parallelize the *work*; serialize the *gates*.
 
 ## Items that share a file
 
-One click can't start items that share a file: Start is refused while another started item declares the same file. A pair started before that rule commits together, or one of them is dropped first. When per-item commits on one file are the goal, approve the items in separate clicks, committing the first before starting the second.
+One click can't start items that share a file: Start is refused while another started item declares the same file. A pair started before that rule commits together, or one of them is dropped first. When per-item commits on one file are the goal, start the items in separate clicks, committing the first before starting the second.
 
 ## Close-on-push and partial landings
 
@@ -524,7 +562,8 @@ One click can't start items that share a file: Start is refused while another st
   default branch itself.
 - There is no agent-reachable close route (`/__issue/close` was
   removed) and no `issue-close` intent. Don't resolve the SHA; don't
-  tell the user to run a close step. Closing never pushes, so closing one
+  tell the user to run a close step. After `worklist-commit` returns its
+  `sha` you are done; no `close-issue:` lines means commit only. Closing never pushes, so closing one
   issue can never push others stacked behind it.
 - The close-on-commit dialog shows one row per issue plus an optional
   close-comment textbox; "commit only" queues nothing. A residual
@@ -543,8 +582,8 @@ One click can't start items that share a file: Start is refused while another st
   the board, and the pane's Commit offer (a fresh gate click) is the
   resume channel. If `retained` is non-empty, say in one sentence which
   item still has changes and that it stays on the board, instead of
-  announcing completion. Don't re-POST: the approval is consumed and the
-  claim released.
+  announcing completion. Don't mention `residualPaths` owned by another
+  item. Don't re-POST: the authorization is consumed and the claim released.
 - **Skipped files.** A declared path that matches nothing on disk or in
   the index is skipped, not refused, so a commit that includes a
   deletion still goes through. A deletion already staged is still
@@ -596,7 +635,7 @@ One click can't start items that share a file: Start is refused while another st
   answer) and `commit refused: <path> changed while the commit was being
   prepared…` (an edit landed between classification and staging; nothing
   was committed or left staged) are both safe to retry with a fresh
-  **Commit** click. Say so; don't re-POST the consumed approval.
+  **Commit** click. Say so; don't re-POST the consumed authorization.
 - **Untracked residue (#419).** A `residualPaths` entry with
   `"untracked": true` means a new file the item declared did not land in
   the commit (it is still untracked). It always comes with
@@ -609,17 +648,21 @@ One click can't start items that share a file: Start is refused while another st
   how they want the left-out files landed (a direct commit of exactly those
   files, at the user's direction, is what has worked). Tracked on
   judell/bram#419.
-- **`[bram: …]` notes** are host-written, e.g. `[bram: the queued close
+- **`[bram: …]` notes** are host-written, not the user's, e.g. `[bram: the queued close
   of #21 (commit 94f7666) was withdrawn … it will NOT fire on Push, and
-  #21 stays open]`. They ride only plain message turns, never
-  `approved:` / `drop:` / `iterate:` / `skip-worklist:` turns.
+  #21 stays open]`. They report a state change you couldn't observe and
+  correct what you said earlier: take it as fact, drop the old claim, say
+  so briefly if it changes something you told the user; don't treat it as
+  a request. They ride only plain message turns, never
+  `approved:` / `drop:` / `iterate:` / `skip-worklist:` turns, so they may
+  lag a turn or two.
 
 ## Pushing: grace window and auto-rebase
 
 - **Post-commit push grace.** For 10 minutes after a gate commit both
   guards allow `git push` (only), so "commit this, then push" works on an
-  emptied board. Push within it only when the user asked in the
-  approval; outside it, the Push path is the user's (the **Push** button
+  emptied board. Push within it only when the user asked for a push
+  along with their click; outside it, the Push path is the user's (the **Push** button
   in the Commits tab).
 - **Push auto-rebases.** The Push button fetches and rebases on
   `origin/<branch>` on non-fast-forward. Don't `git pull --rebase`
@@ -638,7 +681,7 @@ One click can't start items that share a file: Start is refused while another st
 ## Recommending next steps
 
 When you recommend Drop, Commit or Start steps on named items ("Drop `a` and
-`b`, then Commit `c`"), also post them as a plan, so the user can approve all of
+`b`, then Commit `c`"), also post them as a plan, so the user can run all of
 them with one click instead of ticking rows button by button (#413):
 
 ```
@@ -708,16 +751,16 @@ items that haven't begun, so "Commit `a`, then Start `b`" is one click:
 ]}
 ```
 
-- **One approval, one turn.** **Do recommended** sends the commits and starts
+- **One authorization, one turn.** **Do recommended** sends the commits and starts
   as a single `approved:` turn, each item with its own gate (`to commit`,
   `to apply`). Handle it in order: `worklist-commit` the commit items first,
   then make the started items' edits and `mutate op:"advance"` them. The
   commit retires only its own ids (§Incremental claim and authorization
-  retirement), so the started items' approval survives it.
+  retirement), so the started items' authorization survives it.
 - **The host refuses**, naming the id:
   - a start on an item that has already begun (post a `resume` step instead);
   - a start beside a commit of an item that isn't `applied`. That commit
-    needs apply-and-commit consent, which is per approval, so the started
+    needs apply-and-commit consent, which is per authorization, so the started
     item would share it. Post that commit alone, then the start.
   - a start beside a `feedback` step: each starts an agent turn.
 
@@ -874,7 +917,7 @@ right item commits.
 ## Edits made in chat turns
 
 An unrelated chat turn with no execution claim credits its edits to no
-item, even when a begun item declares the file. A still-live approval can
+item, even when a begun item declares the file. A still-live authorization can
 rearm a claim on a later turn of the same authorized work; that is a
 continuation, not new authority inferred from chat. Addressed feedback
 also establishes the item's claim.
@@ -917,7 +960,7 @@ advance/prune channel is mutate:
 - `worklist-commit` independently checks `approved`, ids and publish
   freshness. A separate Commit click is policy unless Start & commit
   was authorized. The stored kind does not distinguish apply-only
-  from commit-only approval; that limitation does not expand consent.
+  from commit-only authorization; that limitation does not expand consent.
 
 Same-turn `resolve → edit files → mutate` is valid. Approved resolve
 sets `consumedAtMs`; Drop resolve does not. Mutate and commit do not
@@ -929,7 +972,7 @@ by the interrupt invalidator, so consumption is not comprehensive
 revocation. A failed lifecycle request must be surfaced, not worked
 around.
 
-There is **no approval content-hash verification**. The `version`
+There is **no authorization content-hash verification**. The `version`
 integer on `worklist.json` guards file-write races; it does not verify
 human consent. Authorization is single-slot (a new click replaces it),
 while direct-edit grants have their own sidecar. Neither file is an
@@ -944,19 +987,23 @@ OS-isolated or tamper-proof capability.
   its own grant. The handler assumes the caller is the pane; it does
   not independently establish a human click. Agents must not use this
   exposure to bypass the Drop decision.
-- A posted recommendation is not approval. Do recommended is the
+- A posted recommendation is not authorization. Do recommended is the
   user's click using existing action paths. Phrase-based dropping of
   recommended items (#446) is not implemented at this baseline.
 - Both providers use Rust PreToolUse guards. File coverage can exist
   for an unapproved proposal; some stronger checks emit `would-deny`
   observations without blocking. Bash coverage is coarser than
-  file-aware coverage. A tool allow never overrides the approval rule.
+  file-aware coverage. A tool allow never overrides the authorization rule.
 - The watcher checks unauthorized prunes, and guards reject direct
   lifecycle changes and inline draft prose. These are defense in
   depth, not isolation from arbitrary same-user code. Browser CORS
   restrictions do not prevent a local process reaching loopback.
 
-Continue to use the prescribed approval flow despite these limits.
+Hook denials and reverts are the convention enforcing itself, not bugs to
+work around. Don't ask before editing the worklist or calling mutate for
+started work: adding items, refining prose and already-authorized
+transitions need no confirmation; save back-and-forth for design decisions.
+Continue to use the prescribed Start/Commit flow despite these limits.
 
 ## Signature deny reasons
 
@@ -1051,11 +1098,11 @@ the session; the reminder carries it across.
   that prefix-keyed surfaces won't see the old row.
 - **Shape.** `Before` states the awaited condition plus enough
   self-contained context to act with no conversation history. `After`
-  states the action Approve green-lights and what condition would make
+  states the action Start green-lights and what condition would make
   Drop the right verdict. `files` lists what the eventual action will
   touch (empty for issue-only actions).
-- **Lifecycle.** Approve = condition met; do the action, then it
-  behaves like any approved item. Drop = mooted or superseded — an
+- **Lifecycle.** Start = condition met; do the action, then it
+  behaves like any started item. Drop = mooted or superseded — an
   expected, honorable ending, not a failure.
 - **Boundary.** Not a door back to investigation items: a reminder
   records a *decided future action*; an open question is chat's job.
@@ -1099,8 +1146,8 @@ Otherwise:
 3. **Stop.** Don't do the work in this turn: it would land in the
    item's context.
 
-If the flag is refused, or you can't call the route (Codex, until its
-file transport gains it), fall back to asking, verbatim, "Did you mean
+Codex sends the flag through the intent file (route
+`worklist-misaddressed`, §Codex transport). If the flag is refused, fall back to asking, verbatim, "Did you mean
 to address `<item-id>` just now?", pointing at **Send as chat instead**,
 and wait. It is not a refusal — the answer is usually "that was meant as
 chat", after which you do the work — but it *is* blocking: proceeding
@@ -1118,11 +1165,10 @@ The reverse of a misaddressed feedback message: a message sent as **chat**
 usually a follow-up on work you just did for it. Answering it as chat files
 it under no item and grants no edits.
 
-1. Flag it. The `turnRef` is the outbound turn you were handed (the
-   `<ms>-turn` in `Read and follow this Bram turn: @<state>/outbound-turns/<ms>-turn.json`).
-   A short one-line message arrives as plain text with no such line; its
-   `turnRef` is the newest entry's `id` (`<ms>-inline`) from
-   `GET /__send-ledger`. `id` is the item. Build the body in its own call, then:
+1. Flag it. `id` is the item. Leave out `turnRef`: the host takes the
+   newest send, which is the message you are answering (a long one arrives
+   as `Read and follow this Bram turn: …`, a short one as plain text). Build
+   the body in its own call, then:
 
    ```
    curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \
@@ -1130,10 +1176,11 @@ it under no item and grants no edits.
      "http://127.0.0.1:61455/__worklist/misaddressed"
    ```
 
-   with `{"op":"flag-chat","turnRef":"<ms>-turn","id":"<item-id>"}`.
-   The host accepts it only for the running chat turn's own message (the
-   newest send, sent as chat, not `skip-worklist` or a gate line) and an
-   item on the board.
+   with `{"op":"flag-chat","id":"<item-id>"}`. Codex writes the same body
+   as a `worklist-misaddressed` intent (§Codex transport). The host accepts
+   it only for the running chat turn's own message (the newest send, sent
+   as chat, not `skip-worklist` or a gate line) and an item on the board.
+   An explicit `turnRef` (`<ms>-turn` or `<ms>-inline`) still works.
 2. Reply with one line: "That reads as feedback on `<item-id>`." The message
    box now offers **Resend as feedback**, which ticks that item alone and
    sends the same text and images to it as feedback, noting that it was
@@ -1146,9 +1193,9 @@ that is still on the board. If none fits (its item was already committed
 and pruned), don't flag; propose an item as for any change request.
 
 Fire on plain cases only, once per message. A question about the item, or
-chat that merely mentions it, is chat. If the flag is refused, or you can't
-call the route (Codex, until its file transport gains it), propose an item
-or ask, as before.
+chat that merely mentions it, is chat. Codex sends the flag through the
+intent file (route `worklist-misaddressed`, §Codex transport). If the flag
+is refused, propose an item or ask, as before.
 
 ## Feedback about another item's running work
 
@@ -1200,7 +1247,10 @@ here for the rest.
   `related to #N`, partial multi-step work); omit or use `[]` to skip
   the dialog. Before the item is committable it is an *association*
   (the pane renders "for #N"); "closes #N" and the gate's ticks appear
-  only once committable. **Before requesting commit approval, re-verify
+  only once committable. Take the title from `gh issue view N --json
+  title` (refresh it if you iterate); issue-derived `issue-<N>-…` items
+  default to pairing it unless explicitly investigative or partial. Judge
+  from context; don't regex `#N` from prose. **Before asking the user to click Commit, re-verify
   the claim against what the work became, and remove `closesIssues`
   when it no longer resolves the issue** — a documented duty. A
   one-click **Start & commit** of pure plans offers no close ticks and
@@ -1211,11 +1261,11 @@ here for the rest.
   never moves it while the item lives. It is the durable answer to "has
   work on this item begun?" (the authorization record and inflight
   claim are single-slot and displaceable). Its absence means only
-  "never approved".
-- **`status`.** `"proposed"` (default) — the user is approving you to
+  "never started".
+- **`status`.** `"proposed"` (default) — the user clicks **Start** to have you
   make the change; the strip reads "No changes yet" until work begins
   (legacy badge **TO APPLY**). `"applied"` — the change is on disk and
-  the user is approving `git commit` (legacy badge **TO COMMIT**); push
+  the user clicks **Commit** to run `git commit` (legacy badge **TO COMMIT**); push
   is decided separately via the Push button. `applied` means
   committable, but a begun `proposed` item can be committable too; the
   pane reasons in three states: not started, nothing to commit, has
@@ -1254,7 +1304,7 @@ responses you act on.
 - **`/__worklist/resolve`** returns
   `{"kind":"approved"|"drop", "items": [<recorded content>]}` — execute
   those items; don't re-read `worklist.json` to second-guess them.
-  **Approved** records are consumed on first read; Drop records are not.
+  `approved` records are consumed on first read; Drop records are not.
   Capture the returned bodies. `{"kind":"no_active_authorization"}`
   means already consumed or not an authorization turn: **do NOT treat it
   as authorization**. `iterate:` and other non-authorization turns never
@@ -1268,7 +1318,7 @@ responses you act on.
   materially expanded. Either way the item keeps its status; iterate
   never advances or commits on its own.
 - **Claims from feedback.** Addressed feedback establishes the relevant
-  claim; a still-live approval can also rearm its claim on a later turn
+  claim; a still-live authorization can also rearm its claim on a later turn
   of the same work. Chat edits with no claim belong to no item, even
   when a begun item declares the path. Resolve can establish the drop
   claim, and advance/prune retire the affected ids. Respond to any
@@ -1276,7 +1326,7 @@ responses you act on.
 - **Feedback refs.** Feedback items arrive as `{id, feedbackRef}`; refs
   are per send, typically `<unix-ms>-<item-id>`, not item ids. An inline
   `{id, feedback}` appears only as a degradation fallback when the draft
-  write failed. Approve and Drop still use inline `{id, feedback}`. The
+  write failed. `approved:` and `drop:` still use inline `{id, feedback}`. The
   rest is under Feedback payload details above.
 
 ## Authoring detail
@@ -1286,7 +1336,10 @@ The reasoning behind the core's authoring list.
 - **Ids are immutable.** Removing an id from `worklist.json` reads as an
   unauthorized prune and the host silently reverts the write (a draft
   you already moved stays moved, leaving `_draftMissing`). If an id
-  under-names its item, keep it and say so in the draft. Examples:
+  under-names its item, keep it and say so in the draft. Naming: an item
+  from one issue is `issue-<N>-<slug>`; exploratory, cross-cutting or
+  multi-issue items take a bare descriptive slug; reminders take the
+  `reminder-` prefix. Examples:
   `issue-86-pty-intent-relay`;
   `worklist-drafts-separate-prose-from-metadata`.
 - **Ordinals shift; ids match the pane and payloads.** "Item 3" or "the
@@ -1308,3 +1361,146 @@ The reasoning behind the core's authoring list.
   file; use `Read` with `offset`/`limit` or `jq`.
 - **Don't update `after` on every iterate.** Only when scope materially
   expands (a new file in `files`, or the intent shifts).
+
+## Commit etiquette detail
+
+- **Don't nudge toward Commit.** Describe a committable item
+  factually ("relay has changes ready to commit — confidence high on
+  happy path, untested edges noted above") and stop. Exception: a minor
+  change the user explicitly asks you to commit directly.
+- **Don't infer commit / drop / advance from feedback.** "Looks good",
+  "it works" are not authorization; wait for explicit "commit it" or an
+  `approved:` payload. `voice:` marks dictation: voice task requests are
+  acted on like typed ones, voice state-advancement phrases are
+  informational only; if ambiguous, ask one focused question.
+- **Hold the commit while a related item is still being started.** If an
+  `approved:` covers a committable item and a not-yet-begun `proposed`
+  item on the same surface (feature + tuning, fix + follow-up) that share
+  no file, apply the proposed item only and leave the first uncommitted,
+  so the user verifies the combination and clicks Commit once. If they
+  share a file, the second can't start until the first is committed;
+  say so instead.
+- **One started item per file.** Before proposing an item, intersect its
+  `files` with those of started items and say so (the refusal and the
+  way out are under *The claim and the authorization*).
+- **Suggest a branch when isolation helps** — broad, risky,
+  exploratory, multi-commit, review-before-main or
+  issue-close-sensitive work, especially over unrelated changes. Explain
+  the benefit briefly. Not for small direct fixes or straightforward docs
+  tweaks; never switch branches without clear consent.
+- **Don't rewrite a commit the worklist history has recorded.**
+  `<state>/worklist-history/` stores commit links by SHA, so rewriting
+  any commit made through the gate orphans them permanently, pushed or
+  not. Prefer a follow-up commit. Guards deny a forge write citing a full
+  40-hex SHA that doesn't resolve locally.
+- **Don't quote unpushed-commit counts in chat.** After a commit,
+  confirm with its short SHA and subject and stop. Don't recommend Push
+  from remembered state; if push state matters, check `git log
+  @{u}..HEAD` first. The Push button carries the true count.
+- **Pushing is the user's** (the **Push** button in the Commits tab).
+  Push yourself only when the user asked for a push along with their click.
+
+## Schema and draft layout rules
+
+The draft file has two headings, `# Before` (what's there now, relevant
+context, rejected alternatives) and `# After` (what you'll change it
+to). A third heading, `# Handoff · <YYYY-MM-DD HH:MM> · written by the
+agent in <Provider> session <8-char id>`, is appended by the agent leaving
+a session while the item is begun: its handoff brief, written as it would
+brief a subagent (§Suggest a fresh session). Read it when resuming; don't
+edit or remove it; keep your own prose above it. The metadata item:
+
+```json
+{
+  "id": "kebab-case-id",
+  "status": "proposed",
+  "files": ["path/to/file.xmlui"],
+  "closesIssues": [{ "number": 42, "title": "..." }]
+}
+```
+
+Bram merges draft prose into `/__worklist` and `/__worklist/resolve`,
+so the pane sees one combined item. Of the four rules the guards hold
+you to, `version`, prose-only-in-the-draft and `begunAtMs` are detailed
+under *Schema field notes*; the other two:
+
+- **Ids are immutable and the order is the user's.** Keep the order you
+  read and add new items at the end. Removing an id reads as an
+  unauthorized prune and the host reverts the write.
+- **Default to the two-stage flow:** don't pre-mark a new item `applied`
+  unless the change is genuinely already on disk. `worklist.json`
+  changes only when metadata shifts; prose edits touch the draft alone.
+
+## What items represent, findings, and dropping
+
+**Worklist items represent repository changes.** A `proposed` item
+names a `file` (or `files`) plus `before` / `after` prose in
+`<state>/worklist-drafts/<id>.md`, describing what would change on
+disk. An `applied` item has those changes on disk awaiting the user's
+**Commit** — and so can a `proposed` item that has **begun** (started,
+not advanced): once its changes are on disk the pane
+offers Commit on it directly, `status` unchanged. Items exist to give
+the user explicit veto power over what lands in their repo.
+
+Investigation work does NOT belong in the worklist — checking whether
+a port is open or a server is running, restarting a process or a
+Docker container. That happens in chat: nothing to write, nothing to
+land. **If an investigation reveals nothing to commit, guide the user
+to Drop.** Do NOT call `mutate op:"advance"` — it produces a row with
+nothing to commit. Summarize the finding in chat ("checked X, Y, Z; the
+issue is runtime-only, no code change needed") and recommend the user
+click **Drop** on that item. Already advanced? Same recovery: explain,
+recommend Drop on the resulting row.
+
+**Drop removes the item, not the bytes — and orphaned lines land in
+someone else's commit.** Lines no item owns ride along with the next
+whole-file commit of a begun item declaring that file (disclosed as
+`unownedTaken`). When dropping an item that has **begun** and whose
+edits remain on disk, say so plainly first ("edits to `f` are still on
+disk — keep, revert, or stash?") and say which was chosen; prefer
+`git stash push -m "<item id> (dropped): <what>"` over discarding. This
+is also why you must not edit outside an authorized item: unauthorized
+edits don't merely skip the audit trail, they land in someone else's
+commit.
+
+**Write the finding into the draft before reporting it in chat.** Chat
+does not outlive the turn; the draft does. "No changes in this repo"
+collapses four situations with different right answers: never got to
+it (**Start again**), worked it and found nothing to change (**Drop**),
+found the item's premise **false** (**Drop**, and the draft's own
+claims must say they are wrong), or **done elsewhere**: a PR in another
+repo, a server change, a forge action (**Drop**, and the draft links
+where the work landed). Record in the draft which of the four it is:
+the premise that failed, what was verified, and what would make the
+item actionable again.
+
+## Talking to users: detail
+
+Fuller wording behind the core's *Talking to users* rules.
+
+- **Jargon.** "Inflight sentinel", "resolve/mutate", "PreToolUse hook",
+  "worklist authorization record" are internals. Talk about what the
+  user sees and does: "the Worklist tab", "click **Start** on the item", "the
+  spinner cleared". Use jargon only when asked about internals or when
+  pointing at a path they'll grep. Say "X is also changing this file",
+  "commit X first", "commit them together", never "entangled", "owns
+  lines" or `unownedTaken`, and skip counts the user can't act on.
+- **UI affordances.** Name the control ("Click the **Start** button";
+  also Start & commit, Commit, Drop, Send as chat instead, Push, Trust
+  this hook, Setup). Never say "send `approved: {...}`" or "paste the
+  structured approval payload", or describe the wire format.
+- **Narration.** Long-running work (builds, test suites, background
+  tasks) gets a status line when it starts and when it lands. This
+  doesn't conflict with terseness: drafts and commit messages carry the
+  full story; narration is the live one-line version.
+- **Pane prose** is formatted (Jon, 2026-12-04: "nicely formatted with
+  white space and list"): a hand-over brief, a decision candidate's
+  brief, a plan or an item draft is never one long paragraph.
+
+## Cite, don't gesture in full
+
+When referencing a file, route, or doc, name it
+(`<state>/worklist.json`, `/__worklist/resolve`,
+`.claude/bram-reference/diagnostics.md`) so the user can verify in one
+click. If you can't cite, say so. Local files go as links with absolute
+paths (§Presenting local files in `environment.md`).

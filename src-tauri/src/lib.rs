@@ -120090,13 +120090,22 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
         // pass through untouched rather than risk corrupting it.
         return http::Response::from_parts(parts, body);
     };
-    match insert_preview_shim(html) {
+    let project_origin = spawned_server_origin(app);
+    match insert_preview_shim(html, project_origin.as_deref()) {
         Some(new_html) => {
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app,
                     "target-scheme",
-                    &format!("op=preview-shim-injected rel={}", rel),
+                    &format!(
+                        "op=preview-shim-injected rel={} origin={}",
+                        rel,
+                        if project_origin.is_some() {
+                            "yes"
+                        } else {
+                            "no"
+                        }
+                    ),
                 );
             }
             let mut parts = parts;
@@ -120121,12 +120130,25 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
     }
 }
 
+// preview-shim-hmr-websocket: the spawned project server's origin
+// (`http://localhost:<port>`), for the shim to redirect a page-origin
+// websocket to. None when no server is spawned: a static root index.html
+// has nothing to redirect to.
+fn spawned_server_origin<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
+    let spawn_state = app.state::<SpawnedServerState>();
+    let spawned = spawn_state.0.lock().ok()?;
+    spawned
+        .as_ref()
+        .map(|s| format!("http://localhost:{}", s.config.port))
+}
+
 // Pure: finds the first genuine `<head` opening tag (case-insensitively,
 // and not a `<header` false match) and returns the document with the
-// preview shim's `<script>` tag inserted as its first child. `None` when
-// no `<head` tag is present -- the caller passes the body through
-// untouched in that case.
-fn insert_preview_shim(html: &str) -> Option<String> {
+// preview shim's `<script>` tag inserted as its first child, carrying the
+// project server's origin as `data-project-origin` when there is one
+// (preview-shim-hmr-websocket). `None` when no `<head` tag is present --
+// the caller passes the body through untouched in that case.
+fn insert_preview_shim(html: &str, project_origin: Option<&str>) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     let head_start =
         lower
@@ -120137,9 +120159,16 @@ fn insert_preview_shim(html: &str) -> Option<String> {
             })?;
     let close_rel = html[head_start..].find('>')?;
     let insert_at = head_start + close_rel + 1;
-    let mut out = String::with_capacity(html.len() + 64);
+    let mut out = String::with_capacity(html.len() + 128);
     out.push_str(&html[..insert_at]);
-    out.push_str("\n<script src=\"/__shell/preview-shim.js\"></script>");
+    out.push_str("\n<script src=\"/__shell/preview-shim.js\"");
+    if let Some(origin) = project_origin {
+        let escaped = origin.replace('&', "&amp;").replace('"', "&quot;");
+        out.push_str(" data-project-origin=\"");
+        out.push_str(&escaped);
+        out.push('"');
+    }
+    out.push_str("></script>");
     out.push_str(&html[insert_at..]);
     Some(out)
 }
@@ -124201,10 +124230,28 @@ mod preview_shim_tests {
 
     const SHIM_TAG: &str = "<script src=\"/__shell/preview-shim.js\"></script>";
 
+    // preview-shim-hmr-websocket: with a spawned project server the tag
+    // carries its origin for the shim's websocket redirect.
+    #[test]
+    fn carries_the_project_origin_when_given() {
+        let html = "<html><head><title>t</title></head><body></body></html>";
+        let out =
+            insert_preview_shim(html, Some("http://localhost:3000")).expect("should find <head>");
+        let expected = "<html><head>\n<script src=\"/__shell/preview-shim.js\" data-project-origin=\"http://localhost:3000\"></script><title>t</title></head><body></body></html>";
+        assert_eq!(out, expected);
+    }
+
+    #[test]
+    fn escapes_the_origin_for_the_attribute() {
+        let html = "<head></head>";
+        let out = insert_preview_shim(html, Some("http://a&b:1\"")).expect("should find <head>");
+        assert!(out.contains("data-project-origin=\"http://a&amp;b:1&quot;\""));
+    }
+
     #[test]
     fn inserts_right_after_head() {
         let html = "<html><head><title>t</title></head><body></body></html>";
-        let out = insert_preview_shim(html).expect("should find <head>");
+        let out = insert_preview_shim(html, None).expect("should find <head>");
         let expected = format!(
             "<html><head>\n{}<title>t</title></head><body></body></html>",
             SHIM_TAG
@@ -124215,7 +124262,7 @@ mod preview_shim_tests {
     #[test]
     fn handles_uppercase_head_with_attributes() {
         let html = "<html><HEAD lang=\"en\"><title>t</title></HEAD></html>";
-        let out = insert_preview_shim(html).expect("should find <HEAD lang=\"en\">");
+        let out = insert_preview_shim(html, None).expect("should find <HEAD lang=\"en\">");
         let expected = format!(
             "<html><HEAD lang=\"en\">\n{}<title>t</title></HEAD></html>",
             SHIM_TAG
@@ -124226,7 +124273,7 @@ mod preview_shim_tests {
     #[test]
     fn returns_none_with_no_head_tag() {
         let html = "<html><body>no head here</body></html>";
-        assert_eq!(insert_preview_shim(html), None);
+        assert_eq!(insert_preview_shim(html, None), None);
     }
 
     #[test]
@@ -124234,13 +124281,13 @@ mod preview_shim_tests {
         // <header> must not be mistaken for <head>; with no real <head> tag
         // this must still return None.
         let html = "<html><body><header>banner</header></body></html>";
-        assert_eq!(insert_preview_shim(html), None);
+        assert_eq!(insert_preview_shim(html, None), None);
     }
 
     #[test]
     fn leaves_rest_of_document_byte_identical() {
         let html = "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n</head>\n<body>hello</body>\n</html>\n";
-        let out = insert_preview_shim(html).expect("should find <head>");
+        let out = insert_preview_shim(html, None).expect("should find <head>");
         // Everything up to and including the inserted tag, then everything
         // after, must match the original byte-for-byte around the insertion
         // point -- i.e. removing the inserted tag reproduces the input.

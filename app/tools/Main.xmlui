@@ -308,6 +308,13 @@
       allowHtml="false"
       content="{window.__bramSetupInfoMarkdown()}" />
   </ModalDialog>
+  <!-- setup-ran-note: the files the Workflow choice's Setup wrote, by agent. -->
+  <ModalDialog id="setupRanDialog" title="What Setup wrote">
+    <Markdown
+      interpolateBindings="false"
+      allowHtml="false"
+      content="{window.__bramSetupRanDetailMarkdown(enhanceStatus.value)}" />
+  </ModalDialog>
 
   <ModalDialog
     id="voiceSetupDialog"
@@ -1342,6 +1349,34 @@
       label="Start a new session"
       size="xs"
       onClick="window.__bramSetupBannerNewSession(enhanceStatus.value, toast)" />
+    <Button
+      label="✕"
+      variant="ghost"
+      size="xs"
+      tooltip="Dismiss"
+      onClick="setupBannerDismissedAt = window.__bramMarkSetupBannerDismissed(enhanceStatus.value)" />
+  </HStack>
+  <!-- setup-ran-note: the Workflow choice ran Setup and the agent launched
+       after it, so the banner above has nothing to ask; this line says
+       Setup ran, as information beside whichever offer is current. The ⓘ
+       lists the files (setupRanDialog). Same dismissal stamp as the banner:
+       the two conditions exclude each other. -->
+  <HStack
+    when="{window.__bramSetupRanShows(enhanceStatus.value, setupBannerDismissedAt)}"
+    backgroundColor="$color-info-100"
+    padding="$space-2"
+    gap="$space-3"
+    verticalAlignment="center">
+    <!-- The ⓘ trails the sentence (Jon, 2026-12-09: "move the little-i to
+         the end of the message, not flush right"): the text takes its
+         content's width, capped so it wraps with room left for both
+         buttons, the ⓘ follows it, and the SpaceFiller pushes only the ✕
+         to the edge (https://www.xmlui.org/docs/howto/align-items-to-row-ends-with-spacefiller). -->
+    <Text fontSize="$fontSize-sm" overflowMode="flow" maxWidth="calc(100% - 6rem)">{window.__bramSetupRanNote(enhanceStatus.value, setupBannerDismissedAt)}</Text>
+    <Button icon="info" size="xs" variant="ghost"
+      tooltip="What Setup wrote"
+      onClick="setupRanDialog.open()" />
+    <SpaceFiller />
     <Button
       label="✕"
       variant="ghost"

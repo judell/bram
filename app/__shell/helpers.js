@@ -8706,6 +8706,85 @@ window.__bramSetupBannerNewSession = function (status, toastApi) {
 window.__bramMarkSetupBannerDismissed = function (status) {
   return (status && status.lastSetup && status.lastSetup.atMs) || 0;
 };
+// setup-ran-note (Jon, 2026-12-09, ~/cognitive-tours: "no setup offer ...
+// if not we should say why"): when the Workflow choice ran Setup and the
+// agent launched after it, the Setup banner rightly stays away (nothing to
+// reload), but nothing said Setup ran. This line does, as information
+// beside whichever offer is current, with a ⓘ for the files (Jon: "the
+// number begs an explanation, put it into a little-i info modal"). Shares
+// the banner's dismissal stamp: the two never show together. Reads only
+// its arguments.
+var __bramSetupRanAgents = [
+  { key: "claude", label: "Claude", test: function (p) { return p.indexOf("/.claude/") >= 0 || /\/claude\.md$/.test(p); } },
+  { key: "codex", label: "Codex", test: function (p) { return p.indexOf("/.codex/") >= 0 || /\/agents\.md$/.test(p); } },
+  { key: "opencode", label: "OpenCode", test: function (p) { return p.indexOf("/.opencode/") >= 0; } },
+  { key: "antigravity", label: "Antigravity", test: function (p) { return p.indexOf("/.agents/") >= 0; } },
+  { key: "bram", label: "Bram itself", test: function (p) { return p.indexOf("/.bram/") >= 0; } },
+];
+window.__bramSetupRanGroups = function (wrote) {
+  var paths = (Array.isArray(wrote) ? wrote : []).map(function (p) { return String(p).replace(/\\/g, "/"); });
+  // The project root is the longest directory prefix the paths share.
+  var root = "";
+  if (paths.length) {
+    var parts = paths[0].split("/");
+    for (var i = parts.length - 1; i > 0; i--) {
+      var cand = parts.slice(0, i).join("/") + "/";
+      if (paths.every(function (p) { return p.indexOf(cand) === 0; })) { root = cand; break; }
+    }
+  }
+  var groups = __bramSetupRanAgents.map(function (a) { return { key: a.key, label: a.label, files: [] }; });
+  var other = { key: "other", label: "Other", files: [] };
+  paths.forEach(function (p) {
+    var rel = root ? p.slice(root.length) : p;
+    var lower = "/" + p.toLowerCase();
+    for (var j = 0; j < __bramSetupRanAgents.length; j++) {
+      if (__bramSetupRanAgents[j].test(lower)) { groups[j].files.push(rel); return; }
+    }
+    other.files.push(rel);
+  });
+  groups.push(other);
+  return groups.filter(function (g) { return g.files.length; });
+};
+window.__bramSetupRanShows = function (status, dismissedAt) {
+  var s = status || {};
+  var last = s.lastSetup;
+  var launched = s.agentLaunchedAtMs || 0;
+  if (!last || last.source !== "mode" || !last.atMs || !launched || launched <= last.atMs) return false;
+  return !(dismissedAt && dismissedAt === last.atMs);
+};
+window.__bramSetupRanNote = function (status, dismissedAt) {
+  if (!window.__bramSetupRanShows(status, dismissedAt)) return "";
+  var s = status || {};
+  var wrote = Array.isArray(s.lastSetup.wrote) ? s.lastSetup.wrote : [];
+  var agents = window.__bramSetupRanGroups(wrote)
+    .filter(function (g) { return g.key !== "bram" && g.key !== "other"; })
+    .map(function (g) { return g.label; });
+  var list = agents.length > 1
+    ? agents.slice(0, -1).join(", ") + " and " + agents[agents.length - 1]
+    : agents.join("");
+  var who = window.__bramProviderKey(s.activeProvider) ? window.__bramProviderLabel(s.activeProvider) : "The agent";
+  var n = wrote.length;
+  return "Setup ran when you chose Workflow: " + n + (n === 1 ? " file" : " files") +
+    (list ? " for " + list : "") + ". " + who + " started after it, so no new session is needed.";
+};
+window.__bramSetupRanDetailMarkdown = function (status) {
+  var s = status || {};
+  var last = s.lastSetup || {};
+  var wrote = Array.isArray(last.wrote) ? last.wrote : [];
+  var lines = [
+    "Setup wrote **" + wrote.length + (wrote.length === 1 ? " file" : " files") + "** into this project when you chose Workflow: " +
+    "the working conventions and reference notes each agent reads, each agent's hooks and settings so Bram's Worklist gate applies to it, " +
+    "and Bram's own state folder. Each agent reads only its own; the rest are inert to it. Nothing is committed until you say so.",
+    "",
+  ];
+  window.__bramSetupRanGroups(wrote).forEach(function (g) {
+    lines.push("**" + g.label + "** (" + g.files.length + ")");
+    lines.push("");
+    g.files.forEach(function (f) { lines.push("- `" + f + "`"); });
+    lines.push("");
+  });
+  return lines.join("\n");
+};
 // freestyle-mode-pane: choose the folder's mode. POST /__mode {mode} through
 // the runEnhanceSetup pane action (Main.xmlui's ChangeListener refetches
 // enhanceStatus when it lands; for workflow the answer's `ran` feeds

@@ -136,10 +136,18 @@
     <VStack width="100%" gap="0">
     <!-- misaddressed-feedback-resends-as-chat: one click unticks the item,
          resends the message as chat, and notes the record. -->
+    <!-- composer-ask-rows-wrap: a row of contiguous things (Jon, 2026-12-09),
+         so the row is only as wide as its content and the label runs straight
+         into the buttons; when the label doesn't fit, it (the one star-sized
+         child) shrinks and wraps while the buttons keep their place and their
+         centering (docs/developing-bram.md, Rows wrap). Not wrapContent: a
+         wrapping HStack is a FlowLayout, which lost the vertical centering;
+         not width="100%" with a star label: that pushed the buttons to the far
+         edge. https://www.xmlui.org/docs/layout -->
     <HStack when="{window.__bramMisaddressedLabel(misaddressed.value)}"
-      automationId="composer-misaddressed" width="100%" gap="$space-2"
+      automationId="composer-misaddressed" width="fit-content" maxWidth="100%" gap="$space-2"
       verticalAlignment="center" paddingLeft="3rem">
-      <Text fontSize="$fontSize-sm" color="$textColor-secondary"
+      <Text width="*" fontSize="$fontSize-sm" color="$textColor-secondary"
         value="{window.__bramMisaddressedLabel(misaddressed.value)}" />
       <!-- misaddressed-chat-resends-as-feedback: the same row serves both
            directions; the flag's kind picks the words. -->
@@ -160,9 +168,11 @@
          before. Same row shape as the misaddressed offer above
          (https://www.xmlui.org/docs/reference/components/HStack). -->
     <HStack when="{multiAsk}"
-      automationId="composer-multi-ask" width="100%" gap="$space-2"
+      automationId="composer-multi-ask" width="fit-content" maxWidth="100%" gap="$space-2"
       verticalAlignment="center" paddingLeft="3rem">
-      <Text fontSize="$fontSize-sm" color="$textColor-secondary"
+      <!-- composer-ask-rows-wrap: the same shape as the row above; the
+           question names every ticked item and wraps when it must. -->
+      <Text width="*" fontSize="$fontSize-sm" color="$textColor-secondary"
         value="{window.__bramComposerMultiAskLabel(w2Sel.value || [])}" />
       <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], false)}">
         <Button label="{window.__bramComposerMultiFeedbackLabel(w2Sel.value || [])}"

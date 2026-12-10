@@ -359,11 +359,15 @@ pub fn bash_names_user_mode_record(command: &str) -> bool {
 /// `.gitignore` whose content is exactly `*` (`ensure_new_state_dir`, the
 /// demo hydrator). A `.bram/` without either belongs to something else (a
 /// CodeExam index, say) and is never adopted. This is the one rule: the
-/// host's `is_bram_state_dir` calls it.
+/// host's `is_bram_state_dir` calls it. A folder carrying an unfinished
+/// uninstall's note (`is_uninstall_leftover`) is not Bram's whatever markers
+/// survived the aborted deletion: the user asked for it to go, and adopting
+/// it would write into it again.
 pub fn is_bram_state_dir(root: &Path) -> bool {
     let dir = root.join(STATE_DIR_NEW);
-    dir.join(".migrated-from").exists()
-        || std::fs::read_to_string(dir.join(".gitignore")).is_ok_and(|s| s.trim() == "*")
+    !dir.join(UNINSTALL_INCOMPLETE).is_file()
+        && (dir.join(".migrated-from").exists()
+            || std::fs::read_to_string(dir.join(".gitignore")).is_ok_and(|s| s.trim() == "*"))
 }
 
 /// judell/bram#522: the pure half of `is_unmarked_bram_dir`. `names` are the
@@ -393,15 +397,38 @@ fn is_os_junk(name: &str) -> bool {
     name == ".DS_Store" || name.starts_with("._") || lower == "thumbs.db" || lower == "desktop.ini"
 }
 
+/// uninstall-quit-and-hold-fixes: the note an Uninstall's quit-time deletion
+/// writes into `.bram/` when it can't finish (`uninstall::IncompleteNote`).
+pub const UNINSTALL_INCOMPLETE: &str = ".uninstall-incomplete";
+
+/// Whether `dir/.bram` is what an unfinished uninstall left: it carries the
+/// note. The note outranks the markers (`is_bram_state_dir` is false for it;
+/// `remove_dir_all` stops at its first error, so `.migrated-from` or the
+/// `.gitignore` can survive the walk) and the unmarked rule (a leftover with
+/// drafts also looks unmarked), so the pane offers to finish the removal
+/// instead of adopting the folder or offering "Mark it as Bram's", either of
+/// which would keep what the user asked to delete. Not for `~/.bram`; callers
+/// check the home folder.
+pub fn is_uninstall_leftover(root: &Path) -> bool {
+    let dir = root.join(STATE_DIR_NEW);
+    dir.is_dir() && dir.join(UNINSTALL_INCOMPLETE).is_file()
+}
+
 /// Whether `dir/.bram` is Bram's own folder that lost its marker (an older
 /// Bram adopted a bare `.bram/`): no marker, but everything in it is Bram's
 /// and some of it is real state. `is_bram_state_dir` stays false for it, so
 /// Bram still never adopts it unasked; the user confirms with "Mark it as
 /// Bram's". A `.gitignore` that isn't exactly `*` counts as foreign (Bram
-/// never wrote it). Not for `~/.bram`; callers check the home folder.
+/// never wrote it). An unfinished uninstall's leftover is not this
+/// (`is_uninstall_leftover`). Not for `~/.bram`; callers check the home
+/// folder.
 pub fn is_unmarked_bram_dir(root: &Path) -> bool {
     let dir = root.join(STATE_DIR_NEW);
-    if !dir.is_dir() || is_bram_state_dir(root) || dir.join(".gitignore").exists() {
+    if !dir.is_dir()
+        || is_bram_state_dir(root)
+        || dir.join(".gitignore").exists()
+        || is_uninstall_leftover(root)
+    {
         return false;
     }
     let Ok(read) = std::fs::read_dir(&dir) else {
@@ -450,6 +477,9 @@ fn foreign_dot_bram_hint(root: &Path) -> Option<String> {
     let dot = root.join(STATE_DIR_NEW);
     if !dot.is_dir() || is_bram_state_dir(root) || is_home(root, home_dir().as_deref()) {
         return None;
+    }
+    if is_uninstall_leftover(root) {
+        return Some("\n  - Bram was uninstalled from this project, but part of its .bram/ folder is still here, so Bram hasn't started on this project and there is no worklist to cover this. The user can click \"Finish removing it\" in the banner (uninstall-quit-and-hold-fixes).".to_string());
     }
     if is_unmarked_bram_dir(root) {
         return Some("\n  - This project's .bram/ folder looks like Bram's own but is missing its marker, so Bram hasn't started on this project and there is no worklist to cover this. The user can click \"Mark it as Bram's\" in the banner (judell/bram#522).".to_string());
@@ -10800,6 +10830,39 @@ mod state_dir_tests {
         // Marking refuses a foreign folder and writes nothing.
         assert!(mark_unmarked_bram_dir(&root).is_err());
         assert!(!root.join(".bram/.gitignore").exists());
+    }
+
+    #[test]
+    fn uninstall_leftover_is_told_from_unmarked_and_foreign() {
+        // uninstall-quit-and-hold-fixes: the note makes the folder a leftover,
+        // not an older Bram's folder, whatever else is in it.
+        let root = unmarked_fixture("leftover", &["worklist.json"], &["worklist-drafts"]);
+        assert!(is_unmarked_bram_dir(&root));
+        assert!(!is_uninstall_leftover(&root));
+        std::fs::write(root.join(".bram").join(UNINSTALL_INCOMPLETE), "{}").unwrap();
+        assert!(is_uninstall_leftover(&root));
+        assert!(!is_unmarked_bram_dir(&root));
+        assert!(mark_unmarked_bram_dir(&root).is_err());
+        // A marker that survived the aborted walk doesn't make it Bram's
+        // again: the note outranks both markers (seen live: `.migrated-from`
+        // survived while `.gitignore` went, bram-next-demo 2026-12-09).
+        std::fs::write(root.join(".bram/.migrated-from"), "resources\n").unwrap();
+        assert!(is_uninstall_leftover(&root));
+        assert!(!is_bram_state_dir(&root));
+        assert!(!has_state_dir(&root));
+        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
+        assert!(is_uninstall_leftover(&root));
+        assert!(!is_bram_state_dir(&root));
+        // Without the note, the markers rule as before.
+        std::fs::remove_file(root.join(".bram").join(UNINSTALL_INCOMPLETE)).unwrap();
+        assert!(!is_uninstall_leftover(&root));
+        assert!(is_bram_state_dir(&root));
+        // The guard's hint names the button.
+        let _ = std::fs::remove_file(root.join(".bram/.gitignore"));
+        let _ = std::fs::remove_file(root.join(".bram/.migrated-from"));
+        std::fs::write(root.join(".bram").join(UNINSTALL_INCOMPLETE), "{}").unwrap();
+        let hint = foreign_dot_bram_hint(&root).unwrap_or_default();
+        assert!(hint.contains("Finish removing it"), "{hint}");
     }
 
     #[test]

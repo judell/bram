@@ -34582,6 +34582,21 @@ fn wait_for_port(port: u16, total_ms: u64) -> bool {
 // service workers (XMLUI's apiInterceptor, MSW) won't rebind cleanly, so we
 // log a warning telling the user to restart.
 fn handle_project_config_reload<R: tauri::Runtime>(app_handle: &AppHandle<R>, proj_root: &Path) {
+    // uninstall-quit-and-hold-fixes: a quitting Bram respawns nothing (the
+    // exit path has just emptied the server state, which this function would
+    // read as "config has a server, state has none"), and a held start
+    // writes nothing in the repo.
+    if quitting() {
+        eprintln!("[server] op=reload-skipped reason=quitting");
+        return;
+    }
+    if let Some(obstacle) = state_hold() {
+        eprintln!(
+            "[server] op=reload-skipped reason=state-held obstacle={}",
+            obstacle
+        );
+        return;
+    }
     let new_cfg = load_project_config(proj_root);
     let new_server = new_cfg.as_ref().and_then(|c| c.server.as_ref()).cloned();
 
@@ -47326,7 +47341,15 @@ fn handle_uninstall<R: tauri::Runtime>(
     root: &Path,
 ) -> (u16, &'static str, Vec<u8>) {
     let outside = uninstall_outside_records(app, root);
-    let report = uninstall::run(root, &bram_state_dir(root), &outside, true);
+    // For the leftover note, should the quit-time deletion not finish.
+    let safekeeping_to = safekeeping_view(root).last.map(|l| l.to);
+    let report = uninstall::run(
+        root,
+        &bram_state_dir(root),
+        &outside,
+        safekeeping_to.as_deref(),
+        true,
+    );
     append_bram_trace_line(
         app,
         "uninstall",
@@ -73624,6 +73647,7 @@ fn foreign_dot_bram(root: &Path) -> bool {
         && !home_dir().is_some_and(|home| path_is_home_dir(root, &home))
         && !is_bram_state_dir(root)
         && !is_unmarked_bram_dir(root)
+        && !is_uninstall_leftover(root)
 }
 
 // judell/bram#522: a `.bram/` with no marker whose every entry is Bram's and
@@ -73632,6 +73656,14 @@ fn foreign_dot_bram(root: &Path) -> bool {
 fn is_unmarked_bram_dir(root: &Path) -> bool {
     !home_dir().is_some_and(|home| path_is_home_dir(root, &home))
         && guard_policy::is_unmarked_bram_dir(root)
+}
+
+// uninstall-quit-and-hold-fixes: a `.bram/` that an Uninstall's quit-time
+// deletion couldn't finish, carrying its `.uninstall-incomplete` note. Held
+// like a foreign one, but the pane offers "Finish removing it".
+fn is_uninstall_leftover(root: &Path) -> bool {
+    !home_dir().is_some_and(|home| path_is_home_dir(root, &home))
+        && guard_policy::is_uninstall_leftover(root)
 }
 
 // Bram's `.bram/` is on disk at `root` (and `root` isn't the home folder).
@@ -73806,6 +73838,9 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned(".target-server-pid", File),
         // The mixed-folder answer (STATE_MOVE_REL), read by the next startup.
         owned(".state-move", File),
+        // uninstall-quit-and-hold-fixes: an unfinished uninstall's note, so
+        // the leftover still reads as Bram's and the next deletion takes it.
+        owned(guard_policy::UNINSTALL_INCOMPLETE, File),
         seeded(".claude/bram-conventions.md", File),
         seeded(".claude/bram-reference", Dir),
         seeded(".claude/settings.json", File),
@@ -74394,6 +74429,8 @@ fn state_dir_plan(root: &Path) -> serde_json::Value {
         "foreignDotBram": foreign_dot_bram(root),
         // judell/bram#522: Bram's own `.bram/`, minus its marker.
         "unmarkedBram": is_unmarked_bram_dir(root),
+        // uninstall-quit-and-hold-fixes: what an unfinished uninstall left.
+        "uninstallLeftover": is_uninstall_leftover(root),
         "wouldMove": would_move,
         "foreign": foreign,
         "tracked": {
@@ -74453,6 +74490,19 @@ fn startup_rollback_failed() -> bool {
 // reads as no hold, which is what every pre-mover caller saw before.
 static STATE_HOLD: std::sync::OnceLock<Option<StateHoldObstacle>> = std::sync::OnceLock::new();
 
+// uninstall-quit-and-hold-fixes: set at the top of `shutdown_children`, before
+// anything is killed. Once quit has begun, nothing in Bram spawns a server or
+// reacts to the state folder changing: the watcher's config reload used to
+// respawn the project server the exit path had just killed (the deletion of
+// `.bram/settings.json` read as a config change), and the respawn recreated
+// `bram-traces/target-server.log` inside the folder Uninstall was deleting
+// (cognitive-tours, 2026-12-09: `Directory not empty`).
+static QUITTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn quitting() -> bool {
+    QUITTING.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 fn state_hold() -> Option<StateHoldObstacle> {
     STATE_HOLD.get().copied().flatten()
 }
@@ -74469,6 +74519,10 @@ enum StateHoldObstacle {
     TrackedBramFiles,
     ForeignDotBram,
     UnmarkedBram,
+    /// uninstall-quit-and-hold-fixes: a `.bram/` an Uninstall's quit-time
+    /// deletion couldn't finish, with its `.uninstall-incomplete` note. The
+    /// pane offers "Finish removing it".
+    UninstallLeftover,
     Mixed,
     LiveClaim,
     RollbackFailed,
@@ -74486,6 +74540,7 @@ impl StateHoldObstacle {
             Self::TrackedBramFiles => "tracked-bram-files",
             Self::ForeignDotBram => "foreign-dot-bram",
             Self::UnmarkedBram => "unmarked-bram",
+            Self::UninstallLeftover => "uninstall-leftover",
             Self::Mixed => "mixed",
             Self::LiveClaim => "live-claim",
             Self::RollbackFailed => "rollback-failed",
@@ -74504,6 +74559,7 @@ impl StateHoldObstacle {
             "tracked-bram-files" => Self::TrackedBramFiles,
             "foreign-dot-bram" => Self::ForeignDotBram,
             "unmarked-bram" => Self::UnmarkedBram,
+            "uninstall-leftover" => Self::UninstallLeftover,
             "mixed" => Self::Mixed,
             "live-claim" => Self::LiveClaim,
             "rollback-failed" => Self::RollbackFailed,
@@ -74624,6 +74680,9 @@ fn state_hold_obstacle(
         StateMigrateOutcome::Skipped("unmarked-bram") => {
             return Some(StateHoldObstacle::UnmarkedBram)
         }
+        StateMigrateOutcome::Skipped("uninstall-leftover") => {
+            return Some(StateHoldObstacle::UninstallLeftover)
+        }
         StateMigrateOutcome::SelectiveFailed {
             rolled_back: false, ..
         } => return Some(StateHoldObstacle::RollbackFailed),
@@ -74684,7 +74743,7 @@ fn state_hold_status(root: Option<&Path>, obstacle: StateHoldObstacle) -> serde_
     let Some(root) = root else {
         return serde_json::json!({ "obstacle": obstacle });
     };
-    serde_json::json!({
+    let mut v = serde_json::json!({
         "obstacle": obstacle,
         "retry": state_dir_retry(root, unix_now_ms(), startup_rollback_failed()),
         "trackedFiles": if obstacle == StateHoldObstacle::TrackedBramFiles {
@@ -74692,7 +74751,18 @@ fn state_hold_status(root: Option<&Path>, obstacle: StateHoldObstacle) -> serde_
         } else {
             Vec::new()
         },
-    })
+    });
+    // uninstall-quit-and-hold-fixes: the banner names what remains and where
+    // the safekeeping copy went, from the leftover's own note.
+    if obstacle == StateHoldObstacle::UninstallLeftover {
+        let note = uninstall::read_incomplete_note(&root.join(BRAM_STATE_DIR_NEW));
+        v["remaining"] = serde_json::json!(note
+            .as_ref()
+            .map(|n| n.remaining.clone())
+            .unwrap_or_default());
+        v["safekeepingTo"] = serde_json::json!(note.and_then(|n| n.safekeeping_to));
+    }
+    v
 }
 
 // Call (c): at startup a claim file is leftover state, not live work, unless
@@ -75084,6 +75154,36 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
             );
         }
     }
+    // uninstall-quit-and-hold-fixes: the banner's "Finish removing it". The
+    // predicate is re-checked, so a folder without the note is never deleted;
+    // nothing of Bram's runs in the folder under a hold, so one walk suffices.
+    if held == Some(StateHoldObstacle::UninstallLeftover) {
+        let dir = root.join(BRAM_STATE_DIR_NEW);
+        let finished = if is_uninstall_leftover(root) {
+            std::fs::remove_dir_all(&dir).map_err(|e| e.to_string())
+        } else {
+            Err("not-uninstall-leftover".to_string())
+        };
+        let line = format!(
+            "op=finish-uninstall result={}",
+            match &finished {
+                Ok(()) => "ok".to_string(),
+                Err(e) => format!("failed error={}", e),
+            }
+        );
+        // A held start has no trace file: stderr instead.
+        eprintln!("[state-migrate] {}", line);
+        if let Err(e) = finished {
+            trace(409);
+            return (
+                409,
+                JSON,
+                serde_json::json!({ "ok": false, "error": e })
+                    .to_string()
+                    .into_bytes(),
+            );
+        }
+    }
     let record_move = (offered && needs_choice) || held == Some(StateHoldObstacle::Mixed);
     if record_move {
         if let Err(e) = write_state_move_decision(root, "move", now) {
@@ -75322,8 +75422,13 @@ fn state_migrate_eligibility_with(
         // judell/bram#469: only Bram's own `.bram/` means the move is done.
         // judell/bram#522: Bram's own folder without its marker is held
         // too, but as its own obstacle (the user marks it, not renames it).
+        // uninstall-quit-and-hold-fixes: a leftover from an unfinished
+        // uninstall is its own obstacle, checked first (it may also look
+        // unmarked), so the pane offers to finish rather than to keep.
         return Err(if is_bram_state_dir(root) {
             "already-moved"
+        } else if is_uninstall_leftover(root) {
+            "uninstall-leftover"
         } else if is_unmarked_bram_dir(root) {
             "unmarked-bram"
         } else {
@@ -101363,7 +101468,7 @@ fn route_request<R: tauri::Runtime>(
         };
         let plan = uninstall::last_report().unwrap_or_else(|| {
             let outside = uninstall_outside_records(app, &root);
-            uninstall::run(&root, &bram_state_dir(&root), &outside, false)
+            uninstall::run(&root, &bram_state_dir(&root), &outside, None, false)
         });
         return match serde_json::to_vec(&plan) {
             Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
@@ -111416,6 +111521,61 @@ mod worklist_authorization_tests {
     }
 
     #[test]
+    fn uninstall_leftover_is_held_before_unmarked_bram() {
+        // uninstall-quit-and-hold-fixes: a half-deleted `.bram/` with the
+        // note also looks unmarked (drafts, no marker); the note wins.
+        let root = state_dir_plan_temp_root();
+        let dot = root.join(super::BRAM_STATE_DIR_NEW);
+        std::fs::create_dir_all(dot.join("worklist-drafts")).unwrap();
+        std::fs::write(dot.join("worklist-drafts/a.md"), "# a").unwrap();
+        assert!(super::is_unmarked_bram_dir(&root));
+        std::fs::write(
+            dot.join(super::guard_policy::UNINSTALL_INCOMPLETE),
+            r#"{"atMs":1,"error":"Directory not empty","remaining":["worklist-drafts"],"safekeepingTo":"/safe"}"#,
+        )
+        .unwrap();
+        // The mover's marker survived the aborted walk (seen live): still a
+        // leftover, never adopted.
+        std::fs::write(dot.join(".migrated-from"), "resources\n").unwrap();
+        assert!(super::is_uninstall_leftover(&root));
+        assert!(!super::is_unmarked_bram_dir(&root));
+        assert!(!super::foreign_dot_bram(&root));
+        assert!(!super::is_bram_state_dir(&root));
+        assert!(!super::bram_state_dir_exists(&root));
+        assert_eq!(
+            super::state_migrate_eligibility(&root, 0).err(),
+            Some("uninstall-leftover")
+        );
+        let plan = super::state_dir_plan(&root);
+        assert_eq!(plan["uninstallLeftover"], true);
+        assert_eq!(plan["unmarkedBram"], false);
+        assert_eq!(plan["foreignDotBram"], false);
+        let facts = super::StateHoldFacts {
+            project_ok: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            super::state_hold_obstacle(
+                &super::StateMigrateOutcome::Skipped("uninstall-leftover"),
+                &facts
+            ),
+            Some(super::StateHoldObstacle::UninstallLeftover)
+        );
+        assert_eq!(
+            super::StateHoldObstacle::from_code("uninstall-leftover"),
+            super::StateHoldObstacle::UninstallLeftover
+        );
+        let status =
+            super::state_hold_status(Some(&root), super::StateHoldObstacle::UninstallLeftover);
+        assert_eq!(status["obstacle"], "uninstall-leftover");
+        assert_eq!(status["remaining"], serde_json::json!(["worklist-drafts"]));
+        assert_eq!(status["safekeepingTo"], "/safe");
+        // The note is one of Bram's entries, so the leftover isn't foreign.
+        assert!(super::state_dir_entry_for(super::guard_policy::UNINSTALL_INCOMPLETE).is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn unmarked_bram_dot_dir_is_held_as_its_own_obstacle() {
         // judell/bram#522: Bram's own `.bram/` from an older version.
         let root = state_dir_plan_temp_root();
@@ -121345,7 +121505,24 @@ pub fn run() {
             // gets spliced into the iframe URL so the browser's own
             // relative-URL resolution produces clean sub-resource
             // paths that pass through the proxy unchanged.
-            let (right_pane_url, right_pane_upstream) = if let Some(cfg) = project_cfg.as_ref().and_then(|c| c.server.as_ref()) {
+            // uninstall-quit-and-hold-fixes: a held start spawns no server
+            // and writes no log or sidecar in the repo (it used to, under the
+            // legacy resources/ name: cognitive-tours, 2026-12-09). The pane
+            // shows the hold's banner; the app pane falls back as for a
+            // project with no server block.
+            let server_cfg = project_cfg.as_ref().and_then(|c| c.server.as_ref());
+            let server_cfg = match (server_cfg, state_hold()) {
+                (Some(_), Some(obstacle)) => {
+                    eprintln!(
+                        "[bram] op=autostart-held reason=state-held what=server obstacle={} root={}",
+                        obstacle,
+                        determine_project_root().display()
+                    );
+                    None
+                }
+                (cfg, _) => cfg,
+            };
+            let (right_pane_url, right_pane_upstream) = if let Some(cfg) = server_cfg {
                 let external_origin = format!("http://localhost:{}/", cfg.port);
                 let right_pane_external = {
                     let path = if cfg.path.starts_with('/') {
@@ -121503,7 +121680,7 @@ pub fn run() {
                     // port, so no guard or plugin finds this instance.
                     eprintln!(
                         "[bram] op=refuse-scaffold reason=state-held obstacle={} root={} — \
-                         Bram's state is still in resources/; port files not written",
+                         the start is held; port files not written",
                         obstacle,
                         proj.display()
                     );
@@ -122550,6 +122727,15 @@ pub fn run() {
                         is_project_config_path(&p)
                     });
                     if is_config_event {
+                        // uninstall-quit-and-hold-fixes: the deletion of
+                        // `.bram/settings.json` at quit is not a config change.
+                        if quitting() {
+                            trace_dispatch("skip", &[("reason", "quitting".to_string())]);
+                            // The trace is retired by now under an uninstall:
+                            // stderr keeps the record.
+                            eprintln!("[project-config] op=skipped reason=quitting");
+                            continue;
+                        }
                         if last_config_emit.elapsed() < Duration::from_millis(300) {
                             trace_dispatch("skip", &[("reason", "config-debounce-300ms".to_string())]);
                             continue;
@@ -122738,6 +122924,9 @@ pub fn run() {
 // `kill` orphaned everything below). Each part take()s its state, so
 // whichever path runs first does the work and the rest are no-ops.
 fn shutdown_children<R: tauri::Runtime>(app: &AppHandle<R>, via: &str) {
+    // uninstall-quit-and-hold-fixes: first of all, so no reload or spawn
+    // runs while the rest of this function kills and deletes.
+    QUITTING.store(true, std::sync::atomic::Ordering::SeqCst);
     // launch-stop-at-quit: first, while the project and its log are intact.
     stop_launch_run_at_quit(app, via);
     {

@@ -84,6 +84,7 @@ resources/.worklist-wait.json
 resources/.target-server-pid
 resources/.settings-note
 resources/.state-move
+resources/.uninstall-incomplete
 
 # issue-229 lean audit ledger: machine-local, append-only record of
 # authorization decisions and Bram-gated commits. Untracked by design —

@@ -113,6 +113,22 @@ class StateDirTests(unittest.TestCase):
         (dot / "index-1.json").write_text("{}\n")
         self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
 
+    def test_uninstall_leftover_is_its_own_case(self) -> None:
+        # uninstall-quit-and-hold-fixes: the note wins over "unmarked".
+        dot = self._dot(["worklist.json"], ["worklist-drafts"])
+        self.assertTrue(bram_state.is_unmarked_bram_dir(self.root))
+        self.assertFalse(bram_state.is_uninstall_leftover(self.root))
+        (dot / bram_state.UNINSTALL_INCOMPLETE).write_text("{}\n")
+        self.assertTrue(bram_state.is_uninstall_leftover(self.root))
+        self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
+        # A marker that survived the aborted deletion doesn't make it Bram's.
+        (dot / ".migrated-from").write_text("resources\n")
+        self.assertTrue(bram_state.is_uninstall_leftover(self.root))
+        self.assertFalse(bram_state.is_bram_state_dir(self.root))
+        (dot / bram_state.UNINSTALL_INCOMPLETE).unlink()
+        self.assertFalse(bram_state.is_uninstall_leftover(self.root))
+        self.assertTrue(bram_state.is_bram_state_dir(self.root))
+
     def test_unmarked_bram_needs_real_state(self) -> None:
         self._dot([".bram-port"], ["bram-traces"])
         self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))

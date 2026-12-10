@@ -36,8 +36,12 @@ def _is_home(root: Path) -> bool:
 def is_bram_state_dir(root: Path | str) -> bool:
     """Is `<root>/.bram` Bram's (#469)? Every folder Bram makes carries
     `.migrated-from` or a `.gitignore` of exactly `*`; a `.bram/` with
-    neither belongs to something else (the host then holds the start)."""
+    neither belongs to something else (the host then holds the start). A
+    folder carrying an unfinished uninstall's note is not Bram's whatever
+    markers survived (`is_uninstall_leftover`)."""
     dot = Path(root) / STATE_DIR_NEW
+    if (dot / UNINSTALL_INCOMPLETE).is_file():
+        return False
     if (dot / ".migrated-from").exists():
         return True
     try:
@@ -72,7 +76,10 @@ _BRAM_DOTFILES = (
     ".worklist-direct-edit.json", ".codex-reload-target.json",
     ".pending-session-title.json", ".host-notes.json", ".needs-you-dismissed.json",
     ".turn-context.json", ".worklist-wait.json", ".target-server-pid", ".state-move",
+    ".uninstall-incomplete",
 )
+# uninstall-quit-and-hold-fixes: the note an unfinished uninstall leaves.
+UNINSTALL_INCOMPLETE = ".uninstall-incomplete"
 
 
 def _is_bram_entry(name: str) -> bool:
@@ -92,14 +99,28 @@ def _is_os_junk(name: str) -> bool:
     )
 
 
+def is_uninstall_leftover(root: Path | str) -> bool:
+    """Is `<root>/.bram` what an unfinished uninstall left, carrying
+    `.uninstall-incomplete`? The note outranks the markers and the unmarked
+    rule. Mirror of `is_uninstall_leftover` in guard_policy.rs."""
+    dot = Path(root) / STATE_DIR_NEW
+    return dot.is_dir() and (dot / UNINSTALL_INCOMPLETE).is_file()
+
+
 def is_unmarked_bram_dir(root: Path | str) -> bool:
     """Is `<root>/.bram` Bram's own folder that lost its marker (#522)? No
     marker, but every entry is one of Bram's and at least one is real state
     (the board, its drafts, the approval record). Any other entry, or a
-    `.gitignore` that isn't the marker, keeps it foreign. Mirror of
-    `is_unmarked_bram_dir` in guard_policy.rs."""
+    `.gitignore` that isn't the marker, keeps it foreign; an unfinished
+    uninstall's leftover is its own case. Mirror of `is_unmarked_bram_dir` in
+    guard_policy.rs."""
     dot = Path(root) / STATE_DIR_NEW
-    if not dot.is_dir() or is_bram_state_dir(root) or (dot / ".gitignore").exists():
+    if (
+        not dot.is_dir()
+        or is_bram_state_dir(root)
+        or (dot / ".gitignore").exists()
+        or is_uninstall_leftover(root)
+    ):
         return False
     try:
         names = [e.name for e in dot.iterdir()]

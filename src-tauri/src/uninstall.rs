@@ -25,7 +25,10 @@
 //!   History goes with it: Safekeeping is how to keep a copy (Jon,
 //!   2026-12-08: "just wipe history, the safekeeping / restore can bring it
 //!   back"). That also removes the runtime dot files whose authorization
-//!   record alone reads as workflow (`resolve_folder_mode`).
+//!   record alone reads as workflow (`resolve_folder_mode`). A deletion
+//!   that can't finish (one retry) leaves `.uninstall-incomplete` in the
+//!   leftover, and the next launch's banner offers to finish it
+//!   (uninstall-quit-and-hold-fixes).
 //! - **Nothing is committed.** Edits to tracked files are left as a diff.
 //! - **Refused** while an item is started or applied, while a turn holds a
 //!   claim, and in Bram's own source repo.
@@ -73,6 +76,33 @@ struct Pending {
     state_dir: PathBuf,
     /// Bram's records of this repo kept outside it, under its app folders.
     outside: Vec<PathBuf>,
+    /// Where Safekeeping last copied this repo, for the leftover note.
+    safekeeping_to: Option<String>,
+}
+
+/// `.bram/.uninstall-incomplete` (uninstall-quit-and-hold-fixes): written
+/// when the quit-time deletion of the state folder didn't finish, so the next
+/// launch can say so instead of reading the leftover as a folder from an
+/// older Bram (judell/bram#522's banner). Lives in the leftover itself: the
+/// per-repo records under `~/.bram` are deleted by the same uninstall, and the
+/// host already reads this folder at launch.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct IncompleteNote {
+    pub at_ms: i64,
+    /// The deletion's error, as the OS gave it.
+    pub error: String,
+    /// The folder's top-level entries after the failed deletion.
+    pub remaining: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub safekeeping_to: Option<String>,
+}
+
+/// The note in `state_dir`, when a failed deletion left one.
+pub(crate) fn read_incomplete_note(state_dir: &Path) -> Option<IncompleteNote> {
+    let text =
+        std::fs::read_to_string(state_dir.join(crate::guard_policy::UNINSTALL_INCOMPLETE)).ok()?;
+    serde_json::from_str(&text).ok()
 }
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq)]
@@ -551,7 +581,13 @@ fn user_files(root: &Path, steps: &[Step]) -> (Vec<String>, usize) {
 /// worklist state, the last session, the startup greeting, the spending
 /// ledger), which only the caller can locate. They go at quit with the state
 /// folder, so a later launch finds nothing of this repo's past.
-pub(crate) fn run(root: &Path, state_dir: &Path, outside: &[PathBuf], apply: bool) -> Plan {
+pub(crate) fn run(
+    root: &Path,
+    state_dir: &Path,
+    outside: &[PathBuf],
+    safekeeping_to: Option<&str>,
+    apply: bool,
+) -> Plan {
     let refusals = refusals(root, state_dir);
     let mut ctx = Ctx {
         root,
@@ -577,6 +613,7 @@ pub(crate) fn run(root: &Path, state_dir: &Path, outside: &[PathBuf], apply: boo
             *p = Some(Pending {
                 state_dir: state_dir.to_path_buf(),
                 outside: outside.to_vec(),
+                safekeeping_to: safekeeping_to.map(str::to_string),
             });
         }
         UNINSTALLED.store(true, Ordering::SeqCst);
@@ -628,20 +665,84 @@ pub(crate) fn forget_folder_mode(root: &Path, errors: &mut Vec<String>) {
 
 /// At quit, after everything Bram started has stopped: delete the state
 /// folder. Runs once; later exit paths find nothing pending.
+///
+/// `remove_dir_all` stops at its first error, so a late writer (the one
+/// failure seen: the config reload respawning the project server into
+/// `bram-traces/`, cognitive-tours 2026-12-09) leaves a half-deleted folder.
+/// One retry after a pause, then the leftover gets its note.
 pub(crate) fn finish_at_exit() -> Option<String> {
     let pending = PENDING.lock().ok()?.take()?;
     STATE_RETIRED.store(true, Ordering::SeqCst);
     let dir = &pending.state_dir;
-    let mut report = match std::fs::remove_dir_all(dir) {
-        Ok(()) => format!("state folder {}: deleted", dir.display()),
-        Err(e) => format!("state folder {}: {e}", dir.display()),
-    };
+    let mut report =
+        match delete_state_dir(dir, crate::unix_now_ms(), pending.safekeeping_to.as_deref()) {
+            Ok(retried) => format!("state folder {}: deleted retried={retried}", dir.display()),
+            Err((e, note)) => format!("state folder {}: {e} note={note}", dir.display()),
+        };
     let (gone, failed) = remove_outside(&pending.outside);
     report.push_str(&format!(" outside_deleted={gone}"));
     for f in failed {
         report.push_str(&format!(" outside_failed={f}"));
     }
     Some(report)
+}
+
+/// Delete the state folder, once more after `RETRY_PAUSE` if the first walk
+/// fails. `Ok(retried)` says whether the retry was needed. On a second
+/// failure the folder keeps an `IncompleteNote`; `Err((error, note))` says
+/// whether the note was written (`written`) or why not.
+pub(crate) fn delete_state_dir(
+    dir: &Path,
+    now_ms: i64,
+    safekeeping_to: Option<&str>,
+) -> Result<bool, (String, String)> {
+    const RETRY_PAUSE: std::time::Duration = std::time::Duration::from_millis(250);
+    let first = match std::fs::remove_dir_all(dir) {
+        Ok(()) => return Ok(false),
+        Err(e) => e,
+    };
+    if !dir.exists() {
+        return Ok(false);
+    }
+    std::thread::sleep(RETRY_PAUSE);
+    let second = match std::fs::remove_dir_all(dir) {
+        Ok(()) => return Ok(true),
+        Err(e) => e,
+    };
+    if !dir.exists() {
+        return Ok(true);
+    }
+    let error = format!("{first}; retry: {second}");
+    let mut remaining: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    remaining.sort();
+    let note = IncompleteNote {
+        at_ms: now_ms,
+        error: error.clone(),
+        remaining,
+        safekeeping_to: safekeeping_to.map(str::to_string),
+    };
+    let written = serde_json::to_string_pretty(&note)
+        .map_err(|e| e.to_string())
+        .and_then(|t| {
+            std::fs::write(
+                dir.join(crate::guard_policy::UNINSTALL_INCOMPLETE),
+                t + "\n",
+            )
+            .map_err(|e| e.to_string())
+        });
+    Err((
+        error,
+        match written {
+            Ok(()) => "written".to_string(),
+            Err(e) => format!("not-written({e})"),
+        },
+    ))
 }
 
 /// Delete each record, with a database's `-wal` and `-shm` beside it. A
@@ -785,7 +886,7 @@ mod tests {
         );
         write(&root, "notes.md", "mine");
 
-        let plan = run(&root, &state, &outside, false);
+        let plan = run(&root, &state, &outside, None, false);
         assert!(plan.refusals.is_empty(), "{:?}", plan.refusals);
         assert!(!plan.done);
         assert!(
@@ -803,7 +904,7 @@ mod tests {
         assert!(removed.contains(&"Bram's records of this repo outside it"));
         assert!(outside[0].exists(), "outside records wait for quit");
 
-        let report = run(&root, &state, &outside, true);
+        let report = run(&root, &state, &outside, Some("/safe/repo"), true);
         assert!(
             report.done && report.errors.is_empty(),
             "{:?}",
@@ -845,6 +946,50 @@ mod tests {
     }
 
     #[test]
+    fn a_deletion_that_finishes_leaves_no_note() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let dir = s.0.join(".bram");
+        write(&dir, "worklist.json", "{}");
+        write(&dir, "worklist-drafts/a.md", "# a");
+        assert_eq!(delete_state_dir(&dir, 1, None), Ok(false));
+        assert!(!dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_deletion_that_cannot_finish_leaves_the_note() {
+        use std::os::unix::fs::PermissionsExt;
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let dir = s.0.join(".bram");
+        write(&dir, "worklist.json", "{}");
+        write(&dir, "bram-traces/held/x.log", "x");
+        // An unlistable subfolder: the walk can't empty it, twice.
+        let held = dir.join("bram-traces/held");
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let result = delete_state_dir(&dir, 7, Some("/safe/repo"));
+        std::fs::set_permissions(&held, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let (error, note) = result.expect_err("the held folder stops the walk");
+        assert!(error.contains("retry:"), "{error}");
+        assert_eq!(note, "written");
+        let read = read_incomplete_note(&dir).expect("note parses");
+        assert_eq!(read.at_ms, 7);
+        assert_eq!(read.safekeeping_to.as_deref(), Some("/safe/repo"));
+        assert!(
+            read.remaining.contains(&"bram-traces".to_string()),
+            "{read:?}"
+        );
+        // The wire shape the pane and the next launch read.
+        let v = serde_json::to_value(&read).unwrap();
+        assert_eq!(v["atMs"], 7);
+        assert_eq!(v["safekeepingTo"], "/safe/repo");
+        assert!(v["remaining"].is_array());
+        assert!(v["error"].is_string());
+        assert!(v.get("safekeeping_to").is_none());
+    }
+
+    #[test]
     fn a_started_item_refuses() {
         let s =
             Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
@@ -855,7 +1000,7 @@ mod tests {
             "{\"items\":[{\"id\":\"x\",\"status\":\"proposed\",\"begunAtMs\":1}]}",
         );
         write(&root, ".claude/bram-conventions.md", "c");
-        let report = run(&root, &root.join(".bram"), &[], true);
+        let report = run(&root, &root.join(".bram"), &[], None, true);
         assert_eq!(report.refusals.len(), 1);
         assert!(!report.done);
         assert!(root.join(".claude/bram-conventions.md").exists());

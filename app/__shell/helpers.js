@@ -8488,6 +8488,15 @@ window.__bramStateHeld = function (status, part) {
         "Bram won't use it until you confirm.",
       then: "",
     },
+    // uninstall-quit-and-hold-fixes: what an uninstall's quit-time deletion
+    // left behind, with its note. Information, and one button.
+    "uninstall-leftover": {
+      text: "You uninstalled Bram from this project, but part of its .bram folder is still here" +
+        (pf.remaining && pf.remaining.length ? ": " + pf.remaining.join(", ") : "") +
+        ". Finishing removes it." +
+        (pf.safekeepingTo ? " Your safekeeping copy is at " + pf.safekeepingTo + "." : ""),
+      then: "",
+    },
     mixed: {
       text: lead + " without asking: resources/ also holds files that aren't Bram's. " +
         "Bram will move only its own files and leave yours where they are.",
@@ -8508,15 +8517,16 @@ window.__bramStateHeld = function (status, part) {
     then: "Click Retry.",
   };
   if (part === "heading") {
-    return ob === "unmarked-bram"
-      ? "This project's .bram folder is missing its marker"
-      : "Bram hasn't started: its files need to move first";
+    if (ob === "unmarked-bram") return "This project's .bram folder is missing its marker";
+    if (ob === "uninstall-leftover") return "Bram couldn't finish removing its folder";
+    return "Bram hasn't started: its files need to move first";
   }
   if (part === "text") return c.text;
   if (part === "command") return c.command || "";
   if (part === "then") return c.then;
   if (part === "button") {
     if (ob === "unmarked-bram") return "Mark it as Bram's";
+    if (ob === "uninstall-leftover") return "Finish removing it";
     return ob === "mixed" ? "Move Bram's files and relaunch" : "Retry";
   }
   return "";
@@ -21568,6 +21578,14 @@ window.__bramStateDirPlanMoved = function (p, part) {
 // can finish it. Reads the host's structured p.startupMove / p.retry only.
 window.__bramStateDirLeftover = function (p, part) {
   var r = (p && p.retry) || {};
+  if (p && p.uninstallLeftover) {
+    // uninstall-quit-and-hold-fixes: the banner at the top holds the button.
+    if (part === "show" || part === "warn") return true;
+    if (part === "line") {
+      return "Bram was uninstalled from this project, but part of its .bram folder is still here, so Bram hasn't started on this project. Click Finish removing it in the banner at the top.";
+    }
+    return part === "offer" ? false : "";
+  }
   if (p && p.unmarkedBram) {
     // judell/bram#522: the banner at the top holds the button.
     if (part === "show" || part === "warn") return true;

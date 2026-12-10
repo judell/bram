@@ -40,6 +40,7 @@ Evidence and Alternatives are folded: the reader comes for the question, the dec
 
 ## Index
 
+- [2026-12-09 — Wrapping rows are `HStack wrapContent`; FlowLayout is never written in Bram's markup](2026-12-09-hstack-wrapcontent-not-flowlayout.md)
 - [2026-12-09 — A new session's opener is written for why the session is starting, from five causes](2026-12-09-new-session-openers-by-cause.md)
 - [2026-12-08 — The pane offers one choice at a time; Setup's new session comes first](2026-12-08-one-choice-at-a-time.md)
 - [2026-12-08 — Uninstall always deletes Bram's history; a safekeeping copy is how to keep it](2026-12-08-uninstall-deletes-history.md)

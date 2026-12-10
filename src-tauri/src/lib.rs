@@ -92621,6 +92621,60 @@ const DECISION_TITLE_MAX: usize = 200;
 const DECISION_BRIEF_MAX: usize = 20_000;
 const DECISION_MAX: usize = 20;
 
+// new-session-opener-by-cause: why the new session is starting, a closed set
+// (docs/decisions/2026-12-09-new-session-openers-by-cause.md). The pane shows
+// it in the New session dialog, the user can change it, and the opener the
+// new session receives is written for it. Optional in the body: absent means
+// the dialog chooses. `restart` is the launch kickoff's shape and is never
+// posted, but it is part of the set so the vocabulary is one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SessionSuggestCause {
+    Limit,
+    Done,
+    New,
+    Shift,
+    Restart,
+}
+
+impl SessionSuggestCause {
+    const ALL: &'static str = "limit, done, new, shift, restart";
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Limit => "limit",
+            Self::Done => "done",
+            Self::New => "new",
+            Self::Shift => "shift",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+// An unknown cause is a 400 naming the set, not a silent default: the agent
+// that posted it should fix its post. Absent, null or blank is "not said".
+fn parse_sessions_suggest_cause(body: &[u8]) -> Result<Option<SessionSuggestCause>, String> {
+    let parsed: serde_json::Value =
+        serde_json::from_slice(body).map_err(|_| "invalid json".to_string())?;
+    let Some(raw) = parsed.get("cause") else {
+        return Ok(None);
+    };
+    if raw.is_null() {
+        return Ok(None);
+    }
+    let bad = || format!("cause must be one of {}", SessionSuggestCause::ALL);
+    let Some(text) = raw.as_str() else {
+        return Err(bad());
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_value::<SessionSuggestCause>(serde_json::Value::String(text.to_lowercase()))
+        .map(Some)
+        .map_err(|_| bad())
+}
+
 // Candidates parse one by one so a malformed one is dropped, not the body.
 fn parse_decision_candidates(body: &[u8]) -> Vec<DecisionCandidate> {
     let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) else {
@@ -92654,12 +92708,14 @@ fn parse_decision_candidates(body: &[u8]) -> Vec<DecisionCandidate> {
         .collect()
 }
 
-// The emitted payload: `decisions` only when non-empty, so a body without
-// them yields the same {name, whatsNext, atMs} as before.
+// The emitted payload: `decisions` only when non-empty and `cause` only when
+// said, so a body without them yields the same {name, whatsNext, atMs} as
+// before.
 fn sessions_suggest_payload(
     name: &str,
     text: &str,
     decisions: &[DecisionCandidate],
+    cause: Option<SessionSuggestCause>,
     at_ms: i64,
 ) -> serde_json::Value {
     let mut payload = serde_json::json!({
@@ -92669,6 +92725,9 @@ fn sessions_suggest_payload(
     });
     if !decisions.is_empty() {
         payload["decisions"] = serde_json::json!(decisions);
+    }
+    if let Some(c) = cause {
+        payload["cause"] = serde_json::json!(c.as_str());
     }
     payload
 }
@@ -92692,22 +92751,33 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
             )
         }
     };
+    let cause = match parse_sessions_suggest_cause(body) {
+        Ok(c) => c,
+        Err(msg) => {
+            return (
+                400,
+                "application/json; charset=utf-8",
+                serde_json::json!({ "error": msg }).to_string().into_bytes(),
+            )
+        }
+    };
     let decisions = parse_decision_candidates(body);
     let count = |k: DecisionKind| decisions.iter().filter(|c| c.kind == k).count();
     append_bram_trace_line(
         app,
         "session-suggest",
         &format!(
-            "op=posted name_len={} text_len={} decisions={} new={} update={} covered={}",
+            "op=posted name_len={} text_len={} decisions={} new={} update={} covered={} cause={}",
             name.chars().count(),
             text.chars().count(),
             decisions.len(),
             count(DecisionKind::New),
             count(DecisionKind::Update),
-            count(DecisionKind::Covered)
+            count(DecisionKind::Covered),
+            cause.map(|c| c.as_str()).unwrap_or("none")
         ),
     );
-    let payload = sessions_suggest_payload(&name, &text, &decisions, unix_now_ms());
+    let payload = sessions_suggest_payload(&name, &text, &decisions, cause, unix_now_ms());
     trace_emit_payload(app, "session-suggest", &payload);
     let _ = app.emit("session-suggest", payload);
     (
@@ -92720,14 +92790,45 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
 #[cfg(test)]
 mod sessions_suggest_tests {
     use super::{
-        parse_decision_candidates, parse_sessions_suggest_body, sessions_suggest_payload,
-        DecisionCandidate, DecisionKind,
+        parse_decision_candidates, parse_sessions_suggest_body, parse_sessions_suggest_cause,
+        sessions_suggest_payload, DecisionCandidate, DecisionKind, SessionSuggestCause,
     };
 
     #[test]
     fn valid_body_is_trimmed() {
         let r = parse_sessions_suggest_body(br#"{"name":" fix-x ","whatsNext":"  do it\n"}"#);
         assert_eq!(r, Ok(("fix-x".to_string(), "do it".to_string())));
+    }
+
+    // new-session-opener-by-cause: optional, a closed set, unknown is refused
+    // with the set named, and the payload carries it only when said.
+    #[test]
+    fn cause_is_optional_and_a_closed_set() {
+        assert_eq!(parse_sessions_suggest_cause(br#"{"name":"n"}"#), Ok(None));
+        assert_eq!(
+            parse_sessions_suggest_cause(br#"{"name":"n","cause":null}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_sessions_suggest_cause(br#"{"name":"n","cause":"  "}"#),
+            Ok(None)
+        );
+        assert_eq!(
+            parse_sessions_suggest_cause(br#"{"name":"n","cause":"done"}"#),
+            Ok(Some(SessionSuggestCause::Done))
+        );
+        assert_eq!(
+            parse_sessions_suggest_cause(br#"{"name":"n","cause":" Limit "}"#),
+            Ok(Some(SessionSuggestCause::Limit))
+        );
+        let err = parse_sessions_suggest_cause(br#"{"name":"n","cause":"whenever"}"#).unwrap_err();
+        assert!(err.contains("limit, done, new, shift, restart"), "{err}");
+        let err = parse_sessions_suggest_cause(br#"{"name":"n","cause":3}"#).unwrap_err();
+        assert!(err.contains("cause must be"), "{err}");
+        let p = sessions_suggest_payload("n", "w", &[], Some(SessionSuggestCause::Shift), 5);
+        assert_eq!(p["cause"], "shift");
+        let p = sessions_suggest_payload("n", "w", &[], None, 5);
+        assert!(p.get("cause").is_none());
     }
 
     #[test]
@@ -92817,7 +92918,7 @@ mod sessions_suggest_tests {
 
     #[test]
     fn payload_omits_decisions_when_empty() {
-        let p = sessions_suggest_payload("n", "w", &[], 5);
+        let p = sessions_suggest_payload("n", "w", &[], None, 5);
         assert_eq!(p.to_string(), r#"{"atMs":5,"name":"n","whatsNext":"w"}"#);
         let c = DecisionCandidate {
             title: "t".into(),
@@ -92825,7 +92926,7 @@ mod sessions_suggest_tests {
             note: Some("n".into()),
             brief: "b".into(),
         };
-        let p = sessions_suggest_payload("n", "w", &[c], 5);
+        let p = sessions_suggest_payload("n", "w", &[c], None, 5);
         assert_eq!(p["decisions"][0]["kind"], "covered");
         assert_eq!(p["decisions"][0]["note"], "n");
     }

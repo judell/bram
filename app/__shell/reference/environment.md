@@ -1001,9 +1001,37 @@ user asks for it from the dialog:
    gathers the full numbers when it writes the note. A session that
    settled nothing has no candidates: send none rather than a weak one.
 3. **Post the suggestion.** `POST /__sessions/suggest` with
-   `{"name": …, "whatsNext": …, "decisions": [{"title": …, "kind": …,
-   "note": …, "brief": …}]}` (same curl shape as the other POST routes;
-   omit `decisions` on a `new-session:` turn and when there are none).
+   `{"name": …, "whatsNext": …, "cause": …, "decisions": [{"title": …,
+   "kind": …, "note": …, "brief": …}]}` (same curl shape as the other
+   POST routes; omit `decisions` on a `new-session:` turn and when there
+   are none).
+
+   **Say why the session is starting, and shape the brief to it.**
+   `cause` is one of `limit`, `done`, `new`, `shift` (`restart` is Bram's
+   own launch greeting and is never posted); an unknown value is a 400
+   naming the set. A `new-session:` turn from the footer is `limit` unless
+   the line of work is finished and only follow-ups remain, which is
+   `done`; the new-item and new-issue triggers are `new`; the topic-shift
+   trigger is `shift`. When a session is both past the limit and changing
+   character, `limit` wins: resuming correctly matters more than framing
+   well, and the new session raises the reframe once it is standing. The
+   dialog shows the cause and the user can change it, and the opener the
+   new session receives is written for it, so `whatsNext` takes the shape
+   that cause's reader needs. For every cause, the verdicts or next steps
+   fit on one screen before any detail:
+   - `limit`: the begun items, each with its next step; session-level
+     facts only where they gate that step. No "work discussed" section.
+   - `done`: one line per thread first, **needs you** (with the one
+     action) or **can ride**, then the detail folded under it. An open
+     question becomes a verdict.
+   - `new` and `shift`: the goal in two or three sentences, what was
+     settled about it, and a first move; for `shift`, what the old
+     session was doing and whether it is parked or dropped.
+
+   (Jon, 2026-12-09: "It's very unclear to me if there is an important
+   next action there or if I can just let things ride until new issues
+   surface ... Everybody has too much to read. We need to respect
+   people's attention.")
    The Sessions tab opens the New session dialog with the name and your
    brief, which it shows read-only; the user adds their own words in a box
    below it. When `decisions` arrive, the dialog lists the `new` and
@@ -1022,8 +1050,9 @@ user asks for it from the dialog:
    - Open with two or three sentences: where the work stands and what the
      new session is for.
    - Then short sections, each a bold lead-in line or a `###` heading,
-     separated by blank lines: the begun items, session-level facts, work
-     discussed that never became an item, open questions.
+     separated by blank lines, in the shape the cause calls for (below):
+     the begun items, session-level facts, work discussed that never
+     became an item, open questions, or the verdicts that replace them.
    - Use a bullet for each item, fact or idea, and a numbered list for
      open questions, each with what would settle it.
    - Keep each bullet to one point; put ids, paths and commits in

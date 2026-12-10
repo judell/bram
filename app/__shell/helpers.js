@@ -2028,7 +2028,60 @@ function __bramCreateNewSessionNow(provider, title, pairWith) {
 // goes out as a plain toTurn, which the host's boot hold delivers as the new
 // session's first turn. Plain, so a ticked Worklist row can't turn it into
 // item feedback (the prototype's first run did).
-window.__bramNewSessionBrief = function (words, predecessor, decisions) {
+// new-session-opener-by-cause: why the session is starting, a closed set the
+// host also checks (SessionSuggestCause, lib.rs; decision
+// 2026-12-09-new-session-openers-by-cause). The dialog shows it, the user's
+// pick is final, and the opener's trailer is written for it. `restart` is the
+// launch kickoff's shape (__bramNewSessionKickoff) and never comes through
+// the dialog, so the dialog offers the other four. Pure helpers: each reads
+// only its arguments (check-bound-helpers).
+window.__bramNewSessionCauseDefault = function (suggestedCause) {
+  var c = String(suggestedCause || "").trim().toLowerCase();
+  if (c === "limit" || c === "done" || c === "new" || c === "shift") return c;
+  return "new";
+};
+// The dialog's sentence about what the new session will do, per cause.
+window.__bramNewSessionCauseText = function (cause) {
+  var head = "Create stops the running agent and starts a new session with this name. ";
+  var tail = " The current session stays in the list, resumable.";
+  var c = window.__bramNewSessionCauseDefault(cause);
+  if (c === "limit") {
+    return head + "The new session picks the work up where it stands: it reads the begun items' handoff notes, says in two lines what it will do next, and does it." + tail;
+  }
+  if (c === "done") {
+    return head + "The new session answers one line per thread: needs you, or can ride. No report unless you ask." + tail;
+  }
+  if (c === "shift") {
+    return head + "The new session checks the history for prior art, notes what the old session left behind, and proposes a first move in a short paragraph, then waits for you to agree." + tail;
+  }
+  return head + "The new session checks the history for prior art and proposes a first move in a short paragraph, then waits for you to agree before changing anything." + tail;
+};
+// The opener's closing request to the new session, per cause. `prev` is the
+// predecessor phrase the brief already built; `hasDecisions` says whether
+// ticked decision notes precede this and must be recorded first.
+window.__bramNewSessionCauseTrailer = function (cause, prev, hasDecisions) {
+  var c = window.__bramNewSessionCauseDefault(cause);
+  var record = hasDecisions ? " Record the decision notes above now." : "";
+  if (c === "limit") {
+    return "Why this session: the last one ran out of room, and the work continues here. " +
+      "Pick it up where it stands: read the begun Worklist items' Handoff sections (and " + prev +
+      " only where a draft points there), say in two lines what you'll do next, then do it. " +
+      "No report and no re-framing." + record;
+  }
+  if (c === "done") {
+    return "Why this session: the last line of work is finished, and only follow-ups remain. " +
+      "For each thread above, confirm or correct its verdict in one line: needs me, or can ride. " +
+      "Don't research or report beyond that; cite only if I ask. Propose nothing yet." + record;
+  }
+  var why = c === "shift"
+    ? "Why this session: the conversation moved to another topic; the old one is parked or dropped as the brief says. "
+    : "Why this session: a new line of work. ";
+  return why +
+    "Check the project history for prior art (/__search; the port is in .bram/.bram-port) and read " + prev +
+    " where it bears. Then propose a first move in a short paragraph, not a report. " +
+    "Don't change files or propose worklist items until we agree." + record;
+};
+window.__bramNewSessionBrief = function (words, predecessor, decisions, cause) {
   var prev = predecessor && predecessor.id
     ? "the session I just left (" + String(predecessor.provider || "") + " " + predecessor.id +
       (predecessor.title ? ', "' + predecessor.title + '"' : "") + ")"
@@ -2053,17 +2106,17 @@ window.__bramNewSessionBrief = function (words, predecessor, decisions) {
     });
     decisionLines.push("");
   }
+  // new-session-opener-by-cause: the closing request is written for the
+  // cause, not one "build your context and report" for every session (Jon,
+  // 2026-12-09: "It's very unclear to me if there is an important next
+  // action there or if I can just let things ride").
   return [
     "You're starting a new session for this line of work, in my words:",
     "",
     String(words || "").trim(),
     "",
   ].concat(decisionLines, [
-    "Before anything else, build your context for it. Search the project history (/__search; the port is in .bram/.bram-port) for what bears on it, and read " + prev + " where it's relevant.",
-    "",
-    "Then tell me what you found, with citations; what you looked for and didn't find; and what you think should frame this work. " + (ds.length
-      ? "Don't change files or propose other worklist items yet; record the decision notes above now. We'll settle the framing together first."
-      : "Don't change files or propose worklist items yet. We'll settle the framing together first."),
+    window.__bramNewSessionCauseTrailer(cause, prev, ds.length > 0),
   ]).join("\n");
 };
 // new-session-form-decision-candidates: pure helpers for the dialog's candidate list.
@@ -2227,8 +2280,10 @@ window.__bramKickoffAfterFreshAutostart = function (outcome) {
   try { window.__bramIframeTrace("new-session-client", { op: "kickoff-queued", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
   window.toTurn(window.__bramNewSessionKickoff);
 };
-window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor, decisions, offeredDecisions) {
+window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor, decisions, offeredDecisions, cause) {
   var said = String(words || "").trim();
+  // new-session-opener-by-cause: the dialog's pick, already normalized.
+  var why = window.__bramNewSessionCauseDefault(cause);
   // provider-session-pair-offer: a dialog opened from the pair offer creates
   // a session that goes with the offered one, and its brief points there.
   var offer = window.__bramTakePairOfferForCreate(provider);
@@ -2269,13 +2324,14 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
     var offered = offeredList.length;
     var tickedTitles = ticked.map(function (d) { return d.title; });
     var unticked = offeredList.map(function (d) { return d.title; }).filter(function (t) { return tickedTitles.indexOf(t) < 0; });
-    var brief = window.__bramNewSessionBrief(said, predecessor, ticked);
+    var brief = window.__bramNewSessionBrief(said, predecessor, ticked, why);
     window.__bramIframeTrace("new-session-client", {
       op: "first-message-queued",
       provider: String(provider || ""),
       textLength: said.length,
       briefLength: brief.length,
       predecessor: (predecessor && predecessor.id) || "",
+      cause: why,
     });
     if (offered > 0) {
       window.__bramIframeTrace("new-session-client", {
@@ -24245,7 +24301,10 @@ window.__bramSessionContextNewSessionTurn = function () {
     "session suggestion. Write the brief fresh, not from an earlier post, " +
     "and format it with white space and lists (§Suggest a fresh session, " +
     "step 3). Don't look for decision candidates now; I'll ask from the " +
-    "dialog if I want them. Don't start the work here."
+    "dialog if I want them. Say why this session is starting (`cause`: " +
+    "`limit` from this button unless the work is finished and only " +
+    "follow-ups remain, which is `done`) and shape the brief to it " +
+    "(§Suggest a fresh session, step 3). Don't start the work here."
   );
 };
 window.__bramSessionContextNewSession = function (ctx, title) {
@@ -24264,7 +24323,9 @@ window.__bramSessionContextNewSession = function (ctx, title) {
     .fetch("/__sessions/suggest", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ name: name, whatsNext: "" }),
+      // new-session-opener-by-cause: this button shows only past the
+      // context threshold, so the cause is known without an agent.
+      body: JSON.stringify({ name: name, whatsNext: "", cause: "limit" }),
     })
     .catch(function () {});
   return 0;

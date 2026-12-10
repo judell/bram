@@ -17,6 +17,7 @@
   var.newSessionDecisionOpen="{[]}"
   var.newSessionDecisionsPending="{false}"
   var.newSessionDecisionsSearched="{false}"
+  var.newSessionCause="new"
   var.pendingDeletes="{loadPendingSessionDeletes()}"
   var.pendingRenames="{loadPendingSessionRenames()}"
   var.lastDeleteId="{null}"
@@ -225,6 +226,7 @@
         newSessionDecisionOpen = [];
         newSessionDecisionsPending = false;
         newSessionDecisionsSearched = newSessionDecisions.length > 0;
+        newSessionCause = window.__bramNewSessionCauseDefault(s.cause);
         newSessionSuggested = true;
         newSessionOpen = true;
         window.__bramSuggestTrace('suggest-opened', true, s.name, s.whatsNext, s.name, s.whatsNext);
@@ -253,6 +255,25 @@
         spellCheck="{false}"
         autoCapitalize="off"
         onDidChange="(v) => newSessionDraft = v" />
+      <!-- new-session-opener-by-cause: why the session starts shapes the
+           opener the new session gets (helpers.js __bramNewSessionCauseTrailer)
+           and the sentence under this form. The agent's suggestion prefills
+           it; the user's pick is final. Four of the five causes: `restart` is
+           the launch kickoff's and never comes through this dialog.
+           https://www.xmlui.org/docs/reference/components/Select -->
+      <HStack gap="$space-2" verticalAlignment="center">
+        <Text fontWeight="$fontWeight-bold" fontSize="$fontSize-sm" value="Why this session" />
+        <Select
+          automationId="new-session-cause"
+          width="*"
+          initialValue="{newSessionCause}"
+          onDidChange="(v) => newSessionCause = window.__bramNewSessionCauseDefault(v)">
+          <Option value="limit" label="Continuing: the last session ran out of room" />
+          <Option value="done" label="Follow-ups: the last line of work is finished" />
+          <Option value="new" label="A new line of work" />
+          <Option value="shift" label="The conversation moved to another topic" />
+        </Select>
+      </HStack>
       <!-- new-session-form-decision-candidates (Jon, 2026-12-04: "let's not
            dump the agent's brief into a text area ... it can just be marked
            down"): the agent's brief renders read-only, bounded and scrolling;
@@ -353,13 +374,13 @@
       <Text
         color="$textColor-secondary"
         fontSize="$fontSize-sm"
-        value="Create stops the running agent and starts a new session with this name. If you say what's next, the new session builds its context from your words (project history, and the session you're leaving), reports what it found, and waits for you to settle the framing together. The current session stays in the list, resumable." />
+        value="{window.__bramNewSessionCauseText(newSessionCause)}" />
       <HStack horizontalAlignment="end" gap="$space-2">
         <Button label="Cancel" variant="outlined" onClick="window.__bramClearPairOfferForCreate(); window.__bramSuggestTrace('suggest-cancelled', newSessionSuggested, newSessionDraft, newSessionNextEditor.getValue(), newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent')" />
         <Button
           label="Create"
           enabled="{newSessionDraft &amp;&amp; newSessionDraft.trim().length > 0}"
-          onClick="let name = newSessionDraft; let next = window.__bramComposeNext(newSessionSuggested, newSessionNext, newSessionNextEditor.getValue()); let offered = newSessionDecisions; let ticked = window.__bramTickedDecisions(newSessionDecisions, newSessionDecisionTicks); window.__bramSuggestTrace('suggest-created', newSessionSuggested, name, next, newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent'); window.__bramCreateNewSessionClick(currentProvider, name, toast, next, window.__bramCurrentSessionOf(sessionsFirstPage.value), ticked, offered)" />
+          onClick="let name = newSessionDraft; let next = window.__bramComposeNext(newSessionSuggested, newSessionNext, newSessionNextEditor.getValue()); let offered = newSessionDecisions; let ticked = window.__bramTickedDecisions(newSessionDecisions, newSessionDecisionTicks); window.__bramSuggestTrace('suggest-created', newSessionSuggested, name, next, newSessionSuggestedName, newSessionSuggestedNext); newSessionOpen = false; newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent'); window.__bramCreateNewSessionClick(currentProvider, name, toast, next, window.__bramCurrentSessionOf(sessionsFirstPage.value), ticked, offered, newSessionCause)" />
       </HStack>
     </VStack>
   </ModalDialog>
@@ -394,7 +415,7 @@
         variant="solid"
         size="sm"
         tooltip="Start a fresh session and make it current"
-        onClick="newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; newSessionOpen = true" />
+        onClick="newSessionSuggested = false; newSessionDraft = ''; newSessionNext = ''; newSessionDecisions = []; newSessionDecisionTicks = []; newSessionDecisionOpen = []; newSessionDecisionsPending = false; newSessionDecisionsSearched = false; newSessionCause = 'new'; newSessionOpen = true" />
     </HStack>
     <!-- sessions-search-all-providers (Jon, 2026-11-25): no provider header.
          The tab follows the agent dropdown, so "Auto-detected provider" only

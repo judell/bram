@@ -108,12 +108,12 @@ really is on disk; restart the demo.
 - Expanding the row shows "No changes yet" and no Diff.
 
 **Then, the composer:** the placeholder opens "To <item> (feedback):", and
-the line above the box holds only **Send as chat instead**. Click it: the
-placeholder opens "To Claude (chat):" and the line reads **Back to
-feedback**, with the item still ticked. Change the selection and it
-switches back to feedback. Clear the selection: the line goes away and the
-placeholder still opens "To Claude (chat):"
-(composer-addressee-always-in-box).
+nothing sits between the box and the gate row. Clear the selection: the
+placeholder opens "To Claude (chat):" (composer-addressee-always-in-box).
+Tick two items and press Enter on a line of text: the box asks **Feedback
+to 2 items** or **Send as chat** before anything goes. The per-message
+**Send as chat instead** line was retired on 2026-12-09
+(composer-drop-chat-toggle-line).
 
 ## Phase 2: start one; Start goes away once it can commit
 

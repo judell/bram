@@ -163,9 +163,9 @@ truly closes the issue.
 
 **Selection decides who a message is addressed to.** With Worklist
 items selected, a message the user sends is **feedback to those items**
-(an `iterate:` turn); with nothing selected, it is **general chat**.
-**Send as chat instead** sends one message as chat without clearing the
-selection.
+(an `iterate:` turn); with nothing selected, it is **general chat**. To
+chat with items ticked, untick them; a message to several ticked items
+asks first, and ⌘Enter / Ctrl+Enter sends a direct request instead.
 
 **The gate verbs.** The gate row is pure lifecycle: **Start / Start &
 commit / Commit / Drop**, each acting on the ticked items (**Start**
@@ -179,7 +179,7 @@ kinds are stable. Tell the user the rendered label.
 | **Commit** | `approved:`, `gate: "to commit"` (or `"apply-and-commit"` on a begun `proposed` item) | `worklist-commit { ids, message }`. |
 | **Drop** | `drop:` when feedback needs an agent response | On a delivered drop turn: `resolve`, then `mutate op:"prune"`. Feedback-less pane drops complete in the host without an agent turn. |
 | message with items selected | `iterate:` | No `resolve`, no bracket call. Act per status (below). |
-| message with nothing selected, or **Send as chat instead** | ordinary chat | No new grant. Continue only within an existing live authorization or an explicit opt-out; otherwise respond without edits. |
+| message with nothing selected, or the multi-item ask's **Send as chat** | ordinary chat | No new grant. Continue only within an existing live authorization or an explicit opt-out; otherwise respond without edits. |
 
 The host records the authorization and claim before delivering an `approved:`
 turn. **`/__worklist/resolve`** returns the recorded items: execute those.

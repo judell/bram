@@ -1148,7 +1148,7 @@ Otherwise:
 
 Codex sends the flag through the intent file (route
 `worklist-misaddressed`, §Codex transport). If the flag is refused, fall back to asking, verbatim, "Did you mean
-to address `<item-id>` just now?", pointing at **Send as chat instead**,
+to address `<item-id>` just now?", pointing at unticking the item,
 and wait. It is not a refusal — the answer is usually "that was meant as
 chat", after which you do the work — but it *is* blocking: proceeding
 writes a false audit record and does the work in the wrong context. Asking and then
@@ -1298,9 +1298,9 @@ responses you act on.
   yourself; read the referenced drafts.
 - **Selection.** With Worklist items selected, a message is feedback to
   those items (an `iterate:` turn); with nothing selected, general chat.
-  **Send as chat instead** sends one message as chat without clearing
-  the selection. After **Start** or feedback the items stay selected (a
-  pane reload keeps them); other gate verbs clear it.
+  A message to several ticked items asks **Feedback to N items** or
+  **Send as chat** before it goes. After **Start** or feedback the items
+  stay selected (a pane reload keeps them); other gate verbs clear it.
 - **`/__worklist/resolve`** returns
   `{"kind":"approved"|"drop", "items": [<recorded content>]}` — execute
   those items; don't re-read `worklist.json` to second-guess them.
@@ -1486,8 +1486,8 @@ Fuller wording behind the core's *Talking to users* rules.
   "commit X first", "commit them together", never "entangled", "owns
   lines" or `unownedTaken`, and skip counts the user can't act on.
 - **UI affordances.** Name the control ("Click the **Start** button";
-  also Start & commit, Commit, Drop, Send as chat instead, Push, Trust
-  this hook, Setup). Never say "send `approved: {...}`" or "paste the
+  also Start & commit, Commit, Drop, Resend as chat, Push, Trust this
+  hook, Setup). Never say "send `approved: {...}`" or "paste the
   structured approval payload", or describe the wire format.
 - **Narration.** Long-running work (builds, test suites, background
   tasks) gets a status line when it starts and when it lands. This

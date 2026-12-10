@@ -3233,15 +3233,16 @@ window.__bramComposerTargetsSelection = function () {
 // with it ("To Claude (chat): …", same wording as __bramComposerAddressee).
 // With items ticked the line shows it, and the placeholder is the hint alone
 // (Jon: "we don't need the addressee in both places").
-window.__bramComposerPlaceholder = function (pathname, sel, toChat, provider) {
-  var hint = window.__bramComposerPlaceholderHint(pathname, sel, toChat);
+// composer-drop-chat-toggle-line: the per-message chat override (`toChat`)
+// is gone; with items ticked the box is a feedback box.
+window.__bramComposerPlaceholder = function (pathname, sel, provider) {
+  var hint = window.__bramComposerPlaceholderHint(pathname, sel);
   var ticked = sel || window.__bramW2Selection || [];
-  var to = String(window.__bramComposerAddressee(ticked, toChat, provider)).replace(/^To: /, "To ");
+  var to = String(window.__bramComposerAddressee(ticked, provider)).replace(/^To: /, "To ");
   return to + ": " + hint;
 };
-window.__bramComposerPlaceholderHint = function (pathname, sel, toChat) {
-  // composer-addressee-line: switched to chat, the box is a chat box.
-  var selection = toChat ? [] : (sel || window.__bramW2Selection || []);
+window.__bramComposerPlaceholderHint = function (pathname, sel) {
+  var selection = sel || window.__bramW2Selection || [];
   var route = String(
     pathname != null ? pathname : (function () { try { return location.hash; } catch (e) { return ""; } })()
   );
@@ -3267,13 +3268,6 @@ window.__bramComposerPlaceholderHint = function (pathname, sel, toChat) {
   }
   return "Enter sends" + direct + ", Shift+Enter newline, Ctrl-V/Cmd-V paste screenshot.";
 };
-// composer-addressee-in-placeholder: the line above the box shows only with
-// items ticked, and carries only the chat/feedback toggle. The addressee
-// itself is always in the placeholder (composer-addressee-always-in-box).
-window.__bramComposerShowAddresseeLine = function (sel) {
-  return Array.isArray(sel) && sel.length > 0;
-};
-
 // switch-to-transcript-on-action: Feedback as a first-class verb. The
 // composer's Feedback path is the gate's Refine in composer clothing — the
 // same fan-out machinery (__bramWorklist2BatchIterate), the same staged-image
@@ -3306,13 +3300,14 @@ window.__bramSubmitFeedbackForSelection = function (box) {
 // Enter routes by selection (spec cases 1 / 2A / 2B): a live selection makes
 // Enter send feedback about it; idle, Enter chats. The Chat button bypasses
 // this router and always chats — the per-message escape the placeholder names.
-// composer-addressee-line: Enter follows the addressee line above the box.
-// With items ticked it sends feedback to them unless the line has been
-// switched to chat for this message (`toChat`, component state that resets
-// when the selection changes). Two misroutes on 2026-10-06 — a chat message
-// sent with an item ticked, the sender unsure where it went — are why the
-// destination is shown before sending instead of inferred silently.
-window.__bramComposerEnterSubmit = function (box, toChat) {
+// composer-addressee-line: Enter follows the addressee in the placeholder.
+// With items ticked it sends feedback to them. Two misroutes on 2026-10-06
+// (a chat message sent with an item ticked, the sender unsure where it
+// went) are why the destination is shown before sending instead of inferred
+// silently. The per-message "Send as chat instead" override that came with
+// it was retired on 2026-12-09 (composer-drop-chat-toggle-line): the
+// multi-item ask, the misaddressed offer and unticking cover its cases.
+window.__bramComposerEnterSubmit = function (box) {
   // composer-cmd-enter-just-do-it: ⌘Enter / Ctrl+Enter (noted by the keydown
   // listener below) sends a direct request, whatever is ticked.
   if (window.__bramComposerTakeDirectEnter()) {
@@ -3324,7 +3319,7 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
     return false;
   }
   var sel = window.__bramW2Selection || [];
-  var feedback = sel.length > 0 && !toChat;
+  var feedback = sel.length > 0;
   var text = "";
   try { text = box && typeof box.value === "string" ? box.value : ""; } catch (e) {}
   if (!String(text).trim()) return false;
@@ -3342,7 +3337,7 @@ window.__bramComposerEnterSubmit = function (box, toChat) {
     return true;
   }
   window.__bramMisaddressedOnSend(feedback);
-  window.__bramIframeTrace("composer-send", { to: feedback ? "feedback" : "chat", override: !!(toChat && sel.length > 0), selected: sel.length });
+  window.__bramIframeTrace("composer-send", { to: feedback ? "feedback" : "chat", selected: sel.length });
   if (feedback) {
     window.__bramSubmitFeedbackForSelection(box);
     return false;
@@ -3446,19 +3441,20 @@ window.__bramComposerDirectEnterKeydown = function (e) {
     window.__bramComposerDirectEnterAt = Date.now();
   } catch (x) {}
 };
-// The addressee line's text. `provider` is the active agent ("claude" |
-// "codex" | "opencode"); `toChat` the per-message override.
-window.__bramComposerAddressee = function (sel, toChat, provider) {
+// The placeholder's addressee. `provider` is the active agent ("claude" |
+// "codex" | "opencode" | "antigravity").
+window.__bramComposerAddressee = function (sel, provider) {
   var ids = Array.isArray(sel) ? sel : [];
   var agent = window.__bramProviderLabel(provider);
-  if (!ids.length || toChat) return "To: " + agent + " (chat)";
+  if (!ids.length) return "To: " + agent + " (chat)";
   return "To: " + (ids.length === 1 ? ids[0] : ids.length + " items") + " (feedback)";
 };
-window.__bramComposerAddresseeTooltip = function (sel, toChat) {
+// The multi-item ask's button tooltips: `chat` is true for its Send as chat.
+window.__bramComposerAddresseeTooltip = function (sel, chat) {
   var ids = Array.isArray(sel) ? sel : [];
   if (!ids.length) return "Enter sends this to the agent as chat. Tick Worklist items to send feedback on them instead.";
-  if (toChat) return "Enter sends this one message as chat. The ticked items stay ticked; changing the selection switches back to feedback.";
-  return "Enter files this as feedback on: " + ids.join(", ");
+  if (chat) return "Sends this one message as chat. The ticked items stay ticked.";
+  return "Files this as feedback on: " + ids.join(", ");
 };
 
 // The Footer composer is now the Worklist's message box too, so the gate
@@ -4235,8 +4231,8 @@ window.__bramGateAct = function (kind, items, sel, claim, opt) {
     // feedback-send-keeps-selection: the items the feedback went to stay
     // ticked, as after Start (16d5540f), so a run of feedback stays addressed
     // to them. Clearing here sent every second follow-up out as chat
-    // (2026-11-05, three times running). Untick, Send as chat instead, or a
-    // clearing gate verb ends the run.
+    // (2026-11-05, three times running). Untick, or a clearing gate verb,
+    // ends the run.
     window.__bramW2SetSelection(ids);
     window.__bramIframeTrace("click", {
       target: "gatebar-iterate", op: "selection-after", keptSelection: ids,

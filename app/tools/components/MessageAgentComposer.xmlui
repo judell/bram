@@ -2,7 +2,6 @@
   name="MessageAgentComposer"
   var.voiceRecording="{false}"
   var.skillsRequestTick="{0}"
-  var.toChat="{false}"
   var.multiAsk="{false}">
   <!-- A user-defined component is the deliberate performance boundary: the
        TextArea's high-frequency internal state cannot invalidate Main.xmlui's
@@ -22,11 +21,6 @@
   <ChangeListener
     listenTo="{misaddressedEvt.value &amp;&amp; misaddressedEvt.value.tick}"
     onDidChange="() => misaddressed.refetch()" />
-  <!-- composer-addressee-line: the per-message chat override resets when the
-       selection changes, so a fresh tick defaults to feedback. -->
-  <ChangeListener
-    listenTo="{(w2Sel.value || []).join(',')}"
-    onDidChange="toChat = false" />
   <!-- multi-item-feedback-addressing: the send-time choice belongs to the
        selection it was asked for; a changed selection withdraws it. -->
   <ChangeListener
@@ -125,11 +119,11 @@
        (__bramComposerMultiSend) sends and returns false. -->
   <Form
     width="100%"
-    onSubmit="multiAsk = window.__bramComposerEnterSubmit(composerBox, toChat)">
+    onSubmit="multiAsk = window.__bramComposerEnterSubmit(composerBox)">
     <property name="buttonRowTemplate"><Fragment/></property>
-    <!-- composer-addressee-line: where Enter will send, shown BEFORE sending.
-         Replaces the Chat button: with items ticked, "Send as chat instead"
-         switches this one message to chat without unticking anything.
+    <!-- composer-addressee-line: where Enter will send, shown BEFORE sending
+         (in the placeholder). Replaced the Chat button; its own per-message
+         chat toggle was retired later (composer-drop-chat-toggle-line).
          Wrapped with the input row in one tight VStack: as separate Form
          children they sat gap-Form ($space-4) apart and the line read as
          unrelated to the box (https://www.xmlui.org/docs/reference/components/Form). -->
@@ -189,27 +183,11 @@
     </HStack>
     <!-- composer-addressee-in-placeholder: the placeholder always names the
          addressee (composer-addressee-always-in-box, Jon: the "To: Claude"
-         line "lives inside the message box"). This line shows only with
-         items ticked, and holds only the chat/feedback toggle. -->
-    <HStack when="{window.__bramComposerShowAddresseeLine(w2Sel.value || [])}"
-      width="100%" gap="$space-2" verticalAlignment="center" paddingLeft="3rem">
-      <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], toChat)}">
-        <Button
-          when="{(w2Sel.value || []).length > 0 &amp;&amp; !toChat}"
-          label="Send as chat instead"
-          variant="ghost"
-          size="xs"
-          onClick="toChat = true" />
-      </Tooltip>
-      <Tooltip maxWidth="44ch" markdown="{window.__bramComposerAddresseeTooltip(w2Sel.value || [], toChat)}">
-        <Button
-          when="{(w2Sel.value || []).length > 0 &amp;&amp; toChat}"
-          label="Back to feedback"
-          variant="ghost"
-          size="xs"
-          onClick="toChat = false" />
-      </Tooltip>
-    </HStack>
+         line "lives inside the message box"). The line that held the
+         per-message chat toggle ("Send as chat instead") is gone
+         (composer-drop-chat-toggle-line, Jon, 2026-12-09): with items ticked,
+         Enter sends feedback; chat is untick, ⌘Enter, or the multi-item ask
+         above, and a misroute is caught after the fact by the offer row. -->
     <!-- composer-addressee-hugs-box: the gap under the addressee line was
          this row centering the box against a taller 6rem ▲/▼ column (found
          by a plain-XMLUI bisect, 2026-10-08). Both side columns are now
@@ -235,7 +213,8 @@
           </event>
         </Button>
         <!-- composer-addressee-line: the Chat button retired; the addressee
-             line above the box ("Send as chat instead") replaces it.
+             in the placeholder replaces it (its "Send as chat instead" line
+             went in composer-drop-chat-toggle-line).
              switch-to-transcript-on-action: the Feedback button retired one
              round after it arrived — with a selection, Enter and every gate
              button already send the message as feedback, so a third
@@ -276,7 +255,7 @@
         <TextArea
           id="composerBox"
           initialValue="{window.__bramRestoreWorklistDraft()}"
-          placeholder="{window.__bramComposerPlaceholder($props.route, w2Sel.value || [], toChat, $props.activeProvider)}"
+          placeholder="{window.__bramComposerPlaceholder($props.route, w2Sel.value || [], $props.activeProvider)}"
           enterSubmits="true"
           autoSize="true"
           minRows="3"

@@ -132,6 +132,13 @@ Authorization and execution are separate records:
   every turn's work attributed, and the gate is locked exactly while
   something is running.
 
+A click on other items no longer retires a grant whose work is declared:
+the host parks that grant for the ids with declared work, and `mutate`,
+`worklist-commit` and a `resolve` filtered to those ids honour it as
+before. Declare the wait (or keep the subagent bound) and the grant
+survives the user's next click; a grant with nothing declared is still
+replaced by it.
+
 **One started item per file.** Start, Start & commit and a plan's
 `start` step are refused for an item whose `files` overlap (equal path,
 or a directory covering a file) those of any started item still on the

@@ -67,6 +67,7 @@ resources/.subagent-starts.json
 resources/.claim-intervals.json
 resources/.pty-intent.jsonl
 resources/.worklist-authorization.json
+resources/.worklist-authorization-parked.json
 resources/.worklist-intent.json
 resources/.worklist-result.json
 resources/.codex-reload-target.json

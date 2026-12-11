@@ -66255,6 +66255,10 @@ instruction.";
 // This and the *_REL consts below are relative to Bram's state folder
 // (resource_relative_path / project_resource_path), not the project root.
 const WORKLIST_AUTH_REL: &str = ".worklist-authorization.json";
+// parked-grants-survive-a-later-click: grants a later click displaced while
+// their ids still had declared work, a list of the same record type
+// (park_displaced_grant writes it; worklist_grant_for reads it).
+const WORKLIST_AUTH_PARKED_REL: &str = ".worklist-authorization-parked.json";
 // Codex filesystem lifecycle channel (#130). Codex writes the intent file;
 // the host watcher drains it and writes the result file. Coordination
 // dot-files, polled/written like the others above — not tracked changes.
@@ -73920,6 +73924,7 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned(".claim-intervals.json", File),
         owned(".pty-intent.jsonl", File),
         owned(".worklist-authorization.json", File),
+        owned(".worklist-authorization-parked.json", File),
         owned(".worklist-intent.json", File),
         owned(".worklist-result.json", File),
         owned(".worklist-push-mirror.json", File),
@@ -74088,21 +74093,21 @@ fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<
             .is_ok()
     });
     let mut stale_authorization = false;
+    let board_ids: Option<std::collections::HashSet<String>> = std::fs::read_to_string(
+        root.join(state_dir_on_disk_name(root))
+            .join("worklist.json"),
+    )
+    .ok()
+    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+    .and_then(|w| {
+        w.get("items").and_then(|i| i.as_array()).map(|arr| {
+            arr.iter()
+                .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
+                .map(String::from)
+                .collect()
+        })
+    });
     let auth_kind = fresh_auth.and_then(|v| {
-        let board_ids: Option<std::collections::HashSet<String>> = std::fs::read_to_string(
-            root.join(state_dir_on_disk_name(root))
-                .join("worklist.json"),
-        )
-        .ok()
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|w| {
-            w.get("items").and_then(|i| i.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
-                    .map(String::from)
-                    .collect()
-            })
-        });
         let on_board = match &board_ids {
             None => true,
             Some(board) => v
@@ -74120,6 +74125,23 @@ fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<
             return None;
         }
         v.get("kind").and_then(|k| k.as_str()).map(String::from)
+    });
+    // parked-grants-survive-a-later-click: a grant a later click displaced
+    // still authorizes its ids, so it is a live claim too. Pruned in memory
+    // only: this is a dry run's reader, not a writer.
+    let auth_kind = auth_kind.or_else(|| {
+        let state = root.join(state_dir_on_disk_name(root));
+        let parked = read_parked_grants_at(&state.join(WORKLIST_AUTH_PARKED_REL));
+        if parked.is_empty() {
+            return None;
+        }
+        let (kept, _) = prune_parked_grants(
+            parked,
+            board_ids.as_ref(),
+            now_ms,
+            &declared_work_at(&state),
+        );
+        kept.first().map(|record| record.kind.clone())
     });
     (
         !claim_ids.is_empty() || auth_kind.is_some(),
@@ -84077,6 +84099,29 @@ fn declared_work_ended<R: tauri::Runtime>(app: &AppHandle<R>, freed: &[String], 
                         now
                     ),
                 );
+            }
+        }
+    }
+    // parked-grants-survive-a-later-click: a parked grant's window runs from
+    // its own hand-back too.
+    let mut parked = read_parked_grants(app);
+    if !parked.is_empty() {
+        let stamped = stamp_parked_work_ended(&mut parked, freed, now);
+        if !stamped.is_empty() {
+            write_parked_grants(app, &parked);
+            if bram_trace_enabled() {
+                for ids in &stamped {
+                    append_bram_trace_line(
+                        app,
+                        "auth-record",
+                        &format!(
+                            "op=work-ended slot=parked reason={} ids={} atMs={}",
+                            reason,
+                            ids_json_str(ids),
+                            now
+                        ),
+                    );
+                }
             }
         }
     }
@@ -94044,23 +94089,29 @@ fn write_worklist_authorization_record<R: tauri::Runtime>(
             return Err(format!("create {}: {}", parent.display(), e));
         }
     }
+    // Read the prior record before serializing the new one, so neither the
+    // park nor the clobber lookup races with our own write.
+    let prior = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<WorklistAuthorizationRecord>(&s).ok());
+    // parked-grants-survive-a-later-click: the click wins the slot, but a
+    // prior grant whose displaced ids still have declared work is parked
+    // first, not lost.
+    if let Some(prior) = &prior {
+        park_displaced_grant(app, prior, &record);
+    }
     // Detect clobber: if a prior, not-yet-consumed record exists with a
-    // different kind, the new write overwrites it. Read the file before
-    // serializing the new record so the prior_kind lookup doesn't race
-    // with our own write.
+    // different kind, the new write overwrites it.
     if bram_trace_enabled() {
-        let prior_kind = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<WorklistAuthorizationRecord>(&s).ok())
-            .and_then(|prior| {
-                if prior.consumed_at_ms.is_some() {
-                    None
-                } else if prior.kind == record.kind {
-                    None
-                } else {
-                    Some(prior.kind)
-                }
-            });
+        let prior_kind = prior.as_ref().and_then(|prior| {
+            if prior.consumed_at_ms.is_some() {
+                None
+            } else if prior.kind == record.kind {
+                None
+            } else {
+                Some(prior.kind.clone())
+            }
+        });
         let op = if prior_kind.is_some() {
             "clobber"
         } else {
@@ -94736,25 +94787,45 @@ fn record_worklist_action_authorization_from<R: tauri::Runtime>(
 // TTL-expired records are invisible here exactly as they are
 // unenforceable there), and only for the ids it covers. Returns
 // (kind, age_ms, covered ids).
+//
+// parked-grants-survive-a-later-click: a parked grant counts by the same
+// rule, for its own ids. The live record's kind and age lead; a parked
+// record of the same kind adds its ids, and one stands in when the live
+// record doesn't count.
 fn worklist_active_authorization_summary<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> Option<(String, i64, std::collections::HashSet<String>)> {
-    let path = worklist_auth_file(app)?;
-    let auth: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(&path).ok()?).ok()?;
+    let now = unix_now_ms();
+    let declared = declared_work_now(app);
+    let mut summary = worklist_auth_file(app)
+        .and_then(|path| std::fs::read_to_string(&path).ok())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|auth| active_authorization_summary_of(&auth, now, &declared));
+    for record in read_parked_grants(app) {
+        let Some((kind, age_ms, ids)) =
+            active_authorization_summary_of(&record_value(&record), now, &declared)
+        else {
+            continue;
+        };
+        match &mut summary {
+            None => summary = Some((kind, age_ms, ids)),
+            Some((live_kind, _, all)) if *live_kind == kind => all.extend(ids),
+            Some(_) => {}
+        }
+    }
+    summary
+}
+
+// Pure over one record's value: see worklist_active_authorization_summary.
+fn active_authorization_summary_of(
+    auth: &serde_json::Value,
+    now: i64,
+    declared: &DeclaredWork,
+) -> Option<(String, i64, std::collections::HashSet<String>)> {
     if auth.get("consumedAtMs").and_then(|v| v.as_i64()).is_some() {
         return None;
     }
-    let now = unix_now_ms();
-    if worklist_auth_freshness_ok(
-        &auth,
-        &[],
-        now,
-        WorklistAuthUse::Publish,
-        &declared_work_now(app),
-    )
-    .is_err()
-    {
+    if worklist_auth_freshness_ok(auth, &[], now, WorklistAuthUse::Publish, declared).is_err() {
         return None;
     }
     let kind = auth.get("kind").and_then(|v| v.as_str())?;
@@ -95184,16 +95255,34 @@ fn retire_worklist_authorization_record(
         record.consumed_at_ms = Some(now_ms);
         return WorklistAuthRetirement::Consumed;
     }
-    record.ids = remaining.clone();
-    record.items.retain(|item| {
-        item.get("id").and_then(|v| v.as_str()).map_or(false, |id| {
-            remaining.iter().any(|remaining_id| remaining_id == id)
-        })
-    });
+    narrow_worklist_authorization_record(record, &remaining);
     WorklistAuthRetirement::Shrunk(remaining)
 }
 
+// Keep only `keep` of a record's ids and embedded bodies, so a later resolve
+// cannot resurrect an id the record no longer covers. Shared by retirement
+// and by parking (park_displaced_grant).
+fn narrow_worklist_authorization_record(record: &mut WorklistAuthorizationRecord, keep: &[String]) {
+    record.ids = keep.to_vec();
+    record.items.retain(|item| {
+        item.get("id")
+            .and_then(|v| v.as_str())
+            .map_or(false, |id| keep.iter().any(|k| k == id))
+    });
+}
+
+// The live record, then (for resolved ids) every parked grant holding them.
 fn retire_worklist_authorization<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    resolved_ids: Option<&[String]>,
+) {
+    retire_live_worklist_authorization(app, resolved_ids);
+    if let Some(ids) = resolved_ids {
+        retire_parked_authorization_ids(app, ids);
+    }
+}
+
+fn retire_live_worklist_authorization<R: tauri::Runtime>(
     app: &AppHandle<R>,
     resolved_ids: Option<&[String]>,
 ) {
@@ -95324,25 +95413,15 @@ fn retire_worklist_authorization_ids<R: tauri::Runtime>(
 // the Status tab / audit and is idempotent; the interrupted flag then
 // fails mutate/commit closed so a later turn can't replay the approval.
 // No-op for consumed records (the legitimate flow already ran) and for
-// direct-edit/none kinds.
+// direct-edit/none kinds. Parked grants (WORKLIST_AUTH_PARKED_REL) are left
+// alone: they belong to declared background work, not the abandoned turn.
 fn invalidate_worklist_authorization<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
     let Some(path) = worklist_auth_file(app) else {
         return;
     };
-    let content = match std::fs::read_to_string(&path) {
-        Ok(s) => s,
-        Err(_) => return,
-    };
-    let mut record = match serde_json::from_str::<WorklistAuthorizationRecord>(&content) {
-        Ok(r) => r,
-        Err(_) => return,
-    };
-    if !matches!(record.kind.as_str(), "approved" | "drop") {
+    let Some(record) = invalidate_worklist_authorization_at(&path, unix_now_ms()) else {
         return;
-    }
-    if record.consumed_at_ms.is_some() || record.interrupted_at_ms.is_some() {
-        return;
-    }
+    };
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -95355,12 +95434,463 @@ fn invalidate_worklist_authorization<R: tauri::Runtime>(app: &AppHandle<R>, reas
             ),
         );
     }
-    record.interrupted_at_ms = Some(unix_now_ms());
-    let body = match serde_json::to_string_pretty(&record) {
-        Ok(s) => s,
-        Err(_) => return,
+}
+
+// The live record at `path`, marked interrupted and written back; None when
+// there was nothing to mark. Only this one file is touched.
+fn invalidate_worklist_authorization_at(
+    path: &Path,
+    now_ms: i64,
+) -> Option<WorklistAuthorizationRecord> {
+    let content = std::fs::read_to_string(path).ok()?;
+    let mut record = serde_json::from_str::<WorklistAuthorizationRecord>(&content).ok()?;
+    if !matches!(record.kind.as_str(), "approved" | "drop") {
+        return None;
+    }
+    if record.consumed_at_ms.is_some() || record.interrupted_at_ms.is_some() {
+        return None;
+    }
+    record.interrupted_at_ms = Some(now_ms);
+    let body = serde_json::to_string_pretty(&record).ok()?;
+    std::fs::write(path, format!("{}\n", body)).ok()?;
+    Some(record)
+}
+
+// parked-grants-survive-a-later-click. The authorization record is one slot,
+// and the user's click must always win it. The grant a click displaces may
+// still have work running on its ids: a wait naming them, or a subagent bound
+// to them (DeclaredWork). Such a grant is parked, narrowed to those ids, in
+// WORKLIST_AUTH_PARKED_REL, a list of the same record type, instead of being
+// lost (the board's first delegated run, 2026-12-10: a Commit on two siblings
+// cost a running part its Start, refused `id not in auth` 24 minutes later).
+//
+// worklist_grant_for finds the record holding a request's ids: the live one
+// first, then the first parked one. Resolve, mutate, commit, retire and the
+// hand-back stamp go through it; an interrupt (Esc) never touches the parked
+// list. Each parked record keeps its own issuedAtMs, workEndedAtMs and
+// commitToo, so a parked Start never gains the live Commit's consent. The
+// list is pruned on every read and write: a record whose freshness check
+// fails for its own ids, or none of whose ids is still on the board, is
+// dropped (op=park-expire). Decision:
+// docs/decisions/2026-12-10-plans-are-items-under-one-grant.md.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GrantSlot {
+    Live,
+    Parked(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ParkExpiry {
+    Window,
+    OffBoard,
+}
+
+impl ParkExpiry {
+    fn reason(&self) -> &'static str {
+        match self {
+            ParkExpiry::Window => "window",
+            ParkExpiry::OffBoard => "off-board",
+        }
+    }
+}
+
+fn record_value(record: &WorklistAuthorizationRecord) -> serde_json::Value {
+    serde_json::to_value(record).unwrap_or_else(|_| serde_json::json!({}))
+}
+
+// Pure: whether a record covers every requested id (none requested: yes).
+fn record_holds_ids(record: &WorklistAuthorizationRecord, ids: &[String]) -> bool {
+    ids.iter().all(|id| record.ids.contains(id))
+}
+
+// Pure: the ids of `prior` that a new record for `new_ids` displaces and that
+// still have declared work, provided the validators would still honour the
+// prior grant for them now. Empty when nothing is to be parked: a prior
+// record of another kind, an interrupted one, no displaced id with declared
+// work, or a window that has already passed.
+fn ids_to_park(
+    prior: &WorklistAuthorizationRecord,
+    new_ids: &[String],
+    now_ms: i64,
+    declared: &DeclaredWork,
+) -> Vec<String> {
+    if !matches!(prior.kind.as_str(), "approved" | "drop") || prior.interrupted_at_ms.is_some() {
+        return Vec::new();
+    }
+    let candidates: Vec<String> = prior
+        .ids
+        .iter()
+        .filter(|id| !new_ids.contains(id))
+        .filter(|id| declared.wait.ids.contains(id) || declared.bound_ids.contains(id))
+        .cloned()
+        .collect();
+    if candidates.is_empty() {
+        return candidates;
+    }
+    match worklist_auth_freshness_ok(
+        &record_value(prior),
+        &candidates,
+        now_ms,
+        WorklistAuthUse::Reconcile,
+        declared,
+    ) {
+        Ok(_) => candidates,
+        Err(_) => Vec::new(),
+    }
+}
+
+// Pure: the parked records still worth keeping, and what was dropped: a
+// record whose freshness check fails for its own ids (Window), or none of
+// whose ids is still on the board (OffBoard; an unreadable board keeps all).
+fn prune_parked_grants(
+    parked: Vec<WorklistAuthorizationRecord>,
+    board_ids: Option<&std::collections::HashSet<String>>,
+    now_ms: i64,
+    declared: &DeclaredWork,
+) -> (
+    Vec<WorklistAuthorizationRecord>,
+    Vec<(ParkExpiry, Vec<String>)>,
+) {
+    let mut kept = Vec::with_capacity(parked.len());
+    let mut expired = Vec::new();
+    for record in parked {
+        let fresh = worklist_auth_freshness_ok(
+            &record_value(&record),
+            &[],
+            now_ms,
+            WorklistAuthUse::Reconcile,
+            declared,
+        )
+        .is_ok();
+        if !fresh {
+            expired.push((ParkExpiry::Window, record.ids));
+            continue;
+        }
+        let on_board =
+            board_ids.map_or(true, |board| record.ids.iter().any(|id| board.contains(id)));
+        if !on_board {
+            expired.push((ParkExpiry::OffBoard, record.ids));
+            continue;
+        }
+        kept.push(record);
+    }
+    (kept, expired)
+}
+
+// Pure: the grant holding every requested id: the live record first, then
+// the first parked record that does.
+fn grant_holding(
+    live: Option<&WorklistAuthorizationRecord>,
+    parked: &[WorklistAuthorizationRecord],
+    ids: &[String],
+) -> Option<(WorklistAuthorizationRecord, GrantSlot)> {
+    if let Some(record) = live.filter(|record| record_holds_ids(record, ids)) {
+        return Some((record.clone(), GrantSlot::Live));
+    }
+    parked
+        .iter()
+        .enumerate()
+        .find(|(_, record)| record_holds_ids(record, ids))
+        .map(|(i, record)| (record.clone(), GrantSlot::Parked(i)))
+}
+
+// Pure: retire `resolved_ids` from every parked record holding any of them.
+// A record left with no ids is removed. Returns (retired, remaining) per
+// record touched.
+fn retire_parked_grants(
+    parked: &mut Vec<WorklistAuthorizationRecord>,
+    resolved_ids: &[String],
+) -> Vec<(Vec<String>, Vec<String>)> {
+    let mut touched = Vec::new();
+    parked.retain_mut(|record| {
+        let remaining: Vec<String> = record
+            .ids
+            .iter()
+            .filter(|id| !resolved_ids.contains(id))
+            .cloned()
+            .collect();
+        if remaining.len() == record.ids.len() {
+            return true;
+        }
+        let retired: Vec<String> = record
+            .ids
+            .iter()
+            .filter(|id| resolved_ids.contains(id))
+            .cloned()
+            .collect();
+        let keep = !remaining.is_empty();
+        narrow_worklist_authorization_record(record, &remaining);
+        touched.push((retired, remaining));
+        keep
+    });
+    touched
+}
+
+// Pure: stamp `workEndedAtMs` on every parked record the hand-back applies
+// to (work_ended_applies). Returns the ids of each record stamped.
+fn stamp_parked_work_ended(
+    parked: &mut [WorklistAuthorizationRecord],
+    freed: &[String],
+    now_ms: i64,
+) -> Vec<Vec<String>> {
+    parked
+        .iter_mut()
+        .filter(|record| work_ended_applies(record, freed))
+        .map(|record| {
+            record.work_ended_at_ms = Some(now_ms);
+            record.ids.clone()
+        })
+        .collect()
+}
+
+// Pure: the resolve body says which slot served it; the live body is
+// unchanged (its wire shape is pinned).
+fn mark_resolve_slot(body: &mut serde_json::Value, slot: GrantSlot) {
+    if let (GrantSlot::Parked(_), Some(obj)) = (slot, body.as_object_mut()) {
+        obj.insert(
+            "slot".to_string(),
+            serde_json::Value::String("parked".to_string()),
+        );
+    }
+}
+
+fn read_parked_grants_at(path: &Path) -> Vec<WorklistAuthorizationRecord> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<WorklistAuthorizationRecord>>(&s).ok())
+        .unwrap_or_default()
+}
+
+// Pretty-printed like the live record; an empty list removes the file.
+fn write_parked_grants_at(path: &Path, parked: &[WorklistAuthorizationRecord]) -> bool {
+    if parked.is_empty() {
+        return match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+    }
+    let Ok(body) = serde_json::to_string_pretty(parked) else {
+        return false;
     };
-    let _ = std::fs::write(&path, format!("{}\n", body));
+    std::fs::write(path, format!("{}\n", body)).is_ok()
+}
+
+fn worklist_auth_parked_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    project_resource_path(app, WORKLIST_AUTH_PARKED_REL)
+}
+
+// The ids on the board, read the way write_worklist_authorization_record
+// reads the items; None when the board can't be read.
+fn worklist_board_ids<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<std::collections::HashSet<String>> {
+    let raw = std::fs::read_to_string(worklist_file(app)?).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    Some(
+        doc.get("items")?
+            .as_array()?
+            .iter()
+            .filter_map(|it| it.get("id").and_then(|v| v.as_str()).map(String::from))
+            .collect(),
+    )
+}
+
+// The parked list, pruned; the file is rewritten only when a record expired.
+fn read_parked_grants<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<WorklistAuthorizationRecord> {
+    let Some(path) = worklist_auth_parked_file(app) else {
+        return Vec::new();
+    };
+    let parked = read_parked_grants_at(&path);
+    if parked.is_empty() {
+        return parked;
+    }
+    let (kept, expired) = prune_parked_grants(
+        parked,
+        worklist_board_ids(app).as_ref(),
+        unix_now_ms(),
+        &declared_work_now(app),
+    );
+    if !expired.is_empty() {
+        write_parked_grants_at(&path, &kept);
+        if bram_trace_enabled() {
+            for (why, ids) in &expired {
+                append_bram_trace_line(
+                    app,
+                    "auth-record",
+                    &format!(
+                        "op=park-expire reason={} ids={}",
+                        why.reason(),
+                        ids_json_str(ids)
+                    ),
+                );
+            }
+        }
+    }
+    kept
+}
+
+fn write_parked_grants<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    parked: &[WorklistAuthorizationRecord],
+) {
+    if let Some(path) = worklist_auth_parked_file(app) {
+        if !write_parked_grants_at(&path, parked) {
+            eprintln!("[worklist-auth] write {} failed", path.display());
+        }
+    }
+}
+
+fn read_live_worklist_authorization<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<WorklistAuthorizationRecord> {
+    let path = worklist_auth_file(app)?;
+    let raw = std::fs::read_to_string(&path).ok()?;
+    serde_json::from_str::<WorklistAuthorizationRecord>(&raw).ok()
+}
+
+// The one typed lookup: the live record if it holds every requested id, else
+// the first parked record that does.
+fn worklist_grant_for<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    ids: &[String],
+) -> Option<(WorklistAuthorizationRecord, GrantSlot)> {
+    let live = read_live_worklist_authorization(app);
+    if let Some(record) = live.as_ref().filter(|record| record_holds_ids(record, ids)) {
+        return Some((record.clone(), GrantSlot::Live));
+    }
+    grant_holding(None, &read_parked_grants(app), ids)
+}
+
+// For the Value-based validators (mutate, commit): the live record's raw
+// value as those routes have always read it, unless only a parked grant
+// holds the requested ids. The live path's bytes and refusals are unchanged.
+fn worklist_auth_value_for<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    live_path: &Path,
+    ids: &[String],
+) -> (serde_json::Value, GrantSlot) {
+    if let Some((record, slot @ GrantSlot::Parked(_))) = worklist_grant_for(app, ids) {
+        return (record_value(&record), slot);
+    }
+    let live: serde_json::Value = std::fs::read_to_string(live_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    (live, GrantSlot::Live)
+}
+
+// `auth-record op=grant-from-parked`: a validator honoured a parked grant.
+fn trace_parked_grant<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    route: &str,
+    ids: &[String],
+    slot: GrantSlot,
+) {
+    if slot == GrantSlot::Live || !bram_trace_enabled() {
+        return;
+    }
+    append_bram_trace_line(
+        app,
+        "auth-record",
+        &format!(
+            "op=grant-from-parked route={} ids={}",
+            route,
+            ids_json_str(ids)
+        ),
+    );
+}
+
+// Called from write_worklist_authorization_record before the click's record
+// overwrites `prior`. A parked record already holding one of the ids gives
+// it up first: the newer grant is the one that speaks for the id.
+fn park_displaced_grant<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    prior: &WorklistAuthorizationRecord,
+    new: &WorklistAuthorizationRecord,
+) {
+    let keep = ids_to_park(prior, &new.ids, unix_now_ms(), &declared_work_now(app));
+    if keep.is_empty() {
+        return;
+    }
+    let mut parked_record = prior.clone();
+    narrow_worklist_authorization_record(&mut parked_record, &keep);
+    let mut parked = read_parked_grants(app);
+    retire_parked_grants(&mut parked, &keep);
+    parked.push(parked_record);
+    write_parked_grants(app, &parked);
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "auth-record",
+            &format!(
+                "op=park kind={} ids={} displacedBy={} source={}",
+                prior.kind,
+                ids_json_str(&keep),
+                ids_json_str(&new.ids),
+                new.source
+            ),
+        );
+    }
+}
+
+// The parked half of retire_worklist_authorization: narrow or remove every
+// parked record holding a resolved id.
+fn retire_parked_authorization_ids<R: tauri::Runtime>(app: &AppHandle<R>, resolved_ids: &[String]) {
+    let mut parked = read_parked_grants(app);
+    if parked.is_empty() {
+        return;
+    }
+    let touched = retire_parked_grants(&mut parked, resolved_ids);
+    if touched.is_empty() {
+        return;
+    }
+    write_parked_grants(app, &parked);
+    if bram_trace_enabled() {
+        for (retired, remaining) in &touched {
+            let op = if remaining.is_empty() {
+                "consume"
+            } else {
+                "consume-shrink"
+            };
+            append_bram_trace_line(
+                app,
+                "auth-record",
+                &format!(
+                    "op={} slot=parked resolved={} remaining={}",
+                    op,
+                    ids_json_str(retired),
+                    ids_json_str(remaining)
+                ),
+            );
+        }
+    }
+}
+
+// Resolve's consume-on-read for a parked grant: the first parked record
+// holding `ids` is marked consumed, as the live record is.
+fn consume_parked_grant<R: tauri::Runtime>(app: &AppHandle<R>, ids: &[String]) {
+    let mut parked = read_parked_grants(app);
+    let Some(record) = parked
+        .iter_mut()
+        .find(|record| record_holds_ids(record, ids) && record.consumed_at_ms.is_none())
+    else {
+        return;
+    };
+    record.consumed_at_ms = Some(unix_now_ms());
+    let (kind, consumed_ids) = (record.kind.clone(), record.ids.clone());
+    write_parked_grants(app, &parked);
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "auth-record",
+            &format!(
+                "op=consume slot=parked kind={} ids={}",
+                kind,
+                ids_json_str(&consumed_ids)
+            ),
+        );
+    }
 }
 
 // Pure classification of proposed-item removals between two worklist
@@ -102648,6 +103178,20 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
             );
         }
     };
+    // parked-grants-survive-a-later-click: a filtered read for ids the live
+    // record doesn't hold is served from the parked grant that does, marked
+    // `slot: "parked"` in the body. An unfiltered read, or one the live
+    // record covers, is served exactly as before.
+    let mut slot = GrantSlot::Live;
+    if let Some(filter) = &id_filter {
+        let live_ids = worklist_json_ids(&record_value, "ids");
+        if !filter.iter().all(|f| live_ids.contains(f)) {
+            if let Some((record, parked @ GrantSlot::Parked(_))) = worklist_grant_for(app, filter) {
+                record_value = self::record_value(&record);
+                slot = parked;
+            }
+        }
+    }
     let consumed_at = record_value.get("consumedAtMs").and_then(|v| v.as_i64());
     if let Some(ts) = consumed_at {
         let body = serde_json::json!({
@@ -102658,7 +103202,7 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
         .into_bytes();
         return (200, "application/json; charset=utf-8", body);
     }
-    if let Some(filter) = id_filter {
+    if let Some(filter) = &id_filter {
         if let Some(items) = record_value.get_mut("items").and_then(|v| v.as_array_mut()) {
             items.retain(|it| {
                 it.get("id")
@@ -102674,6 +103218,7 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
         }
     }
     resolve_worklist_record_items(app, &mut record_value);
+    mark_resolve_slot(&mut record_value, slot);
     let kind = record_value
         .get("kind")
         .and_then(|v| v.as_str())
@@ -102700,7 +103245,10 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
     }
     let body = record_value.to_string().into_bytes();
     if kind == "approved" {
-        consume_worklist_authorization(app);
+        match (slot, &id_filter) {
+            (GrantSlot::Parked(_), Some(filter)) => consume_parked_grant(app, filter),
+            _ => consume_worklist_authorization(app),
+        }
     }
     (200, "application/json; charset=utf-8", body)
 }
@@ -110022,10 +110570,9 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
             );
         }
     };
-    let auth: serde_json::Value = std::fs::read_to_string(&auth_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    // parked-grants-survive-a-later-click: the record that holds the ids,
+    // parked or live, is the one checked, with its own window and commitToo.
+    let (auth, slot) = worklist_auth_value_for(app, &auth_path, &ids);
     let commit_too = auth
         .get("commitToo")
         .and_then(|v| v.as_bool())
@@ -110038,6 +110585,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
         &declared_work_now(app),
     ) {
         Ok((kind, extension)) => {
+            trace_parked_grant(app, "mutate", &ids, slot);
             trace_auth_extension(app, "mutate", &ids, extension);
             // issue-255: this reconciliation was allowed on a record an
             // interrupt had marked. Logged so a soak can show how often the
@@ -111166,16 +111714,18 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     let Some(auth_path) = worklist_auth_file(app) else {
         return worklist_json_error(500, "no project root");
     };
-    let auth: serde_json::Value = std::fs::read_to_string(&auth_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({}));
+    // parked-grants-survive-a-later-click: a parked Start is checked with its
+    // own commitToo, never the live Commit's.
+    let (auth, slot) = worklist_auth_value_for(app, &auth_path, &ids);
     let commit_too = auth
         .get("commitToo")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
     match ensure_worklist_commit_authorized(&ids, &auth, unix_now_ms(), &declared_work_now(app)) {
-        Ok(extension) => trace_auth_extension(app, "commit", &ids, extension),
+        Ok(extension) => {
+            trace_parked_grant(app, "commit", &ids, slot);
+            trace_auth_extension(app, "commit", &ids, extension)
+        }
         Err(e) => {
             // issue-255: a refusal used to leave nothing behind but a generic
             // `[route] status=400`, so an incident read as an op=invalidate line
@@ -111921,6 +112471,11 @@ mod worklist_authorization_tests {
         worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
         PendingWorklistPushMirror, WorklistAuthRetirement, WorklistAuthorizationRecord,
         WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
+    };
+    use super::{
+        grant_holding, ids_to_park, invalidate_worklist_authorization_at, mark_resolve_slot,
+        prune_parked_grants, read_parked_grants_at, record_value, retire_parked_grants,
+        stamp_parked_work_ended, write_parked_grants_at, GrantSlot, ParkExpiry,
     };
     use serde_json::json;
     use std::path::Path;
@@ -112695,6 +113250,301 @@ mod worklist_authorization_tests {
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v.get("planApprovedAtMs"), Some(&json!(3)));
         assert_eq!(v.get("source"), Some(&json!("plan-phase")));
+    }
+
+    // parked-grants-survive-a-later-click. A record as a click writes it:
+    // `extra` adds or overrides fields.
+    fn grant(
+        kind: &str,
+        on: &[&str],
+        issued: i64,
+        extra: serde_json::Value,
+    ) -> WorklistAuthorizationRecord {
+        let mut raw = json!({
+            "kind": kind, "ids": on, "issuedAtMs": issued, "source": "test",
+            "items": on.iter().map(|id| json!({"id": id, "status": "proposed"})).collect::<Vec<_>>(),
+        });
+        if let (Some(obj), Some(more)) = (raw.as_object_mut(), extra.as_object()) {
+            for (k, v) in more {
+                obj.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(raw).unwrap()
+    }
+
+    fn board(on: &[&str]) -> std::collections::HashSet<String> {
+        ids(on).into_iter().collect()
+    }
+
+    // A click on `b` displaces the Start on `a` and `b`; `a` has declared
+    // work (a wait, or a bound subagent), so `a` is parked.
+    #[test]
+    fn a_displaced_grant_with_declared_work_is_parked() {
+        let issued = 1_000_000;
+        let prior = grant("approved", &["a", "b"], issued, json!({}));
+        let now = issued + 5 * 60_000;
+        assert_eq!(
+            ids_to_park(
+                &prior,
+                &ids(&["b"]),
+                now,
+                &waiting(&["a"], issued + 1, None)
+            ),
+            ids(&["a"])
+        );
+        assert_eq!(
+            ids_to_park(&prior, &ids(&["b"]), now, &bound(&["a"])),
+            ids(&["a"])
+        );
+        // A consumed record (resolve read it) is the normal case.
+        let consumed = grant(
+            "approved",
+            &["a", "b"],
+            issued,
+            json!({"consumedAtMs": issued + 100}),
+        );
+        assert_eq!(
+            ids_to_park(&consumed, &ids(&["b"]), now, &bound(&["a"])),
+            ids(&["a"])
+        );
+        // Past the flat window, the declaration carries it (the 31-minute case).
+        assert_eq!(
+            ids_to_park(
+                &prior,
+                &ids(&["b"]),
+                issued + WORKLIST_AUTH_TTL_MS + 60_000,
+                &bound(&["a"])
+            ),
+            ids(&["a"])
+        );
+    }
+
+    #[test]
+    fn nothing_declared_nothing_parked() {
+        let issued = 1_000_000;
+        let now = issued + 5 * 60_000;
+        let prior = grant("approved", &["a", "b"], issued, json!({}));
+        assert!(ids_to_park(&prior, &ids(&["b"]), now, &none()).is_empty());
+        // The click names the id itself: the new record speaks for it.
+        assert!(ids_to_park(&prior, &ids(&["a", "b"]), now, &bound(&["a"])).is_empty());
+        // Declared work on an id the click doesn't displace parks nothing.
+        assert!(ids_to_park(&prior, &ids(&["a"]), now, &bound(&["a"])).is_empty());
+        let interrupted = grant(
+            "approved",
+            &["a", "b"],
+            issued,
+            json!({"interruptedAtMs": issued + 1}),
+        );
+        assert!(ids_to_park(&interrupted, &ids(&["b"]), now, &bound(&["a"])).is_empty());
+        let direct = grant("direct-edit", &["a"], issued, json!({}));
+        assert!(ids_to_park(&direct, &ids(&["b"]), now, &bound(&["a"])).is_empty());
+        // A window already passed: the wait ended long ago.
+        let lapsed = waiting(&["a"], issued + 1, Some(issued + 60_000));
+        assert!(ids_to_park(
+            &prior,
+            &ids(&["b"]),
+            issued + 2 * WORKLIST_AUTH_TTL_MS + 120_000,
+            &lapsed
+        )
+        .is_empty());
+    }
+
+    // The lookup: the live record for ids it holds, the parked one otherwise;
+    // the parked record validates mutate for its id with its own window.
+    #[test]
+    fn a_parked_grant_validates_mutate_for_its_id() {
+        let issued = 1_000_000;
+        let live = grant("approved", &["b", "c"], issued + 15 * 60_000, json!({}));
+        let parked = vec![grant("approved", &["a"], issued, json!({}))];
+        let (record, slot) =
+            grant_holding(Some(&live), &parked, &ids(&["a"])).expect("a parked grant holds a");
+        assert_eq!(slot, GrantSlot::Parked(0));
+        let now = issued + 24 * 60_000;
+        let (kind, _) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &record_value(&record),
+            now,
+            &none(),
+        )
+        .expect("the parked record authorizes the advance");
+        assert_eq!(kind, "approved");
+        let (_, slot) = grant_holding(Some(&live), &parked, &ids(&["b"])).unwrap();
+        assert_eq!(slot, GrantSlot::Live);
+        // Ids split across the two records are held by neither.
+        assert!(grant_holding(Some(&live), &parked, &ids(&["a", "b"])).is_none());
+        // The parked record's own window, not the live one's.
+        validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &record_value(&record),
+            issued + WORKLIST_AUTH_TTL_MS + 1,
+            &none(),
+        )
+        .expect_err("the parked grant's own window has passed");
+    }
+
+    // A parked Start checked for commit carries its own commitToo (false),
+    // however the live Commit record reads.
+    #[test]
+    fn a_parked_start_never_gains_the_live_commit_consent() {
+        let issued = 1_000_000;
+        let live = grant(
+            "approved",
+            &["b"],
+            issued + 60_000,
+            json!({"commitToo": true}),
+        );
+        let parked = vec![grant("approved", &["a"], issued, json!({}))];
+        let (record, slot) = grant_holding(Some(&live), &parked, &ids(&["a"])).unwrap();
+        assert_eq!(slot, GrantSlot::Parked(0));
+        assert!(live.commit_too);
+        assert!(!record.commit_too);
+        ensure_worklist_commit_authorized(
+            &ids(&["a"]),
+            &record_value(&record),
+            issued + 1_000,
+            &none(),
+        )
+        .expect("kind and ids pass");
+        // The route reads commitToo from the record that held the ids, so a
+        // still-proposed `a` is refused the one-click commit.
+        let items = vec![json!({"id": "a", "status": "proposed", "files": ["a.txt"]})];
+        let err = worklist_commit_files_for_ids(&items, &ids(&["a"]), record.commit_too)
+            .expect_err("a proposed item is not committable without commitToo");
+        assert!(err.contains("requires applied status"), "got: {err}");
+        worklist_commit_files_for_ids(&items, &ids(&["a"]), live.commit_too)
+            .expect("the live record's consent would have let it through");
+    }
+
+    #[test]
+    fn retire_removes_a_parked_grant() {
+        let mut parked = vec![grant("approved", &["a", "b"], 1_000_000, json!({}))];
+        let touched = retire_parked_grants(&mut parked, &ids(&["a"]));
+        assert_eq!(touched, vec![(ids(&["a"]), ids(&["b"]))]);
+        assert_eq!(parked[0].ids, ids(&["b"]));
+        assert_eq!(parked[0].items.len(), 1);
+        assert_eq!(parked[0].items[0].get("id"), Some(&json!("b")));
+        assert!(retire_parked_grants(&mut parked, &ids(&["zzz"])).is_empty());
+        let touched = retire_parked_grants(&mut parked, &ids(&["b"]));
+        assert_eq!(touched, vec![(ids(&["b"]), Vec::<String>::new())]);
+        assert!(parked.is_empty());
+    }
+
+    #[test]
+    fn parked_grants_expire_by_window_and_board() {
+        let issued = 1_000_000;
+        let now = issued + WORKLIST_AUTH_TTL_MS + 60_000;
+        let parked = vec![
+            grant("approved", &["stale"], issued, json!({})),
+            grant("approved", &["gone"], issued, json!({})),
+            grant("approved", &["kept"], issued, json!({})),
+        ];
+        let declared = bound(&["gone", "kept"]);
+        let (kept, expired) = prune_parked_grants(
+            parked.clone(),
+            Some(&board(&["kept", "stale"])),
+            now,
+            &declared,
+        );
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].ids, ids(&["kept"]));
+        assert_eq!(
+            expired,
+            vec![
+                (ParkExpiry::Window, ids(&["stale"])),
+                (ParkExpiry::OffBoard, ids(&["gone"])),
+            ]
+        );
+        assert_eq!(ParkExpiry::Window.reason(), "window");
+        assert_eq!(ParkExpiry::OffBoard.reason(), "off-board");
+        // An unreadable board keeps every fresh record.
+        let (kept, _) = prune_parked_grants(parked, None, now, &declared);
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn the_hand_back_stamps_a_parked_grant() {
+        let mut parked = vec![
+            grant(
+                "approved",
+                &["a"],
+                1_000_000,
+                json!({"consumedAtMs": 1_000_500}),
+            ),
+            grant("approved", &["b"], 1_000_000, json!({})),
+        ];
+        let stamped = stamp_parked_work_ended(&mut parked, &ids(&["a"]), 9_000_000);
+        assert_eq!(stamped, vec![ids(&["a"])]);
+        assert_eq!(parked[0].work_ended_at_ms, Some(9_000_000));
+        assert_eq!(parked[1].work_ended_at_ms, None);
+    }
+
+    // Esc marks the live record and leaves the parked file byte for byte.
+    #[test]
+    fn an_interrupt_leaves_parked_grants_alone() {
+        let dir = std::env::temp_dir().join(format!(
+            "bram-parked-interrupt-{}-{}",
+            std::process::id(),
+            super::unix_now_ms()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let live_path = dir.join(super::WORKLIST_AUTH_REL);
+        let parked_path = dir.join(super::WORKLIST_AUTH_PARKED_REL);
+        let live = grant("approved", &["b"], 1_000_000, json!({}));
+        std::fs::write(
+            &live_path,
+            format!("{}\n", serde_json::to_string_pretty(&live).unwrap()),
+        )
+        .unwrap();
+        let parked = vec![grant("approved", &["a"], 900_000, json!({}))];
+        assert!(write_parked_grants_at(&parked_path, &parked));
+        let before = std::fs::read(&parked_path).unwrap();
+
+        let marked = invalidate_worklist_authorization_at(&live_path, 2_000_000)
+            .expect("the live record is marked");
+        assert_eq!(marked.interrupted_at_ms, Some(2_000_000));
+        let reread: WorklistAuthorizationRecord =
+            serde_json::from_str(&std::fs::read_to_string(&live_path).unwrap()).unwrap();
+        assert_eq!(reread.interrupted_at_ms, Some(2_000_000));
+        assert_eq!(std::fs::read(&parked_path).unwrap(), before);
+        assert_eq!(read_parked_grants_at(&parked_path)[0].ids, ids(&["a"]));
+        // A second Esc has nothing to mark.
+        assert!(invalidate_worklist_authorization_at(&live_path, 2_000_001).is_none());
+        // An empty list removes the file.
+        assert!(write_parked_grants_at(&parked_path, &[]));
+        assert!(!parked_path.exists());
+        assert!(write_parked_grants_at(&parked_path, &[]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The live record's wire shape is unchanged: the same keys as before this
+    // item, and no `slot` on a body the live record served.
+    #[test]
+    fn the_live_record_wire_shape_is_unchanged() {
+        let raw = r#"{"kind":"approved","ids":["a"],"issuedAtMs":5,"source":"t"}"#;
+        let record: WorklistAuthorizationRecord = serde_json::from_str(raw).unwrap();
+        let v = serde_json::to_value(&record).unwrap();
+        let mut keys: Vec<&str> = v.as_object().unwrap().keys().map(|k| k.as_str()).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            vec![
+                "commitToo",
+                "consumedAtMs",
+                "ids",
+                "interruptedAtMs",
+                "issuedAtMs",
+                "kind",
+                "source",
+            ]
+        );
+        let mut body = v.clone();
+        mark_resolve_slot(&mut body, GrantSlot::Live);
+        assert_eq!(body.to_string(), v.to_string());
+        mark_resolve_slot(&mut body, GrantSlot::Parked(0));
+        assert_eq!(body.get("slot"), Some(&json!("parked")));
+        assert!(record_value(&record).get("slot").is_none());
     }
 
     #[test]

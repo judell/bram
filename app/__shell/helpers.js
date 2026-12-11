@@ -27304,6 +27304,43 @@ window.__bramGrowthZoomAttach = function (getChart, session, tries) {
     __bramGrowthZoomBind(null, getChart, session, n, thenable, String((e && e.message) || e));
   });
 };
+// Left/Right step the hover one call, Home/End jump to the first/last. The
+// current call is __bramGrowthTipIndex, which the tooltip formatters record.
+function __bramGrowthWalkKey(inst, rec, e) {
+  if (inst.isDisposed()) { document.removeEventListener("keydown", rec.onKey, true); return; }
+  var key = e.key;
+  if (key !== "ArrowLeft" && key !== "ArrowRight" && key !== "Home" && key !== "End") return;
+  if (e.metaKey || e.ctrlKey || e.altKey) return;
+  var a = document.activeElement;
+  if (a && (a.tagName === "INPUT" || a.tagName === "TEXTAREA" || a.isContentEditable)) return;
+  var dom = inst.getDom();
+  if (!dom || !dom.isConnected || !dom.getClientRects().length) return;
+  var opt = inst.getOption();
+  var series = (opt && opt.series) || [];
+  // Series 0 is the silent "All context" line when filtered; walk a real one.
+  var s = series[series.length > 1 ? 1 : 0];
+  var n = s && s.data ? s.data.length : 0;
+  if (!n) return;
+  var i = Number.isFinite(window.__bramGrowthTipIndex) ? Math.min(Math.max(window.__bramGrowthTipIndex, 0), n - 1) : (key === "ArrowLeft" || key === "End" ? n : -1);
+  var j = key === "Home" ? 0 : key === "End" ? n - 1 : Math.min(Math.max(i + (key === "ArrowRight" ? 1 : -1), 0), n - 1);
+  e.preventDefault();
+  var now = Date.now();
+  if (!rec.walkAt || now - rec.walkAt > 1000) window.__bramIframeTrace("growth-tip", { op: "walk", from: i, to: j });
+  rec.walkAt = now;
+  var dz = (opt.dataZoom || [])[0];
+  var tAt = function (k) { var d = s.data[k]; return d && d.value ? d.value[0] : d[0]; };
+  var t0 = tAt(0), t1 = tAt(n - 1);
+  if (dz && Number.isFinite(dz.start) && Number.isFinite(dz.end) && t1 > t0) {
+    var pct = (tAt(j) - t0) / (t1 - t0) * 100;
+    var shift = pct < dz.start ? pct - dz.start : pct > dz.end ? pct - dz.end : 0;
+    if (shift) {
+      shift = Math.min(Math.max(shift, -dz.start), 100 - dz.end);
+      inst.dispatchAction({ type: "dataZoom", start: dz.start + shift, end: dz.end + shift });
+    }
+  }
+  window.__bramGrowthTipIndex = j;
+  inst.dispatchAction({ type: "showTip", seriesIndex: series.length > 1 ? 1 : 0, dataIndex: j });
+}
 function __bramGrowthZoomBind(chart, getChart, session, n, thenable, err) {
   var inst = null;
   try {
@@ -27324,6 +27361,9 @@ function __bramGrowthZoomBind(chart, getChart, session, n, thenable, err) {
   rec = { session: session };
   __bramGrowthZoomBound.set(inst, rec);
   window.__bramIframeTrace("growth-zoom", { op: "attach", tries: n });
+  // context-growth-filtered-axis-fits-selection (Jon, 2026-12-10: "missing from stacked chart?"; "let's have left/right arrow key nudge the modal to the next or previous tick")
+  rec.onKey = function (e) { __bramGrowthWalkKey(inst, rec, e); };
+  document.addEventListener("keydown", rec.onKey, true);
   inst.on("datazoom", function () {
     var dz = null;
     try { dz = (inst.getOption().dataZoom || [])[0]; } catch (e) { dz = null; }
@@ -27379,10 +27419,14 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
       extraCssText: "max-width:420px;white-space:normal;line-height:1.45;",
       formatter: function (params) {
         var p = Array.isArray(params) ? params[0] : params;
+        if (p && Number.isFinite(p.dataIndex)) window.__bramGrowthTipIndex = p.dataIndex;
         return (p && p.data && p.data.tip) || "";
       }
     };
   }
+  // context-growth-filtered-axis-fits-selection (Jon, 2026-12-10: "missing from stacked chart?"; "let's have left/right arrow key nudge the modal to the next or previous tick")
+  // A subset's bands fit the left axis; the whole context gets its own faint right one.
+  var split = filtered && !allShown;
   var series = [{ type: "line", name: "Context tokens", showSymbol: calls.length === 1, data: data }];
   if (filtered) {
     // The whole context stays as a faint line for scale; each selected kind
@@ -27390,7 +27434,7 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
     // Every kind's points carry the same tip; the formatter shows one.
     series = [
       { type: "line", name: "All context", showSymbol: false, silent: true, data: calls.map(function (c) { return [c.atMs, c.context]; }),
-        lineStyle: { color: "#b8bec8", width: 1 }, itemStyle: { color: "#b8bec8" } }
+        yAxisIndex: split ? 1 : 0, lineStyle: { color: "#b8bec8", width: 1 }, itemStyle: { color: "#b8bec8" } }
     ].concat(set.map(function (kind, j) {
       var color = window.__bramStackKindColor(kind);
       return { type: "line", name: window.__bramStackKindTitle(kind, provider), stack: "kinds", showSymbol: calls.length === 1,
@@ -27401,6 +27445,7 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
     tooltip.formatter = function (params) {
       var list = Array.isArray(params) ? params : [params];
       var p = list.filter(function (x) { return x && x.data && x.data.tip; })[0];
+      if (p && Number.isFinite(p.dataIndex)) window.__bramGrowthTipIndex = p.dataIndex;
       return (p && p.data.tip) || "";
     };
   }
@@ -27412,12 +27457,13 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
     animation: false,
     // growth-chart-date-slider: the bottom grows to fit the date slider under
     // the axis labels.
-    grid: { top: 36, bottom: 76, left: 60, right: 24 },
+    grid: { top: 36, bottom: 76, left: 60, right: split ? 60 : 24 },
     // Stacked, the chips are the legend; ECharts' own would repeat them.
     legend: { show: !filtered, top: 0, right: 24 },
     tooltip: tooltip,
     xAxis: { type: "time" },
-    yAxis: { type: "value" },
+    yAxis: split ? [{ type: "value" }, { type: "value", position: "right", splitLine: { show: false },
+      axisLabel: { color: "#b8bec8" }, axisLine: { show: true, lineStyle: { color: "#b8bec8" } } }] : { type: "value" },
     // growth-chart-date-slider (Jon, 2026-11-25: ECharts' own control, not an
     // XMLUI Slider): a two-handled date range under the axis, plus wheel and
     // drag zoom on the plot. filterMode "none" keeps the stacked kinds lined

@@ -156,6 +156,12 @@ struct WorklistAuthorizationRecord {
     // `proposed` ids (advance folded into commit) under this single auth read.
     #[serde(default)]
     commit_too: bool,
+    // authorization-outlasts-declared-wait: when the last subagent bound to
+    // one of this record's ids was released (its hand-back, or a manual
+    // Release), so the TTL window runs from there instead of the click.
+    // Absent until a bound subagent ends; absent from the wire until then.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    work_ended_at_ms: Option<i64>,
 }
 
 // security-h4: TTL bounding how long an approved/drop authorization stays
@@ -165,7 +171,21 @@ struct WorklistAuthorizationRecord {
 // implements + tests for several minutes → advance flow must not be rejected
 // (a 5-minute window did reject one on 2026-07-14). The sharper H4 control is
 // the interrupted_at_ms fail-closed gate, which is independent of this TTL.
+// authorization-outlasts-declared-wait: the window is measured from the end
+// of declared work, not only from the click (worklist_auth_freshness_ok): a
+// wait on the id holds the record to `untilMs` plus this TTL, a subagent
+// bound to the id holds it while bound, and its hand-back starts the TTL
+// (`workEndedAtMs`). Undeclared work keeps the flat window.
 const WORKLIST_AUTH_TTL_MS: i64 = 30 * 60 * 1000;
+
+// authorization-outlasts-declared-wait: how far a declared wait can reach. A
+// declaration's `untilMs` is clamped to this much after it was made
+// (worklist_wait_from_request), and the grant's extension by waits ends at
+// this much after the click however often the wait is redeclared, so one
+// click can't be stretched indefinitely without the user clicking again
+// (docs/decisions/2026-12-10-plans-are-items-under-one-grant.md). A bound
+// subagent is not capped: its binding ends only on evidence.
+const WORKLIST_WAIT_MAX_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -26243,7 +26263,9 @@ fn worklist_wait_from_request(
         schema: 1,
         ids,
         note,
-        until_ms: req.until_ms,
+        // authorization-outlasts-declared-wait: the wait holds the grant, so
+        // its reach is capped at a day from the declaration.
+        until_ms: req.until_ms.map(|u| u.min(now_ms + WORKLIST_WAIT_MAX_MS)),
         at_ms: now_ms,
     })
 }
@@ -26371,14 +26393,20 @@ fn handle_worklist_wait<R: tauri::Runtime>(
             )
         }
     };
+    let requested_until = req.until_ms;
     match worklist_wait_from_request(req, unix_now_ms()) {
         Ok(wait) => {
+            // The clamp is reported, not refused: the work is still declared,
+            // and the agent learns the deadline it actually got.
+            let capped = wait.until_ms.is_some() && wait.until_ms < requested_until;
             write_worklist_wait(app, &wait, "declared");
             (
                 200,
                 JSON,
-                serde_json::to_vec(&serde_json::json!({ "ok": true, "wait": wait }))
-                    .unwrap_or_default(),
+                serde_json::to_vec(
+                    &serde_json::json!({ "ok": true, "wait": wait, "capped": capped }),
+                )
+                .unwrap_or_default(),
             )
         }
         Err(msg) => (
@@ -26406,9 +26434,42 @@ fn cleanup_stale_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>) {
 #[cfg(test)]
 mod worklist_wait_tests {
     use super::{
-        turn_kind_ends_wait, worklist_wait_from_request, worklist_wait_without, WorklistWait,
-        WorklistWaitRequest,
+        ids_no_longer_bound, release_reason_is_subagent_end, turn_kind_ends_wait,
+        worklist_wait_from_request, worklist_wait_without, WorklistWait, WorklistWaitRequest,
+        WORKLIST_WAIT_MAX_MS,
     };
+
+    // authorization-outlasts-declared-wait: the declaration's reach is capped
+    // at a day; the route reports the clamp as `capped`.
+    #[test]
+    fn until_is_clamped_to_a_day_from_the_declaration() {
+        let now = 1_000;
+        let w =
+            worklist_wait_from_request(req(&["a"], "", Some(now + 2 * WORKLIST_WAIT_MAX_MS)), now)
+                .unwrap();
+        assert_eq!(w.until_ms, Some(now + WORKLIST_WAIT_MAX_MS));
+        let w = worklist_wait_from_request(req(&["a"], "", Some(now + 5)), now).unwrap();
+        assert_eq!(w.until_ms, Some(now + 5));
+    }
+
+    // Release on hand-back clears only the bound id: the ids the release
+    // freed are those no binding holds any more, and the wait keeps the rest.
+    #[test]
+    fn hand_back_frees_only_the_bound_id() {
+        let before = vec!["x".to_string(), "y".to_string()];
+        let after = vec!["y".to_string()];
+        let freed = ids_no_longer_bound(&before, &after);
+        assert_eq!(freed, vec!["x".to_string()]);
+        assert!(ids_no_longer_bound(&before, &before).is_empty());
+
+        let w = worklist_wait_from_request(req(&["x", "y"], "n", None), 1).unwrap();
+        let left = worklist_wait_without(&w, &freed).unwrap();
+        assert_eq!(left.ids, vec!["y".to_string()]);
+
+        assert!(release_reason_is_subagent_end("stop"));
+        assert!(release_reason_is_subagent_end("task-stopped"));
+        assert!(!release_reason_is_subagent_end("manual"));
+    }
 
     #[test]
     fn feedback_does_not_end_a_wait() {
@@ -71030,6 +71091,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             consumed_at_ms: None,
             interrupted_at_ms: None,
             commit_too: false,
+            work_ended_at_ms: None,
         };
         let serialized_core = serde_json::to_string_pretty(&core_stub)
             .map_err(|e| format!("serialize worklist authorization stub: {}", e))?;
@@ -74005,7 +74067,14 @@ fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<
         let issued = v.get("issuedAtMs").and_then(|i| i.as_i64()).unwrap_or(0);
         kind != "none"
             && issued > 0
-            && worklist_auth_freshness_ok(v, now_ms, WorklistAuthUse::Reconcile).is_ok()
+            && worklist_auth_freshness_ok(
+                v,
+                &[],
+                now_ms,
+                WorklistAuthUse::Reconcile,
+                &declared_work_at(&root.join(state_dir_on_disk_name(root))),
+            )
+            .is_ok()
     });
     let mut stale_authorization = false;
     let auth_kind = fresh_auth.and_then(|v| {
@@ -83926,8 +83995,98 @@ fn delegated_release<R: tauri::Runtime>(
     let Some(files) = claim_files(app) else {
         return 0;
     };
-    let g = claim_lock();
-    release_locked(&g, &files, app, scope, reason, false)
+    let (released, freed) = {
+        let g = claim_lock();
+        let before = read_delegated_bindings_at(&files.bindings).union_ids();
+        let released = release_locked(&g, &files, app, scope, reason, false);
+        let after = read_delegated_bindings_at(&files.bindings).union_ids();
+        (released, ids_no_longer_bound(&before, &after))
+    };
+    if !freed.is_empty() {
+        declared_work_ended(app, &freed, reason);
+    }
+    released
+}
+
+// Pure: the ids no binding holds after a release that some binding held
+// before it. An id another subagent still holds is not freed.
+fn ids_no_longer_bound(before: &[String], after: &[String]) -> Vec<String> {
+    before
+        .iter()
+        .filter(|id| !after.contains(id))
+        .cloned()
+        .collect()
+}
+
+// The hand-back (a final SubagentStop, or the parent's TaskStop ending a
+// deferred one) is the evidence the subagent's work is done, so it releases
+// a wait on its items. A manual Release starts the window (any release
+// does) but leaves the wait alone: the user ended the binding, not the
+// background work the wait may describe. Session-level releases don't come
+// through here (delegated_release_all_and_clear): a gone session has no
+// agent to use the window, and startup clears the wait itself.
+fn release_reason_is_subagent_end(reason: &str) -> bool {
+    matches!(reason, "stop" | "task-stopped")
+}
+
+// authorization-outlasts-declared-wait: the last subagent bound to `freed`
+// is gone. The grant's window now runs from here (`workEndedAtMs` on the
+// record, read by worklist_auth_freshness_ok), and a wait declared for the
+// subagent's items is released, so Commit reopens without the agent's call.
+fn declared_work_ended<R: tauri::Runtime>(app: &AppHandle<R>, freed: &[String], reason: &str) {
+    let now = unix_now_ms();
+    if let Some(path) = worklist_auth_file(app) {
+        if let Some(mut record) = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|s| serde_json::from_str::<WorklistAuthorizationRecord>(&s).ok())
+            .filter(|r| {
+                matches!(r.kind.as_str(), "approved" | "drop")
+                    && r.consumed_at_ms.is_none()
+                    && r.ids.iter().any(|id| freed.contains(id))
+            })
+        {
+            record.work_ended_at_ms = Some(now);
+            if let Ok(body) = serde_json::to_string_pretty(&record) {
+                let _ = std::fs::write(&path, format!("{}\n", body));
+            }
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "auth-record",
+                    &format!(
+                        "op=work-ended reason={} ids={} atMs={}",
+                        reason,
+                        ids_json_str(freed),
+                        now
+                    ),
+                );
+            }
+        }
+    }
+    if !release_reason_is_subagent_end(reason) {
+        return;
+    }
+    let wait = read_worklist_wait(app);
+    let released: Vec<String> = wait
+        .ids
+        .iter()
+        .filter(|id| freed.contains(id))
+        .cloned()
+        .collect();
+    if released.is_empty() {
+        return;
+    }
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "worklist-wait",
+            &format!(
+                "op=release reason=subagent-ended ids={}",
+                ids_json_str(&released)
+            ),
+        );
+    }
+    clear_worklist_wait_ids(app, &released, "subagent-ended");
 }
 
 // delegated-release-after-deferred-stop: change one bound agent's deferral
@@ -93825,6 +93984,7 @@ fn build_worklist_authorization_record(
         consumed_at_ms: None,
         interrupted_at_ms: None,
         commit_too,
+        work_ended_at_ms: None,
     }
 }
 
@@ -94545,7 +94705,15 @@ fn worklist_active_authorization_summary<R: tauri::Runtime>(
         return None;
     }
     let now = unix_now_ms();
-    if worklist_auth_freshness_ok(&auth, now, WorklistAuthUse::Publish).is_err() {
+    if worklist_auth_freshness_ok(
+        &auth,
+        &[],
+        now,
+        WorklistAuthUse::Publish,
+        &declared_work_now(app),
+    )
+    .is_err()
+    {
         return None;
     }
     let kind = auth.get("kind").and_then(|v| v.as_str())?;
@@ -106322,11 +106490,111 @@ enum WorklistAuthUse {
     Publish,
 }
 
+// authorization-outlasts-declared-wait: what the host has been told about work
+// on an authorization's ids, read once at the check: the declared wait
+// (`.worklist-wait.json`, handle_worklist_wait) and the ids a subagent is
+// still bound to (`.delegated-bindings.json`, #478). Passed in, so the
+// validators stay pure over now_ms for the tests.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct DeclaredWork {
+    wait: WorklistWait,
+    bound_ids: Vec<String>,
+}
+
+fn declared_work_at(state_dir: &Path) -> DeclaredWork {
+    DeclaredWork {
+        wait: std::fs::read_to_string(state_dir.join(WORKLIST_WAIT_REL))
+            .ok()
+            .and_then(|s| serde_json::from_str::<WorklistWait>(&s).ok())
+            .unwrap_or_default(),
+        bound_ids: read_delegated_bindings_at(&state_dir.join(DELEGATED_BINDINGS_REL)).union_ids(),
+    }
+}
+
+fn declared_work_now<R: tauri::Runtime>(app: &AppHandle<R>) -> DeclaredWork {
+    project_root(Some(app))
+        .map(|root| declared_work_at(&bram_state_dir(&root)))
+        .unwrap_or_default()
+}
+
+// Why a freshness check passed after the flat window had elapsed; `None` when
+// it passed inside the window. Traced as `auth-record op=extend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AuthExtension {
+    None,
+    // A wait on the id reaches to `until_ms`; the TTL runs from there.
+    Wait { until_ms: i64 },
+    // A subagent is bound to the id: alive while bound.
+    Subagent,
+    // The subagent bound to the id returned at `ended_ms`; the TTL runs
+    // from there.
+    HandBack { ended_ms: i64 },
+}
+
+impl AuthExtension {
+    fn reason(&self) -> &'static str {
+        match self {
+            AuthExtension::None => "none",
+            AuthExtension::Wait { .. } => "wait",
+            AuthExtension::Subagent => "subagent",
+            AuthExtension::HandBack { .. } => "hand-back",
+        }
+    }
+
+    // The declared end the TTL runs from; None while a subagent is bound.
+    fn trace_until(&self) -> String {
+        match self {
+            AuthExtension::Wait { until_ms } => until_ms.to_string(),
+            AuthExtension::HandBack { ended_ms } => ended_ms.to_string(),
+            AuthExtension::None | AuthExtension::Subagent => "-".to_string(),
+        }
+    }
+}
+
+// Pure: the declaration that reaches furthest for one id. A wait's reach is
+// its `untilMs` (an open-ended wait reaches to the cap), and never more than
+// WORKLIST_WAIT_MAX_MS past the click: redeclaring can't stretch one click
+// past that. A hand-back later than the wait's end wins, since the host
+// clears the wait on it. Neither reaching past the click is no extension.
+fn declared_extension_for(
+    id: &str,
+    issued_ms: i64,
+    work_ended_ms: Option<i64>,
+    declared: &DeclaredWork,
+) -> AuthExtension {
+    if declared.bound_ids.iter().any(|b| b == id) {
+        return AuthExtension::Subagent;
+    }
+    let mut best = AuthExtension::None;
+    let mut best_end = issued_ms;
+    if declared.wait.ids.iter().any(|w| w == id) {
+        let until = declared
+            .wait
+            .until_ms
+            .unwrap_or(declared.wait.at_ms + WORKLIST_WAIT_MAX_MS)
+            .min(issued_ms + WORKLIST_WAIT_MAX_MS);
+        if until > best_end {
+            best = AuthExtension::Wait { until_ms: until };
+            best_end = until;
+        }
+    }
+    if let Some(ended) = work_ended_ms {
+        if ended > best_end {
+            best = AuthExtension::HandBack { ended_ms: ended };
+        }
+    }
+    best
+}
+
+// `ids` are the ones the request names; when empty, the record's own ids
+// stand in (the board summaries ask about the record as a whole).
 fn worklist_auth_freshness_ok(
     auth: &serde_json::Value,
+    ids: &[String],
     now_ms: i64,
     auth_use: WorklistAuthUse,
-) -> Result<(), String> {
+    declared: &DeclaredWork,
+) -> Result<AuthExtension, String> {
     if auth_use == WorklistAuthUse::Publish
         && auth
             .get("interruptedAtMs")
@@ -106338,14 +106606,77 @@ fn worklist_auth_freshness_ok(
         );
     }
     let issued = auth.get("issuedAtMs").and_then(|v| v.as_i64()).unwrap_or(0);
-    if issued > 0 && now_ms - issued > WORKLIST_AUTH_TTL_MS {
-        return Err(format!(
+    if issued <= 0 || now_ms - issued <= WORKLIST_AUTH_TTL_MS {
+        return Ok(AuthExtension::None);
+    }
+    // Past the flat window. Every requested id needs a declaration that
+    // still reaches now (authorization-outlasts-declared-wait); the first
+    // that doesn't names what lapsed.
+    let flat = || {
+        format!(
             "authorization expired ({} ms old, TTL {} ms); click Start or Commit again to proceed",
             now_ms - issued,
             WORKLIST_AUTH_TTL_MS
-        ));
+        )
+    };
+    let auth_ids = worklist_json_ids(auth, "ids");
+    let ids: &[String] = if ids.is_empty() { &auth_ids } else { ids };
+    if ids.is_empty() {
+        return Err(flat());
     }
-    Ok(())
+    let work_ended = auth.get("workEndedAtMs").and_then(|v| v.as_i64());
+    let mut extension = AuthExtension::None;
+    for id in ids {
+        let ext = declared_extension_for(id, issued, work_ended, declared);
+        let declared_end = match ext {
+            AuthExtension::Subagent => {
+                extension = ext;
+                continue;
+            }
+            AuthExtension::Wait { until_ms } => until_ms,
+            AuthExtension::HandBack { ended_ms } => ended_ms,
+            AuthExtension::None => return Err(flat()),
+        };
+        if now_ms > declared_end + WORKLIST_AUTH_TTL_MS {
+            let what = match ext {
+                AuthExtension::Wait { .. } => "the wait it declared ended",
+                _ => "its subagent returned",
+            };
+            return Err(format!(
+                "authorization expired: {} {} minutes ago and the {}-minute window after it has passed; click Start or Commit again to proceed",
+                what,
+                (now_ms - declared_end) / 60_000,
+                WORKLIST_AUTH_TTL_MS / 60_000
+            ));
+        }
+        if extension == AuthExtension::None {
+            extension = ext;
+        }
+    }
+    Ok(extension)
+}
+
+// `auth-record op=extend`: the check passed only because of a declaration.
+fn trace_auth_extension<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    route: &str,
+    ids: &[String],
+    extension: AuthExtension,
+) {
+    if extension == AuthExtension::None || !bram_trace_enabled() {
+        return;
+    }
+    append_bram_trace_line(
+        app,
+        "auth-record",
+        &format!(
+            "op=extend reason={} route={} ids={} untilMs={}",
+            extension.reason(),
+            route,
+            ids_json_str(ids),
+            extension.trace_until()
+        ),
+    );
 }
 
 fn validate_worklist_mutate_authorization(
@@ -106353,7 +106684,8 @@ fn validate_worklist_mutate_authorization(
     ids: &[String],
     auth: &serde_json::Value,
     now_ms: i64,
-) -> Result<String, String> {
+    declared: &DeclaredWork,
+) -> Result<(String, AuthExtension), String> {
     let required_kind = worklist_mutate_required_kind(op)?;
     let auth_kind = auth.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     let kind_ok = auth_kind == required_kind || (op == "prune" && auth_kind == "approved");
@@ -106373,9 +106705,10 @@ fn validate_worklist_mutate_authorization(
         }
     }
 
-    worklist_auth_freshness_ok(auth, now_ms, WorklistAuthUse::Reconcile)?;
+    let extension =
+        worklist_auth_freshness_ok(auth, ids, now_ms, WorklistAuthUse::Reconcile, declared)?;
 
-    Ok(auth_kind.to_string())
+    Ok((auth_kind.to_string(), extension))
 }
 
 fn worklist_item_status_for_id(items: &[serde_json::Value], id: &str) -> String {
@@ -106434,7 +106767,8 @@ fn ensure_worklist_commit_authorized(
     ids: &[String],
     auth: &serde_json::Value,
     now_ms: i64,
-) -> Result<(), String> {
+    declared: &DeclaredWork,
+) -> Result<AuthExtension, String> {
     let auth_kind = auth.get("kind").and_then(|v| v.as_str()).unwrap_or("");
     if auth_kind != "approved" {
         return Err(format!(
@@ -106450,8 +106784,7 @@ fn ensure_worklist_commit_authorized(
     }
     // security-h4: publication stays fail-closed on an interrupted record
     // (issue-255 narrowed only the reconcile path, not this one).
-    worklist_auth_freshness_ok(auth, now_ms, WorklistAuthUse::Publish)?;
-    Ok(())
+    worklist_auth_freshness_ok(auth, ids, now_ms, WorklistAuthUse::Publish, declared)
 }
 
 fn validate_worklist_commit_paths(paths: &[String]) -> Result<(), String> {
@@ -108753,8 +109086,15 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
         .get("commitToo")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    let auth_kind = match validate_worklist_mutate_authorization(op, &ids, &auth, unix_now_ms()) {
-        Ok(kind) => {
+    let auth_kind = match validate_worklist_mutate_authorization(
+        op,
+        &ids,
+        &auth,
+        unix_now_ms(),
+        &declared_work_now(app),
+    ) {
+        Ok((kind, extension)) => {
+            trace_auth_extension(app, "mutate", &ids, extension);
             // issue-255: this reconciliation was allowed on a record an
             // interrupt had marked. Logged so a soak can show how often the
             // narrowed rule is exercised and on which ids — a surprising id
@@ -109887,24 +110227,27 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         .get("commitToo")
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
-    if let Err(e) = ensure_worklist_commit_authorized(&ids, &auth, unix_now_ms()) {
-        // issue-255: a refusal used to leave nothing behind but a generic
-        // `[route] status=400`, so an incident read as an op=invalidate line
-        // and, minutes later, an unexplained non-200 correlated only by
-        // timing. Naming the reason and the ids here makes
-        // invalidate -> refuse one grep in any project.
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "auth-record",
-                &format!(
-                    "op=refuse route=commit detail={} ids={}",
-                    e,
-                    serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
-                ),
-            );
+    match ensure_worklist_commit_authorized(&ids, &auth, unix_now_ms(), &declared_work_now(app)) {
+        Ok(extension) => trace_auth_extension(app, "commit", &ids, extension),
+        Err(e) => {
+            // issue-255: a refusal used to leave nothing behind but a generic
+            // `[route] status=400`, so an incident read as an op=invalidate line
+            // and, minutes later, an unexplained non-200 correlated only by
+            // timing. Naming the reason and the ids here makes
+            // invalidate -> refuse one grep in any project.
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "auth-record",
+                    &format!(
+                        "op=refuse route=commit detail={} ids={}",
+                        e,
+                        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+                    ),
+                );
+            }
+            return worklist_json_error(400, e);
         }
-        return worklist_json_error(400, e);
     }
 
     let Some(wl_path) = worklist_file(app) else {
@@ -110623,14 +110966,40 @@ mod worklist_authorization_tests {
         worklist_item_display_name, worklist_items, worklist_iteration_comment_body,
         worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
         worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
-        worklist_raw_parseable, ParsedWorklistAuthorization, PendingWorklistPushMirror,
-        WorklistAuthRetirement, WORKLIST_AUTH_TTL_MS,
+        worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
+        PendingWorklistPushMirror, WorklistAuthRetirement, WorklistAuthorizationRecord,
+        WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
     };
     use serde_json::json;
     use std::path::Path;
 
     fn ids(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()
+    }
+
+    // Nothing declared: the flat window.
+    fn none() -> DeclaredWork {
+        DeclaredWork::default()
+    }
+
+    fn waiting(on: &[&str], at_ms: i64, until_ms: Option<i64>) -> DeclaredWork {
+        DeclaredWork {
+            wait: WorklistWait {
+                schema: 1,
+                ids: ids(on),
+                note: "a run".to_string(),
+                until_ms,
+                at_ms,
+            },
+            bound_ids: Vec::new(),
+        }
+    }
+
+    fn bound(to: &[&str]) -> DeclaredWork {
+        DeclaredWork {
+            wait: WorklistWait::default(),
+            bound_ids: ids(to),
+        }
     }
 
     #[test]
@@ -110894,27 +111263,28 @@ mod worklist_authorization_tests {
         let auth = json!({"kind": "drop", "ids": ["a"], "issuedAtMs": 1000});
 
         let wrong_kind =
-            validate_worklist_mutate_authorization("advance", &ids(&["a"]), &auth, 1000)
+            validate_worklist_mutate_authorization("advance", &ids(&["a"]), &auth, 1000, &none())
                 .expect_err("advance requires approved auth");
         assert!(wrong_kind.contains("auth kind mismatch"));
 
-        let missing_id = validate_worklist_mutate_authorization("prune", &ids(&["b"]), &auth, 1000)
-            .expect_err("id must be covered by auth");
+        let missing_id =
+            validate_worklist_mutate_authorization("prune", &ids(&["b"]), &auth, 1000, &none())
+                .expect_err("id must be covered by auth");
         assert_eq!(missing_id, "id not in auth: b");
     }
 
     #[test]
     fn worklist_commit_authorization_requires_approved_ids() {
         let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": 1000});
-        ensure_worklist_commit_authorized(&ids(&["a"]), &auth, 1000)
+        ensure_worklist_commit_authorized(&ids(&["a"]), &auth, 1000, &none())
             .expect("approved id is accepted");
 
         let wrong_kind = json!({"kind": "drop", "ids": ["a"], "issuedAtMs": 1000});
-        let err = ensure_worklist_commit_authorized(&ids(&["a"]), &wrong_kind, 1000)
+        let err = ensure_worklist_commit_authorized(&ids(&["a"]), &wrong_kind, 1000, &none())
             .expect_err("commit requires approved auth");
         assert_eq!(err, "auth kind mismatch: expected approved, got drop");
 
-        let err = ensure_worklist_commit_authorized(&ids(&["b"]), &auth, 1000)
+        let err = ensure_worklist_commit_authorized(&ids(&["b"]), &auth, 1000, &none())
             .expect_err("commit ids must be covered");
         assert_eq!(err, "id not in auth: b");
     }
@@ -111062,18 +111432,24 @@ mod worklist_authorization_tests {
         });
 
         // publication stays fail-closed
-        let com = ensure_worklist_commit_authorized(&ids(&["a"]), &interrupted, now)
+        let com = ensure_worklist_commit_authorized(&ids(&["a"]), &interrupted, now, &none())
             .expect_err("interrupted approval must not commit");
         assert!(com.contains("interrupted"), "got: {com}");
 
         // reconciliation proceeds: these touch no files
-        validate_worklist_mutate_authorization("advance", &ids(&["a"]), &interrupted, now)
+        validate_worklist_mutate_authorization("advance", &ids(&["a"]), &interrupted, now, &none())
             .expect("interrupted approval must still advance (issue-255)");
         let interrupted_drop = json!({
             "kind": "drop", "ids": ["a"], "issuedAtMs": now, "interruptedAtMs": now
         });
-        validate_worklist_mutate_authorization("prune", &ids(&["a"]), &interrupted_drop, now)
-            .expect("interrupted drop must still prune (issue-255)");
+        validate_worklist_mutate_authorization(
+            "prune",
+            &ids(&["a"]),
+            &interrupted_drop,
+            now,
+            &none(),
+        )
+        .expect("interrupted drop must still prune (issue-255)");
     }
 
     // The TTL gate is unchanged by issue-255 and still applies to BOTH uses:
@@ -111083,8 +111459,14 @@ mod worklist_authorization_tests {
         let issued = 1_000_000;
         let stale_now = issued + WORKLIST_AUTH_TTL_MS + 1;
         let auth = json!({ "kind": "approved", "ids": ["a"], "issuedAtMs": issued });
-        let err = validate_worklist_mutate_authorization("advance", &ids(&["a"]), &auth, stale_now)
-            .expect_err("expired approval must not advance");
+        let err = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            stale_now,
+            &none(),
+        )
+        .expect_err("expired approval must not advance");
         assert!(err.contains("expired"), "got: {err}");
     }
 
@@ -111093,8 +111475,14 @@ mod worklist_authorization_tests {
         let issued = 1_000_000;
         let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": issued});
         let stale_now = issued + WORKLIST_AUTH_TTL_MS + 1;
-        let err = validate_worklist_mutate_authorization("advance", &ids(&["a"]), &auth, stale_now)
-            .expect_err("advance past TTL is rejected");
+        let err = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            stale_now,
+            &none(),
+        )
+        .expect_err("advance past TTL is rejected");
         assert!(err.contains("expired"), "got: {err}");
     }
 
@@ -111102,9 +111490,9 @@ mod worklist_authorization_tests {
     fn h4_fresh_uninterrupted_approval_still_advances() {
         let now = 1_000_000;
         let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": now});
-        validate_worklist_mutate_authorization("advance", &ids(&["a"]), &auth, now + 1000)
+        validate_worklist_mutate_authorization("advance", &ids(&["a"]), &auth, now + 1000, &none())
             .expect("fresh approval advances (same-turn flow intact)");
-        ensure_worklist_commit_authorized(&ids(&["a"]), &auth, now + 1000)
+        ensure_worklist_commit_authorized(&ids(&["a"]), &auth, now + 1000, &none())
             .expect("fresh approval commits");
     }
 
@@ -111116,8 +111504,192 @@ mod worklist_authorization_tests {
         let auth = json!({
             "kind": "drop", "ids": ["a"], "issuedAtMs": now, "consumedAtMs": now
         });
-        validate_worklist_mutate_authorization("prune", &ids(&["a"]), &auth, now + 1000)
+        validate_worklist_mutate_authorization("prune", &ids(&["a"]), &auth, now + 1000, &none())
             .expect("consumed-but-fresh drop still prunes");
+    }
+
+    // authorization-outlasts-declared-wait (judell/bram#527): a wait on the
+    // id holds the record to its untilMs plus the TTL. Expired by the clock,
+    // alive under the wait; lapsed once the window after the wait has passed,
+    // with a refusal that names the wait.
+    #[test]
+    fn declared_wait_outlasts_the_flat_window() {
+        let issued = 1_000_000;
+        let until = issued + 40 * 60_000;
+        let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": issued});
+        let wait = waiting(&["a"], issued + 1_000, Some(until));
+
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            issued + 35 * 60_000,
+            &wait,
+        )
+        .expect("advance 35 minutes in, under a 40-minute wait");
+        assert_eq!(ext, AuthExtension::Wait { until_ms: until });
+        let ext = ensure_worklist_commit_authorized(
+            &ids(&["a"]),
+            &auth,
+            until + WORKLIST_AUTH_TTL_MS,
+            &wait,
+        )
+        .expect("commit at the last moment of the window after the wait");
+        assert_eq!(ext, AuthExtension::Wait { until_ms: until });
+
+        let err = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            until + WORKLIST_AUTH_TTL_MS + 1,
+            &wait,
+        )
+        .expect_err("the window after the wait has passed");
+        assert!(err.contains("authorization expired"), "got: {err}");
+        assert!(err.contains("the wait it declared ended"), "got: {err}");
+    }
+
+    #[test]
+    fn a_wait_on_another_id_does_not_extend() {
+        let issued = 1_000_000;
+        let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": issued});
+        let wait = waiting(&["b"], issued + 1_000, Some(issued + 40 * 60_000));
+        let err = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            issued + WORKLIST_AUTH_TTL_MS + 1,
+            &wait,
+        )
+        .expect_err("b's wait says nothing about a");
+        assert!(err.contains("expired"), "got: {err}");
+        assert!(!err.contains("wait"), "got: {err}");
+    }
+
+    // Inside the flat window nothing is an extension, so the trace stays quiet.
+    #[test]
+    fn inside_the_window_no_extension_is_reported() {
+        let issued = 1_000_000;
+        let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": issued});
+        let wait = waiting(&["a"], issued + 1_000, Some(issued + 40 * 60_000));
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            issued + 5,
+            &wait,
+        )
+        .expect("fresh");
+        assert_eq!(ext, AuthExtension::None);
+    }
+
+    // A bound subagent holds the record while bound, with no cap: the
+    // binding ends only on evidence.
+    #[test]
+    fn bound_subagent_keeps_the_record_alive() {
+        let issued = 1_000_000;
+        let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": issued});
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            issued + 5 * 60 * 60_000,
+            &bound(&["a"]),
+        )
+        .expect("five hours in, the subagent is still bound");
+        assert_eq!(ext, AuthExtension::Subagent);
+        validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            issued + WORKLIST_AUTH_TTL_MS + 1,
+            &bound(&["b"]),
+        )
+        .expect_err("a subagent bound to b holds nothing for a");
+    }
+
+    // The hand-back starts the window: `workEndedAtMs` on the record.
+    #[test]
+    fn hand_back_starts_the_window() {
+        let issued = 1_000_000;
+        let ended = issued + 2 * 60 * 60_000;
+        let auth = json!({
+            "kind": "approved", "ids": ["a"], "issuedAtMs": issued, "workEndedAtMs": ended
+        });
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            ended + 10 * 60_000,
+            &none(),
+        )
+        .expect("ten minutes after the hand-back");
+        assert_eq!(ext, AuthExtension::HandBack { ended_ms: ended });
+        let err = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            ended + WORKLIST_AUTH_TTL_MS + 1,
+            &none(),
+        )
+        .expect_err("the window after the hand-back has passed");
+        assert!(err.contains("its subagent returned"), "got: {err}");
+    }
+
+    // The cap: a wait extends a click by at most a day, however its untilMs
+    // reads (a later redeclaration can't stretch it further), and an
+    // open-ended wait reaches to the cap.
+    #[test]
+    fn wait_extension_is_capped_a_day_past_the_click() {
+        let issued = 1_000_000;
+        let auth = json!({"kind": "approved", "ids": ["a"], "issuedAtMs": issued});
+        let far = waiting(
+            &["a"],
+            issued + 20 * 60 * 60_000,
+            Some(issued + 48 * 60 * 60_000),
+        );
+        let cap = issued + WORKLIST_WAIT_MAX_MS;
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            cap + WORKLIST_AUTH_TTL_MS,
+            &far,
+        )
+        .expect("the window after the cap");
+        assert_eq!(ext, AuthExtension::Wait { until_ms: cap });
+        validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            cap + WORKLIST_AUTH_TTL_MS + 1,
+            &far,
+        )
+        .expect_err("past the cap, the wait's untilMs no longer counts");
+
+        let open = waiting(&["a"], issued + 1_000, None);
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            issued + 60 * 60_000,
+            &open,
+        )
+        .expect("an open-ended wait reaches to the cap");
+        assert_eq!(ext, AuthExtension::Wait { until_ms: cap });
+    }
+
+    // The record's wire shape is unchanged until a hand-back stamps it.
+    #[test]
+    fn work_ended_is_absent_from_the_wire_until_set() {
+        let raw = r#"{"kind":"approved","ids":["a"],"issuedAtMs":5,"source":"t"}"#;
+        let mut record: WorklistAuthorizationRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(record.work_ended_at_ms, None);
+        let v = serde_json::to_value(&record).unwrap();
+        assert!(v.get("workEndedAtMs").is_none());
+        record.work_ended_at_ms = Some(9);
+        let v = serde_json::to_value(&record).unwrap();
+        assert_eq!(v.get("workEndedAtMs"), Some(&json!(9)));
     }
 
     #[test]

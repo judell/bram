@@ -180,6 +180,17 @@ worklist routes.
   or "your normal use with compilation off". Past `untilMs` the line says it's overdue
   and offers Drop or a message to you. The pane stops honoring a wait 30
   minutes past `untilMs`.
+- **The wait keeps the grant alive.** An authorization normally lapses 30
+  minutes after the click; a wait on the id holds it to `untilMs` plus
+  those 30 minutes, so advance and commit still pass when the work lands.
+  Give `untilMs`: it is capped at 24 hours after the declaration (the
+  response says `capped: true` when it was clamped), and no run of
+  redeclarations extends one click past 24 hours; after that the user
+  clicks again.
+- **A subagent's return releases it.** While a subagent is bound to the
+  item its grant stays alive, and when it hands back the host clears the
+  wait for that item and starts the 30-minute window there, so Commit
+  reopens without your call. Your own clear stays the ordinary path.
 - **Name only the items the work is for.** A wait is tied to the ids you
   list and spreads nowhere else. (Subagents, by contrast, are bound to the
   whole claim, #478.)

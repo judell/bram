@@ -187,6 +187,32 @@ others. `worklist_auth_freshness_ok` currently applies the age check only
 when `issuedAtMs > 0`, another reason not to treat arbitrary writable
 sidecar bytes as tamper-proof authority.
 
+The window is measured from the end of *declared* work, not only from the
+click (authorization-outlasts-declared-wait, judell/bram#527; the decision is
+[2026-12-10-plans-are-items-under-one-grant](decisions/2026-12-10-plans-are-items-under-one-grant.md)).
+Past the flat window, `worklist_auth_freshness_ok` reads two declarations
+for every requested id (`DeclaredWork`, read at the check):
+
+- **A wait on the id** (`POST /__worklist/wait`, `.worklist-wait.json`)
+  holds the record to its `untilMs` plus the TTL. A declaration's `untilMs`
+  is clamped to 24 hours after it was made (`WORKLIST_WAIT_MAX_MS`,
+  `worklist_wait_from_request`), and the check caps a wait's reach at 24
+  hours after the click, so redeclaring cannot stretch one click past that.
+  An open-ended wait reaches to the cap.
+- **A subagent bound to the id** (#478, `.delegated-bindings.json`) holds
+  the record while bound. When the last binding on the id is released
+  (`delegated_release` → `declared_work_ended`), the record is stamped
+  `workEndedAtMs` and the TTL runs from there; a hand-back (`SubagentStop`,
+  or the parent's `TaskStop` ending a deferred one) also releases a wait on
+  the id, traced `worklist-wait op=release reason=subagent-ended`.
+
+A check that passes only because of a declaration is traced
+`auth-record op=extend reason=wait|subagent|hand-back`. Undeclared work
+keeps the flat window, and the refusal for a lapsed declaration names it
+("the wait it declared ended … minutes ago"). Evidence: four
+`authorization expired` refusals in one day on `~/cognitive-tours`
+(2026-12-10), every one a delegated item that outran the window.
+
 An interrupt marked on the record blocks **Publish** (commit and uses of
 publish freshness), but permits **Reconcile** (advance/prune with the right
 kind and ids), still subject to TTL. This was an intentional recovery change
@@ -419,7 +445,7 @@ every state, and appends nothing.
 | reconcile → happened | refused | `completed` | refused |
 | reconcile → did not happen | refused | `live` | refused |
 | cancel | `ended(cancelled)` | refused | refused |
-| TTL elapsed | `ended(expired)` | refused | refused |
+| TTL elapsed (30 min after the click; after `untilMs` for an id under a declared wait, after the hand-back for an id a subagent was bound to, and never while one is bound: `worklist_auth_freshness_ok`) | `ended(expired)` | refused | refused |
 | plan stale | `ended(stale)` | refused | refused |
 | replaced by new authorization | `ended(replaced)` | refused | refused |
 | read | unchanged | unchanged | unchanged |

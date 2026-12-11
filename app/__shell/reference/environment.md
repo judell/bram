@@ -33,7 +33,10 @@ Use `toTurn` for one-shot form submissions (Confirm, Submit). Use
 > `null` there and `toShell` / `toTurn` / `sendKeys` / `openExternal`
 > **no-op** inside an embedded target app — the pane is display-only,
 > with one exception: the doorway (below) works there as it does in a
-> browser.
+> browser. Plain links work too: a `target="_blank"` link opens in the
+> system browser (a pane-origin URL rewritten to the app's real
+> address; only `http`, `https` and `mailto`), and a download is saved
+> to the Downloads folder.
 > `helpers.js` is still served (so XMLUI apps boot) but its host-driving
 > functions are inert; only Bram's own agent pane (Worklist/Sessions),
 > which stays same-origin, drives them. If an embedded app needs to talk

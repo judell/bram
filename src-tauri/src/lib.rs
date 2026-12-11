@@ -123543,6 +123543,402 @@ fn handle_target_scheme<R: tauri::Runtime>(
     maybe_inject_preview_shim(app, rel, response)
 }
 
+// issue-151: a `target="_blank"` link (or `window.open` on a click) in either
+// pane asks the webview for a new window. Bram never opens a second webview:
+// the link goes to the system browser, or nowhere. What a browser can open
+// passes; the pane's own origin is rewritten to the app's real address first,
+// because a browser can't open `bramapp:` (or `http://bramapp.localhost`,
+// the same origin's Windows spelling). Both spellings are recognised on every
+// platform so the rule is tested everywhere.
+#[derive(Debug, PartialEq, Eq)]
+enum PaneLinkDecision {
+    Open(String),
+    Deny(PaneLinkDenyReason),
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+enum PaneLinkDenyReason {
+    // The shell's own origin (`tauri://localhost`, `http://tauri.localhost`).
+    ShellOrigin,
+    // A pane-origin path under `__` other than `__project/`: Bram's routes
+    // and assets, which the target scheme doesn't give the app either.
+    HostRoute,
+    // The pane origin with no app address to rewrite it to.
+    NoUpstream,
+    // Not http, https or mailto (`file:`, `javascript:`, `tauri:` …).
+    Scheme,
+    Unparsable,
+}
+
+impl PaneLinkDenyReason {
+    fn as_str(self) -> &'static str {
+        match self {
+            PaneLinkDenyReason::ShellOrigin => "shell-origin",
+            PaneLinkDenyReason::HostRoute => "host-route",
+            PaneLinkDenyReason::NoUpstream => "no-upstream",
+            PaneLinkDenyReason::Scheme => "scheme",
+            PaneLinkDenyReason::Unparsable => "unparsable",
+        }
+    }
+}
+
+// Pure: `upstream` is `PaneUrls.right_pane_upstream` (ends with `/`).
+fn classify_pane_link(url: &str, upstream: &str) -> PaneLinkDecision {
+    let Ok(parsed) = tauri::Url::parse(url) else {
+        return PaneLinkDecision::Deny(PaneLinkDenyReason::Unparsable);
+    };
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("");
+    let is_http = scheme == "http" || scheme == "https";
+    if scheme == "tauri" || (is_http && host == "tauri.localhost") {
+        return PaneLinkDecision::Deny(PaneLinkDenyReason::ShellOrigin);
+    }
+    if (scheme == "bramapp" && host == "localhost") || (is_http && host == "bramapp.localhost") {
+        // Same mapping as `handle_target_scheme`: `__project/` stripped,
+        // other `__` paths refused, everything else is the app's own path.
+        let rel = parsed.path().trim_start_matches('/');
+        let rel = match rel.strip_prefix("__project/") {
+            Some(after) => after,
+            None if rel.starts_with("__") => {
+                return PaneLinkDecision::Deny(PaneLinkDenyReason::HostRoute)
+            }
+            None => rel,
+        };
+        if upstream.is_empty() {
+            return PaneLinkDecision::Deny(PaneLinkDenyReason::NoUpstream);
+        }
+        let mut out = format!("{}/{}", upstream.trim_end_matches('/'), rel);
+        if let Some(q) = parsed.query() {
+            out.push('?');
+            out.push_str(q);
+        }
+        if let Some(f) = parsed.fragment() {
+            out.push('#');
+            out.push_str(f);
+        }
+        return PaneLinkDecision::Open(out);
+    }
+    if is_http || scheme == "mailto" {
+        return PaneLinkDecision::Open(url.to_string());
+    }
+    PaneLinkDecision::Deny(PaneLinkDenyReason::Scheme)
+}
+
+// The main window's new-window handler. Always `Deny`: the URL, if allowed,
+// goes to the system browser through the opener plugin (as `open_url` does).
+fn pane_on_new_window<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    url: &tauri::Url,
+) -> tauri::webview::NewWindowResponse<R> {
+    let upstream = {
+        let state = app.state::<PaneUrlsState>();
+        let urls = state.0.lock().unwrap();
+        urls.right_pane_upstream.clone()
+    };
+    match classify_pane_link(url.as_str(), &upstream) {
+        PaneLinkDecision::Open(target) => {
+            let res = app.opener().open_url(target.clone(), None::<String>);
+            if bram_trace_enabled() {
+                let ok = match &res {
+                    Ok(()) => "true".to_string(),
+                    Err(e) => format!("false err={}", e),
+                };
+                append_bram_trace_line(
+                    app,
+                    "pane-link",
+                    &format!("op=open url={} from=new-window ok={}", target, ok),
+                );
+            }
+        }
+        PaneLinkDecision::Deny(reason) => {
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "pane-link",
+                    &format!("op=deny reason={} url={}", reason.as_str(), url),
+                );
+            }
+        }
+    }
+    tauri::webview::NewWindowResponse::Deny
+}
+
+// A download's file name, safe on Windows whatever the platform: no
+// `< > : " / \ | ? *` or control characters, no trailing dots or spaces,
+// and a reserved device name (`CON`, `NUL`, `COM1` …) gets a `_` prefix.
+fn sanitize_download_name(raw: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or("");
+    let replaced: String = base
+        .chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect();
+    let trimmed = replaced.trim_start().trim_end_matches(['.', ' ']);
+    if trimmed.is_empty() {
+        return "download".to_string();
+    }
+    let stem = trimmed.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.len() == 4
+            && matches!(stem.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        format!("_{}", trimmed)
+    } else {
+        trimmed.to_string()
+    }
+}
+
+// The name to save under: the webview's suggested name, else the URL's last
+// path segment, else `download`.
+fn pane_download_name(suggested: Option<&str>, url: &str) -> String {
+    if let Some(s) = suggested.filter(|s| !s.trim().is_empty()) {
+        return sanitize_download_name(s);
+    }
+    let segment = tauri::Url::parse(url).ok().and_then(|u| {
+        u.path_segments()
+            .and_then(|mut segs| segs.rfind(|s| !s.is_empty()).map(str::to_string))
+    });
+    match segment {
+        // `percent_decode` reads `+` as a space (form encoding); a path's
+        // `+` is literal.
+        Some(seg) => sanitize_download_name(&percent_decode(&seg.replace('+', "%2B"))),
+        None => "download".to_string(),
+    }
+}
+
+// `dir/name`, or `name (1)`, `name (2)` … before the extension when taken, as
+// browsers do. `exists` is injected so the rule is testable without a disk.
+fn unique_download_path(
+    dir: &std::path::Path,
+    name: &str,
+    exists: impl Fn(&std::path::Path) -> bool,
+) -> std::path::PathBuf {
+    let first = dir.join(name);
+    if !exists(&first) {
+        return first;
+    }
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        _ => (name, ""),
+    };
+    let mut n = 1;
+    loop {
+        let candidate = dir.join(format!("{} ({}){}", stem, n, ext));
+        if !exists(&candidate) || n >= 9999 {
+            return candidate;
+        }
+        n += 1;
+    }
+}
+
+// Where each pane download was sent, by URL, so `Finished` can name the
+// file: on macOS wry's `Finished` carries no path.
+static PANE_DOWNLOADS: std::sync::OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> =
+    std::sync::OnceLock::new();
+
+// The main window's download handler: a download from either pane is saved
+// in the OS's Downloads folder (`download_dir`: a Known Folder on Windows,
+// possibly redirected), never a guessed `~/Downloads`. Unresolvable → refused.
+fn pane_on_download<R: tauri::Runtime>(
+    webview: tauri::Webview<R>,
+    event: tauri::webview::DownloadEvent<'_>,
+) -> bool {
+    let app = webview.app_handle();
+    let downloads = PANE_DOWNLOADS.get_or_init(|| Mutex::new(HashMap::new()));
+    match event {
+        tauri::webview::DownloadEvent::Requested { url, destination } => {
+            let Ok(dir) = app.path().download_dir() else {
+                if bram_trace_enabled() {
+                    append_bram_trace_line(
+                        app,
+                        "pane-download",
+                        &format!("op=refuse reason=no-downloads-dir url={}", url),
+                    );
+                }
+                return false;
+            };
+            // wry seeds `destination` with the webview's suggested name.
+            let suggested = destination.file_name().and_then(|n| n.to_str());
+            let name = pane_download_name(suggested, url.as_str());
+            let path = unique_download_path(&dir, &name, |p| p.exists());
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "pane-download",
+                    &format!("op=start url={} path={}", url, path.display()),
+                );
+            }
+            if let Ok(mut map) = downloads.lock() {
+                map.insert(url.to_string(), path.clone());
+            }
+            *destination = path;
+            true
+        }
+        tauri::webview::DownloadEvent::Finished { url, path, success } => {
+            let recorded = downloads
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(url.as_str()));
+            if bram_trace_enabled() {
+                let shown = path
+                    .or(recorded)
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "-".to_string());
+                append_bram_trace_line(
+                    app,
+                    "pane-download",
+                    &format!("op=finished url={} path={} ok={}", url, shown, success),
+                );
+            }
+            true
+        }
+        _ => true,
+    }
+}
+
+#[cfg(test)]
+mod pane_link_tests {
+    use super::{
+        classify_pane_link, pane_download_name, sanitize_download_name, unique_download_path,
+        PaneLinkDecision, PaneLinkDenyReason,
+    };
+    use std::path::Path;
+
+    const UP: &str = "http://localhost:5173/";
+
+    fn open(s: &str) -> PaneLinkDecision {
+        PaneLinkDecision::Open(s.to_string())
+    }
+    fn deny(r: PaneLinkDenyReason) -> PaneLinkDecision {
+        PaneLinkDecision::Deny(r)
+    }
+
+    #[test]
+    fn pane_origin_rewrites_in_both_spellings() {
+        for origin in ["bramapp://localhost", "http://bramapp.localhost"] {
+            assert_eq!(
+                classify_pane_link(&format!("{}/final/transcript.md?x=1#top", origin), UP),
+                open("http://localhost:5173/final/transcript.md?x=1#top"),
+                "{origin}"
+            );
+            assert_eq!(
+                classify_pane_link(&format!("{}/__project/media/v.mp4", origin), UP),
+                open("http://localhost:5173/media/v.mp4"),
+                "{origin}"
+            );
+            for host_route in ["__worklist/resolve", "__shell/helpers.js", "__file?p=x"] {
+                assert_eq!(
+                    classify_pane_link(&format!("{}/{}", origin, host_route), UP),
+                    deny(PaneLinkDenyReason::HostRoute),
+                    "{origin} {host_route}"
+                );
+            }
+            assert_eq!(
+                classify_pane_link(&format!("{}/a.md", origin), ""),
+                deny(PaneLinkDenyReason::NoUpstream)
+            );
+        }
+    }
+
+    #[test]
+    fn pane_link_shell_origin_denied_in_both_spellings() {
+        for url in [
+            "tauri://localhost/tools/index.html",
+            "http://tauri.localhost/tools/index.html",
+        ] {
+            assert_eq!(
+                classify_pane_link(url, UP),
+                deny(PaneLinkDenyReason::ShellOrigin),
+                "{url}"
+            );
+        }
+    }
+
+    #[test]
+    fn pane_link_scheme_allowlist() {
+        for url in [
+            "https://example.com/a",
+            "http://127.0.0.1:8080/x",
+            "mailto:someone@example.com",
+        ] {
+            assert_eq!(classify_pane_link(url, UP), open(url), "{url}");
+        }
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "ftp://example.com/",
+        ] {
+            assert_eq!(
+                classify_pane_link(url, UP),
+                deny(PaneLinkDenyReason::Scheme),
+                "{url}"
+            );
+        }
+        assert_eq!(
+            classify_pane_link("not a url", UP),
+            deny(PaneLinkDenyReason::Unparsable)
+        );
+    }
+
+    #[test]
+    fn download_name_sources() {
+        assert_eq!(
+            pane_download_name(Some("transcript.md"), "http://x/y/z.bin"),
+            "transcript.md"
+        );
+        assert_eq!(
+            pane_download_name(None, "http://localhost:5173/final/My%20Talk+1.html?dl=1"),
+            "My Talk+1.html"
+        );
+        assert_eq!(pane_download_name(Some(""), "http://x/dir/"), "dir");
+        assert_eq!(pane_download_name(None, "http://x/"), "download");
+    }
+
+    #[test]
+    fn download_name_is_windows_safe_everywhere() {
+        assert_eq!(sanitize_download_name("a:b?.md"), "a_b_.md");
+        assert_eq!(sanitize_download_name("CON.txt"), "_CON.txt");
+        assert_eq!(sanitize_download_name("nul"), "_nul");
+        assert_eq!(sanitize_download_name("com1.log"), "_com1.log");
+        assert_eq!(sanitize_download_name("COM10.log"), "COM10.log");
+        assert_eq!(sanitize_download_name("report. "), "report");
+        assert_eq!(sanitize_download_name("C:\\Users\\x\\evil.txt"), "evil.txt");
+        assert_eq!(sanitize_download_name("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_download_name("a\u{7}b|c*.txt"), "a_b_c_.txt");
+        assert_eq!(sanitize_download_name(".."), "download");
+    }
+
+    #[test]
+    fn download_path_gets_browser_style_suffix() {
+        let dir = Path::new("C:/Users/jon/Downloads");
+        let taken = [
+            dir.join("report.md"),
+            dir.join("report (1).md"),
+            dir.join("notes"),
+        ];
+        let exists = |p: &Path| taken.iter().any(|t| t == p);
+        assert_eq!(
+            unique_download_path(dir, "fresh.md", exists),
+            dir.join("fresh.md")
+        );
+        assert_eq!(
+            unique_download_path(dir, "report.md", exists),
+            dir.join("report (2).md")
+        );
+        assert_eq!(
+            unique_download_path(dir, "notes", exists),
+            dir.join("notes (1)")
+        );
+    }
+}
+
 // judell/bram#386: the target-app preview pane runs inside Bram's app
 // bundle, which declares no NSLocationWhenInUseUsageDescription, so macOS
 // never lets the pane request location -- `navigator.geolocation` exists
@@ -124083,6 +124479,19 @@ pub fn run() {
             whisper_preflight,
         ])
         .setup(move |app| {
+            // issue-151: the main window is built here, not by Tauri from
+            // `tauri.conf.json` (`"create": false` there), so it can carry
+            // the new-window and download handlers. Same config (label
+            // "main", title, size), built first as Tauri would have.
+            if let Some(window_config) = app.config().app.windows.first().cloned() {
+                let new_window_app = app.handle().clone();
+                tauri::WebviewWindowBuilder::from_config(app.handle(), &window_config)?
+                    .on_new_window(move |url, _features| {
+                        pane_on_new_window(&new_window_app, &url)
+                    })
+                    .on_download(pane_on_download)
+                    .build()?;
+            }
             // switch-matrix-harness: test-drive routes, only on request.
             if test_drive_enabled() {
                 let _ = TEST_DRIVE_APP.set(app.handle().clone());

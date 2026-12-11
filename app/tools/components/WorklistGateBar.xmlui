@@ -512,6 +512,33 @@
       onClick="window.__bramDismissPlan()" />
     </HStack>
   </VStack>
+  <!-- plan-phases-start-when-predecessors-land: after Do recommended on a
+       plan whose starts wait on other items (`after`), the host holds the
+       later phases and starts each when the items it waits for have been
+       committed. This line lists the phases in order, the current one bold,
+       until every phase has started; a phase whose predecessor was dropped
+       stays, struck through, until × forgets them. Shown whatever is
+       ticked: the phases run without a click, so the line is information,
+       not a choice. Markdown for the bold and the strikethrough:
+       https://www.xmlui.org/docs/reference/components/Markdown -->
+  <VStack
+    when="{window.__bramPlanPhasesVisible(gateWorklist.value)}"
+    horizontalAlignment="center"
+    gap="$space-1"
+    paddingHorizontal="$space-2"
+    paddingTop="$space-1">
+    <HStack horizontalAlignment="center" verticalAlignment="center" gap="$space-2">
+      <Markdown maxWidth="60ch" content="{window.__bramPlanPhaseLine(gateWorklist.value)}" />
+      <!-- https://www.xmlui.org/docs/howto/make-a-long-tooltip-wrap -->
+      <Tooltip maxWidth="44ch" markdown="Forget the phases that haven't started. Items already started keep going, and nothing is dropped.">
+        <Button
+          label="×"
+          variant="ghost"
+          size="xs"
+          onClick="window.__bramDismissPlan()" />
+      </Tooltip>
+    </HStack>
+  </VStack>
   <ModalDialog id="planWhyDialog" title="Why this order">
     <Markdown content="{window.__bramPlanWhy(gateWorklist.value)}" />
   </ModalDialog>

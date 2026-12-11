@@ -3950,9 +3950,62 @@ window.__bramPlanLine = function (board) {
     var verb = s.verb === "drop" ? "Drop" : s.verb === "commit" ? "Commit"
       : s.verb === "start" ? "Start" : s.verb === "resume" ? "Resume"
       : String(s.verb || "");
-    return verb + " " + ids;
+    // plan-phases-start-when-predecessors-land: a start that waits says so,
+    // since the click approves it too.
+    var after = (s.after || []).join(", ");
+    return verb + " " + ids + (after ? " after " + after : "");
   });
   return parts.length ? "Recommended: " + parts.join(" · ") : "";
+};
+// plan-phases-start-when-predecessors-land: a clicked plan's phases, served
+// as `plan.phases` ({ ids, after, status: delivered | pending | cancelled,
+// predecessor }) until every phase has started or the user dismisses them.
+function __bramPlanPhases(board) {
+  var plan = board && board.plan;
+  return (plan && Array.isArray(plan.phases)) ? plan.phases : [];
+}
+window.__bramPlanPhasesVisible = function (board) {
+  return __bramPlanPhases(board).some(function (p) { return p.status !== "delivered"; });
+};
+// The phases in order, the current one (the last delivered) bold, a
+// cancelled one struck through with the dropped predecessor named. Markdown;
+// ids in code spans so an underscore in an id isn't read as emphasis.
+window.__bramPlanPhaseLine = function (board) {
+  var phases = __bramPlanPhases(board);
+  if (!phases.length) return "";
+  var code = function (ids) {
+    return (ids || []).map(function (id) { return "`" + id + "`"; }).join(", ");
+  };
+  var current = -1;
+  phases.forEach(function (p, i) { if (p.status === "delivered") current = i; });
+  var parts = phases.map(function (p, i) {
+    var label = "Start " + code(p.ids) + (p.after && p.after.length ? " after " + code(p.after) : "");
+    if (p.status === "cancelled") {
+      return "~~" + label + "~~ (" + (p.predecessor ? "`" + p.predecessor + "` was dropped" : "cancelled") + ")";
+    }
+    return i === current ? "**" + label + "**" : label;
+  });
+  return "Phases: " + parts.join(" · ");
+};
+// The click, reported to the host: a plan with a waiting start keeps its
+// later phases (the host writes them pending); one without is cleared, as
+// Do recommended always did.
+window.__bramPlanClicked = function (board) {
+  var plan = board && board.plan;
+  var phased = __bramPlanSteps(board).some(function (s) {
+    return s.verb === "start" && s.after && s.after.length;
+  });
+  if (!phased) {
+    window.__bramDismissPlan();
+    return;
+  }
+  window
+    .fetch("/__worklist/plan", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ op: "clicked", postedAtMs: plan.postedAtMs }),
+    })
+    .catch(function () {});
 };
 // plan-recommends-feedback-in-one-click: a feedback step's full text goes in
 // the tooltip, so the user reads exactly what one click will send.
@@ -4093,11 +4146,15 @@ window.__bramDoRecommended = function (board, claim) {
   var commitIds = [];
   var startIds = [];
   var resumeCount = 0;
+  var phasedCount = 0;
   var feedbackSteps = [];
   steps.forEach(function (s) {
     var ids = s.ids || [];
     if (s.verb === "drop") dropIds = dropIds.concat(ids);
     else if (s.verb === "commit") commitIds = commitIds.concat(ids);
+    // plan-phases-start-when-predecessors-land: a start that waits on other
+    // items is a later phase: the host delivers it when they land.
+    else if (s.verb === "start" && s.after && s.after.length) phasedCount += ids.length;
     // plan-resume-step: the row's Resume is the Start path on begun work
     // (WorklistGateBar's Start button, labeled Resume), so resume ids ride
     // with the starts and each gets "to apply" from its status.
@@ -4117,6 +4174,7 @@ window.__bramDoRecommended = function (board, claim) {
     commit: commitIds.length,
     start: startIds.length - resumeCount,
     resume: resumeCount,
+    phased: phasedCount,
     feedback: feedbackSteps.length,
     text: words.length,
   });
@@ -4158,7 +4216,7 @@ window.__bramDoRecommended = function (board, claim) {
       if (words) window.__bramClearComposer();
     }
   };
-  window.__bramDismissPlan();
+  window.__bramPlanClicked(board);
   // A plan of drops alone, with words in the box: the drops go as a drop:
   // turn carrying them, as Drop with words does, so the agent can answer.
   if (dropIds.length && words && !startIds.length && !commitIds.length && !feedbackSteps.length) {
@@ -6899,6 +6957,17 @@ window.__bramWorklist2Strip = function (item, claim, items, attribution, agentSt
   // me that!"). The host keeps the last refusal until HEAD moves.
   if (!kind && item.lastCommitRefusal && item.lastCommitRefusal.reason) {
     return withCloses("Last Commit was refused: " + item.lastCommitRefusal.reason);
+  }
+  // plan-phases-start-when-predecessors-land: a row a clicked plan holds for
+  // a later phase says what it waits for. `startsAfter` is host-served with
+  // the board: the phase's `after` ids a commit hasn't pruned yet; empty once
+  // they all have, when the host starts it at the turn's end.
+  if (!kind && Array.isArray(item.startsAfter)) {
+    return withCloses(
+      item.startsAfter.length
+        ? "Starts when " + item.startsAfter.join(", ") + " lands"
+        : "Starts when this turn ends",
+    );
   }
   if (kind) {
     // Every label below asserts that work is HAPPENING, so they are gated

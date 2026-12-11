@@ -775,6 +775,16 @@ items that haven't begun, so "Commit `a`, then Start `b`" is one click:
     item would share it. Post that commit alone, then the start.
   - a start beside a `feedback` step: each starts an agent turn.
 
+**A start step may wait: `{"verb": "start", "ids": ["b"], "after": ["a"]}`.**
+The one click approves it too: the host starts `b` when `a` has been
+committed, as an `approved:` turn you handle like any Start, and a Drop of
+`a` cancels it. Each `after` id must be begun already or started by an
+earlier step of the same plan, and two starts that share a file need an
+`after` between them. **Post a phased plan only when the user asks for a
+parallel or phased run**; otherwise recommend one phase and let the user
+click the next. Don't ask the user to click each phase of a plan they
+approved.
+
 **Recommending Resume.** A `{"verb": "resume", "ids": [...]}` step resumes
 items that have begun but aren't `applied`, which is what the row's **Resume**
 button does. The line reads "Resume a, b". **Do recommended** sends them in the

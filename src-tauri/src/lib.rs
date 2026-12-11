@@ -162,6 +162,13 @@ struct WorklistAuthorizationRecord {
     // Absent until a bound subagent ends; absent from the wire until then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     work_ended_at_ms: Option<i64>,
+    // plan-phases-start-when-predecessors-land: set on a record the host
+    // issued for a plan's later phase (source "plan-phase"): when the user
+    // clicked the plan that approved it, so resolve shows the agent what was
+    // clicked and when. `issuedAtMs` is the delivery, so the window is fresh.
+    // Absent from the wire on every click-issued record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_approved_at_ms: Option<i64>,
 }
 
 // security-h4: TTL bounding how long an approved/drop authorization stays
@@ -26117,6 +26124,9 @@ fn end_turn_context_unless_fresh<R: tauri::Runtime>(app: &AppHandle<R>, source: 
     emit_turn_context(app, &[], "turn-end");
     // next-move-requires-plan: every provider's turn end passes through here.
     next_move_check_at_turn_end(app, source);
+    // plan-phases-start-when-predecessors-land: a phase whose predecessors
+    // landed during this turn starts now, when the turn is over.
+    worklist_plan_deliver_ready_phases(app, source);
     // esc-strand-missed-arrow-in-message: a withdrawn approval's refusal lasts
     // for its turn.
     if let Some(root) = project_root(Some(app)) {
@@ -71092,6 +71102,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             interrupted_at_ms: None,
             commit_too: false,
             work_ended_at_ms: None,
+            plan_approved_at_ms: None,
         };
         let serialized_core = serde_json::to_string_pretty(&core_stub)
             .map_err(|e| format!("serialize worklist authorization stub: {}", e))?;
@@ -93985,13 +93996,18 @@ fn build_worklist_authorization_record(
         interrupted_at_ms: None,
         commit_too,
         work_ended_at_ms: None,
+        plan_approved_at_ms: None,
     }
 }
 
+// plan-phases-start-when-predecessors-land: `plan_approved_at_ms` stamps a
+// record the host issued for a plan's later phase with the click that
+// approved it; None for a click-issued record, which keeps its wire shape.
 fn write_worklist_authorization_record<R: tauri::Runtime>(
     app: &AppHandle<R>,
     parsed: ParsedWorklistAuthorization,
     source: &str,
+    plan_approved_at_ms: Option<i64>,
 ) -> Result<WorklistAuthorizationRecord, String> {
     // Look up each requested id in the on-disk worklist and embed its
     // resolved body (metadata + draft prose + feedback) so the agent reads
@@ -94004,13 +94020,14 @@ fn write_worklist_authorization_record<R: tauri::Runtime>(
         .unwrap_or_default();
     let drafts_dir = worklist_drafts_dir(app);
 
-    let record = build_worklist_authorization_record(
+    let mut record = build_worklist_authorization_record(
         parsed,
         &on_disk_items,
         drafts_dir.as_deref(),
         unix_now_ms(),
         source,
     );
+    record.plan_approved_at_ms = plan_approved_at_ms;
 
     let Some(path) = worklist_auth_file(app) else {
         return Err("could not resolve worklist authorization path".to_string());
@@ -94664,28 +94681,46 @@ fn record_worklist_action_authorization<R: tauri::Runtime>(
     app: AppHandle<R>,
     payload: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let parsed = parse_worklist_authorization_payload(&payload)?;
-    // start-waits-while-a-subagent-holds-shared-files: refuse before anything
-    // is written, so the running item's approval isn't displaced.
+    // plan-phases-start-when-predecessors-land: a Start on a row a plan was
+    // holding for a later phase takes it out of that phase.
     let start_ids = worklist_start_gate_ids(&payload);
-    if !start_ids.is_empty() {
-        if let Some((message, _)) = shared_files_started_refusal(&app, &start_ids) {
-            return Err(message);
-        }
-    }
-    let record = write_worklist_authorization_record(&app, parsed, "worklist-action-command")?;
-    if !record.ids.is_empty() {
-        write_inflight_claim_sentinel(&app, &record.ids, &record.kind);
-    }
-    // issue-223-surface-unconsumed-approval: the record just became the
-    // covered items' activeAuthorization state — refresh the Worklist tab
-    // now, not on its next poll.
-    emit_replayable_signal(&app, "worklist-changed");
+    let record =
+        record_worklist_action_authorization_from(&app, payload, "worklist-action-command", None)?;
+    worklist_plan_on_started_early(&app, &start_ids);
     Ok(serde_json::json!({
         "ok": true,
         "kind": record.kind,
         "ids": record.ids,
     }))
+}
+
+// The click's path, also taken by a plan's later phase when the host delivers
+// it (source "plan-phase", stamped with the click's `approvedAtMs`): the
+// refusal, the record, the claim, the refresh.
+fn record_worklist_action_authorization_from<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    payload: serde_json::Value,
+    source: &str,
+    plan_approved_at_ms: Option<i64>,
+) -> Result<WorklistAuthorizationRecord, String> {
+    let parsed = parse_worklist_authorization_payload(&payload)?;
+    // start-waits-while-a-subagent-holds-shared-files: refuse before anything
+    // is written, so the running item's approval isn't displaced.
+    let start_ids = worklist_start_gate_ids(&payload);
+    if !start_ids.is_empty() {
+        if let Some((message, _)) = shared_files_started_refusal(app, &start_ids) {
+            return Err(message);
+        }
+    }
+    let record = write_worklist_authorization_record(app, parsed, source, plan_approved_at_ms)?;
+    if !record.ids.is_empty() {
+        write_inflight_claim_sentinel(app, &record.ids, &record.kind);
+    }
+    // issue-223-surface-unconsumed-approval: the record just became the
+    // covered items' activeAuthorization state — refresh the Worklist tab
+    // now, not on its next poll.
+    emit_replayable_signal(app, "worklist-changed");
+    Ok(record)
 }
 
 // issue-223-surface-unconsumed-approval: the authorization state the
@@ -101497,6 +101532,7 @@ fn route_request<R: tauri::Runtime>(
         // issue-413: the agent's recommended next steps, while they still
         // apply to this board.
         if let Some(plan) = worklist_plan_current(app, &doc) {
+            worklist_plan_attach_starts_after(&mut doc, &plan);
             if let Some(obj) = doc.as_object_mut() {
                 obj.insert("plan".to_string(), plan);
             }
@@ -104141,13 +104177,18 @@ fn worklist_plan_withheld(
     plan: &serde_json::Value,
     doc: &serde_json::Value,
 ) -> Option<(&'static str, String)> {
+    let Some(steps) = plan.get("steps").and_then(|v| v.as_array()) else {
+        return Some(("unreadable", String::new()));
+    };
+    // plan-phases-start-when-predecessors-land: a clicked plan keeps no steps,
+    // only its phases, which the board serves whatever its version.
+    if steps.is_empty() {
+        return None;
+    }
     let board_version = doc.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
     if plan.get("version").and_then(|v| v.as_u64()) != Some(board_version) {
         return Some(("version-mismatch", String::new()));
     }
-    let Some(steps) = plan.get("steps").and_then(|v| v.as_array()) else {
-        return Some(("unreadable", String::new()));
-    };
     for step in steps {
         let Some(ids) = step.get("ids").and_then(|v| v.as_array()) else {
             return Some(("unreadable", String::new()));
@@ -104220,6 +104261,18 @@ fn worklist_plan_current<R: tauri::Runtime>(
     };
     if let Some((reason, missing)) = worklist_plan_withheld(&plan, doc) {
         trace_worklist_plan_withheld(app, &plan, doc, reason, &missing);
+        // plan-phases-start-when-predecessors-land: the recommendation is
+        // stale, but phases a click approved still run; serve those alone.
+        if plan_phases_of(&plan)
+            .iter()
+            .any(|p| p.status != PlanPhaseStatus::Delivered)
+        {
+            let mut phases_only = plan;
+            if let Some(obj) = phases_only.as_object_mut() {
+                obj.insert("steps".to_string(), serde_json::json!([]));
+            }
+            return Some(phases_only);
+        }
         return None;
     }
     Some(plan)
@@ -104269,6 +104322,41 @@ fn plan_step_verb(step: &serde_json::Value) -> &str {
     step.get("verb").and_then(|v| v.as_str()).unwrap_or("")
 }
 
+fn plan_step_strings(step: &serde_json::Value, key: &str) -> Vec<String> {
+    step.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str().map(String::from))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+// plan-phases-start-when-predecessors-land: a start step may carry
+// `after: [ids]`, the items it waits for. Each must be on the board and either
+// begun already or started by an EARLIER step of the same plan, so a step can
+// never wait on itself, on a later step, or round a cycle. Two start steps
+// that share a file are allowed only when one waits (transitively) on the
+// other; otherwise they would start at once, and the gate's shared-file
+// refusal applies, in its words. The `after` names are only checked here;
+// the phases themselves are made at the click (worklist_plan_phases_on_click).
+fn plan_after_closure(start_steps: &[(Vec<String>, Vec<String>)], i: usize) -> HashSet<String> {
+    let mut out: HashSet<String> = HashSet::new();
+    let mut frontier: Vec<String> = start_steps[i].1.clone();
+    while let Some(id) = frontier.pop() {
+        if !out.insert(id.clone()) {
+            continue;
+        }
+        for (ids, after) in start_steps {
+            if ids.contains(&id) {
+                frontier.extend(after.iter().cloned());
+            }
+        }
+    }
+    out
+}
+
 fn validate_worklist_plan_steps(
     steps: &[serde_json::Value],
     doc: &serde_json::Value,
@@ -104299,6 +104387,14 @@ fn validate_worklist_plan_steps(
     let has_start = steps
         .iter()
         .any(|s| matches!(plan_step_verb(s), "start" | "resume"));
+    // plan-phases-start-when-predecessors-land: what each start step waits
+    // for, and which ids earlier steps have started, in step order.
+    let plan_started: HashSet<String> = steps
+        .iter()
+        .filter(|s| matches!(plan_step_verb(s), "start" | "resume"))
+        .flat_map(|s| plan_step_strings(s, "ids"))
+        .collect();
+    let mut started_earlier: HashSet<String> = HashSet::new();
     for step in steps {
         let verb = plan_step_verb(step);
         if !matches!(verb, "drop" | "commit" | "feedback" | "start" | "resume") {
@@ -104308,17 +104404,45 @@ fn validate_worklist_plan_steps(
                 verb
             ));
         }
-        let ids: Vec<String> = step
-            .get("ids")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(String::from))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let ids: Vec<String> = plan_step_strings(step, "ids");
         if ids.is_empty() {
             return Err(format!("a {} step names no ids", verb));
+        }
+        let after: Vec<String> = plan_step_strings(step, "after");
+        if !after.is_empty() && verb != "start" {
+            return Err(format!(
+                "after is only for a start step; the {} of {} can't wait",
+                verb,
+                ids.join(", ")
+            ));
+        }
+        for a in &after {
+            if ids.contains(a) {
+                return Err(format!("{} can't wait for itself", a));
+            }
+            let Some(item) = worklist_plan_item(doc, a) else {
+                return Err(format!(
+                    "{} is not on the board, so {} can't wait for it",
+                    a,
+                    ids.join(", ")
+                ));
+            };
+            if worklist_item_has_begun(item) || started_earlier.contains(a) {
+                continue;
+            }
+            if plan_started.contains(a) {
+                return Err(format!(
+                    "{} is started in a later step, so {} can't wait for it: order the steps so \
+                     each after names an earlier step",
+                    a,
+                    ids.join(", ")
+                ));
+            }
+            return Err(format!(
+                "{} hasn't begun and no earlier step starts it, so {} can't wait for it",
+                a,
+                ids.join(", ")
+            ));
         }
         let text = step
             .get("text")
@@ -104378,41 +104502,70 @@ fn validate_worklist_plan_steps(
                 ));
             }
         }
-        summary_parts.push(format!("{}={}", verb, ids.join(",")));
+        if after.is_empty() {
+            summary_parts.push(format!("{}={}", verb, ids.join(",")));
+        } else {
+            summary_parts.push(format!(
+                "{}={} after={}",
+                verb,
+                ids.join(","),
+                after.join(",")
+            ));
+        }
         if verb == "feedback" {
             clean_steps.push(serde_json::json!({ "verb": verb, "ids": ids, "text": text }));
-        } else {
+        } else if after.is_empty() {
             clean_steps.push(serde_json::json!({ "verb": verb, "ids": ids }));
+        } else {
+            clean_steps.push(serde_json::json!({ "verb": verb, "ids": ids, "after": after }));
+        }
+        if matches!(verb, "start" | "resume") {
+            started_earlier.extend(ids.iter().cloned());
         }
     }
     // issue-504-one-started-item-per-file: a start step on a file another
     // started item declares (or another start step in this plan declares) is
     // refused, as Start is at the gate.
+    // plan-phases-start-when-predecessors-land: a step sees neither the items
+    // it waits for (they will have committed when it starts) nor the start
+    // steps ordered before or after it by `after`; every other start step
+    // would start alongside it, so those are checked together, as before.
     if has_start {
-        let start_ids: Vec<String> = steps
+        let start_steps: Vec<(Vec<String>, Vec<String>)> = steps
             .iter()
             .filter(|s| plan_step_verb(s) == "start")
-            .flat_map(|s| {
-                s.get("ids")
-                    .and_then(|v| v.as_array())
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect()
-                    })
-                    .unwrap_or_else(Vec::new)
-            })
+            .map(|s| (plan_step_strings(s, "ids"), plan_step_strings(s, "after")))
             .collect();
         let items: Vec<serde_json::Value> = doc
             .get("items")
             .and_then(|v| v.as_array())
             .cloned()
             .unwrap_or_default();
-        if let Some(c) = shared_files_started_conflicts(&start_ids, &items)
-            .into_iter()
-            .next()
-        {
-            return Err(shared_files_started_message(&c));
+        for (i, (ids, _)) in start_steps.iter().enumerate() {
+            let waits_for = plan_after_closure(&start_steps, i);
+            let mut alongside: Vec<String> = ids.clone();
+            for (j, (other_ids, _)) in start_steps.iter().enumerate() {
+                if j == i {
+                    continue;
+                }
+                let theirs = plan_after_closure(&start_steps, j);
+                let ordered = other_ids.iter().any(|o| waits_for.contains(o))
+                    || ids.iter().any(|m| theirs.contains(m));
+                if !ordered {
+                    alongside.extend(other_ids.iter().cloned());
+                }
+            }
+            let visible: Vec<serde_json::Value> = items
+                .iter()
+                .filter(|it| !waits_for.contains(started_item_id(it)))
+                .cloned()
+                .collect();
+            if let Some(c) = shared_files_started_conflicts(&alongside, &visible)
+                .into_iter()
+                .find(|c| ids.contains(&c.id))
+            {
+                return Err(shared_files_started_message(&c));
+            }
         }
     }
     Ok((clean_steps, summary_parts))
@@ -104569,6 +104722,749 @@ mod validate_worklist_plan_steps_tests {
         assert!(err.contains("m.rs"), "{err}");
         assert!(check(json!([{"verb": "start", "ids": ["free"]}])).is_ok());
     }
+
+    // plan-phases-start-when-predecessors-land: a start step's `after`.
+    #[test]
+    fn a_start_may_wait_on_an_earlier_step_or_begun_work() {
+        let b = json!({"version": 3, "items": [
+            {"id": "busy", "status": "proposed", "begunAtMs": 1, "files": ["src/a.rs"]},
+            {"id": "x", "status": "proposed", "files": ["src/a.rs"]},
+            {"id": "y", "status": "proposed", "files": ["m.rs"]},
+            {"id": "z", "status": "proposed", "files": ["m.rs"]},
+            {"id": "w", "status": "proposed", "files": ["m.rs"]},
+            {"id": "free", "status": "proposed", "files": ["q.rs"]}
+        ]});
+        let check = |steps: serde_json::Value| {
+            super::validate_worklist_plan_steps(steps.as_array().unwrap(), &b)
+        };
+        // After an earlier step: the shared file is no refusal, and the
+        // cleaned step and the trace summary carry the wait.
+        let (clean, summary) = check(json!([
+            {"verb": "start", "ids": ["y"]},
+            {"verb": "start", "ids": ["z"], "after": ["y"]}
+        ]))
+        .unwrap();
+        assert_eq!(clean[1]["after"], json!(["y"]));
+        assert!(clean[0].get("after").is_none());
+        assert_eq!(summary, vec!["start=y", "start=z after=y"]);
+        // After begun work that shares the file.
+        assert!(check(json!([{"verb": "start", "ids": ["x"], "after": ["busy"]}])).is_ok());
+        // Transitive: w after z after y, all on m.rs.
+        assert!(check(json!([
+            {"verb": "start", "ids": ["y"]},
+            {"verb": "start", "ids": ["z"], "after": ["y"]},
+            {"verb": "start", "ids": ["w"], "after": ["z"]}
+        ]))
+        .is_ok());
+        // Two steps sharing a file with no `after` between them: the gate's words.
+        let err = check(json!([
+            {"verb": "start", "ids": ["y"]},
+            {"verb": "start", "ids": ["z"], "after": ["y"]},
+            {"verb": "start", "ids": ["w"], "after": ["y"]}
+        ]))
+        .unwrap_err();
+        assert!(err.contains("both change m.rs"), "{err}");
+        let err = check(json!([
+            {"verb": "start", "ids": ["y"]},
+            {"verb": "start", "ids": ["z"]}
+        ]))
+        .unwrap_err();
+        assert!(err.contains("both change m.rs"), "{err}");
+        // An unknown id, a self-wait, a wait on a later step (the cycle), a
+        // wait on work nothing starts, and `after` on a verb that isn't start.
+        let err =
+            check(json!([{"verb": "start", "ids": ["free"], "after": ["gone"]}])).unwrap_err();
+        assert!(err.contains("gone is not on the board"), "{err}");
+        let err =
+            check(json!([{"verb": "start", "ids": ["free"], "after": ["free"]}])).unwrap_err();
+        assert!(err.contains("can't wait for itself"), "{err}");
+        let err = check(json!([
+            {"verb": "start", "ids": ["y"], "after": ["z"]},
+            {"verb": "start", "ids": ["z"], "after": ["y"]}
+        ]))
+        .unwrap_err();
+        assert!(err.contains("later step"), "{err}");
+        let err = check(json!([{"verb": "start", "ids": ["free"], "after": ["y"]}])).unwrap_err();
+        assert!(err.contains("no earlier step starts it"), "{err}");
+        let err = check(json!([
+            {"verb": "start", "ids": ["y"]},
+            {"verb": "drop", "ids": ["free"], "after": ["y"]}
+        ]))
+        .unwrap_err();
+        assert!(err.contains("only for a start step"), "{err}");
+    }
+}
+
+// plan-phases-start-when-predecessors-land: one click on a plan approves its
+// later phases too (docs/decisions/2026-12-10-plans-are-items-under-one-grant.md).
+// At the click the pane delivers the steps with no `after` as it always did
+// and tells the host (`op: "clicked"`); the host turns the plan's start steps
+// into `phases` on the plan record: the first phase delivered, the rest
+// pending. A commit that prunes an id marks it landed on every pending phase
+// waiting for it; a phase whose every `after` has landed is delivered when
+// the running turn ends, as one `approved:` turn through the path a click
+// takes, with a fresh `issuedAtMs` and the click's `approvedAtMs` on the
+// record. A Drop of an `after` id cancels every phase waiting on it, and on
+// those. The pane lists the phases under the gate and says "Starts when X
+// lands" on a pending row (`startsAfter`, attached to the item here).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum PlanPhaseStatus {
+    Delivered,
+    #[default]
+    Pending,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct PlanPhase {
+    ids: Vec<String>,
+    after: Vec<String>,
+    status: PlanPhaseStatus,
+    /// When the user clicked the plan: the consent for this phase.
+    approved_at_ms: i64,
+    /// When this phase's `approved:` turn was issued (the click for the first
+    /// phase; the delivery for a later one).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    issued_at_ms: Option<i64>,
+    /// The `after` ids a commit has pruned so far.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    landed: Vec<String>,
+    /// Why a cancelled phase was cancelled ("dropped-predecessor").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+    /// The dropped `after` id that cancelled it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    predecessor: Option<String>,
+}
+
+impl PlanPhase {
+    fn ready(&self) -> bool {
+        self.status == PlanPhaseStatus::Pending
+            && self.after.iter().all(|a| self.landed.contains(a))
+    }
+}
+
+fn plan_phases_of(plan: &serde_json::Value) -> Vec<PlanPhase> {
+    plan.get("phases")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default()
+}
+
+fn plan_phases_any_pending(phases: &[PlanPhase]) -> bool {
+    phases.iter().any(|p| p.status == PlanPhaseStatus::Pending)
+}
+
+fn ids_csv(ids: &[String]) -> String {
+    if ids.is_empty() {
+        "-".to_string()
+    } else {
+        ids.join(",")
+    }
+}
+
+/// The phases a click makes from a plan's start steps, in step order: the
+/// steps with no `after` delivered now, the rest pending. Empty when no step
+/// waits, so the click clears the plan as it always did.
+fn worklist_plan_phases_on_click(plan: &serde_json::Value, now_ms: i64) -> Vec<PlanPhase> {
+    let steps: Vec<serde_json::Value> = plan
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    if !steps
+        .iter()
+        .any(|s| plan_step_verb(s) == "start" && !plan_step_strings(s, "after").is_empty())
+    {
+        return Vec::new();
+    }
+    steps
+        .iter()
+        .filter(|s| plan_step_verb(s) == "start")
+        .map(|s| {
+            let after = plan_step_strings(s, "after");
+            let first = after.is_empty();
+            PlanPhase {
+                ids: plan_step_strings(s, "ids"),
+                after,
+                status: if first {
+                    PlanPhaseStatus::Delivered
+                } else {
+                    PlanPhaseStatus::Pending
+                },
+                approved_at_ms: now_ms,
+                issued_at_ms: if first { Some(now_ms) } else { None },
+                landed: Vec::new(),
+                reason: None,
+                predecessor: None,
+            }
+        })
+        .collect()
+}
+
+/// Ids a commit pruned: each pending phase waiting on one marks it landed.
+/// Returns the phases now ready (every `after` landed).
+fn plan_phases_note_committed(phases: &mut [PlanPhase], committed: &[String]) -> Vec<PlanPhase> {
+    let mut ready = Vec::new();
+    for phase in phases.iter_mut() {
+        if phase.status != PlanPhaseStatus::Pending {
+            continue;
+        }
+        let was_ready = phase.ready();
+        for a in &phase.after {
+            if committed.contains(a) && !phase.landed.contains(a) {
+                phase.landed.push(a.clone());
+            }
+        }
+        if !was_ready && phase.ready() {
+            ready.push(phase.clone());
+        }
+    }
+    ready
+}
+
+/// Ids a Drop pruned: every pending phase waiting on one is cancelled, and
+/// every phase waiting on a cancelled phase's ids after it. Returns the
+/// cancelled phases, with the predecessor that cancelled each.
+fn plan_phases_cancel_for_dropped(phases: &mut [PlanPhase], dropped: &[String]) -> Vec<PlanPhase> {
+    let mut gone: HashSet<String> = dropped.iter().cloned().collect();
+    let mut cancelled = Vec::new();
+    loop {
+        let mut changed = false;
+        for phase in phases.iter_mut() {
+            if phase.status != PlanPhaseStatus::Pending {
+                continue;
+            }
+            let Some(pred) = phase.after.iter().find(|a| gone.contains(*a)).cloned() else {
+                continue;
+            };
+            phase.status = PlanPhaseStatus::Cancelled;
+            phase.reason = Some("dropped-predecessor".to_string());
+            phase.predecessor = Some(pred);
+            gone.extend(phase.ids.iter().cloned());
+            cancelled.push(phase.clone());
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    cancelled
+}
+
+/// Ids that left a pending phase's list: started by hand (the row's Start),
+/// or pruned. A phase with no ids left is removed. Returns the ids forgotten.
+fn plan_phases_forget_ids(phases: &mut Vec<PlanPhase>, ids: &[String]) -> Vec<String> {
+    let mut forgotten = Vec::new();
+    for phase in phases.iter_mut() {
+        if phase.status != PlanPhaseStatus::Pending {
+            continue;
+        }
+        phase.ids.retain(|id| {
+            let keep = !ids.contains(id);
+            if !keep {
+                forgotten.push(id.clone());
+            }
+            keep
+        });
+    }
+    phases.retain(|p| p.status != PlanPhaseStatus::Pending || !p.ids.is_empty());
+    forgotten
+}
+
+fn read_worklist_plan_file<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<(PathBuf, serde_json::Value)> {
+    let path = project_resource_path(app, WORKLIST_PLAN_FILE)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let plan: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    Some((path, plan))
+}
+
+/// Write the plan back with these phases, or remove the file when nothing is
+/// left to show (no phase pending or cancelled, and no steps to recommend).
+fn write_worklist_plan_phases<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    path: &Path,
+    mut plan: serde_json::Value,
+    phases: &[PlanPhase],
+) {
+    let has_steps = plan
+        .get("steps")
+        .and_then(|v| v.as_array())
+        .map_or(false, |a| !a.is_empty());
+    let showing = phases
+        .iter()
+        .any(|p| p.status != PlanPhaseStatus::Delivered);
+    if !has_steps && !showing {
+        let _ = std::fs::remove_file(path);
+        append_bram_trace_line(app, "worklist-plan", "op=plan-clear reason=phases-done");
+    } else {
+        if let Some(obj) = plan.as_object_mut() {
+            if phases.is_empty() {
+                obj.remove("phases");
+            } else {
+                obj.insert(
+                    "phases".to_string(),
+                    serde_json::to_value(phases).unwrap_or_default(),
+                );
+            }
+        }
+        let pretty = serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string());
+        if let Err(e) = std::fs::write(path, format!("{}\n", pretty)) {
+            append_bram_trace_line(
+                app,
+                "worklist-plan",
+                &format!("op=write-failed error={}", e),
+            );
+        }
+    }
+    emit_replayable_signal(app, "worklist-changed");
+}
+
+/// The click (`POST /__worklist/plan {op:"clicked", postedAtMs}`): the first
+/// phase is the pane's to deliver; the later ones are written pending.
+fn worklist_plan_clicked<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    posted_at_ms: i64,
+) -> (u16, &'static str, Vec<u8>) {
+    let Some((path, mut plan)) = read_worklist_plan_file(app) else {
+        return worklist_json_error(404, "no plan to click");
+    };
+    if plan.get("postedAtMs").and_then(|v| v.as_i64()) != Some(posted_at_ms) {
+        return worklist_json_error(409, "the plan changed since it was shown");
+    }
+    let now = unix_now_ms();
+    let mut phases = plan_phases_of(&plan);
+    // A plan posted while earlier phases were pending carried them; the new
+    // plan's phases go after them.
+    phases.retain(|p| p.status != PlanPhaseStatus::Delivered);
+    phases.extend(worklist_plan_phases_on_click(&plan, now));
+    if let Some(obj) = plan.as_object_mut() {
+        obj.insert("steps".to_string(), serde_json::json!([]));
+    }
+    for p in phases
+        .iter()
+        .filter(|p| p.status == PlanPhaseStatus::Pending && p.approved_at_ms == now)
+    {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=phase-pending ids={} after={} approvedAtMs={}",
+                ids_csv(&p.ids),
+                ids_csv(&p.after),
+                now
+            ),
+        );
+    }
+    if phases.is_empty() {
+        let _ = std::fs::remove_file(&path);
+        append_bram_trace_line(app, "worklist-plan", "op=plan-clear reason=clicked");
+        emit_replayable_signal(app, "worklist-changed");
+    } else {
+        write_worklist_plan_phases(app, &path, plan, &phases);
+    }
+    let pending = phases
+        .iter()
+        .filter(|p| p.status == PlanPhaseStatus::Pending)
+        .count();
+    (
+        200,
+        "application/json; charset=utf-8",
+        serde_json::to_vec(&serde_json::json!({ "ok": true, "pending": pending }))
+            .unwrap_or_default(),
+    )
+}
+
+/// A worklist-commit pruned these ids: note them on the pending phases. The
+/// delivery waits for the turn to end (worklist_plan_deliver_ready_phases).
+fn worklist_plan_on_committed<R: tauri::Runtime>(app: &AppHandle<R>, committed: &[String]) {
+    let Some((path, plan)) = read_worklist_plan_file(app) else {
+        return;
+    };
+    let mut phases = plan_phases_of(&plan);
+    if !plan_phases_any_pending(&phases) {
+        return;
+    }
+    let forgotten = plan_phases_forget_ids(&mut phases, committed);
+    if !forgotten.is_empty() {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=phase-forgot reason=committed ids={}",
+                ids_csv(&forgotten)
+            ),
+        );
+    }
+    for p in plan_phases_note_committed(&mut phases, committed) {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=phase-ready ids={} after={} approvedAtMs={}",
+                ids_csv(&p.ids),
+                ids_csv(&p.after),
+                p.approved_at_ms
+            ),
+        );
+    }
+    write_worklist_plan_phases(app, &path, plan, &phases);
+}
+
+/// A Drop pruned these ids: cancel the phases waiting on them.
+fn worklist_plan_on_dropped<R: tauri::Runtime>(app: &AppHandle<R>, dropped: &[String]) {
+    let Some((path, plan)) = read_worklist_plan_file(app) else {
+        return;
+    };
+    let mut phases = plan_phases_of(&plan);
+    if !plan_phases_any_pending(&phases) {
+        return;
+    }
+    for p in plan_phases_cancel_for_dropped(&mut phases, dropped) {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=cancel-phase reason=dropped-predecessor ids={} after={} predecessor={}",
+                ids_csv(&p.ids),
+                ids_csv(&p.after),
+                p.predecessor.as_deref().unwrap_or("-")
+            ),
+        );
+    }
+    let forgotten = plan_phases_forget_ids(&mut phases, dropped);
+    if !forgotten.is_empty() {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!("op=phase-forgot reason=dropped ids={}", ids_csv(&forgotten)),
+        );
+    }
+    write_worklist_plan_phases(app, &path, plan, &phases);
+}
+
+/// The row's Start on a pending item: it leaves the phase it was in.
+fn worklist_plan_on_started_early<R: tauri::Runtime>(app: &AppHandle<R>, started: &[String]) {
+    if started.is_empty() {
+        return;
+    }
+    let Some((path, plan)) = read_worklist_plan_file(app) else {
+        return;
+    };
+    let mut phases = plan_phases_of(&plan);
+    let forgotten = plan_phases_forget_ids(&mut phases, started);
+    if forgotten.is_empty() {
+        return;
+    }
+    append_bram_trace_line(
+        app,
+        "worklist-plan",
+        &format!("op=phase-started-early ids={}", ids_csv(&forgotten)),
+    );
+    write_worklist_plan_phases(app, &path, plan, &phases);
+}
+
+/// The pane's × on the phase line, or an agent's `steps: []`: the pending
+/// phases are forgotten, traced, and nothing else changes.
+fn worklist_plan_trace_cleared_phases<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    plan: &serde_json::Value,
+) {
+    for p in plan_phases_of(plan)
+        .iter()
+        .filter(|p| p.status == PlanPhaseStatus::Pending)
+    {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=cancel-phase reason=cleared ids={} after={}",
+                ids_csv(&p.ids),
+                ids_csv(&p.after)
+            ),
+        );
+    }
+}
+
+/// The `approved:` turn and its authorization payload for a phase's ids: what
+/// the pane's Start sends for unbegun items (gate "to apply", no feedback).
+fn plan_phase_turn(ids: &[String]) -> (String, serde_json::Value) {
+    let items: Vec<serde_json::Value> = ids
+        .iter()
+        .map(|id| serde_json::json!({ "id": id, "feedback": "", "gate": "to apply" }))
+        .collect();
+    let text = format!("approved: {}", serde_json::json!({ "items": items }));
+    (
+        text,
+        serde_json::json!({ "kind": "approved", "items": items }),
+    )
+}
+
+/// At a turn's end: deliver the ready phases as ONE `approved:` turn, through
+/// the path a click takes (the record, the claim, the turn). One turn, not one
+/// per phase, because the authorization file holds one record. Held, and
+/// retried at the next turn end, while another unconsumed authorization is
+/// live (a plural approval whose other ids haven't advanced: a new record
+/// would displace it) or while a shared file is still in the way.
+fn worklist_plan_deliver_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) {
+    let Some((path, plan)) = read_worklist_plan_file(app) else {
+        return;
+    };
+    let mut phases = plan_phases_of(&plan);
+    let ready: Vec<usize> = phases
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.ready())
+        .map(|(i, _)| i)
+        .collect();
+    if ready.is_empty() {
+        return;
+    }
+    let ids: Vec<String> = ready
+        .iter()
+        .flat_map(|i| phases[*i].ids.iter().cloned())
+        .collect();
+    let after: Vec<String> = ready
+        .iter()
+        .flat_map(|i| phases[*i].after.iter().cloned())
+        .collect();
+    let approved_at_ms = ready
+        .iter()
+        .map(|i| phases[*i].approved_at_ms)
+        .min()
+        .unwrap_or(0);
+    let hold = |reason: &str, detail: &str| {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=start-phase-held reason={} ids={} detail={} source={}",
+                reason,
+                ids_csv(&ids),
+                detail,
+                source
+            ),
+        );
+    };
+    if let Some((_, _, live)) = worklist_active_authorization_summary(app) {
+        let others: Vec<String> = live.into_iter().filter(|id| !ids.contains(id)).collect();
+        if !others.is_empty() {
+            hold("live-authorization", &ids_csv(&others));
+            return;
+        }
+    }
+    if let Some((message, _)) = shared_files_started_refusal(app, &ids) {
+        hold("shared-files", &message.replace(' ', "_"));
+        return;
+    }
+    let (text, payload) = plan_phase_turn(&ids);
+    let record = match record_worklist_action_authorization_from(
+        app,
+        payload,
+        "plan-phase",
+        Some(approved_at_ms),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            hold("record-refused", &e.replace(' ', "_"));
+            return;
+        }
+    };
+    for i in &ready {
+        phases[*i].status = PlanPhaseStatus::Delivered;
+        phases[*i].issued_at_ms = Some(record.issued_at_ms);
+    }
+    append_bram_trace_line(
+        app,
+        "worklist-plan",
+        &format!(
+            "op=start-phase ids={} after={} approvedAtMs={} issuedAtMs={} source={}",
+            ids_csv(&ids),
+            ids_csv(&after),
+            approved_at_ms,
+            record.issued_at_ms,
+            source
+        ),
+    );
+    write_worklist_plan_phases(app, &path, plan, &phases);
+    // A short wait lets the CLI redraw its idle composer first (the next-move
+    // follow-up's precedent).
+    let app = app.clone();
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        let state = app.state::<AppState>();
+        if let Err(e) = write_pty_turn_intent(&app, &state, &text) {
+            append_bram_trace_line(
+                &app,
+                "worklist-plan",
+                &format!("op=start-phase-send-failed error={}", e.replace(' ', "_")),
+            );
+        }
+    });
+}
+
+/// The board: a pending phase's items say what they wait for.
+fn worklist_plan_attach_starts_after(doc: &mut serde_json::Value, plan: &serde_json::Value) {
+    let phases = plan_phases_of(plan);
+    let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) else {
+        return;
+    };
+    for phase in phases
+        .iter()
+        .filter(|p| p.status == PlanPhaseStatus::Pending)
+    {
+        let waiting: Vec<String> = phase
+            .after
+            .iter()
+            .filter(|a| !phase.landed.contains(*a))
+            .cloned()
+            .collect();
+        for item in items.iter_mut() {
+            let is_mine = item
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map_or(false, |id| phase.ids.iter().any(|x| x == id));
+            if is_mine {
+                if let Some(obj) = item.as_object_mut() {
+                    obj.insert("startsAfter".to_string(), serde_json::json!(waiting));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod worklist_plan_phase_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn s(v: &[&str]) -> Vec<String> {
+        v.iter().map(|x| x.to_string()).collect()
+    }
+
+    fn phased_plan() -> serde_json::Value {
+        json!({"steps": [
+            {"verb": "commit", "ids": ["z"]},
+            {"verb": "start", "ids": ["a"]},
+            {"verb": "start", "ids": ["b"], "after": ["a"]},
+            {"verb": "start", "ids": ["c"], "after": ["b"]},
+            {"verb": "start", "ids": ["d"], "after": ["a"]}
+        ]})
+    }
+
+    #[test]
+    fn the_click_delivers_the_first_phase_and_holds_the_rest() {
+        let phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        assert_eq!(phases.len(), 4, "start steps only: {phases:?}");
+        assert_eq!(phases[0].status, PlanPhaseStatus::Delivered);
+        assert_eq!(phases[0].issued_at_ms, Some(100));
+        assert!(phases[1..]
+            .iter()
+            .all(|p| p.status == PlanPhaseStatus::Pending));
+        assert!(phases[1..]
+            .iter()
+            .all(|p| p.approved_at_ms == 100 && p.issued_at_ms.is_none()));
+        // No `after` anywhere: nothing to hold, the click clears as before.
+        let flat = json!({"steps": [{"verb": "start", "ids": ["a", "b"]}]});
+        assert!(worklist_plan_phases_on_click(&flat, 1).is_empty());
+    }
+
+    #[test]
+    fn a_commit_lands_its_ids_and_readies_the_phases_waiting_only_on_them() {
+        let mut phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        let ready = plan_phases_note_committed(&mut phases, &s(&["a"]));
+        let ready_ids: Vec<&str> = ready.iter().map(|p| p.ids[0].as_str()).collect();
+        assert_eq!(ready_ids, vec!["b", "d"]);
+        assert!(!phases[2].ready(), "c still waits on b");
+        // A second commit of the same id changes nothing.
+        assert!(plan_phases_note_committed(&mut phases, &s(&["a"])).is_empty());
+        phases[1].status = PlanPhaseStatus::Delivered;
+        let ready = plan_phases_note_committed(&mut phases, &s(&["b"]));
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0].ids, s(&["c"]));
+    }
+
+    #[test]
+    fn a_dropped_predecessor_cancels_the_phases_after_it_transitively() {
+        let mut phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        let cancelled = plan_phases_cancel_for_dropped(&mut phases, &s(&["a"]));
+        let ids: Vec<&str> = cancelled.iter().map(|p| p.ids[0].as_str()).collect();
+        assert_eq!(ids, vec!["b", "c", "d"], "c waited on b, which waited on a");
+        assert_eq!(phases[2].reason.as_deref(), Some("dropped-predecessor"));
+        assert_eq!(phases[2].predecessor.as_deref(), Some("b"));
+        assert_eq!(phases[1].predecessor.as_deref(), Some("a"));
+        // Nothing pending remains; the delivered first phase is untouched.
+        assert!(!plan_phases_any_pending(&phases));
+        assert_eq!(phases[0].status, PlanPhaseStatus::Delivered);
+    }
+
+    #[test]
+    fn a_hand_started_or_pruned_id_leaves_its_phase() {
+        let mut phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        assert_eq!(plan_phases_forget_ids(&mut phases, &s(&["b"])), s(&["b"]));
+        assert_eq!(phases.len(), 3, "b's phase had no other id, so it is gone");
+        assert!(phases.iter().all(|p| p.ids != s(&["b"])));
+        // Delivered phases keep their ids: they are history.
+        assert!(plan_phases_forget_ids(&mut phases, &s(&["a"])).is_empty());
+        assert_eq!(phases[0].ids, s(&["a"]));
+    }
+
+    #[test]
+    fn the_phase_turn_is_what_start_sends_and_the_record_is_fresh() {
+        let (text, payload) = plan_phase_turn(&s(&["b", "d"]));
+        assert_eq!(
+            text,
+            r#"approved: {"items":[{"feedback":"","gate":"to apply","id":"b"},{"feedback":"","gate":"to apply","id":"d"}]}"#
+        );
+        let parsed = parse_worklist_authorization_payload(&payload).unwrap();
+        assert_eq!(parsed.kind, "approved");
+        assert!(!parsed.commit_too, "a phase never gains commit consent");
+        // Issued at delivery, stamped with the click: the two are distinct.
+        let mut record =
+            build_worklist_authorization_record(parsed, &[], None, 5_000, "plan-phase");
+        record.plan_approved_at_ms = Some(100);
+        assert_eq!(record.issued_at_ms, 5_000);
+        let v = serde_json::to_value(&record).unwrap();
+        assert_eq!(v["planApprovedAtMs"], 100);
+        assert_eq!(v["issuedAtMs"], 5_000);
+        assert_eq!(v["source"], "plan-phase");
+    }
+
+    #[test]
+    fn the_phase_record_round_trips_and_omits_unset_fields() {
+        let phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        let v = serde_json::to_value(&phases).unwrap();
+        assert_eq!(v[1]["status"], "pending");
+        assert!(v[1].get("issuedAtMs").is_none());
+        assert!(v[1].get("landed").is_none());
+        assert!(v[1].get("reason").is_none());
+        assert_eq!(v[0]["status"], "delivered");
+        let back: Vec<PlanPhase> = serde_json::from_value(v).unwrap();
+        assert_eq!(back, phases);
+    }
+
+    #[test]
+    fn the_board_says_what_a_pending_row_waits_for() {
+        let mut phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        plan_phases_note_committed(&mut phases, &s(&["a"]));
+        let plan = json!({ "phases": phases });
+        let mut doc = json!({"items": [{"id": "a"}, {"id": "b"}, {"id": "c"}, {"id": "d"}]});
+        worklist_plan_attach_starts_after(&mut doc, &plan);
+        assert!(
+            doc["items"][0].get("startsAfter").is_none(),
+            "a is delivered"
+        );
+        assert_eq!(
+            doc["items"][1]["startsAfter"],
+            json!([]),
+            "b's a has landed"
+        );
+        assert_eq!(doc["items"][2]["startsAfter"], json!(["b"]));
+    }
 }
 
 fn handle_worklist_plan<R: tauri::Runtime>(
@@ -104593,12 +105489,26 @@ fn handle_worklist_plan<R: tauri::Runtime>(
             b"no project root".to_vec(),
         );
     };
+    // plan-phases-start-when-predecessors-land: the pane's Do recommended
+    // reports the click; the host holds the later phases.
+    if req.get("op").and_then(|v| v.as_str()) == Some("clicked") {
+        let Some(posted) = req.get("postedAtMs").and_then(|v| v.as_i64()) else {
+            return refuse("clicked needs the plan's postedAtMs".to_string());
+        };
+        return worklist_plan_clicked(app, posted);
+    }
     let steps = req
         .get("steps")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    // Phases a click approved outlive the recommendation: a new plan carries
+    // the ones still pending or cancelled; a clear forgets them, traced.
+    let prior = read_worklist_plan_file(app).map(|(_, plan)| plan);
     if steps.is_empty() {
+        if let Some(prior) = prior.as_ref() {
+            worklist_plan_trace_cleared_phases(app, prior);
+        }
         let _ = std::fs::remove_file(&path);
         append_bram_trace_line(app, "worklist", "op=plan-clear");
         emit_replayable_signal(app, "worklist-changed");
@@ -104614,7 +105524,7 @@ fn handle_worklist_plan<R: tauri::Runtime>(
         Err(msg) => return refuse(msg),
     };
     let version = doc.get("version").and_then(|v| v.as_u64()).unwrap_or(0);
-    let plan = serde_json::json!({
+    let mut plan = serde_json::json!({
         "summary": req.get("summary").and_then(|v| v.as_str()).unwrap_or(""),
         // whats-my-sequence-button: the plan's reasoning, Markdown, shown by
         // the gate bar's Why? button. Optional; it goes stale with the plan.
@@ -104623,6 +105533,34 @@ fn handle_worklist_plan<R: tauri::Runtime>(
         "version": version,
         "postedAtMs": unix_now_ms(),
     });
+    let carried: Vec<PlanPhase> = prior
+        .as_ref()
+        .map(plan_phases_of)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.status != PlanPhaseStatus::Delivered)
+        .collect();
+    if !carried.is_empty() {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!(
+                "op=phase-carried ids={}",
+                ids_csv(
+                    &carried
+                        .iter()
+                        .flat_map(|p| p.ids.clone())
+                        .collect::<Vec<_>>()
+                )
+            ),
+        );
+        if let Some(obj) = plan.as_object_mut() {
+            obj.insert(
+                "phases".to_string(),
+                serde_json::to_value(&carried).unwrap_or_default(),
+            );
+        }
+    }
     let pretty = serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string());
     if let Err(e) = std::fs::write(&path, format!("{}\n", pretty)) {
         return (
@@ -109220,6 +110158,9 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     // the pane's host-direct Drop, which delegates here.
     if op == "prune" && auth_kind == "drop" && !affected.is_empty() {
         record_dropped_prunes(&affected);
+        // plan-phases-start-when-predecessors-land: a dropped predecessor
+        // cancels the phases waiting on it.
+        worklist_plan_on_dropped(app, &affected);
     }
     // Claim this write BEFORE it lands so the worklist watcher recognizes
     // it as self-originated: handle_worklist_change short-circuits when
@@ -110916,6 +111857,11 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         let prune_bytes = serde_json::to_vec(&prune_body).unwrap_or_default();
         let (status, _content_type, body) =
             handle_worklist_mutate(app, &prune_bytes, MutateCaller::Internal);
+        if (200..300).contains(&status) {
+            // plan-phases-start-when-predecessors-land: these ids landed; the
+            // phases waiting on them are delivered when this turn ends.
+            worklist_plan_on_committed(app, &prune_ids);
+        }
         if !(200..300).contains(&status) {
             let parsed: serde_json::Value = serde_json::from_slice(&body)
                 .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&body) }));
@@ -111690,6 +112636,22 @@ mod worklist_authorization_tests {
         record.work_ended_at_ms = Some(9);
         let v = serde_json::to_value(&record).unwrap();
         assert_eq!(v.get("workEndedAtMs"), Some(&json!(9)));
+    }
+
+    // plan-phases-start-when-predecessors-land: a click-issued record never
+    // carries the plan stamp; a phase's record does.
+    #[test]
+    fn plan_approved_is_absent_from_the_wire_until_set() {
+        let raw = r#"{"kind":"approved","ids":["a"],"issuedAtMs":5,"source":"t"}"#;
+        let mut record: WorklistAuthorizationRecord = serde_json::from_str(raw).unwrap();
+        assert_eq!(record.plan_approved_at_ms, None);
+        let v = serde_json::to_value(&record).unwrap();
+        assert!(v.get("planApprovedAtMs").is_none());
+        record.plan_approved_at_ms = Some(3);
+        record.source = "plan-phase".to_string();
+        let v = serde_json::to_value(&record).unwrap();
+        assert_eq!(v.get("planApprovedAtMs"), Some(&json!(3)));
+        assert_eq!(v.get("source"), Some(&json!("plan-phase")));
     }
 
     #[test]

@@ -84044,17 +84044,23 @@ fn release_reason_is_subagent_end(reason: &str) -> bool {
 // is gone. The grant's window now runs from here (`workEndedAtMs` on the
 // record, read by worklist_auth_freshness_ok), and a wait declared for the
 // subagent's items is released, so Commit reopens without the agent's call.
+// `/__worklist/resolve` marks an approved record consumed when the agent
+// reads it, and mutate and commit go on honouring it as the live grant, so a
+// consumed record is the normal case here; only an interrupted one is left
+// alone.
+fn work_ended_applies(record: &WorklistAuthorizationRecord, freed: &[String]) -> bool {
+    matches!(record.kind.as_str(), "approved" | "drop")
+        && record.interrupted_at_ms.is_none()
+        && record.ids.iter().any(|id| freed.contains(id))
+}
+
 fn declared_work_ended<R: tauri::Runtime>(app: &AppHandle<R>, freed: &[String], reason: &str) {
     let now = unix_now_ms();
     if let Some(path) = worklist_auth_file(app) {
         if let Some(mut record) = std::fs::read_to_string(&path)
             .ok()
             .and_then(|s| serde_json::from_str::<WorklistAuthorizationRecord>(&s).ok())
-            .filter(|r| {
-                matches!(r.kind.as_str(), "approved" | "drop")
-                    && r.consumed_at_ms.is_none()
-                    && r.ids.iter().any(|id| freed.contains(id))
-            })
+            .filter(|r| work_ended_applies(r, freed))
         {
             record.work_ended_at_ms = Some(now);
             if let Ok(body) = serde_json::to_string_pretty(&record) {
@@ -111906,7 +111912,7 @@ mod worklist_authorization_tests {
         resource_relative_path, retire_worklist_authorization_record, split_diff_by_file,
         staged_path_covered_by, staged_paths_left_behind, turn_text_has_direct_edit_opt_out,
         validate_post_commit_prune_status, validate_worklist_advance_status,
-        validate_worklist_mutate_authorization, worklist_auth_feedback_for_ids,
+        validate_worklist_mutate_authorization, work_ended_applies, worklist_auth_feedback_for_ids,
         worklist_commit_add_args, worklist_commit_consumed_retry_message,
         worklist_commit_files_for_ids, worklist_draft_path, worklist_feedback_ref_item_id,
         worklist_item_display_name, worklist_items, worklist_iteration_comment_body,
@@ -112580,6 +112586,43 @@ mod worklist_authorization_tests {
         )
         .expect_err("the window after the hand-back has passed");
         assert!(err.contains("its subagent returned"), "got: {err}");
+    }
+
+    // The hand-back stamps a record the agent has already read (consumed),
+    // and leaves an interrupted or unrelated one alone.
+    #[test]
+    fn hand_back_stamps_a_consumed_record() {
+        let issued = 1_000_000;
+        let ended = issued + 2 * 60 * 60_000;
+        let auth = json!({
+            "kind": "approved", "ids": ["a"], "issuedAtMs": issued,
+            "consumedAtMs": issued + 16_000, "workEndedAtMs": ended
+        });
+        let (_, ext) = validate_worklist_mutate_authorization(
+            "advance",
+            &ids(&["a"]),
+            &auth,
+            ended + 10 * 60_000,
+            &none(),
+        )
+        .expect("a consumed record still passes after the hand-back");
+        assert_eq!(ext, AuthExtension::HandBack { ended_ms: ended });
+
+        let record = |raw: serde_json::Value| -> WorklistAuthorizationRecord {
+            serde_json::from_value(raw).unwrap()
+        };
+        let freed = vec!["a".to_string()];
+        let consumed = record(json!({
+            "kind": "approved", "ids": ["a"], "issuedAtMs": issued, "source": "t",
+            "consumedAtMs": issued + 16_000
+        }));
+        assert!(work_ended_applies(&consumed, &freed));
+        let interrupted = record(json!({
+            "kind": "approved", "ids": ["a"], "issuedAtMs": issued, "source": "t",
+            "interruptedAtMs": issued + 1
+        }));
+        assert!(!work_ended_applies(&interrupted, &freed));
+        assert!(!work_ended_applies(&consumed, &["b".to_string()]));
     }
 
     // The cap: a wait extends a click by at most a day, however its untilMs

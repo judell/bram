@@ -34616,14 +34616,31 @@ fn handle_project_config_reload<R: tauri::Runtime>(app_handle: &AppHandle<R>, pr
             (None, None) => false,
         };
         if needs_respawn {
+            // restart-server-kills-process-group: (port, pid) when the old
+            // server's port is still held after the group kill.
+            let mut port_held: Option<(u16, u32)> = None;
             if let Some(mut cur) = guard.take() {
                 port_changed = new_server.as_ref().map(|n| n.port) != Some(cur.config.port);
                 match cur.child.take() {
                     Some(mut child) => {
                         let pid = child.id();
-                        let _ = child.kill();
+                        // restart-server-kills-process-group: the spawned pid
+                        // is `sh`/`npm`; the real server is a grandchild, so
+                        // kill the group, then reap.
+                        kill_server_group(pid, Some(proj_root));
                         let _ = child.wait();
-                        eprintln!("[server] killed pid={} on config reload", pid);
+                        eprintln!("[server] killed pid={} group=1 on config reload", pid);
+                        // Give the OS a beat to release the socket.
+                        let old_port = cur.config.port;
+                        for _ in 0..20 {
+                            if !is_port_listening(old_port) {
+                                break;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        if is_port_listening(old_port) {
+                            port_held = Some((old_port, pid));
+                        }
                     }
                     // server-reuse-counts-as-target-app: a reused server
                     // isn't ours to kill; only the record goes.
@@ -34633,7 +34650,14 @@ fn handle_project_config_reload<R: tauri::Runtime>(app_handle: &AppHandle<R>, pr
                     ),
                 }
             }
-            if let Some(cfg) = new_server.as_ref() {
+            if let Some((port, pid)) = port_held {
+                // restart-server-kills-process-group: don't spawn a server
+                // that dies silently on bind; the next reload tries again.
+                eprintln!(
+                    "[server] port {} is still held after stopping pid {}; skipping respawn on config reload",
+                    port, pid
+                );
+            } else if let Some(cfg) = new_server.as_ref() {
                 // As at startup: a port already serving is reused, not
                 // fought over (server-reuse-counts-as-target-app).
                 if matches!(probe_port_http(cfg.port, &cfg.path), PortStatus::Live) {
@@ -99697,9 +99721,36 @@ fn route_request<R: tauri::Runtime>(
                 );
             };
             let old_pid = child.id();
-            let _ = child.kill();
+            // restart-server-kills-process-group: the spawned pid is
+            // `sh`/`npm`; the real server is a grandchild, so kill the
+            // group, then reap.
+            kill_server_group(old_pid, Some(proj_root.as_path()));
             let _ = child.wait();
-            eprintln!("[server] killed pid={} on manual restart", old_pid);
+            eprintln!("[server] killed pid={} group=1 on manual restart", old_pid);
+            // Give the OS a beat to release the socket before the
+            // replacement races the dying grandchild for it.
+            for _ in 0..20 {
+                if !is_port_listening(cfg.port) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            if is_port_listening(cfg.port) {
+                let msg = format!(
+                    "port {} is still held after stopping pid {}",
+                    cfg.port, old_pid
+                );
+                eprintln!("[server] {}; not restarting", msg);
+                let body = serde_json::json!({
+                    "ok": false,
+                    "error": msg,
+                });
+                return (
+                    500,
+                    "application/json; charset=utf-8",
+                    serde_json::to_vec(&body).unwrap_or_default(),
+                );
+            }
 
             match spawn_project_server(&cfg, &proj_root) {
                 Ok(child) => {

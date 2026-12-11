@@ -353,7 +353,6 @@ fn attachments_become_labelled_blocks() {
     assert_eq!(
         labels,
         vec![
-            "Pasted image",
             "Hook output: guard",
             "Reminder",
             "Tool list change",
@@ -361,6 +360,8 @@ fn attachments_become_labelled_blocks() {
         ]
     );
     let img = &s.blocks[1];
+    assert_eq!(img.kind, BlockKind::Image);
+    assert_eq!(img.label, "Pasted image");
     assert_eq!(
         img.on_disk.as_deref(),
         Some("/Users/u/.cache/bram/paste/1.png")
@@ -954,19 +955,42 @@ fn images_cost_a_fixed_estimate_not_their_base64() {
         ),
     ];
     let s = build("claude", &lines.join("\n"), "s1", None);
+    assert!(
+        s.blocks.iter().all(|b| b.kind != BlockKind::ToolResult),
+        "an image-only result leaves no tool-result block"
+    );
     let res = s
         .blocks
         .iter()
-        .find(|b| b.kind == BlockKind::ToolResult)
+        .find(|b| b.kind == BlockKind::Image)
         .unwrap();
     assert_eq!(res.images, 1);
     assert_eq!(res.bytes, 0, "base64 is not text");
-    assert_eq!(res.label, "Read result (+1 image)");
+    assert_eq!(res.label, "Read result: image");
     assert_eq!(res.tokens, IMAGE_TOKENS);
     let w = s.wire.as_ref().unwrap();
     assert_eq!(w.images, 1);
     // The ratio leaves the image's tokens out of the pool it divides.
     assert!((s.bytes_per_token - w.live_bytes as f64 / (2700 - IMAGE_TOKENS) as f64).abs() < 1e-9);
+}
+
+#[test]
+fn a_pasted_image_in_a_user_message_is_the_image_kind() {
+    use serde_json::json;
+    let content = json!([
+        {"type": "text", "text": "look"},
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "A".repeat(5000)}}
+    ]);
+    let text = user_record_json("2026-11-24T05:00:00.000Z", &content);
+    let s = build("claude", &text, "s1", None);
+    let img = s
+        .blocks
+        .iter()
+        .find(|b| b.label == "Pasted image")
+        .expect("the image block");
+    assert_eq!(img.kind, BlockKind::Image);
+    assert_eq!(img.images, 1);
+    assert_eq!(img.tokens, IMAGE_TOKENS);
 }
 
 #[test]

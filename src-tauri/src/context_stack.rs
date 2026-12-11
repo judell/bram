@@ -69,6 +69,11 @@ pub enum BlockKind {
     Memory,
     /// The user's words.
     User,
+    /// A screenshot: one the user pasted, or one the agent read back.
+    /// Costed at `IMAGE_TOKENS` each. Provider parity: only the Claude
+    /// readers attach images today; Codex, OpenCode and Antigravity
+    /// readers attach none yet, so this kind is empty for them.
+    Image,
     /// The agent's words.
     Agent,
     /// A tool call: its name and its input.
@@ -84,12 +89,13 @@ pub enum BlockKind {
     CompactionSummary,
 }
 
-const KIND_ORDER: [BlockKind; 10] = [
+const KIND_ORDER: [BlockKind; 11] = [
     BlockKind::Harness,
     BlockKind::Instructions,
     BlockKind::Memory,
     BlockKind::CompactionSummary,
     BlockKind::User,
+    BlockKind::Image,
     BlockKind::Agent,
     BlockKind::ToolCall,
     BlockKind::ToolResult,
@@ -1444,6 +1450,19 @@ pub fn first_line(s: &str) -> String {
     out
 }
 
+/// The label of the image block split off a tool result.
+fn image_result_label(name: Option<&str>, images: usize) -> String {
+    let head = match name {
+        Some(n) => format!("{n} result"),
+        None => "tool result".to_string(),
+    };
+    if images > 1 {
+        format!("{head}: images (+{images})")
+    } else {
+        format!("{head}: image")
+    }
+}
+
 fn is_image_name(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
@@ -1458,14 +1477,6 @@ fn humanize(ty: &str) -> String {
         s.replace_range(0..1, &upper);
     }
     s
-}
-
-fn plural(n: usize) -> &'static str {
-    if n == 1 {
-        ""
-    } else {
-        "s"
-    }
 }
 
 /// The blocks of one wire message (role user, assistant or system), in the
@@ -1526,21 +1537,35 @@ fn message_blocks(
                     .and_then(Value::as_str)
                     .and_then(|id| tool_names.get(id))
                     .cloned();
-                let mut label = match name {
+                let label = match &name {
                     Some(n) => format!("{n} result"),
                     None => "tool result".to_string(),
                 };
-                if images > 0 {
-                    label.push_str(&format!(" (+{images} image{})", plural(images)));
+                let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
+                // An image is its own kind: split it from the text.
+                if images == 0 || !text.is_empty() {
+                    let mut b =
+                        new_block(BlockKind::ToolResult, label, text, ts.cloned(), *turn, call);
+                    b.is_error = is_error;
+                    out.push(b);
                 }
-                let mut b = new_block(BlockKind::ToolResult, label, text, ts.cloned(), *turn, call);
-                b.is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
-                b.images = images;
-                out.push(b);
+                if images > 0 {
+                    let mut b = new_block(
+                        BlockKind::Image,
+                        image_result_label(name.as_deref(), images),
+                        String::new(),
+                        ts.cloned(),
+                        *turn,
+                        call,
+                    );
+                    b.is_error = is_error;
+                    b.images = images;
+                    out.push(b);
+                }
             }
             ("user", "image") => {
                 let mut b = new_block(
-                    BlockKind::User,
+                    BlockKind::Image,
                     "Pasted image".to_string(),
                     String::new(),
                     ts.cloned(),
@@ -2323,28 +2348,39 @@ mod records {
                             .and_then(Value::as_str)
                             .and_then(|id| self.tool_names.get(id))
                             .cloned();
-                        let mut label = match name {
+                        let label = match &name {
                             Some(n) => format!("{n} result"),
                             None => "tool result".to_string(),
                         };
-                        if images > 0 {
-                            label.push_str(&format!(" (+{images} image{})", plural(images)));
-                        }
                         let is_error = item.get("is_error").and_then(Value::as_bool) == Some(true);
-                        let i = self.push(
-                            BlockKind::ToolResult,
-                            label,
-                            text,
-                            ts.clone(),
-                            None,
-                            true,
-                            is_error,
-                        );
-                        self.raw[i].images = images;
+                        // An image is its own kind: split it from the text.
+                        if images == 0 || !text.is_empty() {
+                            self.push(
+                                BlockKind::ToolResult,
+                                label,
+                                text,
+                                ts.clone(),
+                                None,
+                                true,
+                                is_error,
+                            );
+                        }
+                        if images > 0 {
+                            let i = self.push(
+                                BlockKind::Image,
+                                image_result_label(name.as_deref(), images),
+                                String::new(),
+                                ts.clone(),
+                                None,
+                                true,
+                                is_error,
+                            );
+                            self.raw[i].images = images;
+                        }
                     }
                     "image" => {
                         let i = self.push(
-                            BlockKind::User,
+                            BlockKind::Image,
                             "Pasted image".to_string(),
                             String::new(),
                             ts.clone(),
@@ -2520,7 +2556,7 @@ mod records {
                     let base = name.rsplit('/').next().unwrap_or(name);
                     if is_image_name(name) {
                         let i = self.push(
-                            BlockKind::Attachment,
+                            BlockKind::Image,
                             "Pasted image".to_string(),
                             String::new(),
                             ts,

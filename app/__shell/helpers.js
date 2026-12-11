@@ -26758,7 +26758,7 @@ window.__bramStatusActionColor = function (row) {
 window.__bramStackKindLabel = function (kind) {
   var names = {
     harness: "prompt", instructions: "instructions", memory: "memory",
-    user: "you", agent: "agent", "tool-call": "call", "tool-result": "result",
+    user: "you", image: "screenshot", agent: "agent", "tool-call": "call", "tool-result": "result",
     attachment: "note", thinking: "thinking", "compaction-summary": "summary"
   };
   return names[kind] || String(kind || "");
@@ -26807,6 +26807,7 @@ window.__bramStackKindExplain = function (kind, provider) {
     instructions: "CLAUDE.md and the files it imports, sent on every call.",
     memory: "The memory index the harness sends beside the instructions.",
     user: "What you typed.",
+    image: "Each screenshot you pasted, or the agent read back. Bram counts one at 1,600 tokens, the most the API charges for an image: about a page of prose, and a ceiling, not a measurement.",
     agent: "What the agent wrote back to you.",
     "tool-call": "Each tool the agent called, with the input it gave it.",
     "tool-result": "What each tool returned, read back into the context.",
@@ -26823,7 +26824,7 @@ window.__bramStackKindExplain = function (kind, provider) {
 window.__bramStackKindGlossary = function (stack) {
   var provider = stack && stack.provider;
   var present = ((stack && stack.byKind) || []).filter(function (k) { return k.tokens > 0; }).map(function (k) { return k.kind; });
-  return ["harness", "instructions", "memory", "user", "agent", "tool-call", "tool-result", "attachment", "thinking", "compaction-summary"]
+  return ["harness", "instructions", "memory", "user", "image", "agent", "tool-call", "tool-result", "attachment", "thinking", "compaction-summary"]
     .filter(function (k) { return present.indexOf(k) >= 0; })
     .map(function (k) {
       var title = window.__bramStackKindTitle(k, provider);
@@ -26838,7 +26839,7 @@ window.__bramStackKindTitle = function (kind, provider) {
   }
   var names = {
     instructions: provider === "claude" ? "Instruction files" : "Instructions",
-    memory: "Memory", user: "Your messages", agent: "The agent's words",
+    memory: "Memory", user: "Your messages", image: "Pasted screenshots", agent: "The agent's words",
     "tool-call": "Tool calls", "tool-result": "Tool results",
     attachment: "Notes from the harness", thinking: "Thinking",
     "compaction-summary": "Compaction summary"
@@ -26964,7 +26965,10 @@ window.__bramStackCompactedLine = function (stack) {
 window.__bramStackKindColor = function (kind) {
   var colors = {
     harness: "#4c6ef5", instructions: "#15aabf", memory: "#12b886",
-    user: "#e8590c", agent: "#f59f00", "tool-call": "#7950f2", "tool-result": "#5c7cfa",
+    user: "#e8590c",
+    // context-images-are-their-own-kind (Jon, 2026-12-10: "break out pasted screenshots as its own category of tokens")
+    image: "#ae3ec9",
+    agent: "#f59f00", "tool-call": "#7950f2", "tool-result": "#5c7cfa",
     attachment: "#868e96", thinking: "#ffd8a8", "compaction-summary": "#c92a2a",
     unaccounted: "#ced4da"
   };

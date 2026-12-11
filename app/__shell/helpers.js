@@ -27253,9 +27253,10 @@ window.__bramGrowthTip = function (e, provider, kinds, kindNow) {
   else if (e.note === "unmatched") out.push("Bram couldn't match the context's blocks to this call.");
   else if (e.blocks.length) {
     // Numbers first, no bullets (Jon, 2026-11-25): a right-aligned column.
+    // context-growth-tip-rows-color-match (Jon, 2026-12-10: "the items in the modal should color-match").
     out.push((e.first ? "What it started with:" : "What came in:") +
       "<table style=\"border-collapse:collapse;margin-top:2px\">" + e.blocks.map(function (b) {
-        return "<tr><td style=\"text-align:right;font-weight:bold;padding-right:8px;vertical-align:top;white-space:nowrap\">" + T(b.tokens) +
+        return "<tr><td style=\"vertical-align:top;padding-right:6px;padding-top:3px\"><span style=\"display:inline-block;width:10px;height:10px;border-radius:2px;background:" + window.__bramStackKindColor(b.kind) + "\"></span></td><td style=\"text-align:right;font-weight:bold;padding-right:8px;vertical-align:top;white-space:nowrap\">" + T(b.tokens) +
           "</td><td>" + H(window.__bramStackKindTitle(b.kind, provider)) + ": " + H(b.label.length > 70 ? b.label.slice(0, 67) + "…" : b.label) + "</td></tr>";
       }).join("") + "</table>");
   }

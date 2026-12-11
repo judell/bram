@@ -76,6 +76,15 @@ Antigravity), the entry says so.
   declares the path, not that the user authorized this edit (`authorization.md`).
   Not user-facing.
 
+**declared wait** (`POST /__worklist/wait`)
+: The agent's statement that an item's work is still running in the
+  background (a subagent, a build, a measurement), with a note and an
+  `untilMs`. The gate holds Commit while it lasts, and the item's grant stays
+  alive until `untilMs` plus the usual window, capped a day past the
+  declaration (`declared_extension_for`, `WORKLIST_WAIT_MAX_MS` in `lib.rs`).
+  A subagent's hand-back releases it. Not user-facing as a term: the gate says
+  "The agent is waiting on …".
+
 **demo instance**
 : A disposable second Bram, run against a synthetic project, for developing and
   testing a pane change by driving it by hand and reading its trace.
@@ -117,6 +126,8 @@ Antigravity), the entry says so.
   happened to it. Evidence that work landed retires a row under a separate
   `EvidenceRetirementReceipt` and is never an authorization. See
   `docs/authorization.md` §The grant, §States, §Transitions. Not user-facing.
+  How long an item's grant lives, and what survives a later click, is under
+  **declared wait**, **parked grant** and **phase**.
 
 **guard**
 : The check every provider's agent passes through before a tool runs:
@@ -146,6 +157,26 @@ Antigravity), the entry says so.
   `files`, optional `closesIssues`) and its prose in
   `.bram/worklist-drafts/<id>.md` (`# Before`, `# After`). An item is begun
   once started. The pane says "item".
+
+**parked grant**
+: An authorization that a later click displaced from the live record while
+  its ids still had declared work (a declared wait, or a bound subagent). It
+  is kept in `.worklist-authorization-parked.json`, narrowed to those ids, with
+  its own window and its own commit consent, never the later click's. The
+  validators read it for those ids until the work lands or its window passes
+  (`worklist_grant_for`, `GrantSlot`, `park_displaced_grant` in `lib.rs`;
+  traced `auth-record op=park`, `op=park-expire`, `op=grant-from-parked`). An
+  Esc leaves it alone. Not user-facing.
+
+**phase** (plan phase)
+: A start step of a plan that waits for other items (`after`). The click on
+  the plan delivers the steps with no `after`, and records the rest as
+  pending. A pending phase is delivered as its own `approved:` turn, with a
+  fresh window, at the end of the turn that committed its predecessors. A Drop
+  of a predecessor cancels it (`PlanPhase`, `worklist_plan_deliver_ready_phases`
+  in `lib.rs`; traced `worklist-plan op=phase-pending`, `op=start-phase`,
+  `op=cancel-phase`). Its surface is the gate's "Phases:" line and a row's
+  "Starts when X lands".
 
 **pointer**
 : The one-line text Bram types into the agent's terminal instead of a message

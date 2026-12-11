@@ -8,7 +8,7 @@
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use tauri::{AppHandle, Emitter};
 
@@ -43,6 +43,14 @@ pub struct ProviderLimits {
     pub unavailable: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rate_limit_reached_type: Option<String>,
+    /// The model the agent last reported answering with (Claude's statusLine
+    /// `model.display_name`); the pane drops a cap's offer once it differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// Per-model caps still in force, attached at read time from
+    /// `model-caps.json`; never stored in the provider's own file.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub model_caps: Vec<ModelCap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, Default)]
@@ -67,10 +75,30 @@ pub struct Limited {
     pub message: String,
 }
 
+/// limits-model-cap-offers-another-model: one model of an agent at its own
+/// limit while the account's windows still have room (Claude's "You've hit
+/// your Fable limit · resets Dec 13 at 5am (America/Los_Angeles)", session
+/// a65074e6, 2026-12-11). Stored beside the readings in `model-caps.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModelCap {
+    pub provider: String,
+    pub model: String,
+    /// `None` when the reset couldn't be read; the pane says "until it resets".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resets_at_ms: Option<i64>,
+    pub seen_at_ms: i64,
+    /// The model the pane offers instead, filled in at read time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch_to: Option<String>,
+}
+
 #[derive(Deserialize)]
 struct ClaudeStatus {
     #[serde(default)]
     session_id: Option<String>,
+    #[serde(default)]
+    model: Option<ClaudeModel>,
     #[serde(default)]
     rate_limits: Option<ClaudeRateLimits>,
     #[serde(default)]
@@ -92,6 +120,14 @@ struct ClaudeContextWindow {
     total_input_tokens: Option<u64>,
     #[serde(default)]
     used_percentage: Option<f64>,
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeModel {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    display_name: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -253,6 +289,7 @@ fn shared_needs_write(stored: Option<&ProviderLimits>, next: &ProviderLimits) ->
                 .collect::<Vec<_>>(),
             p.limited.clone(),
             p.unavailable.clone(),
+            p.model.clone(),
         )
     };
     content(stored) != content(next)
@@ -475,7 +512,8 @@ fn codex_reading_in(path: &Path) -> Option<ProviderLimits> {
     codex_reading_from_text(&String::from_utf8_lossy(&whole))
 }
 
-fn codex() -> ProviderLimits {
+/// Codex's rollouts with their mtime and length, newest first.
+fn codex_rollouts_newest_first() -> Vec<(Option<std::time::SystemTime>, u64, PathBuf)> {
     let mut paths = Vec::new();
     if let Some(home) = crate::home_dir() {
         let base = std::env::var_os("CODEX_HOME")
@@ -491,6 +529,11 @@ fn codex() -> ProviderLimits {
         })
         .collect();
     stamped.sort_by(|a, b| b.0.cmp(&a.0));
+    stamped
+}
+
+fn codex() -> ProviderLimits {
+    let stamped = codex_rollouts_newest_first();
     let cache = CODEX_CACHE.get_or_init(|| Mutex::new(None));
     for (modified, len, path) in stamped.into_iter().take(CODEX_ROLLOUTS_SEARCHED) {
         let key: CodexKey = (path.clone(), len, modified);
@@ -523,6 +566,93 @@ pub fn codex_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>) {
     if reading.unavailable.is_none() {
         publish(app, &reading, false);
     }
+    let newest = codex_rollouts_newest_first().into_iter().next();
+    if let Some((_, len, path)) = newest {
+        let tail = std::fs::File::open(&path).ok().and_then(|mut f| {
+            f.seek(SeekFrom::Start(len.saturating_sub(CODEX_TAIL_BYTES)))
+                .ok()?;
+            let mut bytes = Vec::new();
+            f.read_to_end(&mut bytes).ok()?;
+            Some(String::from_utf8_lossy(&bytes).into_owned())
+        });
+        for cap in tail
+            .map(|t| codex_model_caps_from_text(&t, now_ms()))
+            .unwrap_or_default()
+        {
+            note_model_cap(app, cap);
+        }
+    }
+}
+
+/// Codex's per-model caps in a rollout: a `rate_limits` reading whose
+/// `limit_id` isn't the account's `codex` names its model in `limit_name`
+/// (rollout 2026-07-16: `limit_id: "codex_bengalfox"`, `limit_name:
+/// "GPT-5.3-Codex-Spark"`, a weekly primary). The newest reading per limit
+/// decides; it is a cap when Codex says the limit was reached or a window is
+/// used up with its reset ahead. No reached per-model reading has been seen
+/// on this machine yet, so this follows the shape of the readings, not a hit.
+fn codex_model_caps_from_text(text: &str, now: i64) -> Vec<ModelCap> {
+    let mut decided = std::collections::HashSet::new();
+    let mut caps = Vec::new();
+    for line in text.lines().rev() {
+        if !line.contains("\"limit_name\"") {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(limits) = v.pointer("/payload/rate_limits") else {
+            continue;
+        };
+        let Some(id) = limits.get("limit_id").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        if id == "codex" || !decided.insert(id.to_string()) {
+            continue;
+        }
+        let Some(name) = limits.get("limit_name").and_then(|x| x.as_str()) else {
+            continue;
+        };
+        let reached = limits
+            .get("rate_limit_reached_type")
+            .is_some_and(|x| !x.is_null());
+        let slots: Vec<(f64, Option<i64>)> = ["primary", "secondary"]
+            .iter()
+            .filter_map(|slot| {
+                let w = limits.get(*slot)?;
+                let used = w.get("used_percent")?.as_f64()?;
+                let reset = w
+                    .get("resets_at")
+                    .and_then(|x| x.as_i64())
+                    .map(|s| s.saturating_mul(1000));
+                Some((used, reset))
+            })
+            .collect();
+        let exhausted = slots
+            .iter()
+            .filter(|(used, _)| *used >= 100.0)
+            .filter_map(|(_, r)| *r)
+            .max();
+        if !reached && exhausted.is_none() {
+            continue;
+        }
+        let reset = exhausted.or_else(|| slots.iter().filter_map(|(_, r)| *r).max());
+        if reset.is_some_and(|r| r <= now) {
+            continue;
+        }
+        caps.push(ModelCap {
+            provider: "codex".into(),
+            model: name.to_string(),
+            resets_at_ms: reset,
+            seen_at_ms: v
+                .get("timestamp")
+                .and_then(|x| x.as_str())
+                .and_then(parse_iso_ms)
+                .unwrap_or(now),
+            switch_to: None,
+        });
+    }
+    caps
 }
 
 fn parse_iso_ms(s: &str) -> Option<i64> {
@@ -539,6 +669,10 @@ fn claude_reading(data: &ClaudeStatus) -> ProviderLimits {
         source: "Claude Code statusLine".into(),
         session_id: data.session_id.clone(),
         as_of_ms: Some(now_ms()),
+        model: data
+            .model
+            .as_ref()
+            .and_then(|m| m.display_name.clone().or_else(|| m.id.clone())),
         ..Default::default()
     };
     if let Some(r) = &data.rate_limits {
@@ -875,10 +1009,11 @@ fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) ->
         (false, _) => read_shared("antigravity").unwrap_or_else(antigravity_placeholder),
     };
     let claude = read_shared("claude").unwrap_or_else(claude_placeholder);
+    let caps = shared_dir().map(|d| read_caps_in(&d)).unwrap_or_default();
     Limits {
         providers: [codex(), claude, antigravity, opencode()]
             .into_iter()
-            .map(|p| settle(p, now))
+            .map(|p| attach_caps(settle(p, now), &caps, now))
             .collect(),
         switch_order,
     }
@@ -1163,6 +1298,430 @@ pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, 
         merged
     };
     (200, serde_json::to_vec(&reading).unwrap_or_default())
+}
+
+// ---- Per-model caps ----------------------------------------------------------
+//
+// limits-model-cap-offers-another-model (Jon, 2026-12-11: "limits feature did
+// not see fable limit coming nor offer to switch to opus"). The statusLine
+// reports only the account's windows; a per-model cap shows up only in the
+// API-error record that ends the turn. OpenCode's limit errors
+// (`provider.free-limit`, a 429 with `retryAfterMs`) name no model, and
+// Antigravity's `/usage` reports pools, not a hit, so neither yields a cap.
+
+const CAPS_FILE: &str = "model-caps.json";
+
+/// How long a cap whose reset couldn't be read stays shown: Claude's
+/// per-model caps seen so far reset within a week, but an unread one is a
+/// guess, so it lapses at the next five-hour mark rather than linger.
+const UNREAD_CAP_TTL_MS: i64 = 5 * 3_600_000;
+
+fn cap_live(cap: &ModelCap, now: i64) -> bool {
+    match cap.resets_at_ms {
+        Some(r) => r > now,
+        None => cap.seen_at_ms + UNREAD_CAP_TTL_MS > now,
+    }
+}
+
+fn read_caps_in(dir: &Path) -> Vec<ModelCap> {
+    std::fs::read(dir.join(CAPS_FILE))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default()
+}
+
+/// `caps` with lapsed ones dropped and `cap` in place of any for the same
+/// provider and model. A repeat of a stored cap (the same reset) keeps the
+/// stored one, so a second refusal doesn't rewrite the file.
+fn upsert_cap(caps: &[ModelCap], cap: ModelCap, now: i64) -> Vec<ModelCap> {
+    let same =
+        |c: &ModelCap| c.provider == cap.provider && c.model.eq_ignore_ascii_case(&cap.model);
+    let mut out: Vec<ModelCap> = caps.iter().filter(|c| cap_live(c, now)).cloned().collect();
+    if out
+        .iter()
+        .any(|c| same(c) && c.resets_at_ms == cap.resets_at_ms)
+    {
+        return out;
+    }
+    out.retain(|c| !same(c));
+    out.push(cap);
+    out
+}
+
+fn store_cap_in(dir: &Path, cap: ModelCap, now: i64) -> Result<bool, String> {
+    let caps = read_caps_in(dir);
+    let next = upsert_cap(&caps, cap, now);
+    if next == caps {
+        return Ok(false);
+    }
+    std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {}", dir.display(), e))?;
+    let body = serde_json::to_string(&next).map_err(|e| e.to_string())?;
+    write_shared_json(&dir.join(CAPS_FILE), &body)?;
+    Ok(true)
+}
+
+/// Each reading with its provider's live caps, and the model to offer.
+fn attach_caps(mut p: ProviderLimits, caps: &[ModelCap], now: i64) -> ProviderLimits {
+    p.model_caps = caps
+        .iter()
+        .filter(|c| c.provider == p.provider && cap_live(c, now))
+        .map(|c| ModelCap {
+            switch_to: model_switch_target(&c.provider, &c.model),
+            ..c.clone()
+        })
+        .collect();
+    p
+}
+
+fn note_model_cap<R: tauri::Runtime>(app: &AppHandle<R>, cap: ModelCap) {
+    crate::append_bram_trace_line(
+        app,
+        "limits",
+        &format!(
+            "op=model-cap provider={} model={} resetsAtMs={}",
+            cap.provider,
+            cap.model
+                .to_ascii_lowercase()
+                .replace(char::is_whitespace, "_"),
+            cap.resets_at_ms
+                .map(|r| r.to_string())
+                .unwrap_or_else(|| "-".into())
+        ),
+    );
+    let Some(dir) = shared_dir() else {
+        return;
+    };
+    match store_cap_in(&dir, cap, now_ms()) {
+        Ok(true) => {
+            if !WATCHING.load(Ordering::SeqCst) {
+                let _ = app.emit("limits-changed", ());
+            }
+        }
+        Ok(false) => {}
+        Err(e) => crate::append_bram_trace_line(
+            app,
+            "limits",
+            &format!(
+                "op=model-cap-write-fail error={}",
+                e.replace(char::is_whitespace, "_")
+            ),
+        ),
+    }
+}
+
+/// The model Bram offers in place of a capped one, or `None` when there is
+/// no one-line switch to send.
+pub fn model_switch_target(provider: &str, capped: &str) -> Option<String> {
+    match provider {
+        // Claude Code's `/model <alias>` switches the session's model in one
+        // line. Opus is the default model's alias; when Opus is the one
+        // capped, Sonnet.
+        "claude" => {
+            let capped = capped.to_ascii_lowercase();
+            ["opus", "sonnet"]
+                .iter()
+                .find(|a| !capped.contains(*a))
+                .map(|a| a.to_string())
+        }
+        // Codex's `/model` opens an interactive picker (model, then reasoning
+        // effort) and takes no model name; OpenCode's `/models` is a picker
+        // too, and Antigravity's model is set in its own settings. None has a
+        // line Bram can send, so their offer is the agent switch only.
+        _ => None,
+    }
+}
+
+/// The capped model a refusal names: "You've hit your Fable limit" names
+/// Fable. Window words ("your weekly limit", "your usage limit") name no
+/// model, so they don't count.
+pub fn capped_model_from_text(text: &str) -> Option<String> {
+    const NOT_MODELS: [&str; 12] = [
+        "usage",
+        "session",
+        "weekly",
+        "daily",
+        "hourly",
+        "monthly",
+        "plan",
+        "rate",
+        "5-hour",
+        "five-hour",
+        "spend",
+        "credit",
+    ];
+    let lower = text.to_ascii_lowercase();
+    for lead in ["hit your ", "reached your "] {
+        let Some(at) = lower.find(lead) else {
+            continue;
+        };
+        let start = at + lead.len();
+        let end = start + lower[start..].find(" limit")?;
+        let name = text[start..end].trim();
+        let bad = name.is_empty()
+            || name.len() > 40
+            || name
+                .split_whitespace()
+                .any(|w| NOT_MODELS.contains(&w.to_ascii_lowercase().as_str()));
+        return (!bad).then(|| name.to_string());
+    }
+    None
+}
+
+/// A zone's standard UTC offset in hours and its daylight-saving rule. Bram
+/// has no tz database (only the `time` crate), so this covers the zones a
+/// reset is likely to name; any other zone leaves the reset unread.
+fn zone_rule(zone: &str) -> Option<(i8, Dst)> {
+    Some(match zone {
+        "UTC" | "Etc/UTC" | "GMT" | "Etc/GMT" => (0, Dst::None),
+        "America/Los_Angeles" => (-8, Dst::Us),
+        "America/Denver" => (-7, Dst::Us),
+        "America/Phoenix" => (-7, Dst::None),
+        "America/Chicago" => (-6, Dst::Us),
+        "America/New_York" => (-5, Dst::Us),
+        "Europe/London" | "Europe/Dublin" | "Europe/Lisbon" => (0, Dst::Eu),
+        "Europe/Paris" | "Europe/Berlin" | "Europe/Madrid" | "Europe/Rome" | "Europe/Amsterdam"
+        | "Europe/Brussels" | "Europe/Stockholm" | "Europe/Zurich" => (1, Dst::Eu),
+        _ => return None,
+    })
+}
+
+#[derive(Clone, Copy)]
+enum Dst {
+    None,
+    /// Second Sunday in March to first Sunday in November, at 2am local.
+    Us,
+    /// Last Sunday in March to last Sunday in October, at 01:00 UTC.
+    Eu,
+}
+
+fn nth_sunday(year: i32, month: time::Month, n: u8) -> Option<time::Date> {
+    let first = time::Date::from_calendar_date(year, month, 1).ok()?;
+    let to_sunday = (7 - first.weekday().number_days_from_sunday()) % 7;
+    first.checked_add(time::Duration::days((to_sunday + 7 * (n - 1)) as i64))
+}
+
+fn last_sunday(year: i32, month: time::Month) -> Option<time::Date> {
+    let mut d = time::Date::from_calendar_date(year, month, month.length(year)).ok()?;
+    while d.weekday() != time::Weekday::Sunday {
+        d = d.previous_day()?;
+    }
+    Some(d)
+}
+
+/// Whether daylight time is in force at this local date and hour.
+fn in_dst(rule: Dst, std: i8, date: time::Date, hour: u8) -> bool {
+    let (start, end, start_hour, end_hour) = match rule {
+        Dst::None => return false,
+        Dst::Us => (
+            nth_sunday(date.year(), time::Month::March, 2),
+            nth_sunday(date.year(), time::Month::November, 1),
+            2,
+            2,
+        ),
+        Dst::Eu => (
+            last_sunday(date.year(), time::Month::March),
+            last_sunday(date.year(), time::Month::October),
+            (1 + std) as u8,
+            (2 + std) as u8,
+        ),
+    };
+    let (Some(start), Some(end)) = (start, end) else {
+        return false;
+    };
+    (date > start || (date == start && hour >= start_hour))
+        && (date < end || (date == end && hour < end_hour))
+}
+
+fn zone_offset_hours(std: i8, rule: Dst, date: time::Date, hour: u8) -> i8 {
+    std + i8::from(in_dst(rule, std, date, hour))
+}
+
+/// "5am", "5:30pm", "17:00" as a 24-hour hour and minute.
+fn parse_clock(text: &str) -> Option<(u8, u8)> {
+    let t = text.to_ascii_lowercase();
+    let (digits, meridiem) = if let Some(d) = t.strip_suffix("am") {
+        (d, Some(false))
+    } else if let Some(d) = t.strip_suffix("pm") {
+        (d, Some(true))
+    } else {
+        (t.as_str(), None)
+    };
+    let (h, m) = match digits.split_once(':') {
+        Some((h, m)) => (h.parse::<u8>().ok()?, m.parse::<u8>().ok()?),
+        None => (digits.parse::<u8>().ok()?, 0),
+    };
+    if m > 59 {
+        return None;
+    }
+    let hour = match meridiem {
+        Some(pm) if (1..=12).contains(&h) => (h % 12) + if pm { 12 } else { 0 },
+        Some(_) => return None,
+        None if h <= 23 => h,
+        None => return None,
+    };
+    Some((hour, m))
+}
+
+fn month_of(word: &str) -> Option<time::Month> {
+    use time::Month::*;
+    if word.len() < 3 || !word.chars().all(|c| c.is_ascii_alphabetic()) {
+        return None;
+    }
+    Some(match &word[..3].to_ascii_lowercase()[..] {
+        "jan" => January,
+        "feb" => February,
+        "mar" => March,
+        "apr" => April,
+        "may" => May,
+        "jun" => June,
+        "jul" => July,
+        "aug" => August,
+        "sep" => September,
+        "oct" => October,
+        "nov" => November,
+        "dec" => December,
+        _ => return None,
+    })
+}
+
+/// The reset in a refusal's text, "resets Dec 13 at 5am
+/// (America/Los_Angeles)" or "resets 5am (UTC)", as epoch ms. A date without
+/// a year is the next such date after `seen_ms`; a time without a date, the
+/// next such time. `None` when the zone isn't named or known, or the text
+/// doesn't read.
+pub fn parse_reset_text(line: &str, seen_ms: i64) -> Option<i64> {
+    let at = line.to_ascii_lowercase().find("resets ")?;
+    let rest = &line[at + "resets ".len()..];
+    let open = rest.find('(')?;
+    let close = open + rest[open..].find(')')?;
+    let (std, rule) = zone_rule(rest[open + 1..close].trim())?;
+    let words: Vec<&str> = rest[..open]
+        .split_whitespace()
+        .map(|w| w.trim_end_matches(','))
+        .filter(|w| !w.is_empty())
+        .collect();
+    let (date_given, clock_words) = match words.first().and_then(|w| month_of(w)) {
+        Some(month) => {
+            let day: u8 = words.get(1)?.parse().ok()?;
+            (Some((month, day)), &words[2..])
+        }
+        None => (None, &words[..]),
+    };
+    let clock: String = clock_words
+        .iter()
+        .filter(|w| !w.eq_ignore_ascii_case("at"))
+        .copied()
+        .collect();
+    let (hour, minute) = parse_clock(&clock)?;
+    let at_local = |date: time::Date| -> Option<i64> {
+        let off = zone_offset_hours(std, rule, date, hour);
+        let local = time::PrimitiveDateTime::new(date, time::Time::from_hms(hour, minute, 0).ok()?);
+        let utc = local.assume_offset(time::UtcOffset::from_hms(off, 0, 0).ok()?);
+        Some((utc.unix_timestamp_nanos() / 1_000_000) as i64)
+    };
+    let seen_utc =
+        time::OffsetDateTime::from_unix_timestamp_nanos(seen_ms as i128 * 1_000_000).ok()?;
+    let seen_std = seen_utc.checked_add(time::Duration::hours(std as i64))?;
+    let seen_local = if in_dst(rule, std, seen_std.date(), seen_std.hour()) {
+        seen_std.checked_add(time::Duration::hours(1))?
+    } else {
+        seen_std
+    };
+    match date_given {
+        Some((month, day)) => {
+            let year = seen_local.year();
+            let this = at_local(time::Date::from_calendar_date(year, month, day).ok()?)?;
+            if this > seen_ms {
+                return Some(this);
+            }
+            at_local(time::Date::from_calendar_date(year + 1, month, day).ok()?)
+        }
+        None => {
+            let today = seen_local.date();
+            let this = at_local(today)?;
+            if this > seen_ms {
+                return Some(this);
+            }
+            at_local(today.next_day()?)
+        }
+    }
+}
+
+/// The cap a Claude API-error record reports, if it is a per-model cap:
+/// `apiError: "usage_limit_reached"` or the "You've hit your <Model> limit"
+/// text, naming a model. The reset comes from the record's structured
+/// `apiErrorParams.rate_limit_info.resetsAt` (epoch seconds) when present,
+/// else from the text.
+pub fn claude_model_cap(entry: &serde_json::Value, now: i64) -> Option<ModelCap> {
+    let line = entry
+        .pointer("/apiErrorParams/plan_limit_line")
+        .and_then(|x| x.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| crate::claude_record_text(entry));
+    let model = capped_model_from_text(&line)?;
+    let seen_at_ms = entry
+        .get("timestamp")
+        .and_then(|x| x.as_str())
+        .and_then(parse_iso_ms)
+        .unwrap_or(now);
+    let structured = entry
+        .pointer("/apiErrorParams/rate_limit_info/resetsAt")
+        .or_else(|| entry.pointer("/quotaLimits/resetsAt"))
+        .and_then(|x| x.as_f64())
+        .map(epoch_to_ms)
+        .filter(|r| *r > 0);
+    Some(ModelCap {
+        provider: "claude".into(),
+        model,
+        resets_at_ms: structured.or_else(|| parse_reset_text(&line, seen_at_ms)),
+        seen_at_ms,
+        switch_to: None,
+    })
+}
+
+/// A Claude turn ended on an API-error record: store the cap it reports.
+pub fn claude_api_error_record<R: tauri::Runtime>(app: &AppHandle<R>, entry: &serde_json::Value) {
+    if let Some(cap) = claude_model_cap(entry, now_ms()) {
+        note_model_cap(app, cap);
+    }
+}
+
+// ---- A pane-sent model switch is not a reject ----------------------------------
+//
+// The `/model` picker's close reads as a menu dismissal, which invalidates a
+// live Worklist grant (`auth-record op=invalidate reason=pty-menu-user-reject`,
+// 2026-12-11 09:18:46Z). A `/model <name>` the pane sends marks the close as
+// expected, once, for a minute.
+
+const MODEL_SWITCH_EXPECT_MS: i64 = 60_000;
+static MODEL_SWITCH_SENT_MS: AtomicI64 = AtomicI64::new(0);
+
+/// The model a turn's text switches to, when the text is `/model <name>`.
+pub fn model_switch_command(text: &str) -> Option<&str> {
+    let rest = text.trim().strip_prefix("/model ")?.trim();
+    (!rest.is_empty() && !rest.contains(char::is_whitespace)).then_some(rest)
+}
+
+pub fn note_model_switch_sent(now: i64) {
+    MODEL_SWITCH_SENT_MS.store(now, Ordering::SeqCst);
+}
+
+/// Whether an invalidation for `reason` is the expected close of a model
+/// switch sent at `sent_ms`: only a menu dismissal, only within the window.
+pub fn model_switch_skips_invalidation(reason: &str, sent_ms: i64, now: i64) -> bool {
+    reason.starts_with("pty-menu")
+        && sent_ms > 0
+        && now >= sent_ms
+        && now - sent_ms <= MODEL_SWITCH_EXPECT_MS
+}
+
+/// Consume the expectation when it covers this invalidation.
+pub fn take_model_switch_expectation(reason: &str, now: i64) -> bool {
+    let sent = MODEL_SWITCH_SENT_MS.load(Ordering::SeqCst);
+    model_switch_skips_invalidation(reason, sent, now)
+        && MODEL_SWITCH_SENT_MS
+            .compare_exchange(sent, 0, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
 }
 
 #[path = "limits_tests.rs"]

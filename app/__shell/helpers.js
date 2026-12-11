@@ -26324,8 +26324,20 @@ function __bramLimitsLimitedNow(item, nowTick) {
 }
 function __bramLimitsReading(data, session) {
   var want = __bramLimitsProviderOf(session);
-  return window.__bramLimitsProviders(data).find(function (p) { return p && p.provider === want; }) || null;
+  var item = window.__bramLimitsProviders(data).find(function (p) { return p && p.provider === want; }) || null;
+  // The model the session is answering with, as the footer names it
+  // (`__bramFooterLimitsSession`): the stored reading may not carry one.
+  if (item && session && session.model) item = Object.assign({}, item, { sessionModel: session.model });
+  return item;
 }
+// The footer's session row, with the model the footer line shows beside it,
+// for FooterLimits: a cap on another model is no news to an agent already
+// switched (Jon's demo, 2026-12-11: "Switch to Opus" on a session on Opus).
+window.__bramFooterLimitsSession = function (session, roster) {
+  if (!session) return session;
+  var model = window.__bramFooterModelLabel(session, roster);
+  return model ? Object.assign({}, session, { model: model }) : session;
+};
 // A reset more than 20 hours off names its day ("Tue 5:40 PM"); one more
 // than six days off names its date ("Dec 9, 5:40 PM").
 window.__bramLimitsTime = function (timestamp, nowTick) {
@@ -26364,15 +26376,89 @@ function __bramLimitsResets(resetsAtMs, nowTick) {
   var t = window.__bramLimitsTime(resetsAtMs, nowTick);
   return t ? "resets " + t : "";
 }
+// limits-model-cap-offers-another-model: a per-model cap (Claude's "You've
+// hit your Fable limit") arrives as the reading's modelCaps. A cap whose
+// reset the host couldn't read lapses five hours after it was seen, as on the
+// host (UNREAD_CAP_TTL_MS in limits.rs).
+function __bramLimitsCapLive(cap, nowTick) {
+  if (!cap) return false;
+  if (typeof cap.resetsAtMs === "number") return cap.resetsAtMs > nowTick;
+  return typeof cap.seenAtMs === "number" && cap.seenAtMs + 5 * 3600000 > nowTick;
+}
+function __bramLimitsModelMatches(a, b) {
+  var x = String(a || "").toLowerCase();
+  var y = String(b || "").toLowerCase();
+  return !!x && !!y && (x.indexOf(y) >= 0 || y.indexOf(x) >= 0);
+}
+// The cap on the model the agent is answering with. A reading taken after
+// the cap that names another model means the switch happened.
+function __bramLimitsModelCap(item, nowTick) {
+  var caps = item && Array.isArray(item.modelCaps) ? item.modelCaps : [];
+  return caps.find(function (c) {
+    if (!__bramLimitsCapLive(c, nowTick)) return false;
+    // The session already answers with another model: the cap isn't its.
+    if (item.sessionModel && !__bramLimitsModelMatches(item.sessionModel, c.model)) return false;
+    var movedOn = !!item.model && typeof item.asOfMs === "number" && item.asOfMs > c.seenAtMs
+      && !__bramLimitsModelMatches(item.model, c.model);
+    return !movedOn;
+  }) || null;
+}
+// "Fable is at its limit until Dec 13, 5:00 AM", or "until it resets".
+function __bramLimitsCapText(cap, nowTick) {
+  var until = "until it resets";
+  var t = cap.resetsAtMs;
+  if (typeof t === "number" && isFinite(t)) {
+    var d = new Date(t);
+    var time = d.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+    until = "until " + (t - nowTick > 20 * 3600000
+      ? d.toLocaleDateString([], { month: "short", day: "numeric" }) + ", " + time
+      : time);
+  }
+  return cap.model + " is at its limit " + until;
+}
+// The model to offer in place of a capped one ("opus"), or "". Claude only:
+// the host fills switchTo for the agents with a one-line `/model <name>`
+// (model_switch_target in limits.rs says why the others have none). An
+// account-wide limit stops every model, so no model offer then.
+window.__bramLimitsModelSwitchTarget = function (data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  if (!item || __bramLimitsLimitedNow(item, nowTick)) return "";
+  var cap = __bramLimitsModelCap(item, nowTick);
+  return (cap && cap.switchTo) || "";
+};
+window.__bramLimitsModelSwitchLabel = function (data, session, nowTick) {
+  var m = window.__bramLimitsModelSwitchTarget(data, session, nowTick);
+  return m ? "Switch to " + m.charAt(0).toUpperCase() + m.slice(1) : "";
+};
+window.__bramLimitsModelSwitchTip = function (data, session, nowTick) {
+  var m = window.__bramLimitsModelSwitchTarget(data, session, nowTick);
+  if (!m) return "";
+  var cap = __bramLimitsModelCap(__bramLimitsReading(data, session), nowTick);
+  var name = m.charAt(0).toUpperCase() + m.slice(1);
+  return "Sends `/model " + m + "` to " + window.__bramLimitsProviderName(cap.provider)
+    + ", so your next message goes to " + name + " while " + cap.model
+    + " is at its limit. An item the agent is working on may need its button clicked again.";
+};
+// The click: the `/model <name>` line goes as a turn, the path the Skills
+// launcher uses for slash commands. The host marks the send so the picker's
+// close doesn't void a live grant.
+window.__bramSwitchModel = function (model) {
+  if (!model) return;
+  try { window.__bramIframeTrace("limits-client", { op: "model-switch", model: model }); } catch (e) {}
+  return window.toTurn("/model " + model);
+};
 // Footer: "· 5-hour 22% · resets 10:44 PM", "· Codex limited · resets Tue
-// 5:40 PM", or "· limits" when the current agent has nothing to report (the
-// little-i still opens every provider's readings).
+// 5:40 PM", "· Fable is at its limit until Dec 13, 5:00 AM", or "· limits"
+// when the current agent has nothing to report (the little-i still opens
+// every provider's readings).
 window.__bramLimitsFooterText = function (data, session, nowTick) {
   var item = __bramLimitsReading(data, session);
   if (__bramLimitsLimitedNow(item, nowTick)) {
     var r = __bramLimitsResets(item.limited.resetsAtMs, nowTick);
     return "· limited" + (r ? " · " + r : "");
   }
+  var cap = __bramLimitsModelCap(item, nowTick);
+  if (cap) return "· " + __bramLimitsCapText(cap, nowTick);
   var w = __bramLimitsTightest(item, nowTick);
   if (!w) return "· limits";
   var reset = __bramLimitsResets(w.resetsAtMs, nowTick);
@@ -26409,7 +26495,8 @@ function __bramLimitsSwitchCandidates(data, session, nowTick) {
 }
 function __bramLimitsPressed(item, nowTick) {
   var w = __bramLimitsTightest(item, nowTick);
-  return __bramLimitsLimitedNow(item, nowTick) || !!(w && w.usedPercent >= __BRAM_LIMITS_HIGH);
+  return __bramLimitsLimitedNow(item, nowTick) || !!__bramLimitsModelCap(item, nowTick)
+    || !!(w && w.usedPercent >= __BRAM_LIMITS_HIGH);
 }
 // The provider to suggest switching to, or "": only when the current agent
 // is limited or its tightest window is high, and another one has room. Among
@@ -26419,6 +26506,9 @@ function __bramLimitsPressed(item, nowTick) {
 window.__bramLimitsSwitchTarget = function (data, session, nowTick) {
   var item = __bramLimitsReading(data, session);
   if (!item || !__bramLimitsPressed(item, nowTick)) return "";
+  // One choice at a time: another model of the same agent is the quick one,
+  // so the agent switch waits until it's taken.
+  if (window.__bramLimitsModelSwitchTarget(data, session, nowTick)) return "";
   var pick = __bramLimitsSwitchCandidates(data, session, nowTick).find(function (c) { return c.room; });
   return pick ? pick.provider : "";
 };
@@ -26455,6 +26545,8 @@ window.__bramLimitsSwitchWhy = function (data, session, nowTick) {
   if (__bramLimitsLimitedNow(item, nowTick)) {
     var r = __bramLimitsResets(item.limited.resetsAtMs, nowTick);
     lines.push(current + " is limited" + (r ? ", and " + r : "") + ".");
+  } else if (__bramLimitsModelCap(item, nowTick)) {
+    lines.push(current + "'s " + __bramLimitsCapText(__bramLimitsModelCap(item, nowTick), nowTick) + ".");
   } else {
     var w = __bramLimitsTightest(item, nowTick);
     if (w) lines.push(current + "'s " + __bramLimitsLabel(w) + " window is at " + __bramLimitsPct(w.usedPercent) + ".");
@@ -26478,7 +26570,8 @@ window.__bramLimitsSwitchLabel = function (data, session, nowTick) {
   return "Switch to " + window.__bramLimitsProviderName(target) + " (" + __bramLimitsPct(t ? t.usedPercent : 0) + " used)";
 };
 window.__bramLimitsFooterColor = function (data, session, nowTick) {
-  return window.__bramLimitsSwitchTarget(data, session, nowTick) ? "$color-warn-700" : "$textColor-secondary";
+  return window.__bramLimitsSwitchTarget(data, session, nowTick)
+    || window.__bramLimitsModelSwitchTarget(data, session, nowTick) ? "$color-warn-700" : "$textColor-secondary";
 };
 window.__bramLimitsDialogLead = function (refreshing) {
   var lead = "A **limit** is how much a plan lets you use in a stretch of time (a **window**). When the window resets, the count starts again. Each agent reports its own, so a reading can be older than your last turn.";

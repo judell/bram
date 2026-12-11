@@ -14174,8 +14174,8 @@ mod codex_task_error_tests {
     }
 }
 
-fn claude_api_error_ending(content: &str) -> Option<(String, i64)> {
-    let user_ts_ms = compute_claude_turn_stats(content.as_bytes())?.user_ts_ms;
+// The last assistant record in `content` when it is an API-error record.
+fn claude_last_api_error_record(content: &str) -> Option<serde_json::Value> {
     for line in content.lines().rev() {
         let Ok(entry) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
             continue;
@@ -14183,13 +14183,16 @@ fn claude_api_error_ending(content: &str) -> Option<(String, i64)> {
         if entry.get("type").and_then(|v| v.as_str()) != Some("assistant") {
             continue;
         }
-        if !claude_record_is_api_error(&entry) {
-            return None;
-        }
-        let text = claude_record_text(&entry).trim().to_string();
-        return Some((text, user_ts_ms));
+        return claude_record_is_api_error(&entry).then_some(entry);
     }
     None
+}
+
+fn claude_api_error_ending(content: &str) -> Option<(String, i64)> {
+    let user_ts_ms = compute_claude_turn_stats(content.as_bytes())?.user_ts_ms;
+    let entry = claude_last_api_error_record(content)?;
+    let text = claude_record_text(&entry).trim().to_string();
+    Some((text, user_ts_ms))
 }
 
 fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
@@ -25499,7 +25502,20 @@ fn drain_pty_intents<R: tauri::Runtime>(
                 let wrapped = format!("{}\n", data);
                 pty_write_internal(app, state, &wrapped, "pty-intent-toShell")
             }
-            "toTurn" => write_pty_turn_intent(app, state, data),
+            "toTurn" => {
+                // limits-model-cap-offers-another-model: a `/model <name>`
+                // the pane sends expects the picker's close, which must not
+                // read as a reject of a live grant.
+                if let Some(model) = limits::model_switch_command(data) {
+                    limits::note_model_switch_sent(unix_now_ms());
+                    append_bram_trace_line(
+                        app,
+                        "limits",
+                        &format!("op=model-switch-sent model={}", model),
+                    );
+                }
+                write_pty_turn_intent(app, state, data)
+            }
             "sendKeys" => {
                 if data == "\x1b" && !pane_escape_has_job() {
                     if bram_trace_enabled() {
@@ -82827,6 +82843,11 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                     // issue-519: the turn ended because Claude gave up on the
                     // API, not because it finished; say so in the footer.
                     if decision.reason == "api-error" {
+                        // limits-model-cap-offers-another-model: a per-model
+                        // cap ("You've hit your Fable limit") goes to Limits.
+                        if let Some(entry) = claude_last_api_error_record(&content) {
+                            limits::claude_api_error_record(app, &entry);
+                        }
                         if let Some((text, turn_ts_ms)) = claude_api_error_ending(&content) {
                             claude_note_api_error(app, &text, turn_ts_ms);
                         }
@@ -95502,6 +95523,16 @@ fn retire_worklist_authorization_ids<R: tauri::Runtime>(
 // direct-edit/none kinds. Parked grants (WORKLIST_AUTH_PARKED_REL) are left
 // alone: they belong to declared background work, not the abandoned turn.
 fn invalidate_worklist_authorization<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
+    // limits-model-cap-offers-another-model: the close of a model switch the
+    // pane sent is not the user rejecting the turn.
+    if limits::take_model_switch_expectation(reason, unix_now_ms()) {
+        append_bram_trace_line(
+            app,
+            "auth-record",
+            &format!("op=invalidate-skip reason=model-switch menu={}", reason),
+        );
+        return;
+    }
     let Some(path) = worklist_auth_file(app) else {
         return;
     };

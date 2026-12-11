@@ -539,3 +539,275 @@ fn switch_targets_break_ties_by_the_fixed_order() {
     );
     assert_eq!(switch_order_trace(&[]), "-");
 }
+
+// ---- limits-model-cap-offers-another-model ---------------------------------------
+
+/// The refusal from session a65074e6 (2026-12-11), trimmed to the fields read.
+const FABLE_REFUSAL: &str = r#"{"type":"assistant","timestamp":"2026-12-11T09:18:08.233Z","message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your Fable limit · resets Dec 13 at 5am (America/Los_Angeles)"}]},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1797166800,"rateLimitType":"seven_day_overage_included"},"plan_limit_line":"You've hit your Fable limit · resets Dec 13 at 5am (America/Los_Angeles)"},"quotaLimits":{"status":"rejected","resetsAt":1797166800},"error":"rate_limit","isApiErrorMessage":true}"#;
+
+fn ms(iso: &str) -> i64 {
+    parse_iso_ms(iso).unwrap()
+}
+
+#[test]
+fn a_fable_refusal_is_a_cap_with_its_structured_reset() {
+    let entry: serde_json::Value = serde_json::from_str(FABLE_REFUSAL).unwrap();
+    let cap = claude_model_cap(&entry, 0).unwrap();
+    assert_eq!(cap.provider, "claude");
+    assert_eq!(cap.model, "Fable");
+    assert_eq!(cap.resets_at_ms, Some(ms("2026-12-13T13:00:00Z")));
+    assert_eq!(cap.seen_at_ms, ms("2026-12-11T09:18:08.233Z"));
+}
+
+#[test]
+fn the_reset_text_alone_reads_to_the_same_moment() {
+    let seen = ms("2026-12-11T09:18:08Z");
+    assert_eq!(
+        parse_reset_text(
+            "You've hit your Fable limit · resets Dec 13 at 5am (America/Los_Angeles)",
+            seen
+        ),
+        Some(ms("2026-12-13T13:00:00Z"))
+    );
+    // Without the structured field, the record falls back to its text.
+    let mut entry: serde_json::Value = serde_json::from_str(FABLE_REFUSAL).unwrap();
+    entry.as_object_mut().unwrap().remove("apiErrorParams");
+    entry.as_object_mut().unwrap().remove("quotaLimits");
+    let cap = claude_model_cap(&entry, 0).unwrap();
+    assert_eq!(cap.resets_at_ms, Some(ms("2026-12-13T13:00:00Z")));
+}
+
+#[test]
+fn an_opus_cap_reads_and_offers_sonnet() {
+    let text = "You've hit your Opus limit · resets 5:30pm (America/New_York)";
+    assert_eq!(capped_model_from_text(text).as_deref(), Some("Opus"));
+    // Seen at 04:18 EST: the reset is later the same day.
+    assert_eq!(
+        parse_reset_text(text, ms("2026-12-11T09:18:00Z")),
+        Some(ms("2026-12-11T22:30:00Z"))
+    );
+    assert_eq!(
+        model_switch_target("claude", "Opus").as_deref(),
+        Some("sonnet")
+    );
+    assert_eq!(
+        model_switch_target("claude", "Fable").as_deref(),
+        Some("opus")
+    );
+}
+
+#[test]
+fn a_reset_without_a_date_is_the_next_such_time() {
+    // 09:18 GMT is past 3am, so tomorrow's.
+    assert_eq!(
+        parse_reset_text("resets 3am (Europe/London)", ms("2026-12-11T09:18:00Z")),
+        Some(ms("2026-12-12T03:00:00Z"))
+    );
+}
+
+#[test]
+fn a_date_without_a_year_is_the_next_such_date() {
+    // A weekly reset across the new year.
+    assert_eq!(
+        parse_reset_text("resets Jan 2 at 5am (UTC)", ms("2026-12-30T10:00:00Z")),
+        Some(ms("2027-01-02T05:00:00Z"))
+    );
+    // Daylight time in force in July.
+    assert_eq!(
+        parse_reset_text(
+            "resets Jul 4 at 5am (America/Los_Angeles)",
+            ms("2026-06-01T00:00:00Z")
+        ),
+        Some(ms("2026-07-04T12:00:00Z"))
+    );
+}
+
+#[test]
+fn an_unparseable_reset_leaves_the_cap_without_one() {
+    let seen = ms("2026-12-11T09:18:00Z");
+    for text in [
+        "You've hit your Fable limit · resets soon",
+        "You've hit your Fable limit · resets Dec 13 at 5am",
+        "You've hit your Fable limit · resets Dec 13 at 5am (Mars/Olympus)",
+        "You've hit your Fable limit · resets Dec 13 at 25pm (UTC)",
+    ] {
+        assert_eq!(parse_reset_text(text, seen), None, "{text}");
+        let entry = serde_json::json!({
+            "type": "assistant",
+            "isApiErrorMessage": true,
+            "apiError": "usage_limit_reached",
+            "message": {"content": [{"type": "text", "text": text}]}
+        });
+        let cap = claude_model_cap(&entry, seen).unwrap();
+        assert_eq!(cap.resets_at_ms, None);
+        assert_eq!(cap.seen_at_ms, seen);
+        assert!(cap_live(&cap, seen + 60_000));
+        assert!(!cap_live(&cap, seen + UNREAD_CAP_TTL_MS));
+    }
+}
+
+#[test]
+fn a_window_limit_names_no_model() {
+    for text in [
+        "You've hit your limit · resets 3pm (UTC)",
+        "You've hit your weekly limit · resets Dec 13 at 5am (UTC)",
+        "You've hit your usage limit",
+        "API Error: Can't reach the API server",
+    ] {
+        assert_eq!(capped_model_from_text(text), None, "{text}");
+    }
+}
+
+#[test]
+fn only_claude_gets_a_model_offer_so_the_agent_switch_comes_second_elsewhere() {
+    let now = ms("2026-12-11T10:00:00Z");
+    let cap = |provider: &str, model: &str| ModelCap {
+        provider: provider.into(),
+        model: model.into(),
+        resets_at_ms: Some(now + 3_600_000),
+        seen_at_ms: now,
+        switch_to: None,
+    };
+    let caps = vec![cap("claude", "Fable"), cap("codex", "GPT-5.3-Codex-Spark")];
+    let claude = attach_caps(
+        ProviderLimits {
+            provider: "claude".into(),
+            ..Default::default()
+        },
+        &caps,
+        now,
+    );
+    assert_eq!(claude.model_caps.len(), 1);
+    assert_eq!(claude.model_caps[0].switch_to.as_deref(), Some("opus"));
+    let codex = attach_caps(
+        ProviderLimits {
+            provider: "codex".into(),
+            ..Default::default()
+        },
+        &caps,
+        now,
+    );
+    assert_eq!(codex.model_caps[0].switch_to, None);
+    for p in ["codex", "opencode", "antigravity"] {
+        assert_eq!(model_switch_target(p, "anything"), None);
+    }
+    // Lapsed caps aren't attached.
+    let later = attach_caps(claude.clone(), &caps, now + 3_600_000);
+    assert!(later.model_caps.is_empty());
+    let value = serde_json::to_value(&claude).unwrap();
+    assert_eq!(value["modelCaps"][0]["switchTo"], "opus");
+    assert_eq!(value["modelCaps"][0]["resetsAtMs"], now + 3_600_000);
+}
+
+#[test]
+fn caps_are_stored_once_per_model_and_lapse() {
+    let dir = std::env::temp_dir().join(format!(
+        "bram-model-caps-{}-{}",
+        std::process::id(),
+        now_ms()
+    ));
+    let now = ms("2026-12-11T10:00:00Z");
+    let fable = ModelCap {
+        provider: "claude".into(),
+        model: "Fable".into(),
+        resets_at_ms: Some(now + 1_000),
+        seen_at_ms: now,
+        switch_to: None,
+    };
+    assert_eq!(store_cap_in(&dir, fable.clone(), now), Ok(true));
+    // The second refusal for the same cap doesn't rewrite.
+    let repeat = ModelCap {
+        seen_at_ms: now + 500,
+        ..fable.clone()
+    };
+    assert_eq!(store_cap_in(&dir, repeat, now + 500), Ok(false));
+    // A later cap for the same model replaces it; the lapsed one goes.
+    let next = ModelCap {
+        resets_at_ms: Some(now + 9_000),
+        seen_at_ms: now + 2_000,
+        ..fable
+    };
+    assert_eq!(store_cap_in(&dir, next.clone(), now + 2_000), Ok(true));
+    assert_eq!(read_caps_in(&dir), vec![next]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_codex_model_reading_used_up_is_a_cap() {
+    let now = ms("2026-07-23T22:00:00Z");
+    let line = |used: f64, reached: &str| {
+        format!(
+            r#"{{"timestamp":"2026-07-23T21:55:36.273Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex_bengalfox","limit_name":"GPT-5.3-Codex-Spark","primary":{{"used_percent":{used},"window_minutes":10080,"resets_at":1785448528}},"secondary":null,"rate_limit_reached_type":{reached}}}}}}}"#
+        )
+    };
+    let account = r#"{"timestamp":"2026-07-23T21:56:00.000Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","limit_name":null,"primary":{"used_percent":100.0,"window_minutes":300,"resets_at":1785448528}}}}"#;
+    assert!(codex_model_caps_from_text(&line(0.0, "null"), now).is_empty());
+    let caps = codex_model_caps_from_text(&format!("{}\n{}", line(100.0, "null"), account), now);
+    assert_eq!(caps.len(), 1);
+    assert_eq!(caps[0].model, "GPT-5.3-Codex-Spark");
+    assert_eq!(caps[0].resets_at_ms, Some(1_785_448_528_000));
+    // The newest reading per limit decides: room again means no cap.
+    let recovered = format!("{}\n{}", line(100.0, "null"), line(10.0, "null"));
+    assert!(codex_model_caps_from_text(&recovered, now).is_empty());
+    assert_eq!(
+        codex_model_caps_from_text(&line(40.0, "\"primary\""), now).len(),
+        1
+    );
+}
+
+#[test]
+fn only_a_pane_sent_model_switch_skips_the_menu_reject() {
+    assert_eq!(model_switch_command("/model opus"), Some("opus"));
+    assert_eq!(model_switch_command(" /model sonnet \n"), Some("sonnet"));
+    assert_eq!(model_switch_command("/model"), None);
+    assert_eq!(model_switch_command("/models opus"), None);
+    assert_eq!(model_switch_command("please /model opus"), None);
+    let sent = 1_000_000;
+    assert!(model_switch_skips_invalidation(
+        "pty-menu-user-reject",
+        sent,
+        sent + 5_000
+    ));
+    assert!(model_switch_skips_invalidation(
+        "pty-menu-pending-user-reject",
+        sent,
+        sent + 5_000
+    ));
+    // No switch sent, a stale one, or a reason other than a menu close.
+    assert!(!model_switch_skips_invalidation(
+        "pty-menu-user-reject",
+        0,
+        sent
+    ));
+    assert!(!model_switch_skips_invalidation(
+        "pty-menu-user-reject",
+        sent,
+        sent + MODEL_SWITCH_EXPECT_MS + 1
+    ));
+    assert!(!model_switch_skips_invalidation(
+        "esc-interrupt",
+        sent,
+        sent + 5_000
+    ));
+}
+
+#[test]
+fn the_switch_expectation_is_taken_once() {
+    let now = 2_000_000;
+    note_model_switch_sent(now);
+    assert!(take_model_switch_expectation(
+        "pty-menu-user-reject",
+        now + 10
+    ));
+    assert!(!take_model_switch_expectation(
+        "pty-menu-user-reject",
+        now + 20
+    ));
+}
+
+#[test]
+fn the_statusline_model_rides_on_the_reading() {
+    let input = br#"{"session_id":"s1","model":{"id":"claude-opus-5-5","display_name":"Opus"},"rate_limits":{"seven_day":{"used_percentage":53.0,"resets_at":1797166800}}}"#;
+    let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
+    assert_eq!(claude_reading(&data).model.as_deref(), Some("Opus"));
+}

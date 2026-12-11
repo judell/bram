@@ -44,6 +44,20 @@
          event asks Antigravity, so the handler stays one call.
          https://www.xmlui.org/docs/reference/components/ModalDialog -->
     <Button icon="info" size="xs" variant="ghost" onClick="limitsDialog.open()" />
+    <!-- limits-model-cap-offers-another-model: when the agent's model is at
+         its own limit, the first offer is another model of the same agent
+         ("Switch to Opus" sends `/model opus`); the agent switch below waits
+         until it's taken (one choice at a time). The tooltip is a sentence,
+         so it wraps.
+         https://www.xmlui.org/docs/howto/make-a-long-tooltip-wrap -->
+    <Tooltip maxWidth="44ch" markdown="{window.__bramLimitsModelSwitchTip(limits.value, $props.session, nowTick)}">
+      <Button
+        when="{!!window.__bramLimitsModelSwitchTarget(limits.value, $props.session, nowTick)}"
+        label="{window.__bramLimitsModelSwitchLabel(limits.value, $props.session, nowTick)}"
+        size="xs"
+        variant="outlined"
+        onClick="window.__bramSwitchModel(window.__bramLimitsModelSwitchTarget(limits.value, $props.session, nowTick))" />
+    </Tooltip>
     <!-- The switch target is the first agent with room in the host's
          history order (switchOrder), not the emptiest (Jon, 2026-12-09).
          Its own little-i says why, and names the agent picker for any

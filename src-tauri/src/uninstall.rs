@@ -345,6 +345,26 @@ fn marked_file(ctx: &mut Ctx, rel: &str, marker: &str, what: &str) {
     }
 }
 
+/// The `<n>` of `bram-conventions-<n>.md`, when the name has one.
+fn antigravity_rule_part(name: &str) -> Option<usize> {
+    name.strip_prefix(crate::ANTIGRAVITY_RULE_STEM)?
+        .strip_prefix('-')?
+        .strip_suffix(".md")?
+        .parse()
+        .ok()
+}
+
+// antigravity-rule-parts-named (Jon, 2026-12-09: "why the duplication"):
+// Setup cuts the rule into parts for Antigravity's size cap; say so per part.
+fn antigravity_rule_label(name: &str, total: usize) -> String {
+    match antigravity_rule_part(name) {
+        Some(n) if total > 1 => format!(
+            "Bram's conventions, part {n} of {total}, as an Antigravity rule (cut to fit its 24,000-byte limit)"
+        ),
+        _ => "Bram's conventions, as an Antigravity rule".to_string(),
+    }
+}
+
 fn plan_repo_files(ctx: &mut Ctx) {
     let root = ctx.root;
     // Whole-file and whole-folder bundles.
@@ -431,13 +451,18 @@ fn plan_repo_files(ctx: &mut Ctx) {
             .filter(|n| n.starts_with(crate::ANTIGRAVITY_RULE_STEM) && n.ends_with(".md"))
             .collect();
         names.sort();
-        for name in names {
+        // Numeric order when every name carries a part number (2 before 10).
+        if names.iter().all(|n| antigravity_rule_part(n).is_some()) {
+            names.sort_by_key(|n| antigravity_rule_part(n));
+        }
+        let total = names.len();
+        for name in &names {
             let rel = format!("{}/{name}", crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL);
             marked_file(
                 ctx,
                 &rel,
                 crate::ANTIGRAVITY_RULE_MARKER,
-                "Bram's conventions, as an Antigravity rule",
+                &antigravity_rule_label(name, total),
             );
         }
     }
@@ -827,6 +852,29 @@ mod tests {
         ));
         assert!(!is_bram_self_ignore("node_modules\n"));
         assert!(!is_bram_self_ignore("/.gitignore\nsecrets.txt\n"));
+    }
+
+    #[test]
+    fn antigravity_rule_parts_are_named_and_a_lone_one_is_plain() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let dir = s.0.join(crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = crate::ANTIGRAVITY_RULE_STEM;
+        let names = [format!("{stem}-1.md"), format!("{stem}-2.md")];
+        for n in &names {
+            std::fs::write(dir.join(n), "x").unwrap();
+        }
+        let plain = "Bram's conventions, as an Antigravity rule";
+        let labels: Vec<String> = names
+            .iter()
+            .map(|n| antigravity_rule_label(n, names.len()))
+            .collect();
+        assert_eq!(labels[0], "Bram's conventions, part 1 of 2, as an Antigravity rule (cut to fit its 24,000-byte limit)");
+        assert_eq!(labels[1], "Bram's conventions, part 2 of 2, as an Antigravity rule (cut to fit its 24,000-byte limit)");
+        assert_eq!(antigravity_rule_label(&names[0], 1), plain);
+        assert_eq!(antigravity_rule_label(&format!("{stem}-x.md"), 2), plain);
+        assert_eq!(antigravity_rule_part(&format!("{stem}-10.md")), Some(10));
     }
 
     struct Scratch(PathBuf);

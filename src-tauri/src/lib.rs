@@ -94848,6 +94848,92 @@ fn active_authorization_summary_of(
     Some((kind.to_string(), now.saturating_sub(issued), ids))
 }
 
+// row-says-when-the-grant-ends: when a covered item's grant ends and what
+// keeps it alive, served beside `authorizationAgeMs` so the row can say it.
+// Computed from the same declared_extension_for the validators consult past
+// the window, so the board's deadline is the one mutate and commit enforce.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum GrantAlive {
+    Window,
+    Wait,
+    Subagent,
+    HandBack,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
+enum GrantSlotWire {
+    Live,
+    Parked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct GrantLife {
+    // Absent while a bound subagent keeps the grant alive with no deadline.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    grant_ends_at_ms: Option<i64>,
+    grant_alive: GrantAlive,
+    grant_slot: GrantSlotWire,
+}
+
+// Pure: the life of `record`'s grant on `id`, or None when the board's
+// summary wouldn't count the record for that id or the validators would
+// refuse it now.
+fn grant_life_of(
+    record: &WorklistAuthorizationRecord,
+    slot: GrantSlot,
+    id: &str,
+    declared: &DeclaredWork,
+    now: i64,
+) -> Option<GrantLife> {
+    let value = record_value(record);
+    let (_, _, covered) = active_authorization_summary_of(&value, now, declared)?;
+    if !covered.contains(id) {
+        return None;
+    }
+    let one = [id.to_string()];
+    worklist_auth_freshness_ok(&value, &one, now, WorklistAuthUse::Publish, declared).ok()?;
+    let issued = record.issued_at_ms;
+    let ttl = WORKLIST_AUTH_TTL_MS;
+    let (ends, alive) = match declared_extension_for(id, issued, record.work_ended_at_ms, declared)
+    {
+        AuthExtension::None => (Some(issued + ttl), GrantAlive::Window),
+        AuthExtension::Wait { until_ms } => (Some(until_ms + ttl), GrantAlive::Wait),
+        AuthExtension::Subagent => (None, GrantAlive::Subagent),
+        AuthExtension::HandBack { ended_ms } => (Some(ended_ms + ttl), GrantAlive::HandBack),
+    };
+    Some(GrantLife {
+        grant_ends_at_ms: ends,
+        grant_alive: alive,
+        grant_slot: match slot {
+            GrantSlot::Live => GrantSlotWire::Live,
+            GrantSlot::Parked(_) => GrantSlotWire::Parked,
+        },
+    })
+}
+
+// Pure: the first record holding `id` that counts, live before parked, as
+// worklist_active_authorization_summary orders them.
+fn grant_life_for(
+    live: Option<&WorklistAuthorizationRecord>,
+    parked: &[WorklistAuthorizationRecord],
+    id: &str,
+    declared: &DeclaredWork,
+    now: i64,
+) -> Option<GrantLife> {
+    live.map(|r| (r, GrantSlot::Live))
+        .into_iter()
+        .chain(
+            parked
+                .iter()
+                .enumerate()
+                .map(|(i, r)| (r, GrantSlot::Parked(i))),
+        )
+        .find_map(|(r, slot)| grant_life_of(r, slot, id, declared, now))
+}
+
 // issue-350-stranded-approval-reconciliation: the durable signature of an
 // approval whose turn never reached the agent — proven twice on 2026-09-06
 // (#350): `approved` auth unconsumed + no inflight claim + no agent
@@ -101381,6 +101467,12 @@ fn route_request<R: tauri::Runtime>(
             // ("Approved — agent not yet notified") off this flag instead of
             // "With the agent".
             let stranded = stranded_approval_ids(app).map(|(ids, _)| ids);
+            // row-says-when-the-grant-ends: the records and declared work
+            // read once for every covered row.
+            let live_grant = read_live_worklist_authorization(app);
+            let parked_grants = read_parked_grants(app);
+            let declared = declared_work_now(app);
+            let now = unix_now_ms();
             if let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) {
                 for item in items {
                     let id = item
@@ -101398,6 +101490,18 @@ fn route_request<R: tauri::Runtime>(
                                 "authorizationAgeMs".to_string(),
                                 serde_json::Value::from(age_ms),
                             );
+                            let life = grant_life_for(
+                                live_grant.as_ref(),
+                                &parked_grants,
+                                &id,
+                                &declared,
+                                now,
+                            );
+                            if let Some(serde_json::Value::Object(fields)) =
+                                life.and_then(|l| serde_json::to_value(l).ok())
+                            {
+                                obj.extend(fields);
+                            }
                             if stranded.as_ref().map(|s| s.contains(&id)).unwrap_or(false) {
                                 obj.insert(
                                     "strandedApproval".to_string(),
@@ -112473,9 +112577,10 @@ mod worklist_authorization_tests {
         WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
     };
     use super::{
-        grant_holding, ids_to_park, invalidate_worklist_authorization_at, mark_resolve_slot,
-        prune_parked_grants, read_parked_grants_at, record_value, retire_parked_grants,
-        stamp_parked_work_ended, write_parked_grants_at, GrantSlot, ParkExpiry,
+        grant_holding, grant_life_for, ids_to_park, invalidate_worklist_authorization_at,
+        mark_resolve_slot, prune_parked_grants, read_parked_grants_at, record_value,
+        retire_parked_grants, stamp_parked_work_ended, write_parked_grants_at, GrantAlive,
+        GrantLife, GrantSlot, GrantSlotWire, ParkExpiry,
     };
     use serde_json::json;
     use std::path::Path;
@@ -113461,6 +113566,95 @@ mod worklist_authorization_tests {
         // An unreadable board keeps every fresh record.
         let (kept, _) = prune_parked_grants(parked, None, now, &declared);
         assert_eq!(kept.len(), 2);
+    }
+
+    // row-says-when-the-grant-ends: the row's deadline is the one the
+    // validators enforce, for each way a grant stays alive.
+    #[test]
+    fn grant_life_says_when_and_why_a_grant_ends() {
+        let issued = 1_000_000;
+        let ttl = WORKLIST_AUTH_TTL_MS;
+        let live = grant("approved", &["a"], issued, json!({}));
+        let life = |live: Option<&WorklistAuthorizationRecord>,
+                    parked: &[WorklistAuthorizationRecord],
+                    declared: &DeclaredWork,
+                    now: i64| grant_life_for(live, parked, "a", declared, now);
+
+        // Window: from the click; gone once it passes with nothing declared.
+        assert_eq!(
+            life(Some(&live), &[], &none(), issued + 60_000),
+            Some(GrantLife {
+                grant_ends_at_ms: Some(issued + ttl),
+                grant_alive: GrantAlive::Window,
+                grant_slot: GrantSlotWire::Live,
+            })
+        );
+        assert_eq!(life(Some(&live), &[], &none(), issued + ttl + 1), None);
+
+        // Wait: the window runs from the wait's reach, inside the flat
+        // window and past it.
+        let until = issued + 60 * 60_000;
+        let wait = waiting(&["a"], issued + 1, Some(until));
+        for now in [issued + 60_000, issued + ttl + 60_000] {
+            assert_eq!(
+                life(Some(&live), &[], &wait, now),
+                Some(GrantLife {
+                    grant_ends_at_ms: Some(until + ttl),
+                    grant_alive: GrantAlive::Wait,
+                    grant_slot: GrantSlotWire::Live,
+                })
+            );
+        }
+        assert_eq!(life(Some(&live), &[], &wait, until + ttl + 1), None);
+
+        // Subagent: alive with no deadline, however old the click.
+        let sub = life(Some(&live), &[], &bound(&["a"]), issued + 10 * ttl).unwrap();
+        assert_eq!(sub.grant_ends_at_ms, None);
+        assert_eq!(sub.grant_alive, GrantAlive::Subagent);
+        assert_eq!(
+            serde_json::to_value(&sub).unwrap(),
+            json!({"grantAlive": "subagent", "grantSlot": "live"})
+        );
+
+        // Hand-back: the window runs from the stamp, on a consumed-free
+        // record as the board counts it.
+        let ended = issued + 40 * 60_000;
+        let handed = grant("approved", &["a"], issued, json!({"workEndedAtMs": ended}));
+        assert_eq!(
+            life(Some(&handed), &[], &none(), ended + 60_000),
+            Some(GrantLife {
+                grant_ends_at_ms: Some(ended + ttl),
+                grant_alive: GrantAlive::HandBack,
+                grant_slot: GrantSlotWire::Live,
+            })
+        );
+
+        // Parked: a later click on `b` holds the live slot; `a` reads from
+        // its parked record and keeps that record's own window.
+        let later = grant("approved", &["b"], issued + 5 * 60_000, json!({}));
+        let parked = life(Some(&later), &[live.clone()], &none(), issued + 60_000).unwrap();
+        assert_eq!(parked.grant_slot, GrantSlotWire::Parked);
+        assert_eq!(parked.grant_ends_at_ms, Some(issued + ttl));
+        assert_eq!(
+            serde_json::to_value(&parked).unwrap(),
+            json!({"grantEndsAtMs": issued + ttl, "grantAlive": "window", "grantSlot": "parked"})
+        );
+
+        // What the board doesn't count, the row doesn't describe: a
+        // consumed record, or one that isn't a Start or a Drop.
+        let consumed = grant(
+            "approved",
+            &["a"],
+            issued,
+            json!({"consumedAtMs": issued + 1}),
+        );
+        assert_eq!(life(Some(&consumed), &[], &none(), issued + 60_000), None);
+        let direct = grant("direct-edit", &["a"], issued, json!({}));
+        assert_eq!(life(Some(&direct), &[], &none(), issued + 60_000), None);
+        assert_eq!(
+            serde_json::to_value(GrantAlive::HandBack).unwrap(),
+            json!("hand-back")
+        );
     }
 
     #[test]

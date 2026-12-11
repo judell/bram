@@ -182,7 +182,7 @@ content hashes or produces `rejected_stale` for a mismatch. Worklist
 
 | Surface | Kind | Query / params | Response / behavior | Consumer |
 | --- | --- | --- | --- | --- |
-| `/__worklist` | HTTP GET | — | `{ description, version, items: [{ id, status, file(s), before, after, hash, diff?, ... }], exists, resourcesExists, path, ... }`; augmented board state | agent pane / agent |
+| `/__worklist` | HTTP GET | — | `{ description, version, items: [{ id, status, file(s), before, after, hash, diff?, ... }], exists, resourcesExists, path, ... }`; augmented board state. An item a grant covers carries `activeAuthorization`, `authorizationAgeMs` and, from the same check the validators run, `grantEndsAtMs` (absent while a bound subagent keeps it alive), `grantAlive` (`window` \| `wait` \| `subagent` \| `hand-back`) and `grantSlot` (`live` \| `parked`) | agent pane / agent |
 | `/__worklist/init` | HTTP GET | — | board payload; creates the file if missing | agent pane |
 | `/__worklist/resolve` | HTTP GET | optional `ids=foo,bar` | recorded `{ kind, ids, items, issuedAtMs, source, consumedAtMs, interruptedAtMs, commitToo }`, or `{ kind: "no_active_authorization", consumedAtMs }`. With `ids=`, when the live record doesn't hold them all but a parked grant does (a grant a later click displaced while its work was declared, see authorization.md), the body is that record's, plus `slot: "parked"`; a body the live record serves carries no `slot`. | agent |
 | `/__worklist/mutate` | HTTP POST | `{ op: "prune" \| "advance", ids: [...], status?: "applied" }` | `{ ok: true, pruned: [...] }` / `{ ok: true, advanced: [...] }`, or refusal | agent |

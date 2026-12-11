@@ -13,6 +13,7 @@
   var.worklist2Sent="{{}}"
   var.worklist2Selected="{(window.__bramW2Selection || []).slice()}"
   var.worklist2OverlapOpen="{false}"
+  var.nowTick="{Date.now()}"
   >
   <!-- Worklist2: the redesigned, evidence-first gate (tutorial gist v3).
        Binds the same /__worklist payload Workspace uses, so the two tabs
@@ -31,6 +32,12 @@
        One dialog for every cell; each ⓘ passes {title, body} to open(),
        read here as $param
        (https://www.xmlui.org/docs/reference/components/ModalDialog#open). -->
+  <!-- context: row-says-when-the-grant-ends (Jon, 2026-12-11: option b).
+       Display clock for the strip's "ends in N min"; the helpers read only
+       their arguments, same pattern as FooterLimits' nowTick. Not data
+       polling.
+       https://www.xmlui.org/docs/reference/components/Timer -->
+  <Timer interval="30000" onTick="nowTick = Date.now()" />
   <ModalDialog id="fileCellInfoDialog" title="{$param &amp;&amp; $param.title}">
     <Markdown content="{($param &amp;&amp; $param.body) || ''}" />
   </ModalDialog>
@@ -678,18 +685,21 @@
                width-bound Markdown wraps like any other text; the same
                string function feeds it.
                https://www.xmlui.org/docs/reference/components/Tooltip#using-the-tooltip-component -->
+          <!-- context: row-says-when-the-grant-ends (Jon, 2026-12-11: option b):
+               the colour turns warn under five minutes, with its action in
+               the strip. -->
           <Tooltip width="*">
             <property name="tooltipTemplate">
               <Markdown
                 maxWidth="44ch"
-                content="{window.__bramWorklist2StripTooltip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items)}" />
+                content="{window.__bramWorklist2StripTooltip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, nowTick)}" />
             </property>
             <Text
               width="*"
               fontSize="$fontSize-sm"
-              color="$textColor-secondary"
+              color="{window.__bramWorklist2StripColor($item, nowTick)}"
               overflowMode="flow"
-              value="{window.__bramWorklist2Strip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, window.__bramOwnershipRunsByPath(worklist.value), agentStatus.value)}" />
+              value="{window.__bramWorklist2Strip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, window.__bramOwnershipRunsByPath(worklist.value), agentStatus.value, nowTick)}" />
           </Tooltip>
           <!-- issue-278: the row backlink is GONE, on live evidence.
                It was redundant and, worse, it put a SECOND meaning of "shared"

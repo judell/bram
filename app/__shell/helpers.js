@@ -5823,7 +5823,7 @@ window.__bramItemChangedSplitDeclared = function (item, items, claim, coSelected
 
 // The shared paths behind the strip's counts. Filenames only -- the row
 // stays a scan line and the paths are one hover away.
-window.__bramWorklist2StripTooltip = function (item, claim, items) {
+window.__bramWorklist2StripTooltipBase = function (item, claim, items) {
   // issue-406: which commit took the work, by its subject (a bare SHA
   // doesn't say whether it's the right one), and why the row counts as
   // landed.
@@ -6914,7 +6914,7 @@ window.__bramGateStrandedExitLine = function (claim, agentStatus, _tick) {
   return "The agent has finished \u2014 send a message to continue.";
 };
 
-window.__bramWorklist2Strip = function (item, claim, items, attribution, agentStatus) {
+window.__bramWorklist2StripBase = function (item, claim, items, attribution, agentStatus) {
   if (!item) return "";
   // issue-266: the close declaration belongs on the status line for
   // scannability, never buried in the expanded body.
@@ -7231,6 +7231,62 @@ window.__bramWorklist2Strip = function (item, claim, items, attribution, agentSt
     );
   }
   return withCloses("With the agent · nothing to do");
+};
+
+// context: row-says-when-the-grant-ends (Jon, 2026-12-11: option b).
+// The host's grant fields (grantAlive, grantSlot, grantEndsAtMs) say when a
+// live grant ends; `now` arrives as an argument (the row's display clock).
+window.__bramGrantMinutesLeft = function (item, now) {
+  var ends = item && item.grantEndsAtMs;
+  if (!ends || !now) return null;
+  return Math.max(0, Math.ceil((ends - now) / 60000));
+};
+window.__bramGrantLive = function (item) {
+  return !!(item && item.activeAuthorization === "approved" && item.grantAlive);
+};
+window.__bramGrantClause = function (item, now) {
+  if (!window.__bramGrantLive(item)) return "";
+  var n = window.__bramGrantMinutesLeft(item, now);
+  var left = n == null ? "" : "ends in " + n + " min";
+  var alive = item.grantAlive;
+  var text = left;
+  if (alive === "subagent" && !left) text = "while the subagent runs";
+  else if (alive === "wait" && !left) text = "ends a few min after the wait";
+  if (!text) return "";
+  if (item.grantSlot === "parked") text = "parked, " + text;
+  // The host's own refusal says "click Start or Commit again": Start dims on a
+  // row whose edits are on disk, where Commit is the way on.
+  if (n != null && n < 5) text += " · click Start or Commit to renew";
+  return text;
+};
+window.__bramWorklist2Strip = function (item, claim, items, attribution, agentStatus, now) {
+  var base = window.__bramWorklist2StripBase(item, claim, items, attribution, agentStatus);
+  var clause = window.__bramGrantClause(item, now);
+  // Whatever the strip says first ("No changes yet", "Will commit …"), a live
+  // grant adds when it ends: the colour below keys on the same test, so the
+  // warning never shows without the words that explain it.
+  if (!clause) return base;
+  return base ? base + " · " + clause : clause;
+};
+window.__bramWorklist2StripTooltip = function (item, claim, items, now) {
+  var base = window.__bramWorklist2StripTooltipBase(item, claim, items);
+  if (!window.__bramGrantLive(item)) return base;
+  var alive = item.grantAlive;
+  var why = {
+    window: "the agent's authorization window",
+    wait: "a wait the agent declared",
+    subagent: "a subagent still running",
+    "hand-back": "a subagent's hand-back",
+  }[alive] || "its window";
+  var sentence = "The grant ends when " + why + " runs out; a declared wait or a running subagent extends it.";
+  if (item.grantSlot === "parked") {
+    sentence += " A later click displaced it, so it is parked and keeps its own window.";
+  }
+  return base ? base + "\n\n" + sentence : sentence;
+};
+window.__bramWorklist2StripColor = function (item, now) {
+  var n = window.__bramGrantLive(item) ? window.__bramGrantMinutesLeft(item, now) : null;
+  return n != null && n < 5 ? "$color-warn-600" : "$textColor-secondary";
 };
 
 // strip-proposed-says-files-changed: how many of an item's changed files have

@@ -40,7 +40,10 @@ The actors that matter:
   required by policy even where the tool guard permits a call.
 - **The target-app iframe** (optional, off by default). May host arbitrary web
   content. As of C1 it is served at a distinct `bramapp://localhost` origin,
-  cut off from `window.__TAURI__` and the dynamic host routes — display-only.
+  cut off from the dynamic host routes, and display-only. On Windows
+  (WebView2) Tauri's IPC bootstrap is still injected into the pane, so the
+  host refuses any Bram command whose `Origin` isn't the shell
+  (`app-pane-cannot-call-host-commands`; see `authorization.md`).
 - **Any other local process / browser tab.** The host serves a loopback HTTP
   API on `127.0.0.1`; co-resident software can reach it if it learns the port
   (written to `resources/.bram-port`). A cross-origin browser tab can no longer
@@ -57,6 +60,15 @@ roots. All now fixed.
    `bramapp://localhost` origin; cross-origin `getTauriInvoke()` returns null,
    the PTY-driving helpers no-op, and `handle_target_scheme` refuses the dynamic
    host routes. Untrusted page content no longer inherits the IPC/route surface.
+   **Reopened on Windows, then closed again (2026-12-12).** WebView2 runs every
+   Tauri initialization script in every frame (wry drops main-frame-only), so
+   the pane got Tauri's IPC and invoke key, and Tauri counts
+   `http://bramapp.localhost` as a local origin. With no app ACL manifest,
+   Bram's own commands were unchecked: a probe in the pane called
+   `get_right_pane_url` successfully. Bram's commands now check the
+   browser-set `Origin` header at `invoke_handler` (the H6 rule,
+   `state_change_origin_allowed`). Plugin commands still aren't covered: see
+   `authorization.md`, "Exceptions and enforcement gaps".
 2. ~~**The loopback server is unauthenticated with wildcard CORS.**~~ **FIXED
    for the browser vector** (H6). The wildcard ACAO is replaced by a grant only
    to the shell origin, so no cross-origin browser page can read loopback
@@ -359,7 +371,7 @@ day, **M** = half to two days, **L** = more than two days.
 
 | # | Finding | Status |
 |---|---------|--------|
-| C1 | Same-origin iframe inherits Tauri IPC / PTY injection. | **DONE** — distinct `bramapp://` origin + CSP, display-only pane (`c8c320c`, `99591ce`). |
+| C1 | Same-origin iframe inherits Tauri IPC / PTY injection. | **DONE** — distinct `bramapp://` origin + CSP, display-only pane (`c8c320c`, `99591ce`). Windows IPC-in-iframe gap closed by an `Origin` check at `invoke_handler` (`app-pane-cannot-call-host-commands`, 2026-12-12). |
 | C2 | `/__file` read any absolute path. | **DONE** — contained to an allowlist of roots (`9ce3911`; `lib.rs:33262`). |
 | C3 | `/__context/file` read any absolute path. | **DONE** — contained to the enumerated Context set (`f2a9862`). |
 

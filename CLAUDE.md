@@ -115,10 +115,13 @@ include `<script src="/__shell/helpers.js"></script>`. If it doesn't, drive
 these from the agent pane instead.
 
 > **Since C1 (target-pane origin isolation).** The target pane is served at a
-> distinct `bramapp://localhost` origin, so cross-origin `getTauriInvoke()`
-> returns `null` and the PTY-driving helpers (`toShell` / `toTurn` /
-> `sendKeys` / `openExternal`) **no-op inside an embedded target app** — the
-> pane is **display-only**. `helpers.js` is still served there (so XMLUI apps
+> distinct `bramapp://localhost` origin and is **display-only**. On macOS
+> `getTauriInvoke()` returns `null` there; on Windows WebView2 Tauri's IPC is
+> present in the pane iframe, so the host refuses any host command whose
+> `Origin` isn't the shell (`invoke_handler`,
+> `app-pane-cannot-call-host-commands`). Either way the PTY-driving helpers
+> (`toShell` / `toTurn` / `sendKeys` / `openExternal`) **no-op inside an
+> embedded target app**. `helpers.js` is still served there (so XMLUI apps
 > boot) but its host-driving functions are inert. Render agent-facing controls
 > (`Select` / `Button` → `toTurn`) in the **agent pane**, which stays
 > same-origin and where the helpers work.

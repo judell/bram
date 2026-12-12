@@ -29,9 +29,10 @@ Use `toTurn` for one-shot form submissions (Confirm, Submit). Use
 `toShell` to inject text the user can edit before sending.
 
 > **Target-pane origin isolation.** The target pane is served at a
-> distinct `bramapp://localhost` origin, so `getTauriInvoke()` returns
-> `null` there and `toShell` / `toTurn` / `sendKeys` / `openExternal`
-> **no-op** inside an embedded target app — the pane is display-only,
+> distinct `bramapp://localhost` origin, and `toShell` / `toTurn` /
+> `sendKeys` / `openExternal` **no-op** inside an embedded target app
+> (on Windows, where Tauri's IPC still reaches the pane, Bram refuses
+> the calls), so the pane is display-only,
 > with one exception: the doorway (below) works there as it does in a
 > browser. Plain links work too: a `target="_blank"` link opens in the
 > system browser (a pane-origin URL rewritten to the app's real

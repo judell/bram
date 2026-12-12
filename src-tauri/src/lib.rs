@@ -123143,6 +123143,22 @@ mod cors_origin_tests {
     }
 
     #[test]
+    fn ipc_caller_rule_refuses_frames_other_than_the_shell() {
+        use super::{ipc_caller_decision, IpcCaller};
+        assert_eq!(ipc_caller_decision(None), IpcCaller::AllowNoOrigin);
+        assert_eq!(ipc_caller_decision(Some(SHELL_ORIGIN)), IpcCaller::Allow);
+        for o in [
+            "http://bramapp.localhost",
+            "bramapp://localhost",
+            "http://127.0.0.1:8093",
+            "http://tauri.localhost.evil.com",
+            "null",
+        ] {
+            assert_eq!(ipc_caller_decision(Some(o)), IpcCaller::Deny, "{o}");
+        }
+    }
+
+    #[test]
     fn host_must_be_loopback_at_our_port() {
         let p = Some(5000u16);
         assert!(loopback_host_allowed(Some("127.0.0.1:5000"), p));
@@ -124368,6 +124384,78 @@ fn raise_open_files_limit() {
 #[cfg(not(unix))]
 fn raise_open_files_limit() {}
 
+// app-pane-cannot-call-host-commands: WebView2 injects Tauri's IPC into every
+// iframe, so the target-app pane (`bramapp.localhost`) could call Bram's
+// commands. A capability can't tell it from the shell (both are "local" to
+// Tauri), so the browser-set `Origin` header, which names the calling frame
+// (tauri-2.11.0/src/ipc/protocol.rs:487-495), is checked with the same rule
+// as the HTTP state-change gate.
+#[derive(Debug, PartialEq, Eq)]
+enum IpcCaller {
+    Allow,
+    AllowNoOrigin,
+    Deny,
+}
+
+fn ipc_caller_decision(origin: Option<&str>) -> IpcCaller {
+    match origin {
+        None => IpcCaller::AllowNoOrigin,
+        Some(_) if state_change_origin_allowed(origin) => IpcCaller::Allow,
+        Some(_) => IpcCaller::Deny,
+    }
+}
+
+fn guarded_invoke_handler<R: tauri::Runtime>(
+    inner: impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static,
+) -> impl Fn(tauri::ipc::Invoke<R>) -> bool + Send + Sync + 'static {
+    static SEEN_NO_ORIGIN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    move |invoke| {
+        let origin = invoke
+            .message
+            .headers()
+            .get("Origin")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_string);
+        let cmd = invoke.message.command().to_string();
+        match ipc_caller_decision(origin.as_deref()) {
+            IpcCaller::Allow => inner(invoke),
+            IpcCaller::AllowNoOrigin => {
+                if bram_trace_enabled() {
+                    let first = SEEN_NO_ORIGIN
+                        .get_or_init(Default::default)
+                        .lock()
+                        .map(|mut s| s.insert(cmd.clone()))
+                        .unwrap_or(false);
+                    if first {
+                        let app = invoke.message.webview().app_handle().clone();
+                        append_bram_trace_line(
+                            &app,
+                            "ipc",
+                            &format!("op=allow-no-origin cmd={}", cmd),
+                        );
+                    }
+                }
+                inner(invoke)
+            }
+            IpcCaller::Deny => {
+                let origin = origin.unwrap_or_default();
+                if bram_trace_enabled() {
+                    let app = invoke.message.webview().app_handle().clone();
+                    append_bram_trace_line(
+                        &app,
+                        "ipc",
+                        &format!("op=deny cmd={} origin={}", cmd, origin),
+                    );
+                }
+                invoke
+                    .resolver
+                    .reject(format!("command {} not allowed from {}", cmd, origin));
+                true
+            }
+        }
+    }
+}
+
 pub fn run() {
     raise_open_files_limit();
     parse_cli_flags();
@@ -124441,7 +124529,14 @@ pub fn run() {
                 responder.respond(response);
             });
         })
-        .plugin(tauri_plugin_opener::init())
+        // The opener's click script is injected into every frame on WebView2,
+        // so it runs in the pane iframes, cancels each `target="_blank"` click
+        // and opens the raw href, pre-empting `pane_on_new_window` (#530 item 2).
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .plugin(tauri_plugin_window_state::Builder::default().build())
         .manage(AppState::default())
         .manage(SubagentSpineState::default())
@@ -124449,7 +124544,7 @@ pub fn run() {
         .manage(SpawnedServerState::default())
         .manage(ActiveProjectState(Mutex::new(initial_proj)))
         .manage(PaneUrlsState(Mutex::new(PaneUrls::default())))
-        .invoke_handler(tauri::generate_handler![
+        .invoke_handler(guarded_invoke_handler(tauri::generate_handler![
             pty_spawn,
             pty_write,
             switch_agent,
@@ -124477,7 +124572,7 @@ pub fn run() {
             whisper_stop,
             whisper_status,
             whisper_preflight,
-        ])
+        ]))
         .setup(move |app| {
             // issue-151: the main window is built here, not by Tauri from
             // `tauri.conf.json` (`"create": false` there), so it can carry

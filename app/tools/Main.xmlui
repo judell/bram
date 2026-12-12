@@ -1810,10 +1810,18 @@
               when="{!!window.__bramSessionTitleTip(window.__bramCurrentSessionOf(footerSessions.value))}"
               maxWidth="44ch"
               markdown="{window.__bramSessionTitleTip(window.__bramCurrentSessionOf(footerSessions.value))}">
-              <Markdown
-                interpolateBindings="false"
-                allowHtml="false"
-                content="{window.__bramFooterStatusMarkdown(window.__bramFooterSessionLine(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster), null)}" />
+              <!-- footer-session-title-tooltip-triggers: neither a Markdown nor
+                   an HStack holding one opened the Tooltip (Jon, 2026-12-11).
+                   A Text trigger is the pattern Main uses three times (the
+                   self-update, no-agent and launch-run notes). The line is
+                   plain text (the Markdown branch only escapes it), and Text
+                   wraps it at word boundaries the same way.
+                   https://www.xmlui.org/docs/reference/components/Tooltip -->
+              <Text
+                width="*"
+                fontSize="$fontSize-sm"
+                color="$textColor-secondary"
+                value="{window.__bramFooterSessionLine(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster)}" />
             </Tooltip>
             <Markdown
               when="{!window.__bramSessionTitleTip(window.__bramCurrentSessionOf(footerSessions.value))}"

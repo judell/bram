@@ -70488,6 +70488,15 @@ fn handle_mode_choice<R: tauri::Runtime>(
                 Ok(o) if o.status.success() => {
                     append_bram_trace_line(app, "mode", "op=git-init");
                     created_repo = true;
+                    // uninstall-removes-setup-repo: so Uninstall can take
+                    // back a repo Bram made, while nothing is committed.
+                    if let Err(e) = uninstall::mark_created_repo(root) {
+                        append_bram_trace_line(
+                            app,
+                            "mode",
+                            &format!("op=mark-created-repo-failed error={}", e),
+                        );
+                    }
                 }
                 Ok(o) => {
                     let err = String::from_utf8_lossy(&o.stderr).trim().to_string();

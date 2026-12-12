@@ -78,6 +78,43 @@ struct Pending {
     outside: Vec<PathBuf>,
     /// Where Safekeeping last copied this repo, for the leftover note.
     safekeeping_to: Option<String>,
+    /// The repo root, when its `.git` is one Setup created and that still
+    /// has no commits (`removable_created_repo`). Checked again at quit.
+    created_repo_root: Option<PathBuf>,
+}
+
+/// Setup's mark, inside `.git`, that it ran `git init` in a folder that had
+/// no repo (uninstall-removes-setup-repo, judell/bram#530 item 1). Inside
+/// `.git` because Uninstall deletes `.bram/` first, and because the mark
+/// should go wherever the repo goes.
+pub(crate) const CREATED_REPO_MARKER: &str = "bram/created-repo";
+
+/// Called by Setup right after its own `git init` at `root`.
+pub(crate) fn mark_created_repo(root: &Path) -> std::io::Result<()> {
+    let marker = root.join(".git").join(CREATED_REPO_MARKER);
+    if let Some(dir) = marker.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(marker, format!("{}\n", crate::unix_now_ms()))
+}
+
+/// `root/.git`, when Setup created it and nothing was ever committed to it
+/// (no ref of any kind reaches a commit). Uninstall takes such a repo too:
+/// it holds nothing the user made. A repo with a commit, or one Bram didn't
+/// create, is never touched.
+pub(crate) fn removable_created_repo(root: &Path) -> Option<PathBuf> {
+    let git_dir = root.join(".git");
+    if !git_dir.join(CREATED_REPO_MARKER).is_file() {
+        return None;
+    }
+    let o = crate::hidden_command("git")
+        .arg("-C")
+        .arg(root)
+        .args(["rev-list", "--all", "--max-count=1"])
+        .output()
+        .ok()?;
+    let no_commits = o.status.success() && o.stdout.iter().all(|b| b.is_ascii_whitespace());
+    no_commits.then_some(git_dir)
 }
 
 /// `.bram/.uninstall-incomplete` (uninstall-quit-and-hold-fixes): written
@@ -621,6 +658,16 @@ pub(crate) fn run(
         errors: Vec::new(),
     };
     plan_repo_files(&mut ctx);
+    let created_repo = removable_created_repo(root);
+    if created_repo.is_some() {
+        ctx.steps.push(Step {
+            path: ".git".into(),
+            kind: StepKind::Remove,
+            what: "the git repository Setup created here, with nothing ever committed to it; \
+                   deleted when Bram quits"
+                .into(),
+        });
+    }
     if outside.iter().any(|p| p.exists()) {
         ctx.steps.push(Step {
             path: "Bram's records of this repo outside it".into(),
@@ -639,6 +686,7 @@ pub(crate) fn run(
                 state_dir: state_dir.to_path_buf(),
                 outside: outside.to_vec(),
                 safekeeping_to: safekeeping_to.map(str::to_string),
+                created_repo_root: created_repo.as_ref().map(|_| root.to_path_buf()),
             });
         }
         UNINSTALLED.store(true, Ordering::SeqCst);
@@ -708,6 +756,17 @@ pub(crate) fn finish_at_exit() -> Option<String> {
     report.push_str(&format!(" outside_deleted={gone}"));
     for f in failed {
         report.push_str(&format!(" outside_failed={f}"));
+    }
+    // uninstall-removes-setup-repo: checked again here, since a commit could
+    // land between the click and the quit.
+    if let Some(root) = &pending.created_repo_root {
+        match removable_created_repo(root) {
+            Some(git_dir) => match std::fs::remove_dir_all(&git_dir) {
+                Ok(()) => report.push_str(" created_repo=deleted"),
+                Err(e) => report.push_str(&format!(" created_repo_failed={e}")),
+            },
+            None => report.push_str(" created_repo=kept(has-commits)"),
+        }
     }
     Some(report)
 }
@@ -991,6 +1050,31 @@ mod tests {
         assert_eq!((gone, failed.len()), (3, 0), "{failed:?}");
         assert!(!s.0.join("worklist-state/repo.db-wal").exists());
         assert!(s.0.join("worklist-state").exists(), "only the records go");
+    }
+
+    #[test]
+    fn a_repo_setup_created_goes_only_while_it_has_no_commits() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        std::fs::create_dir_all(&s.0).unwrap();
+        let git = |args: &[&str]| {
+            let ok = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&s.0)
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "git {args:?}");
+        };
+        git(&["init", "-q"]);
+        // Not Bram's: no mark, never removable.
+        assert_eq!(removable_created_repo(&s.0), None);
+        mark_created_repo(&s.0).unwrap();
+        assert_eq!(removable_created_repo(&s.0), Some(s.0.join(".git")));
+        git(&["commit", "-q", "--allow-empty", "-m", "mine"]);
+        assert_eq!(removable_created_repo(&s.0), None);
     }
 
     #[test]

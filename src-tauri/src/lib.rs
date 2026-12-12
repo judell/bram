@@ -123767,6 +123767,65 @@ fn unique_download_path(
 static PANE_DOWNLOADS: std::sync::OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> =
     std::sync::OnceLock::new();
 
+// Where `handle_target_scheme` would send a `bramapp://localhost/…` URL:
+// `__project/X` and bare `X` go to the project upstream (query kept); any
+// other `__` path is a host route, never fetched for the pane (C1). Anything
+// that isn't `bramapp://localhost` (including Windows' `http://bramapp.localhost`) → None.
+fn pane_download_upstream_url(url: &str, upstream: &str) -> Option<String> {
+    let parsed = tauri::Url::parse(url).ok()?;
+    if parsed.scheme() != "bramapp" || parsed.host_str() != Some("localhost") {
+        return None;
+    }
+    let rel = parsed.path().trim_start_matches('/');
+    let rel = match rel.strip_prefix("__project/") {
+        Some(after) => after,
+        None if rel.starts_with("__") => return None,
+        None => rel,
+    };
+    let mut out = format!("{}{}", upstream, rel);
+    if let Some(q) = parsed.query() {
+        out.push('?');
+        out.push_str(q);
+    }
+    Some(out)
+}
+
+// Fetch `fetch` from the upstream on a thread (the webview callback mustn't
+// block) and save it to Downloads under the usual naming rules.
+fn pane_download_fallback<R: tauri::Runtime>(app: AppHandle<R>, url: String, fetch: String) {
+    thread::spawn(move || {
+        let trace = |body: String| {
+            if bram_trace_enabled() {
+                append_bram_trace_line(&app, "pane-download", &body);
+            }
+        };
+        trace(format!("op=fallback url={} upstream={}", url, fetch));
+        let saved = (|| -> Result<std::path::PathBuf, String> {
+            let dir = app.path().download_dir().map_err(|e| e.to_string())?;
+            let response = ureq::get(&fetch).call().map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            response
+                .into_reader()
+                .read_to_end(&mut body)
+                .map_err(|e| e.to_string())?;
+            let path = unique_download_path(&dir, &pane_download_name(None, &url), |p| p.exists());
+            std::fs::write(&path, body).map_err(|e| e.to_string())?;
+            Ok(path)
+        })();
+        match saved {
+            Ok(path) => trace(format!(
+                "op=finished url={} path={} ok=true via=fallback",
+                url,
+                path.display()
+            )),
+            Err(e) => trace(format!(
+                "op=finished url={} path=- ok=false via=fallback error={}",
+                url, e
+            )),
+        }
+    });
+}
+
 // The main window's download handler: a download from either pane is saved
 // in the OS's Downloads folder (`download_dir`: a Known Folder on Windows,
 // possibly redirected), never a guessed `~/Downloads`. Unresolvable → refused.
@@ -123810,6 +123869,7 @@ fn pane_on_download<R: tauri::Runtime>(
                 .lock()
                 .ok()
                 .and_then(|mut map| map.remove(url.as_str()));
+            let never_started = recorded.is_none();
             if bram_trace_enabled() {
                 let shown = path
                     .or(recorded)
@@ -123821,6 +123881,28 @@ fn pane_on_download<R: tauri::Runtime>(
                     &format!("op=finished url={} path={} ok={}", url, shown, success),
                 );
             }
+            // macOS: a `WKDownload` refetches through WebKit's network stack,
+            // which can't load `bramapp:`, so it fails before `Requested`.
+            // Fetch the file from the project upstream ourselves. (WebView2
+            // serves `http://bramapp.localhost`, so Windows never gets here.)
+            if !success && never_started && url.scheme() == "bramapp" {
+                let upstream = app
+                    .state::<PaneUrlsState>()
+                    .0
+                    .lock()
+                    .unwrap()
+                    .right_pane_upstream
+                    .clone();
+                match pane_download_upstream_url(url.as_str(), &upstream) {
+                    Some(fetch) => pane_download_fallback(app.clone(), url.to_string(), fetch),
+                    None if bram_trace_enabled() => append_bram_trace_line(
+                        app,
+                        "pane-download",
+                        &format!("op=refuse reason=host-route url={}", url),
+                    ),
+                    None => {}
+                }
+            }
             true
         }
         _ => true,
@@ -123830,8 +123912,8 @@ fn pane_on_download<R: tauri::Runtime>(
 #[cfg(test)]
 mod pane_link_tests {
     use super::{
-        classify_pane_link, pane_download_name, sanitize_download_name, unique_download_path,
-        PaneLinkDecision, PaneLinkDenyReason,
+        classify_pane_link, pane_download_name, pane_download_upstream_url, sanitize_download_name,
+        unique_download_path, PaneLinkDecision, PaneLinkDenyReason,
     };
     use std::path::Path;
 
@@ -123924,6 +124006,27 @@ mod pane_link_tests {
         );
         assert_eq!(pane_download_name(Some(""), "http://x/dir/"), "dir");
         assert_eq!(pane_download_name(None, "http://x/"), "download");
+    }
+
+    #[test]
+    fn bramapp_download_maps_to_the_upstream() {
+        let up = "http://127.0.0.1:59418/";
+        let map = |u| pane_download_upstream_url(u, up);
+        assert_eq!(
+            map("bramapp://localhost/__project/data/a.csv"),
+            Some("http://127.0.0.1:59418/data/a.csv".to_string())
+        );
+        assert_eq!(
+            map("bramapp://localhost/report.csv"),
+            Some("http://127.0.0.1:59418/report.csv".to_string())
+        );
+        assert_eq!(
+            map("bramapp://localhost/report.csv?dl=1&x=2"),
+            Some("http://127.0.0.1:59418/report.csv?dl=1&x=2".to_string())
+        );
+        assert_eq!(map("bramapp://localhost/__worklist/resolve"), None);
+        assert_eq!(map("https://example.com/x.csv"), None);
+        assert_eq!(map("http://bramapp.localhost/report.csv"), None);
     }
 
     #[test]

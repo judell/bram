@@ -2392,10 +2392,29 @@ window.__bramCurrentSessionOf = function (list) {
 // One-line session metadata used at the top of the Transcript and echoed
 // under the footer message box. Plain-JS date formatting (no formatDateTime
 // dependency) keeps it usable from any surface. Returns "" for no session.
+// footer-session-title-truncates (Jon, 2026-12-11): an agent-written title
+// can run to a paragraph. Past `max` characters it is cut at the last word
+// that fits, trailing punctuation dropped, with "…"; the footer's tooltip
+// carries the whole title (__bramSessionTitleTip).
+window.__bramShortSessionTitle = function (title, max) {
+  var t = String(title || "");
+  var n = max || 60;
+  if (t.length <= n) return t;
+  var cut = t.slice(0, n);
+  var sp = cut.lastIndexOf(" ");
+  if (sp > n / 2) cut = cut.slice(0, sp);
+  return cut.replace(/[\s,:;·\-–—]+$/, "") + "…";
+};
+// The whole title, Markdown-escaped, when the footer cut it; "" otherwise.
+window.__bramSessionTitleTip = function (s) {
+  var t = String((s && s.title) || "");
+  if (!t || window.__bramShortSessionTitle(t) === t) return "";
+  return t.replace(/([\\`*_{}\[\]()#+\-.!|<>~])/g, "\\$1");
+};
 window.__bramSessionMetaLine = function (s) {
   if (!s) return "";
   var provider = String(s.provider || "").toUpperCase();
-  var title = s.title || "(untitled)";
+  var title = window.__bramShortSessionTitle(s.title || "(untitled)");
   if (s.pending) {
     // pending-row-started: `running` on a pending row means the CLI has
     // reported the reserved id; only the first turn's file is still to come.

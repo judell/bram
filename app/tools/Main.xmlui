@@ -1801,7 +1801,22 @@
         <HStack width="*" wrapContent="true" gap="$space-1" verticalAlignment="center">
           <Theme fontSize-Text-markdown="$fontSize-sm" textColor-Text="$textColor-secondary"
                  marginTop-Text-markdown="0" marginBottom-Text-markdown="0">
+            <!-- footer-session-title-truncates: a long title is cut with "…"
+                 (__bramShortSessionTitle); hovering the line shows it whole,
+                 wrapped. Two branches because the Tooltip docs don't say an
+                 empty `markdown` shows nothing.
+                 https://www.xmlui.org/docs/howto/make-a-long-tooltip-wrap -->
+            <Tooltip
+              when="{!!window.__bramSessionTitleTip(window.__bramCurrentSessionOf(footerSessions.value))}"
+              maxWidth="44ch"
+              markdown="{window.__bramSessionTitleTip(window.__bramCurrentSessionOf(footerSessions.value))}">
+              <Markdown
+                interpolateBindings="false"
+                allowHtml="false"
+                content="{window.__bramFooterStatusMarkdown(window.__bramFooterSessionLine(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster), null)}" />
+            </Tooltip>
             <Markdown
+              when="{!window.__bramSessionTitleTip(window.__bramCurrentSessionOf(footerSessions.value))}"
               interpolateBindings="false"
               allowHtml="false"
               content="{window.__bramFooterStatusMarkdown(window.__bramFooterSessionLine(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster), null)}" />

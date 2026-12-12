@@ -112,6 +112,19 @@ pub(crate) fn write_record(path: &Path, record: &Record) -> std::io::Result<()> 
 /// A folder as typed: trimmed, `~` expanded, and absolute. Empty means no
 /// folder (Save with an empty box clears it).
 pub(crate) fn expand_folder(typed: &str, home: Option<&Path>) -> Result<String, String> {
+    expand_folder_on(typed, home, cfg!(windows))
+}
+
+/// `expand_folder` with the platform as a parameter, so both rules are tested
+/// everywhere (safekeeping-paths-on-windows). On Windows a Git Bash spelling
+/// (`/c/Users/…`) becomes `C:/Users/…`: left as typed, Windows reads it from
+/// the current drive's root and the copy lands in `C:\c\Users\…`. On the Mac
+/// `/c/…` is a real path, so it stays.
+pub(crate) fn expand_folder_on(
+    typed: &str,
+    home: Option<&Path>,
+    windows: bool,
+) -> Result<String, String> {
     let t = typed.trim();
     if t.is_empty() {
         return Ok(String::new());
@@ -121,25 +134,63 @@ pub(crate) fn expand_folder(typed: &str, home: Option<&Path>) -> Result<String, 
             return Err("Your home folder is unknown here, so give the full path".into());
         };
         let rest = t[1..].trim_start_matches(['/', '\\']);
-        if rest.is_empty() {
-            home.to_path_buf()
-        } else {
-            home.join(rest)
-        }
+        join_like(&home.to_string_lossy(), rest)
+    } else if windows {
+        git_bash_to_drive(t)
     } else {
-        PathBuf::from(t)
+        t.to_string()
     };
     // `starts_with('/')` keeps a Unix-shaped path absolute on Windows too.
-    if !(expanded.is_absolute() || t.starts_with('/')) {
+    if !(Path::new(&expanded).is_absolute()
+        || expanded.starts_with('/')
+        || is_drive_path(&expanded))
+    {
         return Err("Give a full path, such as ~/OneDrive/Bram".into());
     }
-    let s = expanded.to_string_lossy().to_string();
-    let trimmed = s.trim_end_matches(['/', '\\']);
-    Ok(if trimmed.is_empty() {
-        s
+    let trimmed = expanded.trim_end_matches(['/', '\\']);
+    Ok(if trimmed.is_empty() || trimmed.ends_with(':') {
+        expanded
     } else {
         trimmed.to_string()
     })
+}
+
+/// `C:\…` or `C:/…`, whatever the platform.
+fn is_drive_path(p: &str) -> bool {
+    let b = p.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'/' || b[2] == b'\\')
+}
+
+/// `/c/Users/…` (or `/c`) as `C:/Users/…`; anything else unchanged.
+fn git_bash_to_drive(p: &str) -> String {
+    let b = p.as_bytes();
+    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
+    {
+        let rest = if b.len() == 2 { "/" } else { &p[2..] };
+        format!("{}:{}", (b[1] as char).to_ascii_uppercase(), rest)
+    } else {
+        p.to_string()
+    }
+}
+
+/// `base` + `rest`, joined with `base`'s own separator (`\` if it has one,
+/// else `/`), and `rest`'s separators made to match, so a path never mixes
+/// them (`/elsewhere/OneDrive\repo` was the case).
+fn join_like(base: &str, rest: &str) -> String {
+    let sep = if base.contains('\\') { '\\' } else { '/' };
+    let base = base.trim_end_matches(['/', '\\']);
+    if rest.is_empty() {
+        return if base.is_empty() {
+            sep.to_string()
+        } else {
+            base.to_string()
+        };
+    }
+    let rest: String = rest
+        .chars()
+        .map(|c| if c == '/' || c == '\\' { sep } else { c })
+        .collect();
+    format!("{}{}{}", base, sep, rest)
 }
 
 /// A path for comparison: `\` folded to `/`, no trailing slash, a drive
@@ -171,7 +222,7 @@ pub(crate) fn copy_path(folder: &str, root: &Path) -> String {
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_else(|| "repo".into());
-    Path::new(folder).join(name).to_string_lossy().to_string()
+    join_like(folder, &name)
 }
 
 /// Why a folder can't take this repo's copies, or None. The copy must not
@@ -385,6 +436,51 @@ mod tests {
         assert_eq!(expand_folder("~", Some(home)).unwrap(), "/Users/x");
         assert!(expand_folder("OneDrive/Bram", Some(home)).is_err());
         assert!(expand_folder("~/x", None).is_err());
+    }
+
+    #[test]
+    fn expand_folder_translates_git_bash_only_on_windows() {
+        assert_eq!(
+            expand_folder_on("/c/Users/Jon/backup/", None, true).unwrap(),
+            "C:/Users/Jon/backup"
+        );
+        assert_eq!(expand_folder_on("/d", None, true).unwrap(), "D:/");
+        assert_eq!(
+            expand_folder_on("/c/Users/Jon/backup", None, false).unwrap(),
+            "/c/Users/Jon/backup"
+        );
+        // A longer first segment is a plain Unix path on either platform.
+        assert_eq!(expand_folder_on("/cd/x", None, true).unwrap(), "/cd/x");
+        assert_eq!(
+            expand_folder_on("C:\\Users\\Jon\\Keep\\", None, false).unwrap(),
+            "C:\\Users\\Jon\\Keep"
+        );
+    }
+
+    #[test]
+    fn expand_folder_joins_with_the_home_folders_separator() {
+        let home = Path::new("C:\\Users\\Jon");
+        assert_eq!(
+            expand_folder_on("~/OneDrive/Bram", Some(home), true).unwrap(),
+            "C:\\Users\\Jon\\OneDrive\\Bram"
+        );
+        assert_eq!(
+            expand_folder_on("~", Some(home), true).unwrap(),
+            "C:\\Users\\Jon"
+        );
+    }
+
+    #[test]
+    fn copy_path_joins_with_the_folders_separator() {
+        let root = Path::new("/a/repo");
+        assert_eq!(
+            copy_path("C:\\Users\\Jon\\OneDrive", root),
+            "C:\\Users\\Jon\\OneDrive\\repo"
+        );
+        assert_eq!(
+            copy_path("C:/Users/Jon/OneDrive", root),
+            "C:/Users/Jon/OneDrive/repo"
+        );
     }
 
     #[test]

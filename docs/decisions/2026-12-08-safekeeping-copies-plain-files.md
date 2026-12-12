@@ -6,7 +6,7 @@ Status: decided 2026-12-08 · revisit when Restore is built, or when someone nee
 
 **Decision:**
 
-- **What:** git's untracked, not-ignored files, plus `.bram/` without traces or runtime dot files. Ignored files (build output, `node_modules`, `target`) stay out.
+- **What:** git's untracked, not-ignored files, plus `.bram/` without traces or runtime files (the dot files, `bram-port.lock` and `claude-statusline-settings.json`; the last two added 2026-12-12, judell/bram#530 item 4). Ignored files (build output, `node_modules`, `target`) stay out.
 - **Where:** one folder for every repo, each in `<folder>/<repo folder name>/`. The folder can be a synced one (OneDrive, say); Bram doesn't know or care which service.
 - **When:** on a click (**Copy now**), not on a schedule.
 - **How:** unchanged files are skipped, and nothing in the copy is ever deleted. **Copy now** dims when nothing has changed since the last copy.

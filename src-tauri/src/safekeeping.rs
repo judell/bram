@@ -32,6 +32,10 @@ pub(crate) const RECORD_LEAF: &str = "safekeeping.json";
 /// State-folder subfolders that stay behind: traces are large, rotated, and
 /// diagnostic rather than history.
 const STATE_SKIP_DIRS: &[&str] = &["bram-traces", "startup-traces"];
+/// Runtime files at the state folder's top level that have no leading dot,
+/// so the dot-file rule misses them (judell/bram#530 item 4): the port
+/// publisher's lock, and the Claude settings rewritten at every launch.
+const STATE_SKIP_FILES: &[&str] = &["bram-port.lock", "claude-statusline-settings.json"];
 /// The most failures a copy reports by name; the count covers the rest.
 const FAILED_NAMED_MAX: usize = 20;
 
@@ -274,7 +278,11 @@ fn walk(dir: &Path, rel: &str, top: bool, out: &mut Vec<(PathBuf, String)>) {
     };
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_string();
-        if top && (name.starts_with('.') || STATE_SKIP_DIRS.contains(&name.as_str())) {
+        if top
+            && (name.starts_with('.')
+                || STATE_SKIP_DIRS.contains(&name.as_str())
+                || STATE_SKIP_FILES.contains(&name.as_str()))
+        {
             continue;
         }
         let child_rel = format!("{rel}/{name}");
@@ -534,6 +542,8 @@ mod tests {
         std::fs::write(state.join("worklist-history/1.md"), "h").unwrap();
         std::fs::write(state.join("bram-traces/t.log"), "t").unwrap();
         std::fs::write(state.join(".bram-port"), "1").unwrap();
+        std::fs::write(state.join("bram-port.lock"), "").unwrap();
+        std::fs::write(state.join("claude-statusline-settings.json"), "{}").unwrap();
         // Not a git repo here: only the state folder is listed.
         let files = keep_files(&root, &state);
         let rels: Vec<&str> = files.iter().map(|f| f.1.as_str()).collect();

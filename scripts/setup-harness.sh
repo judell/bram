@@ -15,6 +15,8 @@
 #   scripts/setup-harness.sh                 # all scenarios
 #   scripts/setup-harness.sh pristine_git    # one scenario
 #   BRAM_BIN=/path/to/bram scripts/setup-harness.sh
+#     (default: target/debug/bram; under Git Bash,
+#      target/x86_64-pc-windows-msvc/debug/bram.exe)
 #
 # Every launch runs with BRAM_USER_STATE_DIR under the work directory, so the
 # mode a scenario chooses (Workflow or Freestyle, decision 2026-11-22) is
@@ -29,11 +31,18 @@ REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 # The state folder's name under a project (.bram or resources), re-resolved on
 # each call because Setup may create it mid-scenario.
 state_rel() { basename "$(bram_state_dir "$1")"; }
-BRAM_BIN="${BRAM_BIN:-$REPO_ROOT/src-tauri/target/debug/bram}"
-# Git Bash's mktemp rejects the `-t` template form; give it an explicit one.
-WORK_ROOT="${HARNESS_TMP:-$(mktemp -d "${TMPDIR:-/tmp}/bram-setup-harness.XXXXXX")}"
 # Git Bash detection (MINGW/MSYS/Cygwin shells), for Windows-only product behavior.
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;; *) IS_WINDOWS=0 ;; esac
+# The default binary is where each platform's build puts it: build.ps1 builds
+# for an explicit target triple on Windows.
+if [ "$IS_WINDOWS" = 1 ]; then
+  DEFAULT_BRAM_BIN="$REPO_ROOT/src-tauri/target/x86_64-pc-windows-msvc/debug/bram.exe"
+else
+  DEFAULT_BRAM_BIN="$REPO_ROOT/src-tauri/target/debug/bram"
+fi
+BRAM_BIN="${BRAM_BIN:-$DEFAULT_BRAM_BIN}"
+# Git Bash's mktemp rejects the `-t` template form; give it an explicit one.
+WORK_ROOT="${HARNESS_TMP:-$(mktemp -d "${TMPDIR:-/tmp}/bram-setup-harness.XXXXXX")}"
 # Git Bash: Bram reports C:/... while `pwd -P` gives /c/...; cygpath -m converts.
 native_path() {
   if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi

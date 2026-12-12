@@ -164,7 +164,15 @@ $staleDays = Get-StaleTreeDays $staleTree
 $diskWarnGB = Get-EnvNumber "BRAM_DISK_WARN_GB" 5
 $targetWarnGB = Get-EnvNumber "BRAM_TARGET_WARN_GB" 20
 
-$remedy = "Remedies: cargo clean --manifest-path src-tauri/Cargo.toml --profile dev"
+# Name the tree this build fills: a `--profile dev` clean without `--target`
+# clears only the host tree (target\debug), which the Windows build never
+# writes. The incremental folder is the cheap win (16 GB in the #530 pass);
+# deleting it recompiles only Bram's own crates.
+$incrementalDir = Join-Path $debugDir "incremental"
+$incrementalBytes = Get-TreeBytes $incrementalDir
+$remedy = "Remedies: delete $incrementalDir"
+if ($null -ne $incrementalBytes) { $remedy += " ({0}; the next build recompiles only Bram's own crates)" -f (Format-GB $incrementalBytes) }
+$remedy += "; or cargo clean --manifest-path src-tauri/Cargo.toml --target $triple --profile dev (a full rebuild)"
 if ($null -ne $staleDays) {
   $remedy += "; or delete the stale src-tauri\target\debug tree (last written $staleDays days ago; the Windows launch never uses it)"
 }

@@ -2,13 +2,39 @@
 
 Seeded by Bram Setup as `.claude/bram-reference/development-principles.md`.
 General engineering rules for any project developed with Bram, whatever
-its language or framework. Read it when you design anything that waits,
-retries, polls, or decides that something is "ready".
+its language or framework. Read it before you write new code, and when
+you design anything that waits, retries, polls, or decides that
+something is "ready".
 
 Each rule is short, gives its reason, and cites where it was learned.
 Framework-specific rules live elsewhere: XMLUI rules come from the
 xmlui-mcp server's `xmlui_rules`, and Bram's own source rules live in
 Bram's developer docs, which aren't seeded.
+
+## Before writing code, stop at the first rung that holds
+
+Walk down the ladder and stop at the first answer that works:
+
+1. **Does this need to exist?** If not, skip it.
+2. **Is it already in this codebase?** Reuse it.
+3. **Does the standard library do it?** Use it.
+4. **Is it a native platform feature?** Use it.
+5. **Is it in an installed dependency?** Use it.
+6. **Can it be one line?** Write one line.
+7. **Only then: the minimum that works**, plus one small test if it has
+   logic.
+
+Be lazy about the solution, never about reading the code first: rung 2
+holds only if you looked. Validation, security and accessibility are
+never cut to make a rung hold.
+
+**Why:** code that already exists has been run, tested, and read by
+someone else. New code is all cost until it proves itself, and every
+line is one more for the next reader. In Bram, a macOS download fallback
+(`3c0b6293`, judell/bram#530) reused the existing download-naming and
+collision helpers (rung 2) and the HTTP client already in use (rung 5).
+It wrote new code only for the address mapping and the fetch thread, with
+one test for the mapping.
 
 ## A fixed interval is guaranteed to be wrong at some point
 

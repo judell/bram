@@ -182,6 +182,9 @@ which demo steps show it.
 
 ### Justify the line count
 
+This is the after-the-fact half of the seeded ladder in
+[`development-principles.md` §Before writing code, stop at the first rung that holds](../app/__shell/reference/development-principles.md#before-writing-code-stop-at-the-first-rung-that-holds).
+
 After applying any item whose diff adds more than 100 lines, and before
 asking for its commit, measure what those lines are made of and account for
 them (Jon, 2026-11-30). Count, don't estimate:

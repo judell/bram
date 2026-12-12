@@ -526,6 +526,7 @@ Say when you're proposing this instead of a fix. → read
   documentation, feature or cleanup the stretch left undone → read
   `.claude/bram-reference/diagnostics.md` (§When a stretch ends: what it obviated).
 
+- **Before writing new code** → read `.claude/bram-reference/development-principles.md` (§Before writing code, stop at the first rung that holds).
 - **Something misbehaves, or you're designing a mechanism that waits or acts on inferred conditions** → read `.claude/bram-reference/diagnostics.md` (§Log-first development) and `development-principles.md`.
 - **Debugging Bram itself (trace log, Inspector export, Status tab)** → read `.claude/bram-reference/diagnostics.md` (§Debugging Bram itself).
 - **Questions about Bram's guards, retired hook scripts, or bundled skills** → read `.claude/bram-reference/diagnostics.md` (§Guards, retired hooks, and bundled skills).

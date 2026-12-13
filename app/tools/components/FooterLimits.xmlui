@@ -1,7 +1,8 @@
 <Component
   name="FooterLimits"
   var.refreshTick="{0}"
-  var.nowTick="{Date.now()}">
+  var.nowTick="{Date.now()}"
+  var.limitsStays="{window.__bramLimitsStayRead()}">
   <!-- limits-footer-figure (PR #524, Jon 2026-12-03): the current agent's
        usage limit on the footer's session line, beside the context figure,
        with a little-i opening every provider's limits. Replaces the Limits
@@ -37,7 +38,7 @@
          the switch button (developing-bram.md, "Warning color is earned"). -->
     <Text
       fontSize="$fontSize-sm"
-      color="{window.__bramLimitsFooterColor(limits.value, $props.session, nowTick)}"
+      color="{window.__bramLimitsFooterColor(limits.value, $props.session, nowTick, limitsStays)}"
       value="{window.__bramLimitsFooterText(limits.value, $props.session, nowTick)}" />
     <!-- The little-i opens a modal, the footer's pattern (contextInfoDialog
          in FooterSessionContext.xmlui); no tooltip. The dialog's own open
@@ -63,15 +64,28 @@
          Its own little-i says why, and names the agent picker for any
          other choice. -->
     <Button
-      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick)}"
+      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick, limitsStays)}"
       label="{window.__bramLimitsSwitchLabel(limits.value, $props.session, nowTick)}"
       size="xs"
       variant="outlined"
       onClick="window.__bramSwitchAgent(window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick))" />
     <Button
-      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick)}"
+      when="{!!window.__bramLimitsSwitchTarget(limits.value, $props.session, nowTick, limitsStays)}"
       icon="info" size="xs" variant="ghost"
       onClick="switchWhyDialog.open()" />
+    <!-- limits-stay-with-current-agent (Jon, 2026-12-13): staying is a
+         choice too. It hides the offer for this window; a limit, a model cap
+         or the window's reset brings it back. The tooltip is a sentence, so
+         it wraps.
+         https://www.xmlui.org/docs/howto/make-a-long-tooltip-wrap -->
+    <Tooltip maxWidth="44ch" markdown="{window.__bramLimitsStayTip(limits.value, $props.session, nowTick)}">
+      <Button
+        when="{window.__bramLimitsStayOffered(limits.value, $props.session, nowTick, limitsStays)}"
+        label="{window.__bramLimitsStayLabel(limits.value, $props.session)}"
+        size="xs"
+        variant="outlined"
+        onClick="limitsStays = window.__bramLimitsStayChoose(limitsStays, limits.value, $props.session, nowTick)" />
+    </Tooltip>
 
     <Theme maxWidth-ModalDialog="min(640px, 95vw)">
     <ModalDialog

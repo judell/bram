@@ -26522,9 +26522,10 @@ function __bramLimitsPressed(item, nowTick) {
 // those with room, the first in the host's history order (Jon, 2026-12-09:
 // "'most room' is wrong"), not the emptiest. No room anywhere means nothing
 // to do, so no warning.
-window.__bramLimitsSwitchTarget = function (data, session, nowTick) {
+window.__bramLimitsSwitchTarget = function (data, session, nowTick, stays) {
   var item = __bramLimitsReading(data, session);
   if (!item || !__bramLimitsPressed(item, nowTick)) return "";
+  if (__bramLimitsStayed(item, stays, nowTick)) return "";
   // One choice at a time: another model of the same agent is the quick one,
   // so the agent switch waits until it's taken.
   if (window.__bramLimitsModelSwitchTarget(data, session, nowTick)) return "";
@@ -26588,8 +26589,69 @@ window.__bramLimitsSwitchLabel = function (data, session, nowTick) {
   var t = __bramLimitsTightest(p, nowTick);
   return "Switch to " + window.__bramLimitsProviderName(target) + " (" + __bramLimitsPct(t ? t.usedPercent : 0) + " used)";
 };
-window.__bramLimitsFooterColor = function (data, session, nowTick) {
-  return window.__bramLimitsSwitchTarget(data, session, nowTick)
+// limits-stay-with-current-agent: "Stay with Codex" is a choice, not a
+// dismissal of a warning. It holds for the window it was made against (the
+// tightest window's reset time) and only while that window is merely high:
+// a limit or a model cap brings the offer back, since staying is then no
+// real option. Stored per provider, unscoped (the limits are the user's
+// account, shared across Bram windows like the readings), and it expires by
+// itself when the window resets. `stays` is XMLUI state the caller passes.
+var __BRAM_LIMITS_STAY_KEY = "bramLimitsStay";
+function __bramLimitsStayed(item, stays, nowTick) {
+  var s = stays && item && stays[item.provider];
+  if (!s || __bramLimitsLimitedNow(item, nowTick) || __bramLimitsModelCap(item, nowTick)) return false;
+  var w = __bramLimitsTightest(item, nowTick);
+  return !!(w && w.resetsAtMs && s.resetsAtMs === w.resetsAtMs);
+}
+// Whether Stay is on offer: the agent switch is offered for a window that is
+// merely high (not limited, not capped).
+window.__bramLimitsStayOffered = function (data, session, nowTick, stays) {
+  if (!window.__bramLimitsSwitchTarget(data, session, nowTick, stays)) return false;
+  var item = __bramLimitsReading(data, session);
+  return !__bramLimitsLimitedNow(item, nowTick) && !__bramLimitsModelCap(item, nowTick);
+};
+window.__bramLimitsStayLabel = function (data, session) {
+  var item = __bramLimitsReading(data, session);
+  return "Stay with " + window.__bramLimitsProviderName(item && item.provider);
+};
+window.__bramLimitsStayTip = function (data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  var name = window.__bramLimitsProviderName(item && item.provider);
+  var w = __bramLimitsTightest(item, nowTick);
+  var t = w ? window.__bramLimitsTime(w.resetsAtMs, nowTick) : "";
+  return "Keep going with " + name + ". The offer to switch comes back if " + name
+    + " is limited" + (t ? ", or after this window resets at " + t : "") + ".";
+};
+// Var initializer: the stored stays, read once at mount.
+window.__bramLimitsStayRead = function () {
+  try {
+    var raw = window.localStorage.getItem(__BRAM_LIMITS_STAY_KEY);
+    var v = raw ? JSON.parse(raw) : {};
+    return v && typeof v === "object" ? v : {};
+  } catch (e) { return {}; }
+};
+// Click handler: record the stay against the current tightest window, drop
+// stays whose window has reset, store, and return the new state.
+window.__bramLimitsStayChoose = function (stays, data, session, nowTick) {
+  var item = __bramLimitsReading(data, session);
+  var w = __bramLimitsTightest(item, nowTick);
+  var now = Date.now();
+  var next = {};
+  Object.keys(stays || {}).forEach(function (k) {
+    if (stays[k] && stays[k].resetsAtMs > now) next[k] = stays[k];
+  });
+  if (item && w && w.resetsAtMs) next[item.provider] = { resetsAtMs: w.resetsAtMs };
+  try { window.localStorage.setItem(__BRAM_LIMITS_STAY_KEY, JSON.stringify(next)); } catch (e) {}
+  try {
+    window.__bramIframeTrace("limits-stay", {
+      provider: (item && item.provider) || "",
+      resetsAtMs: (w && w.resetsAtMs) || 0,
+    });
+  } catch (e) {}
+  return next;
+};
+window.__bramLimitsFooterColor = function (data, session, nowTick, stays) {
+  return window.__bramLimitsSwitchTarget(data, session, nowTick, stays)
     || window.__bramLimitsModelSwitchTarget(data, session, nowTick) ? "$color-warn-700" : "$textColor-secondary";
 };
 window.__bramLimitsDialogLead = function (refreshing) {

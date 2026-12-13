@@ -434,6 +434,10 @@ struct ServerConfig {
     port: u16,
     #[serde(default = "default_server_path")]
     path: String,
+    // issue-532: paths the project's app writes (`maps/`, `*.json`-style
+    // suffix globs); a change there never reloads the app pane.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    data: Vec<String>,
 }
 
 // Optional shell-startup block. `agent` is the provider (`claude` /
@@ -124247,9 +124251,104 @@ impl GitignoreFilePatterns {
     }
 }
 
+// issue-532: the project's `server.data` entries, in the same two classes
+// (path or prefix, `*.ext`). Unlike the `.gitignore` reader a single segment
+// is a path here. Returns the patterns and how many entries were left out
+// (any other wildcard).
+fn app_data_patterns(entries: &[String]) -> (GitignoreFilePatterns, usize) {
+    let mut out = GitignoreFilePatterns::default();
+    let mut skipped = 0;
+    for raw in entries {
+        let entry = raw.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        if let Some(rest) = entry.strip_prefix("*.") {
+            if !rest.is_empty() && !rest.contains(['*', '/', '\\', '?', '[', '{']) {
+                let suffix = format!(".{}", rest.to_ascii_lowercase());
+                if !out.suffixes.contains(&suffix) {
+                    out.suffixes.push(suffix);
+                }
+                continue;
+            }
+        }
+        if entry.contains(['*', '?', '[', '{']) {
+            skipped += 1;
+            continue;
+        }
+        let path = entry.replace('\\', "/");
+        let path = path.trim_matches('/');
+        if !path.is_empty() && !out.paths.iter().any(|p| p == path) {
+            out.paths.push(path.to_string());
+        }
+    }
+    (out, skipped)
+}
+
+// Read the project's `server.data` and trace what it yielded; the watcher
+// calls this at start and on each config reload.
+fn load_app_data<R: tauri::Runtime>(app: &AppHandle<R>, proj_root: &Path) -> GitignoreFilePatterns {
+    let entries = load_project_config(proj_root)
+        .and_then(|c| c.server)
+        .map(|s| s.data)
+        .unwrap_or_default();
+    let (pats, skipped) = app_data_patterns(&entries);
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "watcher",
+            &format!(
+                "op=app-data paths={} suffixes={} skipped={}",
+                pats.paths.len(),
+                pats.suffixes.len(),
+                skipped
+            ),
+        );
+    }
+    pats
+}
+
 #[cfg(test)]
 mod watcher_noise_tests {
-    use super::{gitignore_file_patterns, watcher_is_runtime_data_file};
+    use super::{
+        app_data_patterns, gitignore_file_patterns, watcher_is_runtime_data_file, ServerConfig,
+    };
+
+    fn data(entries: &[&str]) -> (super::GitignoreFilePatterns, usize) {
+        app_data_patterns(&entries.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn app_data_directory_covers_files_and_tmp_siblings() {
+        let (pats, skipped) = data(&["maps/"]);
+        assert_eq!(skipped, 0);
+        assert!(pats.matches("maps/studio/d-map.json"));
+        assert!(pats.matches("maps/studio/d-map.json.65916.tmp"));
+        assert!(pats.matches("maps\\studio\\d-map.json"));
+        assert!(!pats.matches("README.md"));
+        assert!(!pats.matches("maps-old/a.json"));
+    }
+
+    #[test]
+    fn app_data_suffix_glob_and_left_out_wildcards() {
+        let (pats, skipped) = data(&["*.tmp", " ", "maps/**"]);
+        assert!(pats.matches("a/b.TMP"));
+        assert_eq!(skipped, 1);
+        assert!(!pats.matches("maps/x.json"));
+    }
+
+    #[test]
+    fn server_config_data_is_omitted_when_empty() {
+        let plain: ServerConfig =
+            serde_json::from_str(r#"{"command":"x","port":1,"path":"/"}"#).unwrap();
+        assert!(!serde_json::to_string(&plain).unwrap().contains("data"));
+        let with: ServerConfig =
+            serde_json::from_str(r#"{"command":"x","port":1,"path":"/","data":["maps/"]}"#)
+                .unwrap();
+        assert!(serde_json::to_string(&with)
+            .unwrap()
+            .contains(r#""data":["maps/"]"#));
+    }
 
     #[test]
     fn database_files_and_their_siblings_are_data() {
@@ -125443,6 +125542,9 @@ pub fn run() {
                         ),
                     );
                 }
+                // issue-532: the project's declared app-data paths; re-read on
+                // each config reload below.
+                let mut app_data = load_app_data(&app_handle, &proj_root_path);
                 // issue-342: trailing-edge coalesce for git-status-changed. The
                 // 100ms path was tuned for human-speed atomic saves; a bulk
                 // change to NON-ignored tracked files can still burst, so emit
@@ -126164,6 +126266,7 @@ pub fn run() {
                         trace_dispatch("config-reload", &[]);
                         eprintln!("[project-config] change detected");
                         handle_project_config_reload(&app_handle, &proj_root_path);
+                        app_data = load_app_data(&app_handle, &proj_root_path);
                         continue;
                     }
 
@@ -126238,10 +126341,22 @@ pub fn run() {
                         let is_doc = p.extension().map_or(false, |e| e == "md");
                         !is_doc && tools_pane_paths.iter().any(|tp| p.starts_with(tp))
                     });
+                    // issue-532: a path the app itself writes (`server.data`)
+                    // is in the project but never reloads the pane; the
+                    // git-status dispatch above is unaffected.
+                    let is_app_data = |p: &std::path::PathBuf| {
+                        p.strip_prefix(&proj_root_path)
+                            .map_or(false, |r| app_data.matches(&r.to_string_lossy()))
+                    };
                     let is_in_project_change = event
                         .paths
                         .iter()
-                        .any(|p| p.starts_with(&proj_root_path) && !is_noise(p));
+                        .any(|p| p.starts_with(&proj_root_path) && !is_noise(p) && !is_app_data(p));
+                    let only_app_data = !is_in_project_change
+                        && event
+                            .paths
+                            .iter()
+                            .any(|p| p.starts_with(&proj_root_path) && !is_noise(p));
                     if is_tools_event {
                         trace_dispatch(
                             "tools-pane",
@@ -126250,6 +126365,8 @@ pub fn run() {
                         // Defer the emit; pending_tools_since either starts
                         // the debounce window or resets it on burst writes.
                         pending_tools_since = Some(Instant::now());
+                    } else if only_app_data {
+                        trace_dispatch("skip", &[("reason", "app-data".to_string())]);
                     } else if is_in_project_change {
                         trace_dispatch("right-pane", &[]);
                         eprintln!("[watcher] change detected, emitting right-pane-reload");

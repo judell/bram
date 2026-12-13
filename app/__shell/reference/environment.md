@@ -189,6 +189,9 @@ no app Bram knows about. Bram knows an app in one of two ways:
 
 - **A `server` block in `.bram.json`** (`command`, `port`, `path`, and `cwd`
   if needed). Bram runs the command when it opens and knows the address.
+  If the app saves files into the repo, list those paths in `data`
+  (`"data": ["maps/"]`, or `*.ext`) so its saves don't reload the app pane;
+  git still sees them.
 - **A root `index.html`.** Bram serves it, with nothing to configure.
 
 A `launch.run` command alone gives Bram no address, so it shows no app.

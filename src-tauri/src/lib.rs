@@ -103579,6 +103579,15 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
                     (s, b)
                 }
             },
+            // codex-sessions-suggest-intent: the agent's New session
+            // suggestion. Codex's sandbox refused the loopback POST, so a
+            // Codex agent could not hand over (~/cognitive-tours,
+            // 2026-12-13). Same body and handler as POST /__sessions/suggest,
+            // which creates nothing: the pane opens its dialog pre-filled.
+            "sessions-suggest" => {
+                let (s, _m, b) = handle_sessions_suggest(app, &body_bytes);
+                (s, b)
+            }
             other => (
                 400,
                 format!("{{\"error\":\"unknown route: {}\"}}", other).into_bytes(),

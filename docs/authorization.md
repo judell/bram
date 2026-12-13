@@ -264,13 +264,17 @@ whether the user requested it.
 HTTP callers use the routes in [the API reference](apis.md#3-worklist--authorization).
 Codex lifecycle calls use an intent file containing `{nonce, route, body}`;
 the host returns a matching-nonce result with `ok`, `status`, and
-`result` or `error`. The five dispatched routes are `worklist-resolve`,
-`worklist-mutate`, `worklist-commit`, `worklist-end`, and
-`worklist-misaddressed`. That last one passes only the agent's flags
+`result` or `error`. The six dispatched routes are `worklist-resolve`,
+`worklist-mutate`, `worklist-commit`, `worklist-end`,
+`worklist-misaddressed` and `sessions-suggest`. `worklist-misaddressed`
+passes only the agent's flags
 (`flag`, `flag-chat`, `flag-item`) to `handle_worklist_misaddressed`; the
 resends and `dismiss` are the user's clicks in the pane, so
 `misaddressed_intent_refusal` refuses them here with a 400
-(codex-misaddressed-file-transport).
+(codex-misaddressed-file-transport). `sessions-suggest` calls
+`handle_sessions_suggest` with the HTTP route's body; it grants nothing
+and creates nothing, only asking the pane to open its New session dialog
+pre-filled (codex-sessions-suggest-intent).
 Unknown routes fail; HTTP Drop, clear-landed and plan have no equivalent in
 this dispatcher at the baseline. A successful request delivery is not
 approval. A missing/mismatched result or `ok:false` must be surfaced.

@@ -371,7 +371,8 @@ sentinel, and the auth checks are identical.
    ```
 
    `route` is one of `worklist-resolve`, `worklist-mutate`,
-   `worklist-commit`, `worklist-end`, or `worklist-misaddressed`. `body`
+   `worklist-commit`, `worklist-end`, `worklist-misaddressed`, or
+   `sessions-suggest`. `body`
    matches the HTTP route:
    - `worklist-resolve` — omit, or `{ "ids": [...] }` to filter.
    - `worklist-mutate` — `{ "op": "advance", "ids": [...], "status": "applied" }`
@@ -383,6 +384,13 @@ sentinel, and the auth checks are identical.
      `{ "op": "flag-item", ... }`, as in §Flagging feedback that drifts
      from its item and §Chat that should have been feedback. The resends
      and `dismiss` are the user's clicks and are refused here.
+   - `sessions-suggest` — the body of `POST /__sessions/suggest`
+     (`environment.md` §Suggest a fresh session, step 3).
+
+   **From Codex, a refused loopback connection is the sandbox, not
+   Bram.** `curl: (7) … Couldn't connect` in 0 ms means the sandbox
+   blocked it; Bram is not down. Use the intent file for these routes,
+   and don't tell the user Bram is unavailable.
 
    There is no `issue-close` route: closing is fully automatic on the
    user's next Push. The agent never writes a close intent.

@@ -5926,6 +5926,24 @@ fn latest_tauri_event_response(event_name: &str) -> serde_json::Value {
     }
 }
 
+// doorway-stage-no-startup-reemit: events the pane applies once, so
+// `/__startup-ready` must not re-emit them unmarked.
+fn startup_replay_is_snapshot_only(event_name: &str) -> bool {
+    matches!(event_name, "doorway-stage")
+}
+
+#[cfg(test)]
+mod startup_replay_tests {
+    use super::startup_replay_is_snapshot_only;
+
+    #[test]
+    fn doorway_stage_is_replayed_only_as_a_snapshot() {
+        assert!(startup_replay_is_snapshot_only("doorway-stage"));
+        assert!(!startup_replay_is_snapshot_only("doorway-say"));
+        assert!(!startup_replay_is_snapshot_only("git-status-changed"));
+    }
+}
+
 fn replay_tauri_event_live<R: tauri::Runtime>(
     app: &AppHandle<R>,
     event_name: &str,
@@ -100460,6 +100478,33 @@ fn route_request<R: tauri::Runtime>(
                 "name": event,
                 "replayed": true,
                 "seeded": true,
+            }))
+            .unwrap_or_default();
+            return (200, "application/json; charset=utf-8", body);
+        }
+        // doorway-stage-no-startup-reemit: an event applied once is replayed
+        // only as the marked /__event/latest snapshot, which the pane's
+        // replay-once guard reads. Re-emitting it here arrives unmarked, so
+        // the pane took a stale stage for a live one on every reload
+        // (~/cognitive-tours, 2026-12-13).
+        if startup_replay_is_snapshot_only(&event) {
+            let stored = last_tauri_events_cell()
+                .lock()
+                .ok()
+                .map_or(false, |guard| guard.contains_key(event.as_str()));
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "event-replay-skip",
+                    &format!("kind={} reason=snapshot-only", event),
+                );
+            }
+            let body = serde_json::to_vec(&serde_json::json!({
+                "ok": true,
+                "exists": stored,
+                "name": event,
+                "replayed": false,
+                "snapshotOnly": true,
             }))
             .unwrap_or_default();
             return (200, "application/json; charset=utf-8", body);

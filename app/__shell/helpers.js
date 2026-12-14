@@ -27120,16 +27120,22 @@ window.__bramStackKindExplain = function (kind, provider) {
 // The About dialog's kinds: only those this session's stack holds, so a
 // provider is never told about kinds its reader doesn't produce (Codex's has
 // no memory, attachment or thinking blocks; Provider parity, Jon 2026-11-25).
+// The order is the host's (`KIND_ORDER` in context_stack.rs, which byKind
+// follows), not a copy kept here. One exception: a Claude session always
+// lists pasted screenshots, so the dialog says they count before the first
+// one is pasted (context-about-lists-pasted-images). Only the Claude reader
+// attaches images, so other providers keep the present-only rule.
 window.__bramStackKindGlossary = function (stack) {
   var provider = stack && stack.provider;
-  var present = ((stack && stack.byKind) || []).filter(function (k) { return k.tokens > 0; }).map(function (k) { return k.kind; });
-  return ["harness", "instructions", "memory", "user", "image", "agent", "tool-call", "tool-result", "attachment", "thinking", "compaction-summary"]
-    .filter(function (k) { return present.indexOf(k) >= 0; })
-    .map(function (k) {
-      var title = window.__bramStackKindTitle(k, provider);
-      var explain = window.__bramStackKindExplain(k, provider);
-      return { kind: k, title: title, explain: explain, line: title + ": " + explain, color: window.__bramStackKindColor(k) };
-    });
+  var kinds = ((stack && stack.byKind) || []).filter(function (k) { return k.tokens > 0; }).map(function (k) { return k.kind; });
+  var noImages = provider === "claude" && kinds.indexOf("image") < 0;
+  if (noImages) kinds.splice(kinds.indexOf("user") + 1 || kinds.length, 0, "image");
+  return kinds.map(function (k) {
+    var title = window.__bramStackKindTitle(k, provider);
+    var explain = window.__bramStackKindExplain(k, provider);
+    if (k === "image" && noImages) explain += " None in this session yet.";
+    return { kind: k, title: title, explain: explain, line: title + ": " + explain, color: window.__bramStackKindColor(k) };
+  });
 };
 window.__bramStackKindTitle = function (kind, provider) {
   if (kind === "harness") {

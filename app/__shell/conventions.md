@@ -194,6 +194,7 @@ grant, flag the message as feedback on that item
 ask the user to tick the item and send it again.
 - **Payload shapes, resolve's responses, the per-status iterate rules in full, feedback-draft fallbacks** → read `.claude/bram-reference/worklist-mechanics.md` (§What each button sends; §Feedback payload details).
 - **Recommending Drop / Commit / Start on named items, or "What's my next move?"** → post a plan; read `.claude/bram-reference/worklist-mechanics.md` (§Recommending next steps).
+- **Proposing two or more items from one stretch of work** → shape them to share no files and offer the parallel start as a plan; read `.claude/bram-reference/worklist-mechanics.md` (§Recommending next steps, "Recommending a parallel start").
 - **Routing a change, or a commit left `unowned` residue** → read `.claude/bram-reference/worklist-mechanics.md` (§Routing edits to the right item; §Edits made in chat turns).
 
 ### The claim ends with your turn
@@ -226,9 +227,13 @@ started item also changes a file, commit them together or Drop the other.
 
 ### Delegate well-specified edits by default
 
-When your provider supports subagents (Claude today), hand a started
-item's edits to a subagent on a cheaper model if the draft names the
-files, the change at each site, and how to verify; say so in one line.
+When your provider supports subagents (Claude and Codex today; OpenCode
+and Antigravity when they do), hand a started item's edits to a subagent
+on a cheaper model if the draft names the files, the change at each site,
+and how to verify; say so in one line. Items from one stretch of work
+share no files where the work allows, so one **Start** can fan them out,
+whichever provider you are (§Recommending next steps, "Recommending a
+parallel start").
 Details → read `.claude/bram-reference/worklist-mechanics.md` (§Delegating worklist items to subagents).
 
 ### Transports

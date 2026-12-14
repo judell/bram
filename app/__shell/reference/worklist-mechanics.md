@@ -533,8 +533,10 @@ Parallelize the *work*; serialize the *gates*.
 - **The pane's view.** Running subagents appear as buttons; the user
   activates one to follow its transcript. The roster reads running /
   waiting / finished, and a resumed subagent reads running again
-  (`853176e9`). Only Claude's subagents are shown and bound today, so
-  suggest delegating only when you are Claude.
+  (`853176e9`). The pane shows Claude's and Codex's subagents
+  (`2fc53700`); only Claude's are bound to their items. Delegate whenever
+  your provider can spawn agents; when yours isn't bound, the old advice
+  below stands: commit delegated items together.
 - **Resume with context.** A subagent can be sent a follow-up and keeps
   its context. Send review feedback back to the subagent that did the
   work, not to a fresh one.
@@ -796,9 +798,65 @@ committed, as an `approved:` turn you handle like any Start, and a Drop of
 `a` cancels it. Each `after` id must be begun already or started by an
 earlier step of the same plan, and two starts that share a file need an
 `after` between them. **Post a phased plan only when the user asks for a
-parallel or phased run**; otherwise recommend one phase and let the user
-click the next. Don't ask the user to click each phase of a plan they
-approved.
+parallel or phased run**, or when you are offering a parallel start whose
+items have one forced share (below); otherwise recommend one phase and let
+the user click the next. Don't ask the user to click each phase of a plan
+they approved.
+
+**Recommending a parallel start.** A parallel run is a plan of items under
+one click (`docs/decisions/2026-12-10-plans-are-items-under-one-grant.md`). The agent offers it; the user shouldn't have to
+ask twice for it (Jon, 2026-12-14, after `~/bram-studio` proposed three
+items with two sharing a file, was told "Start one, Commit it, then Start
+the other", had to send "give me optimal parallelization", and then got
+"tick all three and click Start" with no plan behind it).
+
+- **Shape items for a parallel start.** When one stretch of work becomes
+  two or more items, make their `files` disjoint where the work allows: a
+  part gets its own file or page; a shared artifact learns to tolerate the
+  other parts (bram-studio's precompiled bundle checks its source's hash
+  and compiles the source when they differ, so the other items could change
+  their programs without touching `dist/`); a helper every part needs
+  becomes its own item that goes first. Say in chat what kept them apart.
+  When a share is forced, name the file and why, and put the two in one
+  batch. This holds whichever agent you are: the files rule is the host's.
+- **Offer the start as a plan.** After proposing two or more items that
+  share no files, post one `start` step naming all of them, with `why`
+  carrying the batches and the delegation as "Look for delegation" (below)
+  prescribes. Say in chat: tick them all; the gate bar then reads
+  "Recommended: Start a, b, c", and **Do recommended** starts them in one
+  click, one subagent each. One step with no `after` is not a phased plan.
+  A forced share becomes one `after` between that pair in the same plan,
+  and the chat says which pair waits and why: the one case where a phased
+  plan is posted unasked, because the user is shown the shape of the run
+  before clicking.
+- **Reshape on request, as a feedback step.** When items already on the
+  board overlap and the user asks "What's my next move?", offer the
+  reshaping as a `feedback` step on those items, in its own plan since a
+  feedback step can't sit beside a start:
+
+  ```
+  {"summary": "a, b share app/x.js; reshaped, they start together", "steps": [
+    {"verb": "feedback", "ids": ["a", "b"], "text": "Reshape these so they share no files and can start together."}
+  ]}
+  ```
+
+  **Do recommended** sends it as the user's feedback. Reshape, say what
+  changed, then post the start plan.
+- **Every provider makes the offer.** Shaping the items and posting the
+  start plan are the host's mechanisms, so they are the same whichever
+  agent you are. The one-subagent-each line goes with them whenever your
+  provider can run the parts at once: Claude and Codex both can, and both
+  have (Jon, 2026-12-14: "claude code and codex are both demonstrably
+  parallelizable, i've done both"). OpenCode and Antigravity are unknowns
+  to fill in: if yours can spawn agents, make the same offer; if not, post
+  the plan anyway, since one **Start** is still one click, and say the
+  parts will run in order inside your turn. What does differ by provider
+  is in §Delegating worklist items to subagents: the pane shows Claude's
+  and Codex's subagents, and only Claude's are bound to their items.
+- **The line shows only once the items are ticked** (§"The plan line shows
+  only while two or more items are ticked"), so fresh proposals need a tick
+  first; the chat says so. A plan whose items the user never ticks is simply
+  never shown; don't repost it.
 
 **Recommending Resume.** A `{"verb": "resume", "ids": [...]}` step resumes
 items that have begun but aren't `applied`, which is what the row's **Resume**
@@ -871,9 +929,10 @@ Then:
 - that when a subagent asks for direction, you relay the question to the user
   with a recommendation (§Delegating worklist items to subagents).
 
-Make this offer only when the agent answering is one whose subagents Bram
-can show and bind: Claude today. A Codex, OpenCode or Antigravity session
-answers the next move without it.
+Make this offer whenever your provider can run the parts at once: Claude
+and Codex today, OpenCode and Antigravity once they can. A provider that
+can't still answers the next move with the batches, and says the parts
+will run in order inside its turn.
 
 A step a plan can't hold (Start & commit, Push) goes in the chat
 answer as a click to make.

@@ -29004,18 +29004,18 @@ fn session_title_by_id<R: tauri::Runtime>(
 // title (opencode_session_title_from_db); the export tail is the fallback.
 //
 // footer-model-follows-requested-provider (Windows, 2026-11-02): the footer
-// read "ANTIGRAVITY (Fable 5.1)". Antigravity's transcript records carry no
-// model (docs/agent-specimens/antigravity/*.jsonl), so its model is unknown,
-// and a wrong model is worse than none: return empty for its exports rather
-// than whatever a `model` key elsewhere in the file might say. The roster
-// also reports `mainProvider` (the label of the path this model came from) so
-// the pane can refuse a model from another provider's session, which is what
-// active_session_path's freshest-session fallback hands back when the active
-// provider has no session file yet.
+// read "ANTIGRAVITY (Fable 5.1)". agy 1.4.12's transcript records carried no
+// model (docs/agent-specimens/antigravity/transcript-record*.jsonl), and a
+// wrong model is worse than none, so Antigravity's exports answered empty.
+// antigravity-subagents-roster-and-footer-model: agy 1.5.20 names the model
+// on every planner step, and the export carries it as `message.model`
+// (subagent-child-records.jsonl), so the tail read below applies; an export
+// of a 1.4.12 transcript still has no model key and still answers empty. The
+// roster also reports `mainProvider` (the label of the path this model came
+// from) so the pane can refuse a model from another provider's session, which
+// is what active_session_path's freshest-session fallback hands back when
+// the active provider has no session file yet.
 fn main_session_model<R: tauri::Runtime>(app: &AppHandle<R>, session_path: &Path) -> String {
-    if projected_turns_provider_label(session_path) == "antigravity" {
-        return String::new();
-    }
     let is_opencode = opencode_export_dir(app)
         .ok()
         .is_some_and(|dir| is_opencode_export_path(session_path, &dir));
@@ -39740,29 +39740,46 @@ fn antigravity_summary_rows(canonical_root: &str) -> Vec<(String, String, i64)> 
     antigravity_summary_rows_from_db(&path, canonical_root)
 }
 
-fn antigravity_summary_rows_from_db(
-    path: &Path,
-    canonical_root: &str,
-) -> Vec<(String, String, i64)> {
+fn open_antigravity_summaries_db(path: &Path) -> Option<rusqlite::Connection> {
     let read_only =
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
-    let conn = match rusqlite::Connection::open_with_flags(path, read_only) {
-        Ok(conn) => conn,
+    match rusqlite::Connection::open_with_flags(path, read_only) {
+        Ok(conn) => Some(conn),
         Err(_) => {
             // Antigravity removes its WAL sidecars on exit. Immutable mode
             // reads the checkpointed database without requiring those files.
             let uri = format!("file:{}?immutable=1", path.to_string_lossy());
             let flags = read_only | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-            let Ok(conn) = rusqlite::Connection::open_with_flags(uri, flags) else {
-                return Vec::new();
-            };
-            conn
+            rusqlite::Connection::open_with_flags(uri, flags).ok()
         }
+    }
+}
+
+// antigravity-subagents-roster-and-footer-model: agy 1.5.20 runs a subagent
+// as a conversation of its own, with the parent's workspace, so nothing but
+// the summaries row's `parent_conversation_id` sets it apart. Fixtures and
+// older databases may lack the column; read it only when it exists.
+fn antigravity_summaries_have_parent_column(conn: &rusqlite::Connection) -> bool {
+    conn.prepare("SELECT parent_conversation_id FROM conversation_summaries LIMIT 0")
+        .is_ok()
+}
+
+fn antigravity_summary_rows_from_db(
+    path: &Path,
+    canonical_root: &str,
+) -> Vec<(String, String, i64)> {
+    let Some(conn) = open_antigravity_summaries_db(path) else {
+        return Vec::new();
     };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT conversation_id, title, workspace_uris, last_modified_time
+    let parent_column = if antigravity_summaries_have_parent_column(&conn) {
+        "parent_conversation_id"
+    } else {
+        "''"
+    };
+    let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT conversation_id, title, workspace_uris, last_modified_time, {parent_column}
          FROM conversation_summaries ORDER BY last_modified_time DESC",
-    ) else {
+    )) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([], |row| {
@@ -39771,12 +39788,17 @@ fn antigravity_summary_rows_from_db(
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
+            row.get::<_, Option<String>>(4)?.unwrap_or_default(),
         ))
     }) else {
         return Vec::new();
     };
     rows.filter_map(Result::ok)
-        .filter_map(|(id, title, workspaces, modified)| {
+        // A child is its parent's roster row (antigravity_child_rows), never
+        // a session of the project: listed, it reads as a second untitled
+        // session, and newest-wins selection would follow it while it works.
+        .filter(|(_, _, _, _, parent)| parent.is_empty())
+        .filter_map(|(id, title, workspaces, modified, _)| {
             if !session_id_is_safe(&id) {
                 return None;
             }
@@ -39819,6 +39841,145 @@ fn antigravity_summary_rows_from_db(
             Some((id, title, millis))
         })
         .collect()
+}
+
+// A child conversation of an Antigravity parent, from its summaries row.
+#[derive(Clone, Debug, PartialEq)]
+struct AntigravityChildRow {
+    id: String,
+    // `agent_name`: "self" for a subagent of the parent's own type.
+    agent_name: String,
+    // `CASCADE_RUN_STATUS_RUNNING` | `CASCADE_RUN_STATUS_IDLE`: the run state,
+    // which flips within a turn (idle while a background task runs), so it
+    // corroborates completion and never decides it.
+    status: String,
+    not_fully_idle: bool,
+    updated_ms: i64,
+}
+
+fn antigravity_child_rows_from_db(path: &Path, parent_id: &str) -> Vec<AntigravityChildRow> {
+    let Some(conn) = open_antigravity_summaries_db(path) else {
+        return Vec::new();
+    };
+    if !antigravity_summaries_have_parent_column(&conn) {
+        return Vec::new();
+    }
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT conversation_id, agent_name, status, not_fully_idle, last_modified_time
+         FROM conversation_summaries WHERE parent_conversation_id = ?1
+         ORDER BY last_modified_time ASC",
+    ) else {
+        return Vec::new();
+    };
+    let Ok(rows) = stmt.query_map([parent_id], |row| {
+        // Declared `numeric`; agy writes 0 and 1.
+        let not_fully_idle = match row.get::<_, rusqlite::types::Value>(3)? {
+            rusqlite::types::Value::Integer(n) => n != 0,
+            rusqlite::types::Value::Text(t) => t == "1" || t.eq_ignore_ascii_case("true"),
+            _ => false,
+        };
+        Ok(AntigravityChildRow {
+            id: row.get(0)?,
+            agent_name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            status: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            not_fully_idle,
+            updated_ms: antigravity_timestamp_ms(&row.get::<_, String>(4)?),
+        })
+    }) else {
+        return Vec::new();
+    };
+    rows.filter_map(Result::ok)
+        .filter(|row| session_id_is_safe(&row.id))
+        .collect()
+}
+
+fn antigravity_child_rows(parent_id: &str) -> Vec<AntigravityChildRow> {
+    let Some(path) = antigravity_data_dir().map(|p| p.join("conversation_summaries.db")) else {
+        return Vec::new();
+    };
+    antigravity_child_rows_from_db(&path, parent_id)
+}
+
+fn antigravity_conversation_dir(id: &str) -> Option<PathBuf> {
+    Some(
+        antigravity_data_dir()?
+            .join("brain")
+            .join(id)
+            .join(".system_generated"),
+    )
+}
+
+// The parent's spawn record for a child,
+// `brain/<parent>/.system_generated/subagents/<child>.json`, written once at
+// `invoke_subagent`. Its `state` still read SUBAGENT_STATE_ALIVE after the
+// child reported back (specimen `subagent-parent-sidecar.json`), so it labels
+// the row and never finishes it.
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AntigravitySubagentSidecar {
+    subagent_descriptor: AntigravitySubagentDescriptor,
+    spawn_step_index: u64,
+}
+
+#[derive(Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct AntigravitySubagentDescriptor {
+    type_name: String,
+    role: String,
+}
+
+fn antigravity_child_sidecar(parent_id: &str, child_id: &str) -> AntigravitySubagentSidecar {
+    antigravity_conversation_dir(parent_id)
+        .map(|dir| dir.join("subagents").join(format!("{child_id}.json")))
+        .and_then(|path| std::fs::read_to_string(path).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+// The compact transcript carries every step's head, which is where the
+// sender of a message sits; the full one only when the compact is absent.
+fn antigravity_conversation_transcript(id: &str) -> Option<PathBuf> {
+    let logs = antigravity_conversation_dir(id)?.join("logs");
+    let compact = logs.join("transcript.jsonl");
+    if compact.is_file() {
+        return Some(compact);
+    }
+    antigravity_source_transcript_file_and_len(&logs).map(|(path, _)| path)
+}
+
+// A child's last act is `send_message` to its parent, which lands in the
+// parent's transcript as a SYSTEM_MESSAGE whose text carries
+// `sender=<child id> ` (with the trailing space: a background task's notice
+// says `sender=<conversation>/task-N`). That record is the explicit
+// completion, as Claude's <task-notification> is; without it, no finish.
+fn antigravity_parent_heard_from(parent_transcript: &str, child_id: &str) -> bool {
+    let marker = format!("sender={child_id} ");
+    parent_transcript
+        .lines()
+        .filter(|line| line.contains(&marker))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .any(|record| {
+            record.get("type").and_then(|v| v.as_str()) == Some("SYSTEM_MESSAGE")
+                && record
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|c| c.contains(&marker))
+        })
+}
+
+// A message from another conversation, as agy writes it into a
+// SYSTEM_MESSAGE: `[Message] timestamp=… sender=<id> priority=… content=<text>`.
+// The parent's brief to its child arrives this way (the child's step 0), and
+// the child's report to the parent. A sender with a `/` is a background task
+// of the conversation itself, whose notice stays a note.
+fn antigravity_message_from_conversation(text: &str) -> Option<&str> {
+    let rest = text.trim_start().strip_prefix("[Message]")?;
+    let sender = rest.split(" sender=").nth(1)?.split_whitespace().next()?;
+    if sender.is_empty() || sender.contains('/') {
+        return None;
+    }
+    rest.split_once("content=")
+        .map(|(_, content)| content.trim())
 }
 
 fn antigravity_timestamp_ms(value: &str) -> i64 {
@@ -39882,6 +40043,9 @@ fn antigravity_system_message(content: &str) -> &str {
     .or_else(|| content.rfind(OPEN).map(|i| i + OPEN.len()));
     match (open_end, content.rfind(CLOSE)) {
         (Some(start), Some(end)) if start <= end => content[start..end].trim(),
+        // The compact transcript cuts long steps (`truncated_fields`), so a
+        // long message can lose its closing tag; it is still the message.
+        (Some(start), None) => content[start..].trim(),
         _ => content,
     }
 }
@@ -40037,9 +40201,18 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
                 if content.is_empty() {
                     content.push(serde_json::json!({"type":"text","text":"(Antigravity produced an empty planner response)"}));
                 }
-                emit(
-                    serde_json::json!({"type":"assistant","message":{"role":"assistant","content":content,"stop_reason":"end_turn"},"timestamp":stamp}),
-                )?;
+                let mut message = serde_json::json!({"role":"assistant","content":content,"stop_reason":"end_turn"});
+                // agy 1.5.20 names the model on every planner step (1.4.12
+                // did not); `message.model` is where st_session_record_model
+                // looks, so the footer and the chips read it from here.
+                if let Some(model) = record
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .filter(|m| !m.is_empty())
+                {
+                    message["model"] = serde_json::Value::String(model.to_string());
+                }
+                emit(serde_json::json!({"type":"assistant","message":message,"timestamp":stamp}))?;
             }
             "GENERIC" => {
                 let text = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
@@ -40054,7 +40227,17 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
             }
             "SYSTEM_MESSAGE" => {
                 let text = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                emit(antigravity_note(antigravity_system_message(text), &stamp))?;
+                let inner = antigravity_system_message(text);
+                // Another conversation's message is speech: a child's first
+                // turn is its parent's brief, and a parent hears its child's
+                // report. Everything else agy says to itself stays a note.
+                if let Some(message) = antigravity_message_from_conversation(inner) {
+                    emit(
+                        serde_json::json!({"type":"user","message":{"role":"user","content":message},"timestamp":stamp}),
+                    )?;
+                } else {
+                    emit(antigravity_note(inner, &stamp))?;
+                }
             }
             // Its content is agy's summary for the model, which can run to
             // pages. The Transcript above it already holds what it summarizes.
@@ -40078,10 +40261,15 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // Raise the suffix when the projection changes. A session that has finished
 // never changes again, so without a new directory its old export would stay
 // fresh forever. v2: tool results paired, agy's own text as notes; v3: tool
-// calls translated to Claude's names/inputs for Transcript diffs & summaries.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v3";
-const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] =
-    &["antigravity-sessions", "antigravity-sessions-v2"];
+// calls translated to Claude's names/inputs for Transcript diffs & summaries;
+// v4: the planner step's model on the assistant record, and a message from
+// another conversation (a parent's brief, a child's report) as a user turn.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v4";
+const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
+    "antigravity-sessions",
+    "antigravity-sessions-v2",
+    "antigravity-sessions-v3",
+];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
     for dir in ANTIGRAVITY_RETIRED_EXPORT_DIRS {
@@ -40268,6 +40456,192 @@ mod antigravity_transcript_tests {
     use super::{
         antigravity_transcript_jsonl, antigravity_workspace_matches, st_parse_lines_to_turns,
     };
+
+    // antigravity-subagents-roster-and-footer-model: the specimens are the
+    // 2026-12-15 run on agy 1.5.20 (parent 25f3af97…, child 56c15607…).
+    const CHILD_RECORDS: &str =
+        include_str!("../../docs/agent-specimens/antigravity/subagent-child-records.jsonl");
+    const COMPLETION_RECORDS: &str =
+        include_str!("../../docs/agent-specimens/antigravity/subagent-completion-records.jsonl");
+    const PARENT_SIDECAR: &str =
+        include_str!("../../docs/agent-specimens/antigravity/subagent-parent-sidecar.json");
+    const PARENT_ID: &str = "25f3af97-a15c-4ab6-9708-a13421c7f862";
+    const CHILD_ID: &str = "56c15607-80b4-4220-bb0e-a54a535e67ae";
+
+    fn summaries_db_with_a_child() -> std::path::PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "bram-antigravity-child-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(&format!(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT, title TEXT NOT NULL DEFAULT '',
+                workspace_uris TEXT NOT NULL, last_modified_time TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '',
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0
+             );
+             INSERT INTO conversation_summaries VALUES
+               ('{PARENT_ID}', 'Studio on Declare', '[\"file:///p\"]',
+                '2026-12-15 18:38:45.59441+00:00', 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1),
+               ('{CHILD_ID}', '', '[\"file:///p\"]',
+                '2026-12-15 18:45:49.1+00:00', 'CASCADE_RUN_STATUS_IDLE', 'self', '{PARENT_ID}', 1, 0);"
+        ))
+        .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_child_conversation_is_not_a_session_of_the_project() {
+        let db = summaries_db_with_a_child();
+        let rows = super::antigravity_summary_rows_from_db(&db, "/p");
+        assert_eq!(
+            rows.len(),
+            1,
+            "the child's row names a parent, so only the parent lists"
+        );
+        assert_eq!(rows[0].0, PARENT_ID);
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn a_parent_finds_its_children_by_the_summaries_row() {
+        let db = summaries_db_with_a_child();
+        let children = super::antigravity_child_rows_from_db(&db, PARENT_ID);
+        assert_eq!(children.len(), 1);
+        let child = &children[0];
+        assert_eq!(child.id, CHILD_ID);
+        assert_eq!(child.agent_name, "self");
+        assert_eq!(child.status, "CASCADE_RUN_STATUS_IDLE");
+        assert!(!child.not_fully_idle);
+        assert!(super::antigravity_child_rows_from_db(&db, CHILD_ID).is_empty());
+        let _ = std::fs::remove_file(db);
+    }
+
+    #[test]
+    fn a_database_without_the_parent_column_lists_every_row_and_no_children() {
+        let path =
+            std::env::temp_dir().join(format!("bram-antigravity-old-{}.db", uuid::Uuid::new_v4()));
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL, last_modified_time TEXT NOT NULL
+                 );
+                 INSERT INTO conversation_summaries
+                 VALUES ('old-session', 'Old', '[\"file:///p\"]', '2026-10-31 21:17:11+00:00');",
+            )
+            .unwrap();
+        assert_eq!(
+            super::antigravity_summary_rows_from_db(&path, "/p").len(),
+            1
+        );
+        assert!(super::antigravity_child_rows_from_db(&path, "old-session").is_empty());
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn the_parent_hears_from_its_child_through_a_system_message() {
+        // The second specimen record is the parent's step 83.
+        let parent_step = COMPLETION_RECORDS.lines().nth(1).unwrap();
+        assert!(super::antigravity_parent_heard_from(parent_step, CHILD_ID));
+        // The child's own inbox notices name a task, not the child.
+        let task_notice = format!(
+            r#"{{"type":"SYSTEM_MESSAGE","content":"[Message] timestamp=t sender={CHILD_ID}/task-90 priority=p content=done"}}"#
+        );
+        assert!(!super::antigravity_parent_heard_from(
+            &task_notice,
+            CHILD_ID
+        ));
+        // The parent's own spawn step names the child but is no message.
+        let spawn = format!(
+            r#"{{"type":"GENERIC","content":"Created the following subagent: {CHILD_ID} "}}"#
+        );
+        assert!(!super::antigravity_parent_heard_from(&spawn, CHILD_ID));
+        assert!(!super::antigravity_parent_heard_from("", CHILD_ID));
+    }
+
+    #[test]
+    fn the_sidecar_labels_the_child() {
+        let sidecar: super::AntigravitySubagentSidecar =
+            serde_json::from_str(PARENT_SIDECAR).unwrap();
+        assert_eq!(sidecar.subagent_descriptor.type_name, "self");
+        assert_eq!(
+            sidecar.subagent_descriptor.role,
+            "Trace and memoize xmlui-final-note-render-pass"
+        );
+        assert_eq!(sidecar.spawn_step_index, 64);
+        let missing: super::AntigravitySubagentSidecar = serde_json::from_str("{}").unwrap();
+        assert_eq!(missing.subagent_descriptor.role, "");
+    }
+
+    #[test]
+    fn a_child_export_opens_with_the_brief_and_carries_the_model() {
+        let (jsonl, unknown) = antigravity_transcript_jsonl(CHILD_ID, CHILD_RECORDS).unwrap();
+        assert!(unknown.is_empty());
+        let records: Vec<serde_json::Value> = jsonl
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        // Step 0, the parent's message, is the child's first user turn, not a note.
+        assert_eq!(records[0]["type"], "user");
+        let brief = records[0]["message"]["content"].as_str().unwrap();
+        assert!(brief.starts_with("Worklist item: `xmlui-final-note-render-pass`"));
+        assert!(!brief.contains("[Message]"));
+        // The planner step's model rides on the assistant record.
+        assert_eq!(records[1]["type"], "assistant");
+        assert_eq!(
+            records[1]["message"]["model"],
+            "gemini-4-hydrogen-tiered-high"
+        );
+        let export = std::env::temp_dir().join(format!(
+            "bram-antigravity-child-export-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&export, &jsonl).unwrap();
+        assert_eq!(
+            super::st_last_session_model(&export),
+            "gemini-4-hydrogen-tiered-high"
+        );
+        let _ = std::fs::remove_file(export);
+    }
+
+    #[test]
+    fn a_1_4_12_export_still_names_no_model() {
+        let source =
+            include_str!("../../docs/agent-specimens/antigravity/transcript-record-tools.jsonl");
+        let (jsonl, _) = antigravity_transcript_jsonl("old", source).unwrap();
+        let export = std::env::temp_dir().join(format!(
+            "bram-antigravity-old-export-{}.jsonl",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&export, &jsonl).unwrap();
+        assert_eq!(super::st_last_session_model(&export), "");
+        let _ = std::fs::remove_file(export);
+    }
+
+    #[test]
+    fn a_task_notice_stays_a_note_and_a_message_from_a_conversation_is_speech() {
+        assert_eq!(
+            super::antigravity_message_from_conversation(
+                "[Message] timestamp=t sender=abc-123 priority=MESSAGE_PRIORITY_HIGH content=Do the thing\n\nwith care"
+            ),
+            Some("Do the thing\n\nwith care")
+        );
+        assert_eq!(
+            super::antigravity_message_from_conversation(
+                "[Message] timestamp=t sender=abc-123/task-34 priority=p content=Task finished"
+            ),
+            None
+        );
+        assert_eq!(
+            super::antigravity_message_from_conversation("plain system text"),
+            None
+        );
+    }
 
     #[test]
     fn pinned_antigravity_records_project_user_assistant_and_tools() {
@@ -56957,6 +57331,50 @@ fn read_subagent_turns<R: tauri::Runtime>(
         });
         return serde_json::to_vec(&body).map_err(|e| e.to_string());
     }
+    // antigravity-subagents-roster-and-footer-model: the child's export sits
+    // beside its parent's, named for the child. The Sessions list never shows
+    // it, because that list enumerates summaries rows, not export files.
+    if projected_turns_provider_label(&session_path) == "antigravity" {
+        let parent_id = session_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_string();
+        let Some(child) = antigravity_child_rows(&parent_id)
+            .into_iter()
+            .find(|c| c.id == agent_id)
+        else {
+            return empty();
+        };
+        let Some(root) = project_root(Some(app)).and_then(|p| p.canonicalize().ok()) else {
+            return empty();
+        };
+        let Some(export) = antigravity_export_path_for_project(app, &child.id, &root) else {
+            return empty();
+        };
+        let Ok(text) = std::fs::read_to_string(&export) else {
+            return empty();
+        };
+        let mut turns = st_parse_lines_to_turns(&text);
+        project_user_turns(app, &mut turns);
+        apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
+        apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
+        let sidecar = antigravity_child_sidecar(&parent_id, &child.id);
+        let finished = antigravity_conversation_transcript(&parent_id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .is_some_and(|parent_text| antigravity_parent_heard_from(&parent_text, &child.id));
+        let body = serde_json::json!({
+            "sid": parent_id,
+            "agentId": agent_id,
+            "agentType": if sidecar.subagent_descriptor.type_name.is_empty() { child.agent_name } else { sidecar.subagent_descriptor.type_name },
+            "description": sidecar.subagent_descriptor.role,
+            "toolUseId": "",
+            "model": st_last_session_model(&export),
+            "turns": turns,
+            "finished": finished,
+        });
+        return serde_json::to_vec(&body).map_err(|e| e.to_string());
+    }
     // subagent-discovery-workflow-dirs: resolve the agent id across both
     // layouts (flat Task subagents and nested Workflow run dirs).
     let Some(sf) = st_subagent_files(&session_path)
@@ -57289,6 +57707,61 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
                 started_at_ms: md.created().map(to_ms).unwrap_or(updated_at_ms),
                 updated_at_ms,
                 finished_via: if state == "finished" { "idle" } else { "" },
+                ..Default::default()
+            });
+        }
+        agents.sort_by_key(|a| a.started_at_ms);
+        return agents;
+    }
+    // antigravity-subagents-roster-and-footer-model: a child is a conversation
+    // whose summaries row names this parent. Finished when the parent's
+    // transcript holds the child's message (antigravity_parent_heard_from).
+    if projected_turns_provider_label(session_path) == "antigravity" {
+        let parent_id = session_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let parent_text = antigravity_conversation_transcript(parent_id)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .unwrap_or_default();
+        for child in antigravity_child_rows(parent_id) {
+            let Some(path) = antigravity_conversation_transcript(&child.id) else {
+                continue;
+            };
+            let Ok(md) = std::fs::metadata(&path) else {
+                continue;
+            };
+            let updated_at_ms = md.modified().map(to_ms).unwrap_or(child.updated_ms);
+            let heard = antigravity_parent_heard_from(&parent_text, &child.id);
+            let state = st_subagent_state_str(heard, updated_at_ms, now_ms);
+            // The row's idle-and-settled reading agreed with the message both
+            // ways in the specimen run; a disagreement is worth a trace line.
+            let row_settled = child.status.ends_with("_IDLE") && !child.not_fully_idle;
+            if heard != row_settled && bram_trace_enabled() {
+                app.trace(
+                    "subagents",
+                    &format!(
+                        "op=agy-row-disagrees agent={} heard={} status={} not_fully_idle={}",
+                        child.id, heard, child.status, child.not_fully_idle
+                    ),
+                );
+            }
+            let sidecar = antigravity_child_sidecar(parent_id, &child.id);
+            let agent_type = if sidecar.subagent_descriptor.type_name.is_empty() {
+                child.agent_name.clone()
+            } else {
+                sidecar.subagent_descriptor.type_name
+            };
+            agents.push(SubagentState {
+                agent_id: child.id.clone(),
+                agent_type,
+                description: sidecar.subagent_descriptor.role,
+                model: st_last_session_model(&path),
+                state: state.to_string(),
+                finished: state == "finished",
+                started_at_ms: md.created().map(to_ms).unwrap_or(updated_at_ms),
+                updated_at_ms,
+                finished_via: if state == "finished" { "notice" } else { "" },
                 ..Default::default()
             });
         }

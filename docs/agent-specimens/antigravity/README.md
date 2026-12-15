@@ -3,7 +3,12 @@
 Captured from `agy` 1.4.12 on macOS at 120×40 on 2026-10-30, using a
 throwaway git workspace and the signed-in Antigravity account. The simple
 turn used Gemini 3.8 Flash (High). The same version can update itself, so
-these observations apply to 1.4.12 only.
+these observations apply to 1.4.12 only, except the *Subagents* section
+below, captured from 1.5.20 on 2026-12-15. One difference between the two
+versions matters to Bram: 1.5.20 writes `model` on every `PLANNER_RESPONSE`
+record (`gemini-4-neon-high`, `gemini-4-hydrogen-tiered-high`), and 1.4.12
+wrote none, so the footer's model for Antigravity is empty on 1.4.12
+transcripts and named on 1.5.20's.
 
 The terminal driver and renderer are copied from the Codex-aligned Cursor
 capture tools. The `.raw` files are redacted terminal streams, not byte-exact
@@ -45,6 +50,11 @@ files are rendered from those redacted streams.
 | `transcript-record-denied.jsonl` | Transcript record for the denied file write and the model's response |
 | `transcript-record-lifecycle.jsonl` | Transcript record for the completed no-tool lifecycle turn |
 | `transcript-record-tools.jsonl` | Transcript with file write, file edit, and shell tool calls |
+| `subagent-summaries-rows.json` | The parent's and child's `conversation_summaries` rows after the child reported: `parent_conversation_id`, `nesting_depth`, `agent_name`, `status`, `not_fully_idle` (1.5.20, 2026-12-15) |
+| `subagent-parent-spawn-records.jsonl` | The parent's `transcript_full.jsonl` steps 63–65: the `invoke_subagent` call and its arguments, the result naming the child's `conversationId` and `logAbsoluteUri`, and the parent's "Subagent started" response |
+| `subagent-parent-sidecar.json` | The parent's `.system_generated/subagents/<child>.json`: `subagentDescriptor` (`typeName`, `role`), `state`, `spawnStepIndex`, `workspaceUris` |
+| `subagent-child-records.jsonl` | The child's step 0 (the parent's brief as a `SYSTEM_MESSAGE`), its first planner step with `model`, and its last two steps (`send_message` to the parent, the final empty response) |
+| `subagent-completion-records.jsonl` | The parent's inbox file from the child (`sender`, `recipient`, "Message from <role> (self)") and the parent's `SYSTEM_MESSAGE` step 83 that carries it |
 | `rules-and-transport.md` | Which instruction files agy loads, the 24,000-byte rule truncation, the shared always-on budget and its largest-first demotion, `@` mentions in rules, the three convention questions, and loopback curl with and without a command grant (2026-10-31, `antigravity-signature-and-conventions`) |
 | `capture/rule-probes.py` | Lays out the instruction-file probes of `rules-and-transport.md` in a scratch repo |
 | `hooks/hooks.json` | Workspace logger configuration from the relative-path failure probe |
@@ -205,6 +215,39 @@ Tested on agy 1.4.12 on 2026-11-02, on throwaway conversations:
 This is agy's private format, not an interface, so re-check it on upgrades.
 Bram refuses to overwrite a file holding anything but one `title` field.
 
+## Subagents
+
+Watched live in `~/bram-studio` on 2026-12-15 (agy 1.5.20), parent
+`25f3af97…` and child `56c15607…`, 18:35–18:54Z. Raw copies were taken
+before trimming; the specimens are path-neutralised and cut to the fields
+Bram reads.
+
+- **A subagent is a conversation of its own** under `brain/<child id>/`, with
+  the parent's layout (`logs/`, `steps/`, `tasks/`, `messages/` under
+  `.system_generated/`). The summaries row links them: `parent_conversation_id`
+  = parent, `nesting_depth` 1, `agent_name` "self", the parent's
+  `workspace_uris`, and a `conversations/<child id>.db` exists.
+- **The parent records the spawn three ways:** the `invoke_subagent` call
+  (`Model`, `Prompt`, `Role`, `TypeName`, `Workspace`), its result ("Created
+  the following subagent" with the child's `conversationId`), and
+  `subagents/<child>.json`. The sidecar's `state` stayed
+  `SUBAGENT_STATE_ALIVE` after the child finished; it is a spawn record.
+- **The task is plain text.** The child's step 0 is a `SYSTEM_MESSAGE`:
+  `[Message] timestamp=… sender=<parent id> priority=… content=<brief>`. The
+  same brief is the first file in the child's inbox ("Message from Parent
+  Agent"). Inbox files are consumed into the transcript; `read.json` lists
+  the delivered ids.
+- **Completion is explicit, in the parent.** The child's last act is
+  `send_message`; the parent's inbox gets a file with `sender` = child id and
+  title "Message from <role> (self)", and the parent's transcript gets a
+  `SYSTEM_MESSAGE` with `sender=<child id>`. The parent woke to running on
+  it with no user turn.
+- **`status` is run state.** The child's row read `CASCADE_RUN_STATUS_IDLE`
+  at 18:43 while it waited on a background task, `…RUNNING` at 18:44, and
+  idle with `not_fully_idle` 0 after its report (the working parent kept 1).
+- **Background tasks** post `sender=<conversation>/task-N` notices into the
+  conversation's own inbox and transcript; those are not children.
+
 ## Seams
 
 | Seam | Antigravity CLI | Evidence |
@@ -220,7 +263,8 @@ Bram refuses to overwrite a file holding anything but one `title` field.
 | Turn state (OSC 7501) | With `AGY_CLI_OSC7501=on`: `state=working\|done\|idle:app=antigravity`. A completed turn ends at `done`, an interrupted one at `idle`. Launch reports `blocked:kind=auth` first, and the folder-trust dialog `blocked:kind=permission`. Without the variable, only the `7501;?` query | `osc7501-turns.md` |
 | Menus | `/hooks`, `/resume` conversation list, file approvals, four-choice command approval | `hooks-view.txt`, `renamed-session-list.txt`, `approval.txt`, `tool-write-approval.txt`, `tool-edit-approval.txt`, `tool-shell-approval.txt`, `command-approval.txt` (`permission-prompt.txt` is a working screen) |
 | Screen states | Trust prompt, idle composer, generating, first Ctrl-C hint | corresponding `.txt` screens |
-| Model and version | Gemini 3.8 Flash (High), agy 1.4.12 | `idle-composer.txt`, `version.txt`, `hooks/payloads/SessionStart.jsonl` |
+| Model and version | Gemini 3.8 Flash (High), agy 1.4.12; 1.5.20 names the model on each `PLANNER_RESPONSE` | `idle-composer.txt`, `version.txt`, `hooks/payloads/SessionStart.jsonl`, `subagent-child-records.jsonl` |
+| Subagents | `invoke_subagent` starts a child conversation linked by `parent_conversation_id`; the brief is the child's step 0; the child's `send_message` lands in the parent as a `SYSTEM_MESSAGE` (see *Subagents*) | `subagent-*.json`, `subagent-*.jsonl` |
 | ACP | No ACP subcommand in help; not independently probed | `help.txt` |
 | Instructions | `AGENTS.md`, `GEMINI.md`, and `.agents/rules/*.md` with `trigger: always_on` frontmatter; a rule without it is rejected. Each rule is cut silently past 24,000 bytes after its frontmatter. Always-on text shares about 60,000 bytes, and past it the largest rule goes first. No `@` mention in a rule was expanded | `rules-and-transport.md` |
 | Agent → Bram channel | Loopback curl works (no network sandbox as Bram launches agy), behind agy's own "command" permission; a prefix grant doesn't cover a chained command | `rules-and-transport.md` |

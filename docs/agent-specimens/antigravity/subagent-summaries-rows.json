@@ -1,0 +1,42 @@
+[
+  {
+    "conversation_id": "25f3af97-a15c-4ab6-9708-a13421c7f862",
+    "title": "Studio on Declare: follow-ups after the header, profiles and fixes",
+    "preview": "Studio on Declare: follow-ups after the header, profiles and fixes",
+    "step_count": 92,
+    "last_modified_time": "2026-12-15 18:46:40.101553+00:00",
+    "workspace_uris": "[\"file://<workspace>\"]",
+    "status": "CASCADE_RUN_STATUS_IDLE",
+    "source": "",
+    "project_id": "default-cli-project",
+    "agent_name": "",
+    "parent_conversation_id": "",
+    "nesting_depth": 0,
+    "not_fully_idle": 0,
+    "killed": 0,
+    "last_user_input_time": "2026-12-15 18:37:38.119117+00:00",
+    "last_user_input_step_index": 66,
+    "app_data_dir": "antigravity-cli",
+    "group_id": ""
+  },
+  {
+    "conversation_id": "56c15607-80b4-4220-bb0e-a54a535e67ae",
+    "title": "",
+    "preview": "",
+    "step_count": 107,
+    "last_modified_time": "2026-12-15 18:45:53.836118+00:00",
+    "workspace_uris": "[\"file://<workspace>\"]",
+    "status": "CASCADE_RUN_STATUS_IDLE",
+    "source": "",
+    "project_id": "default-cli-project",
+    "agent_name": "self",
+    "parent_conversation_id": "25f3af97-a15c-4ab6-9708-a13421c7f862",
+    "nesting_depth": 1,
+    "not_fully_idle": 0,
+    "killed": 0,
+    "last_user_input_time": "0001-01-01 00:00:00+00:00",
+    "last_user_input_step_index": -1,
+    "app_data_dir": "antigravity-cli",
+    "group_id": ""
+  }
+]

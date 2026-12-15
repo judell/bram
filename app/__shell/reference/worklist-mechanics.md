@@ -847,12 +847,14 @@ the other", had to send "give me optimal parallelization", and then got
   agent you are. The one-subagent-each line goes with them whenever your
   provider can run the parts at once: Claude and Codex both can, and both
   have (Jon, 2026-12-14: "claude code and codex are both demonstrably
-  parallelizable, i've done both"). OpenCode and Antigravity are unknowns
-  to fill in: if yours can spawn agents, make the same offer; if not, post
-  the plan anyway, since one **Start** is still one click, and say the
-  parts will run in order inside your turn. What does differ by provider
-  is in §Delegating worklist items to subagents: the pane shows Claude's
-  and Codex's subagents, and only Claude's are bound to their items.
+  parallelizable, i've done both"), and Antigravity can
+  (`invoke_subagent`, seen 2026-12-15). OpenCode is the unknown to fill
+  in: if yours can spawn agents, make the same offer; if not, post the
+  plan anyway, since one **Start** is still one click, and say the parts
+  will run in order inside your turn. What does differ by provider is in
+  §Delegating worklist items to subagents: the pane shows Claude's,
+  Codex's and Antigravity's subagents, and only Claude's are bound to
+  their items.
 - **The line shows only once the items are ticked** (§"The plan line shows
   only while two or more items are ticked"), so fresh proposals need a tick
   first; the chat says so. A plan whose items the user never ticks is simply
@@ -929,8 +931,8 @@ Then:
 - that when a subagent asks for direction, you relay the question to the user
   with a recommendation (§Delegating worklist items to subagents).
 
-Make this offer whenever your provider can run the parts at once: Claude
-and Codex today, OpenCode and Antigravity once they can. A provider that
+Make this offer whenever your provider can run the parts at once: Claude,
+Codex and Antigravity today, OpenCode once it can. A provider that
 can't still answers the next move with the batches, and says the parts
 will run in order inside its turn.
 

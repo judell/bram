@@ -227,8 +227,8 @@ started item also changes a file, commit them together or Drop the other.
 
 ### Delegate well-specified edits by default
 
-When your provider supports subagents (Claude and Codex today; OpenCode
-and Antigravity when they do), hand a started item's edits to a subagent
+When your provider supports subagents (Claude, Codex and Antigravity
+today; OpenCode when it does), hand a started item's edits to a subagent
 on a cheaper model if the draft names the files, the change at each site,
 and how to verify; say so in one line. Items from one stretch of work
 share no files where the work allows, so one **Start** can fan them out,

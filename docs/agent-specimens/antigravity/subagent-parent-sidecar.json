@@ -1,0 +1,12 @@
+{
+  "conversationId": "56c15607-80b4-4220-bb0e-a54a535e67ae",
+  "subagentDescriptor": {
+    "typeName": "self",
+    "role": "Trace and memoize xmlui-final-note-render-pass"
+  },
+  "state": "SUBAGENT_STATE_ALIVE",
+  "spawnStepIndex": 64,
+  "workspaceUris": [
+    "file://<workspace>"
+  ]
+}

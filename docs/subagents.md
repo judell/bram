@@ -1,8 +1,8 @@
 # Subagent transcripts
 
 How Bram shows a subagent's transcript, and what OpenCode needs to get the
-same treatment. Claude's and Codex's subagents appear today. The choice of how
-to find Codex and OpenCode children is recorded in
+same treatment. Claude's, Codex's and Antigravity's subagents appear today.
+The choice of how to find Codex, OpenCode and Antigravity children is recorded in
 [`decisions/2026-10-30-subagent-transcript-provider-discovery.md`](decisions/2026-10-30-subagent-transcript-provider-discovery.md);
 this doc covers everything around it.
 
@@ -18,25 +18,32 @@ child's activity is never the main session's activity.
 
 ## The provider seam
 
-| | Claude (shipped) | Codex (shipped) | OpenCode (gap) |
-|---|---|---|---|
-| Where the child is | `<sid>/subagents/agent-<id>.jsonl`, or under `workflows/wf_*/` | its own rollout in `~/.codex/sessions/<y>/<m>/<d>/` | a row in `session_v2` |
-| Link to parent | the directory | `parent_thread_id` in `session_meta` | `parent_id` |
-| Child's id | `agent-<id>` | `id` (its `session_id` is the **parent's**) | the row's `id` |
-| Label | `.meta.json`: `agentType`, `description`, `toolUseId` | `agent_path`, `agent_nickname` | `agent`, `title` |
-| Link to the dispatching call | `toolUseId` | the parent's `spawn_agent` call (join not worked out) | the `subagent` tool's `metadata.sessionID` |
-| Completion | `<task-notification>` in the parent | none: `task_complete` ends a turn, so idle stands in for finished | child's `idle_outcome`, and the parent's `<subagent … state="completed">` result |
-| Evidence | `st_subagent_files` | [`codex` specimens](agent-specimens/codex/README.md), rollouts `01a18d7d…` and `01a18ddf…` | [`opencode` specimens](agent-specimens/opencode/README.md) |
+| | Claude (shipped) | Codex (shipped) | Antigravity (shipped) | OpenCode (gap) |
+|---|---|---|---|---|
+| Where the child is | `<sid>/subagents/agent-<id>.jsonl`, or under `workflows/wf_*/` | its own rollout in `~/.codex/sessions/<y>/<m>/<d>/` | its own conversation under `~/.gemini/antigravity-cli/brain/<id>/`, the parent's layout | a row in `session_v2` |
+| Link to parent | the directory | `parent_thread_id` in `session_meta` | `parent_conversation_id` in `conversation_summaries.db` (`nesting_depth` 1) | `parent_id` |
+| Child's id | `agent-<id>` | `id` (its `session_id` is the **parent's**) | its `conversation_id` | the row's `id` |
+| Label | `.meta.json`: `agentType`, `description`, `toolUseId` | `agent_path`, `agent_nickname` | the parent's `.system_generated/subagents/<child>.json`: `subagentDescriptor.role`, `typeName` | `agent`, `title` |
+| Link to the dispatching call | `toolUseId` | the parent's `spawn_agent` call (join not worked out) | the parent's `invoke_subagent` result names the child's `conversationId`; the sidecar's `spawnStepIndex` | the `subagent` tool's `metadata.sessionID` |
+| Task | the first user turn | encrypted in `spawn_agent` | the child's step 0, a `SYSTEM_MESSAGE` with `sender=<parent>` and the brief in `content=` | the first user turn |
+| Completion | `<task-notification>` in the parent | none: `task_complete` ends a turn, so idle stands in for finished | the child's `send_message`: a `SYSTEM_MESSAGE` in the parent with `sender=<child id>` | child's `idle_outcome`, and the parent's `<subagent … state="completed">` result |
+| Evidence | `st_subagent_files` | [`codex` specimens](agent-specimens/codex/README.md), rollouts `01a18d7d…` and `01a18ddf…` | [`antigravity` specimens](agent-specimens/antigravity/README.md#subagents), conversations `25f3af97…` and `56c15607…` (2026-12-15, agy 1.5.20) | [`opencode` specimens](agent-specimens/opencode/README.md) |
 
 A specimen is not proof of behaviour on a real project: this machine's
 OpenCode database had no child rows on 2026-10-30, so the OpenCode column rests
-on one captured run (2.1.4). Cursor and Antigravity are out of scope here.
+on one captured run (2.1.4). The Antigravity column comes from a real
+delegation on a real project, watched live. Cursor is out of scope here.
 
 ## Where the code is provider-specific
 
-`read_subagent_roster` and `read_subagent_turns` branch on the provider: Codex
-goes through `codex_child_rollouts`, everything else through the Claude path
-below. OpenCode still needs its own branch. The Claude path's assumptions:
+`st_gather_subagent_rows` (the roster) and `read_subagent_turns` branch on the
+provider: Codex goes through `codex_child_rollouts`, Antigravity through
+`antigravity_child_rows` (the summaries rows naming the parent) and the
+existing export of the child's transcript, everything else through the Claude
+path below. The session list excludes Antigravity children in
+`antigravity_summary_rows_from_db`, the one reader behind every consumer, the
+way `codex_session_is_subagent` does for Codex. OpenCode still needs its own
+branch. The Claude path's assumptions:
 
 - **`st_subagent_files`** finds children by walking the directory from
   `st_session_subagents_dir`, which is the sidecar layout. For a Codex or
@@ -84,6 +91,16 @@ Only explicit evidence sets `finished`. A failed read yields `waiting`, never a
 false completion. Keep that rule for the new providers:
 
 - **OpenCode** has explicit evidence on the child row (`idle_outcome`).
+- **Antigravity has explicit evidence in the parent.** A child ends with
+  `send_message` to its parent, and the parent's transcript gets a
+  `SYSTEM_MESSAGE` whose text carries `sender=<child id>`
+  (`antigravity_parent_heard_from`); the parent wakes to running on it with no
+  user turn. The summaries row's `status` is run state, not completion: it
+  read idle mid-turn while the child waited on a background task. After the
+  report it reads idle with `not_fully_idle` 0, which the roster traces as
+  corroboration (`op=agy-row-disagrees` when it doesn't agree) and never uses
+  as the verdict. The parent's `subagents/<child>.json` sidecar kept
+  `SUBAGENT_STATE_ALIVE` after the report, so it labels and never finishes.
 - **Codex has no such evidence, so it uses idle.** `task_complete` ends a turn,
   not the child: a `followup_task` from the parent opens another, and 0.166.0 has
   no close tool. `codex_child_is_idle` reads the last turn record, and an idle
@@ -266,8 +283,15 @@ separate path.
 ## Open
 
 - How to join a Codex child to its `spawn_agent` call, for the inline peek.
+  An Antigravity child could be joined through its parent's `invoke_subagent`
+  result, which names the child's `conversationId`; not done yet.
 - How OpenCode child transcripts get exported, and how the host learns they
-  changed.
+  changed. OpenCode is the one provider still without a roster branch: this
+  machine's database has shown no child rows, so there is no live run to
+  build against.
+- Antigravity children reach the roster on the spine's tick
+  (`SUBAGENT_SPINE_TICK_MS`), not on a file event: the parent's watcher runs
+  only during the parent's turn, and a child works while the parent is idle.
 - Whether prompt sweeps should cover Codex and OpenCode children. Unsettled
   until the `no-key-match` cause is known.
 - Dimming Commit and Drop during delegated work

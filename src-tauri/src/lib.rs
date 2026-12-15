@@ -8945,7 +8945,10 @@ mod login_switch_offer_tests {
 
 #[cfg(test)]
 mod terminal_attention_login_tests {
-    use super::{pane_input_blocking_prompt, terminal_attention_prompt_shape, SessionProvider};
+    use super::{
+        pane_input_blocking_prompt, prompt_shape_for_provider, terminal_attention_prompt_shape,
+        SessionProvider,
+    };
 
     // Claude Code 2.1.310, logged out (empty CLAUDE_CONFIG_DIR), ANSI-stripped
     // under a 120x40 PTY, 2026-10-24. Whitespace is irrelevant to matching.
@@ -9021,6 +9024,33 @@ mod terminal_attention_login_tests {
         assert_eq!(
             pane_input_blocking_prompt(AGY_LOGGED_OUT, Some(SessionProvider::Claude)),
             None
+        );
+    }
+
+    // terminal-attention-slash-panel-claude-only: Antigravity's footer after
+    // an ordinary reply is the slash-panel marker, so the shape counts only
+    // under Claude, whose /status panel it was written for.
+    #[test]
+    fn antigravitys_resting_footer_is_not_a_claude_panel() {
+        let resting = "Done. The two items are applied and the tests pass. \
+            ──────────────────────────────────────── > \
+            ──────────────────────────────────────── \
+            esc to cancel                              Gemini 4 Neon · high";
+        assert_eq!(
+            terminal_attention_prompt_shape(resting),
+            Some("slash-panel")
+        );
+        assert_eq!(
+            prompt_shape_for_provider(resting, Some(SessionProvider::Antigravity)),
+            None
+        );
+        assert_eq!(
+            prompt_shape_for_provider(resting, Some(SessionProvider::Opencode)),
+            None
+        );
+        assert_eq!(
+            prompt_shape_for_provider(resting, Some(SessionProvider::Claude)),
+            Some("slash-panel")
         );
     }
 }
@@ -62479,8 +62509,15 @@ fn opencode_only_prompt_shape(shape: &str) -> bool {
 }
 
 // The live provider decides which agent-only shapes count. The rest (folder
-// trust, slash-panel, claude-login) count under any agent, as they always
-// have.
+// trust, claude-login) count under any agent, as they always have.
+//
+// terminal-attention-slash-panel-claude-only: slash-panel's one marker is
+// the "esc to cancel" footer of Claude's /status panel, and Antigravity
+// draws the same words beside its model name on every screen but the bare
+// idle composer, including the one it rests on after a turn ends (this
+// repo's trace, 2026-12-15: op=end via=osc7501 at 20:03:52Z, op=fire
+// shape=slash-panel at 20:04:03Z, "Claude has a panel open" with no panel).
+// So the shape counts only under Claude, like the Codex and OpenCode ones.
 fn prompt_shape_for_provider(
     stripped_tail: &str,
     provider: Option<SessionProvider>,
@@ -62492,6 +62529,8 @@ fn prompt_shape_for_provider(
             provider == Some(SessionProvider::Opencode)
         } else if shape.starts_with("antigravity-") {
             provider == Some(SessionProvider::Antigravity)
+        } else if *shape == "slash-panel" {
+            provider == Some(SessionProvider::Claude)
         } else {
             true
         }

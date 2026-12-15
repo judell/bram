@@ -7412,9 +7412,17 @@ pub fn compaction_points_route<R: tauri::Runtime>(
 }
 
 /// Shipped per-provider compaction points, used when this project has none
-/// measured and the provider records no window. None for OpenCode and
-/// Antigravity.
-pub const SHIPPED_COMPACTION_POINT: &[(&str, u64)] = &[("claude", 967_000), ("codex", 253_000)];
+/// measured and the provider records no window. Claude's and Codex's are
+/// measured ceilings. Antigravity and OpenCode detect no compactions, so
+/// theirs is the 1M window of the models each has run (Gemini 4 neon and
+/// hydrogen; OpenCode's seaglass-alpha-free), per the models.dev catalog
+/// OpenCode caches (compaction-fallbacks-antigravity-opencode).
+pub const SHIPPED_COMPACTION_POINT: &[(&str, u64)] = &[
+    ("claude", 967_000),
+    ("codex", 253_000),
+    ("antigravity", 1_000_000),
+    ("opencode", 1_000_000),
+];
 
 pub const SUGGEST_SHARE_DEFAULT: u8 = 40;
 

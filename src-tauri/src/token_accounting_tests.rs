@@ -2777,8 +2777,21 @@ fn suggest_window_beats_ceiling_beats_default_beats_none() {
         (101_200, SuggestBasisKind::Default)
     );
 
-    // Nothing: no suggestion.
+    // compaction-fallbacks-antigravity-opencode: the providers that never
+    // compact still resolve a shipped default.
     let r = resolve_suggest(None, None, "opencode", "m", Some(&pts), None, &fb);
+    assert_eq!(
+        (r.tokens, r.basis.kind),
+        (400_000, SuggestBasisKind::Default)
+    );
+    let r = resolve_suggest(None, None, "antigravity", "m", None, None, &fb);
+    assert_eq!(
+        (r.tokens, r.basis.kind),
+        (400_000, SuggestBasisKind::Default)
+    );
+
+    // Nothing: a provider the fallback map doesn't know gets no suggestion.
+    let r = resolve_suggest(None, None, "cursor", "m", Some(&pts), None, &fb);
     assert_eq!((r.tokens, r.basis.kind), (0, SuggestBasisKind::None));
     assert_eq!(r.basis.share, 40);
 }

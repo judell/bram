@@ -436,6 +436,24 @@
                 onDidChange="(v) => saveSettings.execute(window.__bramCompactionFallbackPatch(settingsValue, 'codex', v))" />
               <Text width="*" value="Codex, thousands of tokens (shipped: 253; Codex usually records its own window, which wins)" />
             </HStack>
+            <HStack gap="$space-3" verticalAlignment="center">
+              <NumberBox
+                width="110px"
+                integersOnly="{true}"
+                minValue="{0}"
+                initialValue="{window.__bramCompactionFallbackSetting(settingsValue, 'antigravity')}"
+                onDidChange="(v) => saveSettings.execute(window.__bramCompactionFallbackPatch(settingsValue, 'antigravity', v))" />
+              <Text width="*" value="Antigravity, thousands of tokens (shipped: 1000, the window of the Gemini 4 models; Antigravity records no compaction)" />
+            </HStack>
+            <HStack gap="$space-3" verticalAlignment="center">
+              <NumberBox
+                width="110px"
+                integersOnly="{true}"
+                minValue="{0}"
+                initialValue="{window.__bramCompactionFallbackSetting(settingsValue, 'opencode')}"
+                onDidChange="(v) => saveSettings.execute(window.__bramCompactionFallbackPatch(settingsValue, 'opencode', v))" />
+              <Text width="*" value="OpenCode, thousands of tokens (shipped: 1000; OpenCode's models vary, so set this to the window of the one you run)" />
+            </HStack>
           </VStack>
         </ExpandableItem>
         <!-- provider-session-pair-offer: a Switch, not a fourth checkbox,

@@ -33419,14 +33419,29 @@ mod agent_startup_policy_tests {
             view["sessions"]["compactionPointByProvider"]["codex"],
             253000
         );
+        // compaction-fallbacks-antigravity-opencode: every provider ships one.
+        assert_eq!(
+            view["sessions"]["compactionPointByProvider"]["antigravity"],
+            1000000
+        );
+        assert_eq!(
+            view["sessions"]["compactionPointByProvider"]["opencode"],
+            1000000
+        );
         assert_eq!(view["sessions"]["suggestResolved"]["share"], 40);
         assert_eq!(
             view["sessions"]["suggestResolved"]["providers"]["claude"]["tokens"],
             386800
         );
+        // compaction-fallbacks-antigravity-opencode: the shipped default
+        // resolves for the providers that never compact.
         assert_eq!(
             view["sessions"]["suggestResolved"]["providers"]["opencode"]["kind"],
-            "none"
+            "default"
+        );
+        assert_eq!(
+            view["sessions"]["suggestResolved"]["providers"]["antigravity"]["tokens"],
+            400000
         );
 
         let existing = serde_json::json!({
@@ -33516,14 +33531,14 @@ mod agent_startup_policy_tests {
                 "suggestAtContextShare": 40,
                 "suggestAtContextTokens": null,
                 "suggestAtContextLegacy": false,
-                "compactionPointByProvider": { "claude": 967000, "codex": 253000 },
+                "compactionPointByProvider": { "claude": 967000, "codex": 253000, "antigravity": 1000000, "opencode": 1000000 },
                 "suggestResolved": {
                     "share": 40,
                     "providers": {
                         "claude": { "tokens": 386800, "kind": "default", "point": 967000, "byModel": {} },
                         "codex": { "tokens": 101200, "kind": "default", "point": 253000, "byModel": {} },
-                        "opencode": { "tokens": 0, "kind": "none", "point": 0, "byModel": {} },
-                        "antigravity": { "tokens": 0, "kind": "none", "point": 0, "byModel": {} }
+                        "opencode": { "tokens": 400000, "kind": "default", "point": 1000000, "byModel": {} },
+                        "antigravity": { "tokens": 400000, "kind": "default", "point": 1000000, "byModel": {} }
                     }
                 }
             },

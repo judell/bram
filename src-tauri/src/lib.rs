@@ -39766,8 +39766,15 @@ fn open_antigravity_summaries_db(path: &Path) -> Option<rusqlite::Connection> {
 // the summaries row's `parent_conversation_id` sets it apart. Fixtures and
 // older databases may lack the column; read it only when it exists.
 fn antigravity_summaries_have_parent_column(conn: &rusqlite::Connection) -> bool {
-    conn.prepare("SELECT parent_conversation_id FROM conversation_summaries LIMIT 0")
-        .is_ok()
+    antigravity_summaries_has_column(conn, "parent_conversation_id")
+}
+
+// `name` is one of this file's own column literals, never input.
+fn antigravity_summaries_has_column(conn: &rusqlite::Connection, name: &str) -> bool {
+    conn.prepare(&format!(
+        "SELECT {name} FROM conversation_summaries LIMIT 0"
+    ))
+    .is_ok()
 }
 
 fn antigravity_summary_rows_from_db(
@@ -39860,7 +39867,19 @@ struct AntigravityChildRow {
     // corroborates completion and never decides it.
     status: String,
     not_fully_idle: bool,
+    // antigravity-subagent-stopped-on-restart: agy's `killed` column, set by
+    // `manage_subagents` (not yet seen set: every row read 0 on 2026-12-15).
+    killed: bool,
     updated_ms: i64,
+}
+
+// Declared `numeric`; agy writes 0 and 1.
+fn antigravity_numeric_flag(value: rusqlite::types::Value) -> bool {
+    match value {
+        rusqlite::types::Value::Integer(n) => n != 0,
+        rusqlite::types::Value::Text(t) => t == "1" || t.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
 }
 
 fn antigravity_child_rows_from_db(path: &Path, parent_id: &str) -> Vec<AntigravityChildRow> {
@@ -39870,25 +39889,25 @@ fn antigravity_child_rows_from_db(path: &Path, parent_id: &str) -> Vec<Antigravi
     if !antigravity_summaries_have_parent_column(&conn) {
         return Vec::new();
     }
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT conversation_id, agent_name, status, not_fully_idle, last_modified_time
+    let killed_column = if antigravity_summaries_has_column(&conn, "killed") {
+        "killed"
+    } else {
+        "0"
+    };
+    let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT conversation_id, agent_name, status, not_fully_idle, last_modified_time, {killed_column}
          FROM conversation_summaries WHERE parent_conversation_id = ?1
          ORDER BY last_modified_time ASC",
-    ) else {
+    )) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([parent_id], |row| {
-        // Declared `numeric`; agy writes 0 and 1.
-        let not_fully_idle = match row.get::<_, rusqlite::types::Value>(3)? {
-            rusqlite::types::Value::Integer(n) => n != 0,
-            rusqlite::types::Value::Text(t) => t == "1" || t.eq_ignore_ascii_case("true"),
-            _ => false,
-        };
         Ok(AntigravityChildRow {
             id: row.get(0)?,
             agent_name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
             status: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            not_fully_idle,
+            not_fully_idle: antigravity_numeric_flag(row.get(3)?),
+            killed: antigravity_numeric_flag(row.get(5)?),
             updated_ms: antigravity_timestamp_ms(&row.get::<_, String>(4)?),
         })
     }) else {
@@ -39971,6 +39990,60 @@ fn antigravity_parent_heard_from(parent_transcript: &str, child_id: &str) -> boo
                     .and_then(|v| v.as_str())
                     .is_some_and(|c| c.contains(&marker))
         })
+}
+
+// antigravity-subagent-stopped-on-restart: a restart of agy's server stops
+// every subagent and background task, and the parent hears it as a
+// SYSTEM_MESSAGE from `sender=system` ("[Notice] All your subagents and
+// background tasks have been stopped due to server restart …", 2026-12-15
+// 19:42:45Z, parent 009b97f0…). No child writes anything, so without this
+// the row would wait forever. The latest such notice's time.
+const ANTIGRAVITY_RESTART_NOTICE: &str = "have been stopped due to server restart";
+
+fn antigravity_parent_restart_stopped_ms(parent_transcript: &str) -> Option<i64> {
+    parent_transcript
+        .lines()
+        .filter(|line| line.contains("sender=system ") && line.contains(ANTIGRAVITY_RESTART_NOTICE))
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|record| {
+            record.get("type").and_then(|v| v.as_str()) == Some("SYSTEM_MESSAGE")
+                && record
+                    .get("content")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|c| {
+                        c.contains("sender=system ") && c.contains(ANTIGRAVITY_RESTART_NOTICE)
+                    })
+        })
+        .filter_map(|record| {
+            record
+                .get("created_at")
+                .and_then(|v| v.as_str())
+                .map(antigravity_timestamp_ms)
+                .filter(|ms| *ms > 0)
+        })
+        .max()
+}
+
+// Why an Antigravity child is finished, or None while it isn't: its report
+// in the parent ("notice"), agy's `killed` flag ("killed"), or a server
+// restart after its last write ("restart"). A revived child writes again,
+// so its transcript time passes the restart and it reads running until it
+// reports. One rule for the roster row and the child's transcript view.
+fn antigravity_child_finished_via(
+    heard: bool,
+    killed: bool,
+    restart_stopped_ms: Option<i64>,
+    updated_at_ms: i64,
+) -> Option<&'static str> {
+    if heard {
+        Some("notice")
+    } else if killed {
+        Some("killed")
+    } else if restart_stopped_ms.is_some_and(|restart| updated_at_ms <= restart) {
+        Some("restart")
+    } else {
+        None
+    }
 }
 
 // A message from another conversation, as agy writes it into a
@@ -40487,16 +40560,112 @@ mod antigravity_transcript_tests {
                 status TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '',
                 parent_conversation_id TEXT NOT NULL DEFAULT '',
                 nesting_depth INTEGER NOT NULL DEFAULT 0,
-                not_fully_idle NUMERIC NOT NULL DEFAULT 0
+                not_fully_idle NUMERIC NOT NULL DEFAULT 0,
+                killed NUMERIC NOT NULL DEFAULT 0
              );
              INSERT INTO conversation_summaries VALUES
                ('{PARENT_ID}', 'Studio on Declare', '[\"file:///p\"]',
-                '2026-12-15 18:38:45.59441+00:00', 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1),
+                '2026-12-15 18:38:45.59441+00:00', 'CASCADE_RUN_STATUS_IDLE', '', '', 0, 1, 0),
                ('{CHILD_ID}', '', '[\"file:///p\"]',
-                '2026-12-15 18:45:49.1+00:00', 'CASCADE_RUN_STATUS_IDLE', 'self', '{PARENT_ID}', 1, 0);"
+                '2026-12-15 18:45:49.1+00:00', 'CASCADE_RUN_STATUS_IDLE', 'self', '{PARENT_ID}', 1, 0, 0),
+               ('killed-child', '', '[\"file:///p\"]',
+                '2026-12-15 18:50:00+00:00', 'CASCADE_RUN_STATUS_IDLE', 'self', '{PARENT_ID}', 1, 0, 1);"
         ))
         .unwrap();
         path
+    }
+
+    // The parent's step 51 on 2026-12-15, as the compact transcript holds it.
+    const RESTART_NOTICE: &str = r#"{"step_index":51,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-15T19:42:45Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T19:42:45Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"}"#;
+
+    #[test]
+    fn a_killed_row_is_read_and_an_older_database_defaults_it() {
+        let db = summaries_db_with_a_child();
+        let children = super::antigravity_child_rows_from_db(&db, PARENT_ID);
+        assert_eq!(children.len(), 2);
+        assert!(!children[0].killed);
+        assert_eq!(children[1].id, "killed-child");
+        assert!(children[1].killed);
+        let _ = std::fs::remove_file(db);
+
+        let old = std::env::temp_dir().join(format!(
+            "bram-antigravity-nokilled-{}.db",
+            uuid::Uuid::new_v4()
+        ));
+        rusqlite::Connection::open(&old)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL, last_modified_time TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT '', agent_name TEXT NOT NULL DEFAULT '',
+                    parent_conversation_id TEXT NOT NULL DEFAULT '',
+                    not_fully_idle NUMERIC NOT NULL DEFAULT 0
+                 );
+                 INSERT INTO conversation_summaries VALUES
+                   ('{CHILD_ID}', '', '[\"file:///p\"]', '2026-12-15 18:45:49+00:00',
+                    'CASCADE_RUN_STATUS_IDLE', 'self', '{PARENT_ID}', 0);"
+            ))
+            .unwrap();
+        let children = super::antigravity_child_rows_from_db(&old, PARENT_ID);
+        assert_eq!(children.len(), 1);
+        assert!(!children[0].killed);
+        let _ = std::fs::remove_file(old);
+    }
+
+    #[test]
+    fn a_server_restart_notice_in_the_parent_is_dated_and_other_notices_are_not() {
+        let restart_ms = super::antigravity_timestamp_ms("2026-12-15T19:42:45Z");
+        assert_eq!(
+            super::antigravity_parent_restart_stopped_ms(RESTART_NOTICE),
+            Some(restart_ms)
+        );
+        // The latest of several restarts wins.
+        let later = RESTART_NOTICE
+            .replace("2026-12-15T19:42:45Z", "2026-12-15T20:00:00Z")
+            .replace("\"step_index\":51", "\"step_index\":60");
+        let both = format!("{RESTART_NOTICE}\n{later}");
+        assert_eq!(
+            super::antigravity_parent_restart_stopped_ms(&both),
+            Some(super::antigravity_timestamp_ms("2026-12-15T20:00:00Z"))
+        );
+        // A child's report, a task notice and a plain system line are not restarts.
+        let child_report = COMPLETION_RECORDS.lines().nth(1).unwrap();
+        assert_eq!(
+            super::antigravity_parent_restart_stopped_ms(child_report),
+            None
+        );
+        let other = r#"{"type":"SYSTEM_MESSAGE","created_at":"2026-12-15T19:50:00Z","content":"[Message] timestamp=t sender=system priority=p content=[Notice] Quota refreshed."}"#;
+        assert_eq!(super::antigravity_parent_restart_stopped_ms(other), None);
+        assert_eq!(super::antigravity_parent_restart_stopped_ms(""), None);
+    }
+
+    #[test]
+    fn a_child_stopped_by_a_restart_is_finished_until_it_writes_again() {
+        let restart = Some(1_000_000);
+        // Last write before the restart: stopped.
+        assert_eq!(
+            super::antigravity_child_finished_via(false, false, restart, 999_000),
+            Some("restart")
+        );
+        // Revived: it wrote after the restart, so it is live again.
+        assert_eq!(
+            super::antigravity_child_finished_via(false, false, restart, 1_000_001),
+            None
+        );
+        // The report and the kill flag each finish on their own, report first.
+        assert_eq!(
+            super::antigravity_child_finished_via(true, true, None, 5),
+            Some("notice")
+        );
+        assert_eq!(
+            super::antigravity_child_finished_via(false, true, None, 5),
+            Some("killed")
+        );
+        assert_eq!(
+            super::antigravity_child_finished_via(false, false, None, 5),
+            None
+        );
     }
 
     #[test]
@@ -40516,7 +40685,7 @@ mod antigravity_transcript_tests {
     fn a_parent_finds_its_children_by_the_summaries_row() {
         let db = summaries_db_with_a_child();
         let children = super::antigravity_child_rows_from_db(&db, PARENT_ID);
-        assert_eq!(children.len(), 1);
+        assert_eq!(children.len(), 2, "the reported child and the killed one");
         let child = &children[0];
         assert_eq!(child.id, CHILD_ID);
         assert_eq!(child.agent_name, "self");
@@ -57366,9 +57535,21 @@ fn read_subagent_turns<R: tauri::Runtime>(
         apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
         apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
         let sidecar = antigravity_child_sidecar(&parent_id, &child.id);
-        let finished = antigravity_conversation_transcript(&parent_id)
+        let parent_text = antigravity_conversation_transcript(&parent_id)
             .and_then(|path| std::fs::read_to_string(path).ok())
-            .is_some_and(|parent_text| antigravity_parent_heard_from(&parent_text, &child.id));
+            .unwrap_or_default();
+        let updated_at_ms = antigravity_conversation_transcript(&child.id)
+            .and_then(|path| std::fs::metadata(path).ok())
+            .and_then(|md| md.modified().ok())
+            .and_then(system_time_ms)
+            .unwrap_or(child.updated_ms);
+        let finished = antigravity_child_finished_via(
+            antigravity_parent_heard_from(&parent_text, &child.id),
+            child.killed,
+            antigravity_parent_restart_stopped_ms(&parent_text),
+            updated_at_ms,
+        )
+        .is_some();
         let body = serde_json::json!({
             "sid": parent_id,
             "agentId": agent_id,
@@ -57730,6 +57911,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         let parent_text = antigravity_conversation_transcript(parent_id)
             .and_then(|path| std::fs::read_to_string(path).ok())
             .unwrap_or_default();
+        let restart_stopped_ms = antigravity_parent_restart_stopped_ms(&parent_text);
         for child in antigravity_child_rows(parent_id) {
             let Some(path) = antigravity_conversation_transcript(&child.id) else {
                 continue;
@@ -57739,16 +57921,26 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             };
             let updated_at_ms = md.modified().map(to_ms).unwrap_or(child.updated_ms);
             let heard = antigravity_parent_heard_from(&parent_text, &child.id);
-            let state = st_subagent_state_str(heard, updated_at_ms, now_ms);
-            // The row's idle-and-settled reading agreed with the message both
-            // ways in the specimen run; a disagreement is worth a trace line.
+            let finished_via = antigravity_child_finished_via(
+                heard,
+                child.killed,
+                restart_stopped_ms,
+                updated_at_ms,
+            );
+            let state = st_subagent_state_str(finished_via.is_some(), updated_at_ms, now_ms);
+            // The row's idle-and-settled reading agreed with the finish both
+            // ways in the specimen runs; a disagreement is worth a trace line.
             let row_settled = child.status.ends_with("_IDLE") && !child.not_fully_idle;
-            if heard != row_settled && bram_trace_enabled() {
+            if finished_via.is_some() != row_settled && bram_trace_enabled() {
                 app.trace(
                     "subagents",
                     &format!(
-                        "op=agy-row-disagrees agent={} heard={} status={} not_fully_idle={}",
-                        child.id, heard, child.status, child.not_fully_idle
+                        "op=agy-row-disagrees agent={} heard={} via={} status={} not_fully_idle={}",
+                        child.id,
+                        heard,
+                        finished_via.unwrap_or(""),
+                        child.status,
+                        child.not_fully_idle
                     ),
                 );
             }
@@ -57767,7 +57959,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
                 finished: state == "finished",
                 started_at_ms: md.created().map(to_ms).unwrap_or(updated_at_ms),
                 updated_at_ms,
-                finished_via: if state == "finished" { "notice" } else { "" },
+                finished_via: finished_via.unwrap_or(""),
                 ..Default::default()
             });
         }

@@ -31631,8 +31631,9 @@ fn apply_pending_session_title<R: tauri::Runtime>(
             // fresh-partner-takes-partner-name: an OpenCode fresh partner's
             // queued name lands here once its session rotates in; the rename
             // is a title UPDATE in OpenCode's database (509deb8).
-            // Antigravity's fresh partner lands here from its session event;
-            // New session itself still refuses (see that refusal).
+            // Antigravity lands here from its session event, for a fresh
+            // partner and, since antigravity-new-session-named, for New
+            // session too; created_ms above is the conversation file's birth.
             SessionProvider::Claude | SessionProvider::Opencode | SessionProvider::Antigravity => {
                 rename_session(app, new_sid, Some(provider), &rec.title).map(|_| ())
             }
@@ -32337,17 +32338,12 @@ fn create_new_session(
         other => return Err(format!("unknown agent provider: {}", other)),
     };
     refuse_agent_typing_if_policy_none(&app, "new-session")?;
-    // antigravity-provider-switch: New session promises a name, and a name
-    // lands by renaming the session once its file surfaces. rename_session
-    // can now name an agy session (agy-session-rename), but this path hasn't
-    // been tried with one, so New session stays refused. Refuse rather than
-    // create a session titled with its first message.
-    if provider_key == "antigravity" {
-        return Err(
-            "Named new sessions aren't available for Antigravity yet. Start a new session from inside Antigravity."
-                .to_string(),
-        );
-    }
+    // antigravity-new-session-named (2026-12-15, agy 1.5.20): Antigravity
+    // was refused here from antigravity-provider-switch on, because its
+    // queued name had never been seen to land. The provider switch has used
+    // that path since: `agy` launches fresh, agy's session hook names the
+    // conversation, and the queued title lands through rename_session
+    // (antigravity_set_title). New session goes the same way.
     // session-groups (2026-10-28 05:15Z): OpenCode is named like the others.
     // This once skipped it ("Bram can't rename them"), but Bram writes
     // OpenCode titles into its database (opencode-session-rename) and the
@@ -33171,6 +33167,16 @@ mod agent_startup_policy_tests {
         assert_eq!(
             new_session_launch_command("codex", "Design review", None),
             "codex"
+        );
+        // antigravity-new-session-named: agy launches bare, like Codex and
+        // OpenCode; the name lands when its session hook reports the id.
+        assert_eq!(
+            new_session_launch_command("antigravity", "Design review", None),
+            "agy"
+        );
+        assert_eq!(
+            new_session_launch_command("opencode", "Design review", None),
+            "opencode"
         );
     }
 

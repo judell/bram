@@ -39696,11 +39696,30 @@ fn antigravity_delete_conversation(data_dir: &Path, id: &str) -> Result<(), Stri
 }
 
 fn antigravity_conversation_created_ms(id: &str) -> Option<i64> {
-    let path = antigravity_data_dir()?
-        .join("conversations")
-        .join(format!("{id}.db"));
+    antigravity_conversation_created_ms_in(&antigravity_data_dir()?, id)
+}
+
+fn antigravity_conversation_created_ms_in(data_dir: &Path, id: &str) -> Option<i64> {
+    let path = data_dir.join("conversations").join(format!("{id}.db"));
     let created = std::fs::metadata(path).ok()?.created().ok()?;
     system_time_ms(created)
+}
+
+// antigravity-fresh-row-date: agy writes a new conversation's
+// `last_modified_time` as `0001-01-01 00:00:00+00:00` until its first turn
+// (rows b11f0c68… and 009b97f0…, 2026-12-15), which the Sessions list
+// rendered as 1969. A time before 2000 is that sentinel: the conversation
+// file's birth stands in, then `last_user_input_time`, else 0, which the
+// pane shows as "—" (sessions-zero-mtime-dash). Only agy writes such a
+// sentinel; the other providers' sessions carry a real time from birth.
+const ANTIGRAVITY_EARLIEST_REAL_MS: i64 = 946_684_800_000; // 2000-01-01T00:00:00Z
+
+fn antigravity_row_time_ms(modified: &str, last_user_input: &str, created_ms: Option<i64>) -> i64 {
+    let real = |ms: i64| (ms >= ANTIGRAVITY_EARLIEST_REAL_MS).then_some(ms);
+    real(antigravity_timestamp_ms(modified))
+        .or_else(|| created_ms.and_then(real))
+        .or_else(|| real(antigravity_timestamp_ms(last_user_input)))
+        .unwrap_or(0)
 }
 
 // windows-antigravity-sessions-workspace-match: agy stores a workspace as a
@@ -39789,8 +39808,14 @@ fn antigravity_summary_rows_from_db(
     } else {
         "''"
     };
+    let last_input_column = if antigravity_summaries_has_column(&conn, "last_user_input_time") {
+        "last_user_input_time"
+    } else {
+        "''"
+    };
     let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT conversation_id, title, workspace_uris, last_modified_time, {parent_column}
+        "SELECT conversation_id, title, workspace_uris, last_modified_time, {parent_column},
+                {last_input_column}
          FROM conversation_summaries ORDER BY last_modified_time DESC",
     )) else {
         return Vec::new();
@@ -39802,16 +39827,18 @@ fn antigravity_summary_rows_from_db(
             row.get::<_, String>(2)?,
             row.get::<_, String>(3)?,
             row.get::<_, Option<String>>(4)?.unwrap_or_default(),
+            row.get::<_, Option<String>>(5)?.unwrap_or_default(),
         ))
     }) else {
         return Vec::new();
     };
-    rows.filter_map(Result::ok)
+    let mut out: Vec<(String, String, i64)> = rows
+        .filter_map(Result::ok)
         // A child is its parent's roster row (antigravity_child_rows), never
         // a session of the project: listed, it reads as a second untitled
         // session, and newest-wins selection would follow it while it works.
-        .filter(|(_, _, _, _, parent)| parent.is_empty())
-        .filter_map(|(id, title, workspaces, modified, _)| {
+        .filter(|(_, _, _, _, parent, _)| parent.is_empty())
+        .filter_map(|(id, title, workspaces, modified, _, last_input)| {
             if !session_id_is_safe(&id) {
                 return None;
             }
@@ -39844,7 +39871,10 @@ fn antigravity_summary_rows_from_db(
             }
             // ISO-8601 timestamps sort lexically in the database query. Keep
             // an order-preserving numeric token for SessionRecord consumers.
-            let millis = antigravity_timestamp_ms(&modified);
+            let created = path
+                .parent()
+                .and_then(|dir| antigravity_conversation_created_ms_in(dir, &id));
+            let millis = antigravity_row_time_ms(&modified, &last_input, created);
             // agy-session-rename: the database lags the annotation file.
             let title = path
                 .parent()
@@ -39853,7 +39883,11 @@ fn antigravity_summary_rows_from_db(
                 .unwrap_or(title);
             Some((id, title, millis))
         })
-        .collect()
+        .collect();
+    // The query's order put a sentinel-dated fresh conversation last; its
+    // stand-in time puts it where it belongs. Stable, so ties keep agy's order.
+    out.sort_by(|a, b| b.2.cmp(&a.2));
+    out
 }
 
 // A child conversation of an Antigravity parent, from its summaries row.
@@ -40577,6 +40611,78 @@ mod antigravity_transcript_tests {
 
     // The parent's step 51 on 2026-12-15, as the compact transcript holds it.
     const RESTART_NOTICE: &str = r#"{"step_index":51,"source":"SYSTEM","type":"SYSTEM_MESSAGE","status":"DONE","created_at":"2026-12-15T19:42:45Z","content":"The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.\n\n<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-15T19:42:45Z sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart. If you want a subagent to continue working, it needs to be revived by sending it a new message. If resuming work, please check on status and restart as needed.\n</SYSTEM_MESSAGE>"}"#;
+
+    // antigravity-fresh-row-date: agy's year-0001 sentinel on a conversation
+    // that has had no turn.
+    const FRESH_SENTINEL: &str = "0001-01-01 00:00:00+00:00";
+
+    fn summaries_db_in(dir: &std::path::Path, rows: &str) -> std::path::PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let path = dir.join("conversation_summaries.db");
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute_batch(&format!(
+                "CREATE TABLE conversation_summaries (
+                    conversation_id TEXT, title TEXT NOT NULL DEFAULT '',
+                    workspace_uris TEXT NOT NULL, last_modified_time TEXT NOT NULL,
+                    last_user_input_time TEXT NOT NULL DEFAULT ''
+                 );
+                 INSERT INTO conversation_summaries VALUES {rows};"
+            ))
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn a_fresh_conversation_takes_its_files_birth_time_and_sorts_newest() {
+        let dir = std::env::temp_dir().join(format!("bram-agy-fresh-{}", uuid::Uuid::new_v4()));
+        let conversations = dir.join("conversations");
+        std::fs::create_dir_all(&conversations).unwrap();
+        std::fs::write(conversations.join("old.db"), b"").unwrap();
+        std::fs::write(conversations.join("fresh.db"), b"").unwrap();
+        let db = summaries_db_in(
+            &dir,
+            &format!(
+                "('old', 'Old', '[\"file:///p\"]', '2026-12-15 18:38:45+00:00', '2026-12-15 18:38:00+00:00'),
+                 ('fresh', '', '[\"file:///p\"]', '{FRESH_SENTINEL}', '{FRESH_SENTINEL}')"
+            ),
+        );
+        let rows = super::antigravity_summary_rows_from_db(&db, "/p");
+        assert_eq!(rows.len(), 2);
+        let fresh = rows.iter().find(|r| r.0 == "fresh").unwrap();
+        assert!(
+            fresh.2 >= super::ANTIGRAVITY_EARLIEST_REAL_MS,
+            "the file's birth stands in: {}",
+            fresh.2
+        );
+        assert_eq!(rows[0].0, "fresh", "born just now, so newest first");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_fresh_row_with_no_file_falls_back_to_its_input_time_then_zero() {
+        let dir = std::env::temp_dir().join(format!("bram-agy-nofile-{}", uuid::Uuid::new_v4()));
+        let db = summaries_db_in(
+            &dir,
+            &format!(
+                "('typed', '', '[\"file:///p\"]', '{FRESH_SENTINEL}', '2026-12-15 19:40:02+00:00'),
+                 ('bare', '', '[\"file:///p\"]', '{FRESH_SENTINEL}', '{FRESH_SENTINEL}')"
+            ),
+        );
+        let rows = super::antigravity_summary_rows_from_db(&db, "/p");
+        let time_of = |id: &str| rows.iter().find(|r| r.0 == id).unwrap().2;
+        assert_eq!(
+            time_of("typed"),
+            super::antigravity_timestamp_ms("2026-12-15T19:40:02+00:00")
+        );
+        assert_eq!(
+            time_of("bare"),
+            0,
+            "no usable time stays 0, which the pane shows as a dash"
+        );
+        assert_eq!(rows[0].0, "typed");
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn a_killed_row_is_read_and_an_older_database_defaults_it() {

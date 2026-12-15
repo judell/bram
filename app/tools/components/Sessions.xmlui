@@ -539,7 +539,7 @@
               <Text fontSize="$fontSize-xs" color="$textColor-secondary" value="Not in this project's session list" />
             </VStack>
             <Text when="{searchReady}" fontSize="$fontSize-xs" color="$textColor-secondary" value="{window.__bramProviderLabel($item.provider)}" />
-            <Text when="{!$item.unlisted}" width="140px" fontSize="$fontSize-sm" value="{formatDateTime(new Date($item.mtime * 1000), 'yyyy-MM-dd HH:mm')}" />
+            <Text when="{!$item.unlisted}" width="140px" fontSize="$fontSize-sm" value="{$item.mtime > 0 ? formatDateTime(new Date($item.mtime * 1000), 'yyyy-MM-dd HH:mm') : '—'}" />
             <Text when="{!$item.unlisted}" width="70px" fontSize="$fontSize-sm" color="{window.__bramSessionTokensCellColor($item.context, contextThresholdSettings.value, $item.provider)}" value="{window.__bramSessionTokensCell($item.context)}" />
             <Text when="{!$item.unlisted}" width="70px" fontSize="$fontSize-sm" value="{window.__bramSessionTokensCell($item.floor)}" />
             <Text when="{!$item.unlisted}" width="70px" fontSize="$fontSize-sm" value="{window.__bramSessionSizeLabel($item)}" />

@@ -100046,6 +100046,186 @@ fn split_diff_by_file(batched: &str) -> Vec<(&str, String)> {
     out
 }
 
+fn handle_search_doc<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    key: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    // issue-316: same not-ready refusal as /__search.
+    if let Some(resp) = search_not_ready_refusal(app) {
+        return resp;
+    }
+    let conn = if key.is_empty() {
+        None
+    } else {
+        search_index_db_path(app).and_then(|db| search_index::open(&db.to_string_lossy()).ok())
+    };
+    let content = conn
+        .as_ref()
+        .and_then(|conn| search_index::get_doc(conn, key).ok().flatten());
+    // The original source file is gone; the content is the indexed copy.
+    let gone_at = conn
+        .as_ref()
+        .and_then(|conn| search_index::get_source_gone(conn, key).ok().flatten());
+    let body = serde_json::to_vec(&serde_json::json!({
+        "content": content.unwrap_or_default(),
+        "sourceGone": gone_at.is_some(),
+        "sourceGoneAt": gone_at,
+    }))
+    .unwrap_or_default();
+    (200, "application/json; charset=utf-8", body)
+}
+
+fn handle_search_query<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    q: &str,
+    limit: usize,
+    types: &[String],
+    mode: &str,
+) -> (u16, &'static str, Vec<u8>) {
+    // issue-316: a held (never-scanned) index refuses loudly instead of
+    // returning `[]` — byte-identical to a genuine no-match, it produced
+    // the confidently-wrong "no prior art exists" read (#311's field
+    // case). last_cycle_ms==0 is authoritative for "no cycle has ever
+    // completed" (#251 created it for exactly this distinction); a
+    // COMPLETED scan over zero documents keeps returning `[]`, which is
+    // then a genuine empty. A jq array pipeline breaks loudly on this
+    // body — the desired failure mode.
+    if let Some(resp) = search_not_ready_refusal(app) {
+        return resp;
+    }
+    let limit = limit.clamp(1, 500);
+    let started = std::time::Instant::now();
+    let mut open_ms = 0;
+    let mut query_ms = 0;
+    let hits = if q.trim().is_empty() {
+        Vec::new()
+    } else {
+        let conn = search_index_db_path(app).and_then(|db| {
+            let open_started = std::time::Instant::now();
+            let result = search_index::open(&db.to_string_lossy()).ok();
+            open_ms = open_started.elapsed().as_millis();
+            result
+        });
+        conn.map(|conn| {
+            let query_started = std::time::Instant::now();
+            // search-query-modes: default `and` (all terms), with `phrase`
+            // / `prefix` / `raw` opt-in. `"…"` spans are honored as phrases
+            // in and/prefix, giving the UI its quote=exact-phrase behavior.
+            let expr = match mode {
+                "phrase" => fts5_phrase_query(q.trim()),
+                "prefix" => fts5_and_query(q.trim(), true),
+                "raw" => q.trim().to_string(),
+                _ => fts5_and_query(q.trim(), false),
+            };
+            // raw (or any odd expression) can be invalid FTS5 — fall back to
+            // a safe quoted phrase rather than erroring to empty results.
+            let result = match search_index::query(&conn, &expr, limit, types) {
+                Ok(r) => r,
+                Err(_) => search_index::query(&conn, &fts5_phrase_query(q.trim()), limit, types)
+                    .unwrap_or_default(),
+            };
+            query_ms = query_started.elapsed().as_millis();
+            result
+        })
+        .unwrap_or_default()
+    };
+    let enrich_started = std::time::Instant::now();
+    // search-index-opencode-sessions: OpenCode and Antigravity sessions are
+    // indexed from Bram's exports of them, which live in its cache, not
+    // under ~/.codex/, so without export-dir matching they fall through to
+    // Claude (breaking modal detail and Switch).
+    let opencode_dir = opencode_export_dir(app).ok();
+    let antigravity_dir = antigravity_export_dir(app).ok();
+    let enriched_hits = hits
+        .iter()
+        .map(|h| {
+            // Session doc key is the JSONL path. Recover the provider
+            // (Codex sessions live under ~/.codex/, OpenCode/Antigravity
+            // exports in Bram's cache) and the session id the expander
+            // needs: Claude's, OpenCode's and Antigravity's is the file
+            // stem, while a Codex id lives inside the file (codex_session_meta).
+            let (provider, id) = if h.kind == "session" {
+                search_session_hit_provider_and_id(
+                    &h.key,
+                    opencode_dir.as_deref(),
+                    antigravity_dir.as_deref(),
+                )
+            } else {
+                (String::new(), String::new())
+            };
+            // search-index-opencode-sessions: rows indexed by the first
+            // build of this item stored an OpenCode date in milliseconds;
+            // anything past ~5138 AD as seconds is ms.
+            let date = match h.date.parse::<i64>() {
+                Ok(d) if d > 100_000_000_000 => (d / 1000).to_string(),
+                _ => h.date.clone(),
+            };
+            serde_json::json!({
+                "type": h.kind,
+                "source": h.source,
+                "date": date,
+                "link": h.link,
+                "snippet": h.snippet,
+                "rank": h.rank,
+                "key": h.key,
+                "id": id,
+                "provider": provider,
+                "sourceGone": h.source_gone_at.is_some(),
+                "sourceGoneAt": h.source_gone_at,
+                // Self-contained detail parsed to JSON (history rows carry
+                // the WorklistHistoryGroup); null for buckets fetched live.
+                "extra": if h.extra.is_empty() {
+                    serde_json::Value::Null
+                } else {
+                    serde_json::from_str::<serde_json::Value>(&h.extra)
+                        .unwrap_or(serde_json::Value::Null)
+                },
+            })
+        })
+        .collect::<Vec<_>>();
+    let enrich_ms = enrich_started.elapsed().as_millis();
+    let serialize_started = std::time::Instant::now();
+    let body = serde_json::to_vec(&enriched_hits).unwrap_or_default();
+    let serialize_ms = serialize_started.elapsed().as_millis();
+    if bram_trace_enabled() {
+        append_bram_trace_line(
+            app,
+            "search-index",
+            &format_search_index_query(
+                q.trim().len(),
+                &search_index_facet_label(types),
+                hits.len(),
+                open_ms,
+                query_ms,
+                enrich_ms,
+                serialize_ms,
+                body.len(),
+                started.elapsed().as_millis(),
+            ),
+        );
+    }
+    (200, "application/json; charset=utf-8", body)
+}
+
+fn handle_worklist_will_commit<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    ids: &[String],
+) -> (u16, &'static str, Vec<u8>) {
+    if ids.is_empty() {
+        return (
+            400,
+            "application/json; charset=utf-8",
+            br#"{"error":"ids required"}"#.to_vec(),
+        );
+    }
+    let mut pred = worklist_selection_prediction(app, ids);
+    // Echo the selection, so a pane holding an answer for an earlier
+    // selection can tell it isn't this one's.
+    pred["ids"] = serde_json::json!(ids);
+    let body = serde_json::to_vec(&pred).unwrap_or_default();
+    (200, "application/json; charset=utf-8", body)
+}
+
 fn route_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
     path: &str,
@@ -100099,35 +100279,13 @@ fn route_request<R: tauri::Runtime>(
     // (the `file` column). Backs commit/issue/history expansion; sessions use
     // /__turns instead.
     if path == "__search/doc" {
-        // issue-316: same not-ready refusal as /__search.
-        if let Some(resp) = search_not_ready_refusal(app) {
-            return resp;
-        }
         let mut key = String::new();
         for pair in query.split('&') {
             if let Some(v) = pair.strip_prefix("key=") {
                 key = percent_decode(v);
             }
         }
-        let conn = if key.is_empty() {
-            None
-        } else {
-            search_index_db_path(app).and_then(|db| search_index::open(&db.to_string_lossy()).ok())
-        };
-        let content = conn
-            .as_ref()
-            .and_then(|conn| search_index::get_doc(conn, &key).ok().flatten());
-        // The original source file is gone; the content is the indexed copy.
-        let gone_at = conn
-            .as_ref()
-            .and_then(|conn| search_index::get_source_gone(conn, &key).ok().flatten());
-        let body = serde_json::to_vec(&serde_json::json!({
-            "content": content.unwrap_or_default(),
-            "sourceGone": gone_at.is_some(),
-            "sourceGoneAt": gone_at,
-        }))
-        .unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
+        return handle_search_doc(app, &key);
     }
 
     // footer-indexing-status: compact indexer state for the footer indicator.
@@ -100171,17 +100329,6 @@ fn route_request<R: tauri::Runtime>(
 
     // issue-230 unified search: query route over the FTS5 index.
     if path == "__search" {
-        // issue-316: a held (never-scanned) index refuses loudly instead of
-        // returning `[]` — byte-identical to a genuine no-match, it produced
-        // the confidently-wrong "no prior art exists" read (#311's field
-        // case). last_cycle_ms==0 is authoritative for "no cycle has ever
-        // completed" (#251 created it for exactly this distinction); a
-        // COMPLETED scan over zero documents keeps returning `[]`, which is
-        // then a genuine empty. A jq array pipeline breaks loudly on this
-        // body — the desired failure mode.
-        if let Some(resp) = search_not_ready_refusal(app) {
-            return resp;
-        }
         let mut q = String::new();
         let mut limit = 50usize;
         let mut types: Vec<String> = Vec::new();
@@ -100203,119 +100350,7 @@ fn route_request<R: tauri::Runtime>(
                 mode = percent_decode(v);
             }
         }
-        let started = std::time::Instant::now();
-        let mut open_ms = 0;
-        let mut query_ms = 0;
-        let hits = if q.trim().is_empty() {
-            Vec::new()
-        } else {
-            let conn = search_index_db_path(app).and_then(|db| {
-                let open_started = std::time::Instant::now();
-                let result = search_index::open(&db.to_string_lossy()).ok();
-                open_ms = open_started.elapsed().as_millis();
-                result
-            });
-            conn.map(|conn| {
-                let query_started = std::time::Instant::now();
-                // search-query-modes: default `and` (all terms), with `phrase`
-                // / `prefix` / `raw` opt-in. `"…"` spans are honored as phrases
-                // in and/prefix, giving the UI its quote=exact-phrase behavior.
-                let expr = match mode.as_str() {
-                    "phrase" => fts5_phrase_query(q.trim()),
-                    "prefix" => fts5_and_query(q.trim(), true),
-                    "raw" => q.trim().to_string(),
-                    _ => fts5_and_query(q.trim(), false),
-                };
-                // raw (or any odd expression) can be invalid FTS5 — fall back to
-                // a safe quoted phrase rather than erroring to empty results.
-                let result = match search_index::query(&conn, &expr, limit, &types) {
-                    Ok(r) => r,
-                    Err(_) => {
-                        search_index::query(&conn, &fts5_phrase_query(q.trim()), limit, &types)
-                            .unwrap_or_default()
-                    }
-                };
-                query_ms = query_started.elapsed().as_millis();
-                result
-            })
-            .unwrap_or_default()
-        };
-        let enrich_started = std::time::Instant::now();
-        // search-index-opencode-sessions: OpenCode and Antigravity sessions are
-        // indexed from Bram's exports of them, which live in its cache, not
-        // under ~/.codex/, so without export-dir matching they fall through to
-        // Claude (breaking modal detail and Switch).
-        let opencode_dir = opencode_export_dir(app).ok();
-        let antigravity_dir = antigravity_export_dir(app).ok();
-        let enriched_hits = hits
-            .iter()
-            .map(|h| {
-                // Session doc key is the JSONL path. Recover the provider
-                // (Codex sessions live under ~/.codex/, OpenCode/Antigravity
-                // exports in Bram's cache) and the session id the expander
-                // needs: Claude's, OpenCode's and Antigravity's is the file
-                // stem, while a Codex id lives inside the file (codex_session_meta).
-                let (provider, id) = if h.kind == "session" {
-                    search_session_hit_provider_and_id(
-                        &h.key,
-                        opencode_dir.as_deref(),
-                        antigravity_dir.as_deref(),
-                    )
-                } else {
-                    (String::new(), String::new())
-                };
-                // search-index-opencode-sessions: rows indexed by the first
-                // build of this item stored an OpenCode date in milliseconds;
-                // anything past ~5138 AD as seconds is ms.
-                let date = match h.date.parse::<i64>() {
-                    Ok(d) if d > 100_000_000_000 => (d / 1000).to_string(),
-                    _ => h.date.clone(),
-                };
-                serde_json::json!({
-                    "type": h.kind,
-                    "source": h.source,
-                    "date": date,
-                    "link": h.link,
-                    "snippet": h.snippet,
-                    "rank": h.rank,
-                    "key": h.key,
-                    "id": id,
-                    "provider": provider,
-                    "sourceGone": h.source_gone_at.is_some(),
-                    "sourceGoneAt": h.source_gone_at,
-                    // Self-contained detail parsed to JSON (history rows carry
-                    // the WorklistHistoryGroup); null for buckets fetched live.
-                    "extra": if h.extra.is_empty() {
-                        serde_json::Value::Null
-                    } else {
-                        serde_json::from_str::<serde_json::Value>(&h.extra)
-                            .unwrap_or(serde_json::Value::Null)
-                    },
-                })
-            })
-            .collect::<Vec<_>>();
-        let enrich_ms = enrich_started.elapsed().as_millis();
-        let serialize_started = std::time::Instant::now();
-        let body = serde_json::to_vec(&enriched_hits).unwrap_or_default();
-        let serialize_ms = serialize_started.elapsed().as_millis();
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "search-index",
-                &format_search_index_query(
-                    q.trim().len(),
-                    &search_index_facet_label(&types),
-                    hits.len(),
-                    open_ms,
-                    query_ms,
-                    enrich_ms,
-                    serialize_ms,
-                    body.len(),
-                    started.elapsed().as_millis(),
-                ),
-            );
-        }
-        return (200, "application/json; charset=utf-8", body);
+        return handle_search_query(app, &q, limit, &types, &mode);
     }
 
     // Reverse-chron worklist-history browse for the History tab, served from the
@@ -101992,19 +102027,7 @@ fn route_request<R: tauri::Runtime>(
                     .collect();
             }
         }
-        if ids.is_empty() {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                br#"{"error":"ids required"}"#.to_vec(),
-            );
-        }
-        let mut pred = worklist_selection_prediction(app, &ids);
-        // Echo the selection, so a pane holding an answer for an earlier
-        // selection can tell it isn't this one's.
-        pred["ids"] = serde_json::json!(ids);
-        let body = serde_json::to_vec(&pred).unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
+        return handle_worklist_will_commit(app, &ids);
     }
 
     // per item with change activity (changedFiles / changeSummary, rung 1)
@@ -103925,18 +103948,22 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
     (200, "application/json; charset=utf-8", body)
 }
 
-// Codex filesystem lifecycle channel (#130). Codex's sandboxed curl can't
-// reach Bram's loopback HTTP server, so instead of curling the lifecycle
-// routes it writes resources/.worklist-intent.json; this drain (invoked from
-// the filesystem watcher) dispatches the request through the SAME handlers the
-// HTTP routes use and writes the reply to resources/.worklist-result.json,
-// then deletes the intent file. The intent file is only a request envelope —
-// the authority (the recorded .worklist-authorization.json, the mutate auth
-// check) is unchanged, so this transport grants Codex no power it lacked.
+// Filesystem intent channel (#130, antigravity-intent-channel-routes).
+// Sandboxed providers (Codex `workspace-write`, Antigravity default sandbox)
+// cannot reach Bram's loopback HTTP server, so instead of curling the routes
+// they write `.bram/.worklist-intent.json`; this drain (invoked from the
+// filesystem watcher) dispatches the request through the SAME handlers the
+// HTTP routes use and writes the reply to `.bram/.worklist-result.json`, then
+// deletes the intent file. The intent file is only a request envelope — the
+// authority (the recorded .worklist-authorization.json, the mutate auth check,
+// and user-click-only refusals) is unchanged, so this transport grants no
+// power the caller lacked.
 //
 // Intent shape:  {"nonce": "...", "route": "<r>", "body": { ... }}
-//   routes: worklist-resolve | worklist-mutate | worklist-commit |
-//           iterate-begin | iterate-end | worklist-end
+//   routes (11): worklist-resolve | worklist-mutate | worklist-commit |
+//                worklist-end | worklist-misaddressed | sessions-suggest |
+//                search | search-doc | worklist-will-commit |
+//                worklist-plan | worklist-wait
 // Result shape:  {"nonce": "...", "ok": <bool>, "status": <u16>,
 //                 "result"|"error": <json>, "completedAtMs": <ms>}
 // The newest `<ms>-turn.json` in outbound-turns/, as (ms, stem).
@@ -103996,6 +104023,182 @@ fn misaddressed_intent_refusal(body: &serde_json::Value) -> Option<String> {
     )
 }
 
+// antigravity-intent-channel-routes: the pane's Do recommended click reports
+// {op:"clicked", postedAtMs} to hold later phases as user-approved. Over the
+// intent file an agent may only post or clear a recommendation, never click it.
+fn worklist_plan_intent_refusal(body: &serde_json::Value) -> Option<String> {
+    if body.get("op").and_then(|v| v.as_str()) == Some("clicked") {
+        return Some(
+            serde_json::json!({
+                "error": "op \"clicked\" is not allowed over the intent file"
+            })
+            .to_string(),
+        );
+    }
+    None
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SearchIntentParams {
+    q: String,
+    limit: usize,
+    types: Vec<String>,
+    mode: String,
+}
+
+fn parse_string_list_field(body: &serde_json::Value, field: &str) -> Vec<String> {
+    match body.get(field) {
+        Some(serde_json::Value::Array(arr)) => arr
+            .iter()
+            .filter_map(|v| v.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        Some(serde_json::Value::String(s)) => s
+            .split(',')
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+fn parse_search_intent_body(body: &serde_json::Value) -> SearchIntentParams {
+    let q = body
+        .get("q")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let limit = match body.get("limit") {
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(|v| (v.min(500) as usize).max(1))
+            .unwrap_or(50),
+        Some(serde_json::Value::String(s)) => s
+            .trim()
+            .parse::<usize>()
+            .map(|v| v.clamp(1, 500))
+            .unwrap_or(50),
+        _ => 50,
+    };
+    let types = parse_string_list_field(body, "types");
+    let mode = body
+        .get("mode")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("and")
+        .to_string();
+    SearchIntentParams {
+        q,
+        limit,
+        types,
+        mode,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum IntentAction {
+    WorklistResolve { id_filter: Option<Vec<String>> },
+    WorklistMutate,
+    WorklistCommit,
+    WorklistEnd,
+    WorklistMisaddressed,
+    SessionsSuggest,
+    Search(SearchIntentParams),
+    SearchDoc { key: String },
+    WorklistWillCommit { ids: Vec<String> },
+    WorklistPlan,
+    WorklistWait,
+}
+
+fn parse_worklist_intent_action(
+    route: &str,
+    body_val: &serde_json::Value,
+) -> Result<IntentAction, (u16, Vec<u8>)> {
+    match route {
+        "worklist-resolve" => {
+            let id_filter = body_val
+                .get("ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(String::from))
+                        .collect::<Vec<String>>()
+                })
+                .filter(|v| !v.is_empty());
+            Ok(IntentAction::WorklistResolve { id_filter })
+        }
+        "worklist-mutate" => Ok(IntentAction::WorklistMutate),
+        "worklist-commit" => Ok(IntentAction::WorklistCommit),
+        "worklist-end" => Ok(IntentAction::WorklistEnd),
+        // codex-misaddressed-file-transport: Codex's sandbox refuses
+        // loopback, so its flags come through this file. Only the agent's
+        // ops pass; the resends and dismiss are the user's clicks, which
+        // the pane sends over HTTP.
+        "worklist-misaddressed" => match misaddressed_intent_refusal(body_val) {
+            Some(err) => Err((400, err.into_bytes())),
+            None => Ok(IntentAction::WorklistMisaddressed),
+        },
+        // codex-sessions-suggest-intent: the agent's New session
+        // suggestion. Codex's sandbox refused the loopback POST, so a
+        // Codex agent could not hand over (~/cognitive-tours,
+        // 2026-12-13). Same body and handler as POST /__sessions/suggest,
+        // which creates nothing: the pane opens its dialog pre-filled.
+        "sessions-suggest" => Ok(IntentAction::SessionsSuggest),
+        // antigravity-intent-channel-routes: read and advisory routes for
+        // sandboxed providers (Antigravity, Codex). None grant authority.
+        "search" => Ok(IntentAction::Search(parse_search_intent_body(body_val))),
+        "search-doc" => {
+            let key = body_val
+                .get("key")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            Ok(IntentAction::SearchDoc { key })
+        }
+        "worklist-will-commit" => {
+            let ids = parse_string_list_field(body_val, "ids");
+            if ids.is_empty() {
+                Err((400, br#"{"error":"ids required"}"#.to_vec()))
+            } else {
+                Ok(IntentAction::WorklistWillCommit { ids })
+            }
+        }
+        "worklist-plan" => match worklist_plan_intent_refusal(body_val) {
+            Some(err) => Err((400, err.into_bytes())),
+            None => Ok(IntentAction::WorklistPlan),
+        },
+        "worklist-wait" => Ok(IntentAction::WorklistWait),
+        other => Err((
+            400,
+            serde_json::json!({ "error": format!("unknown route: {}", other) })
+                .to_string()
+                .into_bytes(),
+        )),
+    }
+}
+
+fn worklist_intent_result_envelope(
+    nonce: &str,
+    status: u16,
+    resp_bytes: &[u8],
+    completed_at_ms: i64,
+) -> serde_json::Value {
+    let ok = (200..300).contains(&status);
+    let payload: serde_json::Value = serde_json::from_slice(resp_bytes)
+        .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(resp_bytes) }));
+    let mut envelope = serde_json::json!({
+        "nonce": nonce,
+        "ok": ok,
+        "status": status,
+        "completedAtMs": completed_at_ms,
+    });
+    if let Some(obj) = envelope.as_object_mut() {
+        obj.insert(if ok { "result" } else { "error" }.to_string(), payload);
+    }
+    envelope
+}
+
 fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(intent_path) = worklist_intent_file(app) else {
         return;
@@ -104021,71 +104224,58 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
     let (status, resp_bytes): (u16, Vec<u8>) = if parsed.is_null() {
         (400, br#"{"error":"malformed intent JSON"}"#.to_vec())
     } else {
-        match route {
-            "worklist-resolve" => {
-                let id_filter = body_val
-                    .get("ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_str().map(String::from))
-                            .collect::<Vec<String>>()
-                    })
-                    .filter(|v| !v.is_empty());
+        match parse_worklist_intent_action(route, &body_val) {
+            Err(err_resp) => err_resp,
+            Ok(IntentAction::WorklistResolve { id_filter }) => {
                 let (s, _m, b) = handle_worklist_resolve(app, id_filter);
                 (s, b)
             }
-            "worklist-mutate" => {
+            Ok(IntentAction::WorklistMutate) => {
                 let (s, _m, b) = handle_worklist_mutate(app, &body_bytes, MutateCaller::External);
                 (s, b)
             }
-            "worklist-commit" => {
+            Ok(IntentAction::WorklistCommit) => {
                 let (s, _m, b) = handle_worklist_commit(app, &body_bytes);
                 (s, b)
             }
-            "worklist-end" => {
+            Ok(IntentAction::WorklistEnd) => {
                 let (s, _m, b) = handle_iterate_end(app, &body_bytes);
                 (s, b)
             }
-            // codex-misaddressed-file-transport: Codex's sandbox refuses
-            // loopback, so its flags come through this file. Only the agent's
-            // ops pass; the resends and dismiss are the user's clicks, which
-            // the pane sends over HTTP.
-            "worklist-misaddressed" => match misaddressed_intent_refusal(&body_val) {
-                Some(err) => (400, err.into_bytes()),
-                None => {
-                    let (s, _m, b) = handle_worklist_misaddressed(app, "POST", &body_bytes);
-                    (s, b)
-                }
-            },
-            // codex-sessions-suggest-intent: the agent's New session
-            // suggestion. Codex's sandbox refused the loopback POST, so a
-            // Codex agent could not hand over (~/cognitive-tours,
-            // 2026-12-13). Same body and handler as POST /__sessions/suggest,
-            // which creates nothing: the pane opens its dialog pre-filled.
-            "sessions-suggest" => {
+            Ok(IntentAction::WorklistMisaddressed) => {
+                let (s, _m, b) = handle_worklist_misaddressed(app, "POST", &body_bytes);
+                (s, b)
+            }
+            Ok(IntentAction::SessionsSuggest) => {
                 let (s, _m, b) = handle_sessions_suggest(app, &body_bytes);
                 (s, b)
             }
-            other => (
-                400,
-                format!("{{\"error\":\"unknown route: {}\"}}", other).into_bytes(),
-            ),
+            Ok(IntentAction::Search(params)) => {
+                let (s, _m, b) =
+                    handle_search_query(app, &params.q, params.limit, &params.types, &params.mode);
+                (s, b)
+            }
+            Ok(IntentAction::SearchDoc { key }) => {
+                let (s, _m, b) = handle_search_doc(app, &key);
+                (s, b)
+            }
+            Ok(IntentAction::WorklistWillCommit { ids }) => {
+                let (s, _m, b) = handle_worklist_will_commit(app, &ids);
+                (s, b)
+            }
+            Ok(IntentAction::WorklistPlan) => {
+                let (s, _m, b) = handle_worklist_plan(app, &body_bytes);
+                (s, b)
+            }
+            Ok(IntentAction::WorklistWait) => {
+                let (s, _m, b) = handle_worklist_wait(app, &body_bytes);
+                (s, b)
+            }
         }
     };
 
     let ok = (200..300).contains(&status);
-    let payload: serde_json::Value = serde_json::from_slice(&resp_bytes)
-        .unwrap_or_else(|_| serde_json::json!({ "raw": String::from_utf8_lossy(&resp_bytes) }));
-    let mut envelope = serde_json::json!({
-        "nonce": nonce,
-        "ok": ok,
-        "status": status,
-        "completedAtMs": unix_now_ms(),
-    });
-    if let Some(obj) = envelope.as_object_mut() {
-        obj.insert(if ok { "result" } else { "error" }.to_string(), payload);
-    }
+    let envelope = worklist_intent_result_envelope(&nonce, status, &resp_bytes, unix_now_ms());
     if let Some(result_path) = worklist_result_file(app) {
         if let Some(parent) = result_path.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -104105,6 +104295,225 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
                 route, nonce, ok, status
             ),
         );
+    }
+}
+
+#[cfg(test)]
+mod worklist_intent_tests {
+    use super::{
+        parse_search_intent_body, parse_worklist_intent_action, worklist_intent_result_envelope,
+        worklist_plan_intent_refusal, IntentAction, SearchIntentParams,
+    };
+
+    #[test]
+    fn search_intent_parses_defaults_and_clamps_limit() {
+        assert_eq!(
+            parse_search_intent_body(&serde_json::json!({ "q": "worklist" })),
+            SearchIntentParams {
+                q: "worklist".to_string(),
+                limit: 50,
+                types: vec![],
+                mode: "and".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_search_intent_body(&serde_json::json!({ "q": "x", "limit": 0 })).limit,
+            1
+        );
+        assert_eq!(
+            parse_search_intent_body(&serde_json::json!({ "q": "x", "limit": 9999 })).limit,
+            500
+        );
+        assert_eq!(
+            parse_search_intent_body(&serde_json::json!({ "q": "x", "limit": "20" })).limit,
+            20
+        );
+        assert_eq!(
+            parse_search_intent_body(&serde_json::json!({ "q": "x", "mode": "" })).mode,
+            "and"
+        );
+        assert_eq!(
+            parse_search_intent_body(&serde_json::json!({ "q": "x", "mode": "phrase" })).mode,
+            "phrase"
+        );
+    }
+
+    #[test]
+    fn search_intent_accepts_array_and_csv_types() {
+        let from_array = parse_search_intent_body(&serde_json::json!({
+            "q": "sandbox",
+            "limit": 15,
+            "types": ["commit", " issue ", ""],
+            "mode": "prefix"
+        }));
+        let from_csv = parse_search_intent_body(&serde_json::json!({
+            "q": "sandbox",
+            "limit": 15,
+            "types": "commit, issue, ",
+            "mode": "prefix"
+        }));
+        let expected = SearchIntentParams {
+            q: "sandbox".to_string(),
+            limit: 15,
+            types: vec!["commit".to_string(), "issue".to_string()],
+            mode: "prefix".to_string(),
+        };
+        assert_eq!(from_array, expected);
+        assert_eq!(from_csv, expected);
+    }
+
+    #[test]
+    fn dispatch_covers_search_and_search_doc() {
+        assert_eq!(
+            parse_worklist_intent_action(
+                "search",
+                &serde_json::json!({ "q": "intent", "types": "commit,issue" })
+            ),
+            Ok(IntentAction::Search(SearchIntentParams {
+                q: "intent".to_string(),
+                limit: 50,
+                types: vec!["commit".to_string(), "issue".to_string()],
+                mode: "and".to_string(),
+            }))
+        );
+        assert_eq!(
+            parse_worklist_intent_action(
+                "search-doc",
+                &serde_json::json!({ "key": "commit:2d3830e1" })
+            ),
+            Ok(IntentAction::SearchDoc {
+                key: "commit:2d3830e1".to_string(),
+            })
+        );
+        assert_eq!(
+            parse_worklist_intent_action("search-doc", &serde_json::json!({})),
+            Ok(IntentAction::SearchDoc { key: String::new() })
+        );
+    }
+
+    #[test]
+    fn dispatch_worklist_will_commit_requires_ids_and_accepts_array_or_csv() {
+        for bad in [
+            serde_json::json!({}),
+            serde_json::json!({ "ids": [] }),
+            serde_json::json!({ "ids": "" }),
+            serde_json::json!({ "ids": " ,  " }),
+            serde_json::json!({ "ids": ["", "  "] }),
+        ] {
+            let err = parse_worklist_intent_action("worklist-will-commit", &bad)
+                .expect_err("empty ids must fail");
+            assert_eq!(err.0, 400);
+            let parsed: serde_json::Value = serde_json::from_slice(&err.1).unwrap();
+            assert_eq!(parsed, serde_json::json!({ "error": "ids required" }));
+        }
+
+        assert_eq!(
+            parse_worklist_intent_action(
+                "worklist-will-commit",
+                &serde_json::json!({ "ids": ["item-a", "item-b"] })
+            ),
+            Ok(IntentAction::WorklistWillCommit {
+                ids: vec!["item-a".to_string(), "item-b".to_string()],
+            })
+        );
+        assert_eq!(
+            parse_worklist_intent_action(
+                "worklist-will-commit",
+                &serde_json::json!({ "ids": "item-a, item-b" })
+            ),
+            Ok(IntentAction::WorklistWillCommit {
+                ids: vec!["item-a".to_string(), "item-b".to_string()],
+            })
+        );
+    }
+
+    #[test]
+    fn dispatch_worklist_plan_allows_post_and_clear_but_refuses_clicked() {
+        let post = serde_json::json!({
+            "summary": "Start both",
+            "steps": [{ "action": "start", "ids": ["a", "b"] }]
+        });
+        assert_eq!(worklist_plan_intent_refusal(&post), None);
+        assert_eq!(
+            parse_worklist_intent_action("worklist-plan", &post),
+            Ok(IntentAction::WorklistPlan)
+        );
+        assert_eq!(
+            parse_worklist_intent_action("worklist-plan", &serde_json::json!({ "steps": [] })),
+            Ok(IntentAction::WorklistPlan)
+        );
+
+        let clicked = serde_json::json!({ "op": "clicked", "postedAtMs": 12345 });
+        let refusal = worklist_plan_intent_refusal(&clicked).expect("clicked must be refused");
+        assert!(refusal.contains("not allowed over the intent file"));
+        let err =
+            parse_worklist_intent_action("worklist-plan", &clicked).expect_err("clicked must fail");
+        assert_eq!(err.0, 400);
+    }
+
+    #[test]
+    fn dispatch_covers_worklist_wait_existing_routes_and_unknown() {
+        assert_eq!(
+            parse_worklist_intent_action(
+                "worklist-wait",
+                &serde_json::json!({ "ids": ["a"], "note": "building", "untilMs": 99999 })
+            ),
+            Ok(IntentAction::WorklistWait)
+        );
+        assert_eq!(
+            parse_worklist_intent_action("worklist-resolve", &serde_json::json!({ "ids": ["a"] })),
+            Ok(IntentAction::WorklistResolve {
+                id_filter: Some(vec!["a".to_string()]),
+            })
+        );
+        assert_eq!(
+            parse_worklist_intent_action("worklist-mutate", &serde_json::json!({})),
+            Ok(IntentAction::WorklistMutate)
+        );
+        assert_eq!(
+            parse_worklist_intent_action("worklist-commit", &serde_json::json!({})),
+            Ok(IntentAction::WorklistCommit)
+        );
+        assert_eq!(
+            parse_worklist_intent_action("worklist-end", &serde_json::json!({})),
+            Ok(IntentAction::WorklistEnd)
+        );
+        assert_eq!(
+            parse_worklist_intent_action(
+                "worklist-misaddressed",
+                &serde_json::json!({ "op": "flag" })
+            ),
+            Ok(IntentAction::WorklistMisaddressed)
+        );
+        assert_eq!(
+            parse_worklist_intent_action("sessions-suggest", &serde_json::json!({})),
+            Ok(IntentAction::SessionsSuggest)
+        );
+
+        let err = parse_worklist_intent_action("bogus\"route", &serde_json::json!({}))
+            .expect_err("unknown route must fail");
+        assert_eq!(err.0, 400);
+        let parsed: serde_json::Value = serde_json::from_slice(&err.1).unwrap();
+        assert_eq!(parsed["error"], "unknown route: bogus\"route");
+    }
+
+    #[test]
+    fn result_envelope_wraps_ok_and_error_payloads() {
+        let ok_env = worklist_intent_result_envelope("n1", 200, br#"[{"type":"commit"}]"#, 1000);
+        assert_eq!(ok_env["nonce"], "n1");
+        assert_eq!(ok_env["ok"], true);
+        assert_eq!(ok_env["status"], 200);
+        assert_eq!(ok_env["completedAtMs"], 1000);
+        assert_eq!(ok_env["result"], serde_json::json!([{"type": "commit"}]));
+        assert!(ok_env.get("error").is_none());
+
+        let refusal = br#"{"error":"search index not ready","reason":"holding"}"#;
+        let err_env = worklist_intent_result_envelope("n2", 503, refusal, 2000);
+        assert_eq!(err_env["nonce"], "n2");
+        assert_eq!(err_env["ok"], false);
+        assert_eq!(err_env["status"], 503);
+        assert_eq!(err_env["error"]["reason"], "holding");
+        assert!(err_env.get("result").is_none());
     }
 }
 

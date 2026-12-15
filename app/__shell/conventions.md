@@ -238,7 +238,7 @@ Details → read `.claude/bram-reference/worklist-mechanics.md` (§Delegating wo
 
 ### Transports
 
-**Claude, OpenCode and Antigravity: loopback curl.** Read the port from
+**Claude and OpenCode: loopback curl.** Read the port from
 `<state>/.bram-port` and put the literal number where `61455` appears
 (`$BRAM_PORT` won't match the permission allowlist):
 
@@ -252,8 +252,12 @@ exact shape in `.claude/bram-reference/worklist-mechanics.md` (§Claude transpor
 and stale ports), or they prompt. Build the JSON body in a separate Bash
 call, then `--data @/tmp/body.json`.
 
+**Codex and Antigravity: filesystem intent/result files.** Both sandboxes
+block loopback by default; write `<state>/.worklist-intent.json` and read
+`<state>/.worklist-result.json` instead.
+
 - **Why these flags; a port that keeps refusing; repeated 5xx** → read `.claude/bram-reference/worklist-mechanics.md` (§Claude transport: flag rationale and stale ports).
-- **You are Codex (filesystem intent/result files)** → read `.claude/bram-reference/worklist-mechanics.md` (§Codex transport: filesystem intent/result files).
+- **Intent/result schema and all 11 routes (Codex and Antigravity)** → read `.claude/bram-reference/worklist-mechanics.md` (§Codex and Antigravity transport: filesystem intent/result files).
 
 ### Notice when feedback drifts from its item
 
@@ -481,12 +485,14 @@ groveling through the tree for a fact a prior session likely
 established, the query was overdue. → read `.claude/bram-reference/diagnostics.md`
 (§Search-first: proactive triggers and caveats).
 
-**The call** (literal port from `<state>/.bram-port`; allowlisted):
+**The call** (Claude and OpenCode; literal port from `<state>/.bram-port`, allowlisted):
 
 ```
 curl -4 -sS "http://127.0.0.1:61455/__search?q=<urlencoded>&limit=20&types=commit,issue"
 ```
 
+- **Codex and Antigravity:** write a `search` (or `search-doc`) intent to
+  `<state>/.worklist-intent.json` instead → `.claude/bram-reference/diagnostics.md` (§Search-first: parameters and reading results).
 - `q` defaults to **AND** across terms; double-quote it for an exact
   phrase. Other parameters (`mode`, `types`, `limit`), `GET /__search/doc`
   and a compact `jq` read → read `.claude/bram-reference/diagnostics.md` (§Search-first: parameters and reading results).

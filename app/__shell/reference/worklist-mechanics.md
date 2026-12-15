@@ -178,7 +178,8 @@ work. Before ending the turn, declare the wait:
 ```
 
 POST it to `/__worklist/wait`, with the same transport as the other
-worklist routes.
+worklist routes (Codex and Antigravity: `worklist-wait` intent,
+§Codex and Antigravity transport).
 
 - **What the user sees:** the gate reads "The agent is waiting on `x`
   (note), expected by …; Commit opens when the wait ends.", and Commit
@@ -345,24 +346,25 @@ instructions reach it through `.opencode/opencode.json`'s
 `instructions` list, which Setup keeps pointing at this file's core,
 `.claude/bram-conventions.md`.
 
-**Antigravity** (`agy`) uses the same curl shapes. Its shell isn't
-sandboxed as Bram launches it, so loopback works, but agy asks before it
-runs any command (its own "command" permission) unless the user has
-allowed it; agy judges each part of a chained command separately. Its
-instructions arrive as always-on rules: Setup cuts the core into
-`.agents/rules/bram-conventions-1.md` and `-2.md`, each under agy's
-24,000-byte rule limit, and rewrites them when the core changes. Bram's
-`AGENTS.md` block, which agy also loads, describes Codex's filesystem
-channel; that works too, since the host drains it for every agent.
+**Antigravity** (`agy`) runs its terminal in a sandbox that blocks
+loopback (`127.0.0.1`) by default, so it uses the filesystem
+intent/result channel below just like Codex (writing
+`<state>/.worklist-intent.json` directly with `write_file` also avoids
+command-permission prompts). Its instructions arrive as always-on rules:
+Setup cuts the core into `.agents/rules/bram-conventions-1.md` and
+`-2.md`, each under agy's 24,000-byte rule limit, and rewrites them when
+the core changes. Bram's `AGENTS.md` block, which agy also loads, points
+to the same filesystem channel.
 
-## Codex transport: filesystem intent/result files
+## Codex and Antigravity transport: filesystem intent/result files
 
-Codex's `workspace-write` sandbox refuses loopback connections, and the
-only knob that would fix it (`network_access = true`) grants all
-outbound network. So Codex drives the lifecycle through two
-coordination dot-files. Both transports dispatch through the same
-host-side handlers, so response kinds, consume-on-read, the inflight
-sentinel, and the auth checks are identical.
+Codex's `workspace-write` sandbox and Antigravity's terminal sandbox both
+refuse loopback connections (Codex's `network_access = true` would grant
+all outbound network; Antigravity blocks `127.0.0.1` by default). So
+both drive Bram through two coordination dot-files. Both transports
+dispatch through the same host-side handlers, so response kinds,
+consume-on-read, the inflight sentinel, and the auth checks are
+identical.
 
 1. **Write** `<state>/.worklist-intent.json`:
 
@@ -371,9 +373,9 @@ sentinel, and the auth checks are identical.
    ```
 
    `route` is one of `worklist-resolve`, `worklist-mutate`,
-   `worklist-commit`, `worklist-end`, `worklist-misaddressed`, or
-   `sessions-suggest`. `body`
-   matches the HTTP route:
+   `worklist-commit`, `worklist-end`, `worklist-misaddressed`,
+   `sessions-suggest`, `search`, `search-doc`, `worklist-will-commit`,
+   `worklist-plan`, or `worklist-wait`. `body` matches the HTTP route:
    - `worklist-resolve` — omit, or `{ "ids": [...] }` to filter.
    - `worklist-mutate` — `{ "op": "advance", "ids": [...], "status": "applied" }`
      or `{ "op": "prune", "ids": [...] }`.
@@ -386,15 +388,26 @@ sentinel, and the auth checks are identical.
      and `dismiss` are the user's clicks and are refused here.
    - `sessions-suggest` — the body of `POST /__sessions/suggest`
      (`environment.md` §Suggest a fresh session, step 3).
+   - `search` — `{ "q": "...", "limit"?: 50, "types"?: "...", "mode"?: "..." }`,
+     equivalent to `GET /__search` (`diagnostics.md` §Search-first:
+     parameters and reading results).
+   - `search-doc` — `{ "key": "..." }`, equivalent to `GET /__search/doc`.
+   - `worklist-will-commit` — `{ "ids": [...] }` (works for 1 or N ids),
+     equivalent to `GET /__worklist/will-commit`.
+   - `worklist-plan` — `{ "summary": "...", "steps": [...] }`,
+     equivalent to `POST /__worklist/plan`.
+   - `worklist-wait` — `{ "ids": [...], "note"?: "...", "untilMs"?: 0 }`,
+     equivalent to `POST /__worklist/wait`.
 
-   **From Codex, a refused loopback connection is the sandbox, not
-   Bram.** `curl: (7) … Couldn't connect` in 0 ms means the sandbox
-   blocked it; Bram is not down. Use the intent file for these routes,
-   and don't tell the user Bram is unavailable.
+   **From Codex or Antigravity, a refused loopback connection is the
+   sandbox, not Bram.** `curl: (7) … Couldn't connect` in 0 ms (or a
+   sandbox network error) means the sandbox blocked it; Bram is not down.
+   Use the intent file for these routes, and don't tell the user Bram is
+   unavailable.
 
    There is no `issue-close` route: closing is fully automatic on the
    user's next Push. The agent never writes a close intent.
-   Direct Drop, clear-landed, plan, and the retired iterate brackets
+   Direct Drop, clear-landed, and the retired iterate brackets
    also have no route in this dispatcher. Unknown routes fail.
 
 2. **Read** `<state>/.worklist-result.json` for the record whose
@@ -412,7 +425,7 @@ sentinel, and the auth checks are identical.
    commit, never rewrite the intent with a fresh nonce (see *Commit
    timeouts*).
 
-The Codex PreToolUse guard exempts `.worklist-intent.json` from
+The PreToolUse guard exempts `.worklist-intent.json` from
 worklist coverage — it's a coordination file, like the loopback curl is
 for Claude. Trace each drain by grepping `[worklist-intent]` in
 `<state>/bram-traces/bram-trace.log`.
@@ -645,7 +658,9 @@ One click can't start items that share a file: Start is refused while another st
   gate looks at the whole request at once: two owners of one file,
   committed together, leave no outside owner, and the gate takes the file
   whole, including lines neither row counted. For a commit of more than one id, read
-  `GET /__worklist/will-commit?ids=<id1>,<id2>`:
+  `GET /__worklist/will-commit?ids=<id1>,<id2>` (Codex and Antigravity:
+  `worklist-will-commit` intent with `{"ids": [...]}` — works for 1 or N ids,
+  §Codex and Antigravity transport):
   - `mode: "whole-file"`: `added` / `removed` for the files taken whole,
     plus `unowned: [{path, added, removed}]`, the lines no item wrote that
     ride along (the success body's `unownedTaken` will name the same).
@@ -719,8 +734,9 @@ them with one click instead of ticking rows button by button (#413):
 ]}
 ```
 
-POST it to `/__worklist/plan`, the same transport as the other worklist
-routes.
+POST it to `/__worklist/plan`, with the same transport as the other worklist
+routes (Codex and Antigravity: `worklist-plan` intent, §Codex and Antigravity
+transport).
 
 - **The host checks it and refuses, naming the id,** if an id isn't on the
   board, a commit id hasn't started (nothing to commit), or an id is named
@@ -1243,8 +1259,8 @@ Otherwise:
 3. **Stop.** Don't do the work in this turn: it would land in the
    item's context.
 
-Codex sends the flag through the intent file (route
-`worklist-misaddressed`, §Codex transport). If the flag is refused, fall back to asking, verbatim, "Did you mean
+Codex and Antigravity send the flag through the intent file (route
+`worklist-misaddressed`, §Codex and Antigravity transport). If the flag is refused, fall back to asking, verbatim, "Did you mean
 to address `<item-id>` just now?", pointing at unticking the item,
 and wait. It is not a refusal — the answer is usually "that was meant as
 chat", after which you do the work — but it *is* blocking: proceeding
@@ -1273,8 +1289,8 @@ it under no item and grants no edits.
      "http://127.0.0.1:61455/__worklist/misaddressed"
    ```
 
-   with `{"op":"flag-chat","id":"<item-id>"}`. Codex writes the same body
-   as a `worklist-misaddressed` intent (§Codex transport). The host accepts
+   with `{"op":"flag-chat","id":"<item-id>"}`. Codex and Antigravity write the same body
+   as a `worklist-misaddressed` intent (§Codex and Antigravity transport). The host accepts
    it only for the running chat turn's own message (the newest send, sent
    as chat, not `skip-worklist` or a gate line) and an item on the board.
    An explicit `turnRef` (`<ms>-turn` or `<ms>-inline`) still works.
@@ -1290,8 +1306,8 @@ that is still on the board. If none fits (its item was already committed
 and pruned), don't flag; propose an item as for any change request.
 
 Fire on plain cases only, once per message. A question about the item, or
-chat that merely mentions it, is chat. Codex sends the flag through the
-intent file (route `worklist-misaddressed`, §Codex transport). If the flag
+chat that merely mentions it, is chat. Codex and Antigravity send the flag through the
+intent file (route `worklist-misaddressed`, §Codex and Antigravity transport). If the flag
 is refused, propose an item or ask, as before.
 
 ## Feedback about another item's running work

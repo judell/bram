@@ -396,6 +396,11 @@ we done X / did we decide Y".
   `worklist-history`); omit for all. `limit` defaults 50, clamps 1–500.
 - For a hit's full content, `GET /__search/doc`. Compact read: `… | jq
   -r '.[] | "\(.type)\t\(.key)\t\(.snippet[0:140])"'`.
+- **Codex and Antigravity (intent channel):** write a `search` intent
+  (`{"q": "...", "limit"?: 50, "types"?: "...", "mode"?: "..."}`) for
+  `GET /__search`, or a `search-doc` intent (`{"key": "..."}`) for
+  `GET /__search/doc` (`worklist-mechanics.md` §Codex and Antigravity
+  transport).
 
 ## Search-first: proactive triggers and caveats
 

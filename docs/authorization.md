@@ -262,11 +262,12 @@ whether the user requested it.
 ### Transport does not confer authority
 
 HTTP callers use the routes in [the API reference](apis.md#3-worklist--authorization).
-Codex lifecycle calls use an intent file containing `{nonce, route, body}`;
+Codex and Antigravity calls use an intent file containing `{nonce, route, body}`;
 the host returns a matching-nonce result with `ok`, `status`, and
-`result` or `error`. The six dispatched routes are `worklist-resolve`,
+`result` or `error`. The eleven dispatched routes are `worklist-resolve`,
 `worklist-mutate`, `worklist-commit`, `worklist-end`,
-`worklist-misaddressed` and `sessions-suggest`. `worklist-misaddressed`
+`worklist-misaddressed`, `sessions-suggest`, `search`, `search-doc`,
+`worklist-will-commit`, `worklist-plan` and `worklist-wait`. `worklist-misaddressed`
 passes only the agent's flags
 (`flag`, `flag-chat`, `flag-item`) to `handle_worklist_misaddressed`; the
 resends and `dismiss` are the user's clicks in the pane, so
@@ -274,9 +275,13 @@ resends and `dismiss` are the user's clicks in the pane, so
 (codex-misaddressed-file-transport). `sessions-suggest` calls
 `handle_sessions_suggest` with the HTTP route's body; it grants nothing
 and creates nothing, only asking the pane to open its New session dialog
-pre-filled (codex-sessions-suggest-intent).
-Unknown routes fail; HTTP Drop, clear-landed and plan have no equivalent in
-this dispatcher at the baseline. A successful request delivery is not
+pre-filled (codex-sessions-suggest-intent). The five added routes (`search`,
+`search-doc`, `worklist-will-commit`, `worklist-plan`, `worklist-wait`)
+are read-only or advisory and grant no new authority (`worklist-plan`
+refuses `op: "clicked"` via `worklist_plan_intent_refusal` so an agent
+cannot self-click its own multi-phase plan).
+Unknown routes fail; HTTP Drop, clear-landed and the retired iterate
+brackets have no equivalent in this dispatcher. A successful request delivery is not
 approval. A missing/mismatched result or `ok:false` must be surfaced.
 
 ## Exceptions and enforcement gaps

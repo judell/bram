@@ -1011,9 +1011,9 @@ user asks for it from the dialog:
    `{"name": …, "whatsNext": …, "cause": …, "decisions": [{"title": …,
    "kind": …, "note": …, "brief": …}]}` (same curl shape as the other
    POST routes; omit `decisions` on a `new-session:` turn and when there
-   are none). **Codex:** write it as a `sessions-suggest` intent with that
-   body instead (`worklist-mechanics.md` §Codex transport); the sandbox
-   refuses the loopback POST.
+   are none). **Codex and Antigravity:** write it as a `sessions-suggest`
+   intent with that body instead (`worklist-mechanics.md` §Codex and
+   Antigravity transport); their sandboxes refuse the loopback POST.
 
    **Say why the session is starting, and shape the brief to it.**
    `cause` is one of `limit`, `done`, `new`, `shift` (`restart` is Bram's

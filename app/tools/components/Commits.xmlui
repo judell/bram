@@ -129,8 +129,8 @@
             value="{'on ' + gitStatus.value.branch}" />
           <Tooltip maxWidth="44ch" markdown="{window.__bramPushTooltip(gitStatus.value)}">
             <Button
-              when="{(commits.value || []).filter(c => !c.pushed).length > 0}"
-              label="Push {(commits.value || []).filter(c => !c.pushed).length}{gitStatus.value &amp;&amp; gitStatus.value.branch ? ' to ' + gitStatus.value.branch : ''}"
+              when="{window.__bramPushCount(commits.value, gitStatus.value) > 0}"
+              label="{window.__bramPushLabel(commits.value, gitStatus.value)}"
               size="xs"
               enabled="{!window.__bramPushWithheld(gitStatus.value)}"
               onClick="pushError = null; gitPush(commits, gitStatus, gitStatus.value &amp;&amp; gitStatus.value.branch, (e) => pushError = e)" />

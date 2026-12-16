@@ -7834,6 +7834,26 @@ window.__bramStartButtonLabel = function (items, sel, claim) {
 // commits that also ride another branch reach it through that branch's PR,
 // so Push is withheld (the host decides: gitStatus.pushWithheld) and the
 // hover says where things stand. Markdown lines, like the gate tooltips.
+window.__bramPushCount = function (commits, status) {
+  if (status && status.hasOrigin === false) return 0;
+  if (status && status.upstream && typeof status.ahead === "number") {
+    return status.ahead;
+  }
+  return (commits || []).filter(function (c) { return !c.pushed; }).length;
+};
+window.__bramPushLabel = function (commits, status) {
+  var n = window.__bramPushCount(commits, status);
+  var suffix = status && status.branch ? " to " + status.branch : "";
+  return "Push " + n + suffix;
+};
+function pushWithheldFormatBranch(b, prs, backtick) {
+  var norm = b.indexOf("origin/") === 0 ? b.slice("origin/".length) : b;
+  var nums = (prs || [])
+    .filter(function (p) { return p && p.branch === norm && p.number; })
+    .map(function (p) { return "#" + p.number; });
+  var base = backtick ? "`" + b + "`" : b;
+  return nums.length ? base + " (" + nums.join(", ") + ")" : base;
+}
 window.__bramPushWithheld = function (status) {
   return !!(status && status.pushWithheld && (status.pushWithheld.branches || []).length);
 };
@@ -7841,9 +7861,18 @@ window.__bramPushTooltip = function (status) {
   if (window.__bramPushWithheld(status)) {
     var w = status.pushWithheld;
     var def = w.defaultBranch || status.branch || "main";
-    var names = (w.branches || []).map(function (b) { return "`" + b + "`"; }).join(", ");
+    var raw = w.branches || [];
+    var display = raw.filter(function (b) {
+      return b.indexOf("origin/") !== 0 || raw.indexOf(b.slice("origin/".length)) === -1;
+    });
+    var names = display
+      .map(function (b) { return pushWithheldFormatBranch(b, w.prs, true); })
+      .join(", ");
+    var lead = w.headOnBranch === false
+      ? "Some unpushed commits are also on " + names + ", which reaches `" + def + "` through its PR."
+      : "These commits are also on " + names + ", which reaches `" + def + "` through its PR.";
     return [
-      "These commits are also on " + names + ", which reaches `" + def + "` through its PR.",
+      lead,
       "Don't push `" + def + "` directly: push the branch, or let the PR merge.",
     ].join("\n\n");
   }
@@ -7853,9 +7882,14 @@ window.__bramPushTooltip = function (status) {
 };
 window.__bramPushWithheldNote = function (status) {
   if (!window.__bramPushWithheld(status)) return "";
-  var b = (status.pushWithheld.branches || []).filter(function (x) { return x.indexOf("origin/") !== 0; })[0]
-    || status.pushWithheld.branches[0];
-  return "These commits ride " + b + "; they reach " + (status.pushWithheld.defaultBranch || "main") + " through its PR.";
+  var w = status.pushWithheld;
+  var b = (w.branches || []).filter(function (x) { return x.indexOf("origin/") !== 0; })[0]
+    || w.branches[0];
+  var bLabel = pushWithheldFormatBranch(b, w.prs, false);
+  var def = w.defaultBranch || "main";
+  return w.headOnBranch === false
+    ? "Some unpushed commits ride " + bLabel + "; they reach " + def + " through its PR."
+    : "These commits ride " + bLabel + "; they reach " + def + " through its PR.";
 };
 
 window.__bramGateScopeTooltip = function (sel, kind, branch, claim, items) {

@@ -19398,26 +19398,12 @@ fn relaunch_self<R: tauri::Runtime>(
 static COMMITS_LOCAL_LOGIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 
 fn git_log_recent<R: tauri::Runtime>(app: &AppHandle<R>, count: usize) -> Result<Vec<u8>, String> {
-    use std::collections::HashSet;
-    // Commits reachable from HEAD but not from any origin ref — exactly what a
-    // push would publish. Unlike `@{u}..HEAD`, this works on a branch with no
-    // upstream (that fatals -> empty -> everything wrongly "pushed", hiding the
-    // Push button) and still excludes commits already on origin/main.
-    // local-repo-no-origin-first-class: with NO origin remote at all,
-    // `--remotes=origin` matches nothing and every commit in history reads
-    // "unpushed" — a meaningless distinction that lit a Push button which
-    // could only fatal. Unpushed is undefined without a remote; an empty
-    // set drops the distinction and the button with it.
-    let unpushed: HashSet<String> = if repo_has_origin(app) {
-        git_run(app, &["rev-list", "HEAD", "--not", "--remotes=origin"])
-            .unwrap_or_default()
-            .lines()
-            .map(|l| l.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect()
-    } else {
-        HashSet::new()
-    };
+    // Upstream-first unpushed commits: when HEAD has a configured upstream
+    // (`@{u}..HEAD`), those are the exact commits pushing this branch will
+    // publish even after a fast-forward merge from another pushed branch (#533);
+    // otherwise fall back to `HEAD --not --remotes=origin`. Empty when there
+    // is no `origin` remote (`local-repo-no-origin-first-class`).
+    let unpushed = git_unpushed_shas(app);
     // Resolve the GitHub URL for the html_url field, if any.
     let remote_url = git_run(app, &["remote", "get-url", "origin"])
         .unwrap_or_default()
@@ -20310,7 +20296,6 @@ fn commits_list_cached<R: tauri::Runtime>(
     app: &AppHandle<R>,
     count: usize,
 ) -> Result<Vec<u8>, String> {
-    use std::collections::HashSet;
     if let Some(db) = search_index_db_path(app) {
         if let Ok(conn) = search_index::open(&db.to_string_lossy()) {
             if let Ok(Some(extra)) = search_index::get_extra(&conn, "commits:list") {
@@ -20336,21 +20321,7 @@ fn commits_list_cached<R: tauri::Runtime>(
                             .to_string();
                         if !head_sha.is_empty() && cache_top == head_sha {
                             // Recompute `pushed` live — cheap and must never be stale.
-                            // local-repo-no-origin-first-class: same no-remote
-                            // gate as git_log_recent — this cache-serve
-                            // recompute was the second copy of the rule, found
-                            // by the synthetic no-origin instance still
-                            // showing 2 unpushed after the first was gated.
-                            let unpushed: HashSet<String> = if repo_has_origin(app) {
-                                git_run(app, &["rev-list", "HEAD", "--not", "--remotes=origin"])
-                                    .unwrap_or_default()
-                                    .lines()
-                                    .map(|l| l.trim().to_string())
-                                    .filter(|s| !s.is_empty())
-                                    .collect()
-                            } else {
-                                HashSet::new()
-                            };
+                            let unpushed = git_unpushed_shas(app);
                             for c in arr.iter_mut() {
                                 if let Some(sha) =
                                     c.get("sha").and_then(|v| v.as_str()).map(|s| s.to_string())
@@ -36527,22 +36498,75 @@ fn repo_has_origin<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     git_run(app, &["remote", "get-url", "origin"]).is_ok()
 }
 
-// issue-399-status-fetch-non-fatal: the status route's `git fetch origin`,
-// bounded and non-fatal. A hung SSH agent used to hold /__git/status for as
-// long as git waited, and a failed fetch turned the route into a 500, though
-// every status field is a local fact. Kills the child at `timeout`; sets
-// GIT_TERMINAL_PROMPT=0 on this fetch only. Err is "timed out" or git's
-// first non-empty stderr line. Pull and Push keep their own blocking fetches.
-fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<(), String> {
+// issue-533-fast-forward-push-count-and-withheld: when HEAD has a configured
+// upstream, `@{u}..HEAD` is the exact set of commits pushing this branch will
+// publish — even if HEAD just fast-forwarded onto commits already on another
+// remote branch (`origin/declare`), where `HEAD --not --remotes=origin` would
+// miss them. Fall back to `HEAD --not --remotes=origin` only when `@{u}` is
+// unconfigured (brand-new local branch or detached HEAD). Empty without origin
+// (`local-repo-no-origin-first-class`).
+fn git_unpushed_shas_in_dir(root: &std::path::Path) -> std::collections::HashSet<String> {
+    let run = |args: &[&str]| -> Option<String> {
+        let t0 = std::time::Instant::now();
+        let out = hidden_command("git").current_dir(root).args(args).output();
+        git_acct_add(t0.elapsed().as_millis());
+        let out = out.ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+    };
+    if run(&["remote", "get-url", "origin"]).is_none() {
+        return std::collections::HashSet::new();
+    }
+    let parse_shas = |text: String| -> std::collections::HashSet<String> {
+        text.lines()
+            .map(|l| l.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    if let Some(upstream_out) = run(&["rev-list", "@{u}..HEAD"]) {
+        return parse_shas(upstream_out);
+    }
+    run(&["rev-list", "HEAD", "--not", "--remotes=origin"])
+        .map(parse_shas)
+        .unwrap_or_default()
+}
+
+fn git_unpushed_shas<R: tauri::Runtime>(app: &AppHandle<R>) -> std::collections::HashSet<String> {
+    project_root(Some(app))
+        .map(|root| git_unpushed_shas_in_dir(&root))
+        .unwrap_or_default()
+}
+
+fn git_unpushed_count<R: tauri::Runtime>(app: &AppHandle<R>) -> i64 {
+    git_unpushed_shas(app).len() as i64
+}
+
+fn run_bounded_command(
+    bin: &str,
+    root: &std::path::Path,
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: std::time::Duration,
+    capture_stdout: bool,
+    fail_default: &str,
+) -> Result<Vec<u8>, String> {
     use std::io::Read;
-    let mut cmd = hidden_command("git");
+    let mut cmd = hidden_command(bin);
     cmd.current_dir(root)
-        .args(["fetch", "origin"])
-        .env("GIT_TERMINAL_PROMPT", "0")
+        .args(args)
         .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
+        .stdout(if capture_stdout {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
         .stderr(std::process::Stdio::piped());
-    // issue-399: git's transport child (ssh) must die with git at the timeout.
+    for (k, v) in envs {
+        cmd.env(k, v);
+    }
+    // issue-399: transport/network children must die with the parent at timeout.
     // Unix: lead a process group and signal it. Windows: taskkill /T the tree.
     // Same pattern as the issue-341 server spawn (kill_server_group).
     #[cfg(unix)]
@@ -36551,14 +36575,23 @@ fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<
         cmd.process_group(0);
     }
     let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    // Drain stderr on a thread so a chatty fetch can't block on a full pipe.
-    // It is never joined: a killed ssh grandchild may hold the pipe open.
-    let (tx, rx) = std::sync::mpsc::channel::<String>();
+    // Drain pipes on threads so chatty output can't block on a full pipe.
+    // Threads are never joined: a killed grandchild may hold a pipe open.
+    let rx_out = child.stdout.take().map(|mut out| {
+        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            let _ = tx.send(buf);
+        });
+        rx
+    });
+    let (tx_err, rx_err) = std::sync::mpsc::channel::<String>();
     if let Some(mut err) = child.stderr.take() {
         std::thread::spawn(move || {
             let mut buf = String::new();
             let _ = err.read_to_string(&mut buf);
-            let _ = tx.send(buf);
+            let _ = tx_err.send(buf);
         });
     }
     let started = std::time::Instant::now();
@@ -36566,16 +36599,19 @@ fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<
         match child.try_wait() {
             Ok(Some(status)) => {
                 if status.success() {
-                    return Ok(());
+                    let bytes = rx_out
+                        .and_then(|rx| rx.recv_timeout(std::time::Duration::from_millis(500)).ok())
+                        .unwrap_or_default();
+                    return Ok(bytes);
                 }
-                let text = rx
+                let text = rx_err
                     .recv_timeout(std::time::Duration::from_millis(500))
                     .unwrap_or_default();
                 let line = text
                     .lines()
                     .map(str::trim)
                     .find(|l| !l.is_empty())
-                    .unwrap_or("git fetch failed");
+                    .unwrap_or(fail_default);
                 return Err(line.to_string());
             }
             Ok(None) => {}
@@ -36594,6 +36630,25 @@ fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+// issue-399-status-fetch-non-fatal: the status route's `git fetch origin`,
+// bounded and non-fatal. A hung SSH agent used to hold /__git/status for as
+// long as git waited, and a failed fetch turned the route into a 500, though
+// every status field is a local fact. Kills the child at `timeout`; sets
+// GIT_TERMINAL_PROMPT=0 on this fetch only. Err is "timed out" or git's
+// first non-empty stderr line. Pull and Push keep their own blocking fetches.
+fn status_fetch(root: &std::path::Path, timeout: std::time::Duration) -> Result<(), String> {
+    run_bounded_command(
+        "git",
+        root,
+        &["fetch", "origin"],
+        &[("GIT_TERMINAL_PROMPT", "0")],
+        timeout,
+        false,
+        "git fetch failed",
+    )
+    .map(|_| ())
 }
 
 fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
@@ -36652,7 +36707,7 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
     let branch = git_current_branch(app).unwrap_or_else(|_| "HEAD".to_string());
     let upstream = git_upstream_branch(app);
     let push_withheld = if has_origin && ahead > 0 {
-        push_withheld_for_status(app, &branch)
+        push_withheld_for_status(app, &branch, fetch_error.is_some())
     } else {
         None
     };
@@ -36667,6 +36722,170 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
         "fetchError": fetch_error,
     }))
     .map_err(|e| e.to_string())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushWithheldPr {
+    branch: String,
+    number: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PushWithheld {
+    branches: Vec<String>,
+    default_branch: String,
+    head_on_branch: bool,
+    prs: Vec<PushWithheldPr>,
+}
+
+fn parse_gh_open_prs(bytes: &[u8]) -> Result<Vec<PushWithheldPr>, String> {
+    #[derive(serde::Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Row {
+        head_ref_name: String,
+        number: u64,
+    }
+    let rows: Vec<Row> =
+        serde_json::from_slice(bytes).map_err(|e| format!("gh pr list parse: {}", e))?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| !r.head_ref_name.trim().is_empty())
+        .map(|r| PushWithheldPr {
+            branch: r.head_ref_name,
+            number: r.number,
+        })
+        .collect())
+}
+
+fn parse_glab_open_mrs(bytes: &[u8]) -> Result<Vec<PushWithheldPr>, String> {
+    #[derive(serde::Deserialize)]
+    struct Row {
+        source_branch: String,
+        iid: u64,
+    }
+    let rows: Vec<Row> =
+        serde_json::from_slice(bytes).map_err(|e| format!("glab mr list parse: {}", e))?;
+    Ok(rows
+        .into_iter()
+        .filter(|r| !r.source_branch.trim().is_empty())
+        .map(|r| PushWithheldPr {
+            branch: r.source_branch,
+            number: r.iid,
+        })
+        .collect())
+}
+
+// issue-533-fast-forward-push-count-and-withheld: ref-graph containment alone
+// misreads any previously-pushed branch (`declare`) that main fast-forwarded
+// onto — even when no open PR targets the default branch. Filter candidate
+// branches to those with a live open PR/MR targeting `default`, failing open
+// (None) if forge state is unavailable or empty.
+fn filter_push_withheld_by_open_prs(
+    candidate_branches: &[String],
+    head_containing: &[String],
+    default: &str,
+    open_prs: Option<&[PushWithheldPr]>,
+) -> Option<PushWithheld> {
+    let open_prs = open_prs?;
+    if open_prs.is_empty() {
+        return None;
+    }
+    let open_branches: HashSet<&str> = open_prs.iter().map(|pr| pr.branch.as_str()).collect();
+    let mut branches: Vec<String> = candidate_branches
+        .iter()
+        .filter(|b| {
+            let norm = b.strip_prefix("origin/").unwrap_or(b.as_str());
+            open_branches.contains(norm)
+        })
+        .cloned()
+        .collect();
+    branches.sort();
+    branches.dedup();
+    if branches.is_empty() {
+        return None;
+    }
+    let matched_norms: HashSet<&str> = branches
+        .iter()
+        .map(|b| b.strip_prefix("origin/").unwrap_or(b.as_str()))
+        .collect();
+    let mut prs: Vec<PushWithheldPr> = open_prs
+        .iter()
+        .filter(|pr| matched_norms.contains(pr.branch.as_str()))
+        .cloned()
+        .collect();
+    prs.sort_by(|a, b| {
+        a.branch
+            .cmp(&b.branch)
+            .then_with(|| a.number.cmp(&b.number))
+    });
+    prs.dedup();
+    let head_on_branch = head_containing.iter().any(|b| {
+        if b.is_empty() || b.contains("->") {
+            return false;
+        }
+        let norm = b.strip_prefix("origin/").unwrap_or(b.as_str());
+        matched_norms.contains(norm)
+    });
+    Some(PushWithheld {
+        branches,
+        default_branch: default.to_string(),
+        head_on_branch,
+        prs,
+    })
+}
+
+fn query_open_prs_targeting_default<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    root: &Path,
+    default: &str,
+) -> Result<Vec<PushWithheldPr>, String> {
+    let timeout = std::time::Duration::from_secs(5);
+    match project_forge(app) {
+        Forge::GitHub => {
+            let bytes = run_bounded_command(
+                "gh",
+                root,
+                &[
+                    "pr",
+                    "list",
+                    "--state",
+                    "open",
+                    "--base",
+                    default,
+                    "--json",
+                    "headRefName,number",
+                ],
+                &[],
+                timeout,
+                true,
+                "gh pr list failed",
+            )?;
+            parse_gh_open_prs(&bytes)
+        }
+        Forge::GitLab => {
+            let bytes = run_bounded_command(
+                "glab",
+                root,
+                &[
+                    "mr",
+                    "list",
+                    "--state",
+                    "opened",
+                    "--target-branch",
+                    default,
+                    "--output",
+                    "json",
+                ],
+                &[],
+                timeout,
+                true,
+                "glab mr list failed",
+            )?;
+            parse_glab_open_mrs(&bytes)
+        }
+    }
 }
 
 // push-withheld-when-commits-ride-a-pr: on the default branch, unpushed
@@ -36727,7 +36946,8 @@ fn push_withheld_branches(
 fn push_withheld_for_status<R: tauri::Runtime>(
     app: &AppHandle<R>,
     branch: &str,
-) -> Option<serde_json::Value> {
+    fetch_failed: bool,
+) -> Option<PushWithheld> {
     let root = project_root(Some(app))?;
     let default = origin_default_ref(app, &root)?
         .trim_start_matches("refs/remotes/origin/")
@@ -36782,11 +37002,72 @@ fn push_withheld_for_status<R: tauri::Runtime>(
             .collect()
     })
     .unwrap_or_default();
-    let branches = push_withheld_branches(branch, &default, &containing, &locals);
-    if branches.is_empty() {
+    let candidates = push_withheld_branches(branch, &default, &containing, &locals);
+    if candidates.is_empty() {
         return None;
     }
-    Some(serde_json::json!({ "branches": branches, "defaultBranch": default }))
+    if fetch_failed {
+        append_bram_trace_line(
+            app,
+            "git-status",
+            "op=push-withheld-pr-check result=skipped reason=fetch-failed",
+        );
+        return None;
+    }
+    let head_candidates = containing
+        .first()
+        .map(|first| push_withheld_branches(branch, &default, std::slice::from_ref(first), &locals))
+        .unwrap_or_default();
+    match query_open_prs_targeting_default(app, &root, &default) {
+        Ok(open_prs) => match filter_push_withheld_by_open_prs(
+            &candidates,
+            &head_candidates,
+            &default,
+            Some(&open_prs),
+        ) {
+            Some(pw) => {
+                let prs_str = pw
+                    .prs
+                    .iter()
+                    .map(|p| format!("{}#{}", p.branch, p.number))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                append_bram_trace_line(
+                    app,
+                    "git-status",
+                    &format!(
+                        "op=push-withheld-pr-check result=withheld branches=[{}] prs=[{}] head_on_branch={}",
+                        pw.branches.join(","),
+                        prs_str,
+                        pw.head_on_branch
+                    ),
+                );
+                Some(pw)
+            }
+            None => {
+                append_bram_trace_line(
+                    app,
+                    "git-status",
+                    &format!(
+                        "op=push-withheld-pr-check result=cleared candidates=[{}]",
+                        candidates.join(",")
+                    ),
+                );
+                None
+            }
+        },
+        Err(reason) => {
+            append_bram_trace_line(
+                app,
+                "git-status",
+                &format!(
+                    "op=push-withheld-pr-check result=unavailable reason={:?}",
+                    reason
+                ),
+            );
+            None
+        }
+    }
 }
 
 // True when origin/<branch> has no commits that HEAD lacks, so a plain
@@ -94350,19 +94631,7 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
     }
 
     // commits: unpushed commits (ground truth via git).
-    // local-repo-no-origin-first-class: without a remote, "unpushed" is
-    // undefined — counting would put all of history in the loose-ends lane.
-    let unpushed = if repo_has_origin(app) {
-        git_run(
-            app,
-            &["rev-list", "--count", "HEAD", "--not", "--remotes=origin"],
-        )
-        .ok()
-        .and_then(|s| s.trim().parse::<i64>().ok())
-        .unwrap_or(0)
-    } else {
-        0
-    };
+    let unpushed = git_unpushed_count(app);
     if unpushed > 0 {
         let lane = owner_state_lane(true, false, true);
         classified.push((
@@ -130088,8 +130357,12 @@ mod preview_shim_tests {
 // push-withheld-when-commits-ride-a-pr: the rule, without a repo.
 #[cfg(test)]
 mod push_withheld_tests {
-    use super::push_withheld_branches;
-    use std::collections::HashMap;
+    use super::{
+        filter_push_withheld_by_open_prs, git_unpushed_shas_in_dir, parse_gh_open_prs,
+        parse_glab_open_mrs, push_withheld_branches, PushWithheld, PushWithheldPr,
+    };
+    use std::collections::{HashMap, HashSet};
+    use std::path::{Path, PathBuf};
 
     fn v(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
@@ -130098,6 +130371,36 @@ mod push_withheld_tests {
     // Local branches and whether each has an upstream.
     fn locals(xs: &[(&str, bool)]) -> HashMap<String, bool> {
         xs.iter().map(|(n, u)| (n.to_string(), *u)).collect()
+    }
+
+    fn pr(branch: &str, number: u64) -> PushWithheldPr {
+        PushWithheldPr {
+            branch: branch.to_string(),
+            number,
+        }
+    }
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn run_git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {:?}: {}",
+            args,
+            dir,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
     #[test]
@@ -130173,6 +130476,155 @@ mod push_withheld_tests {
         let c = vec![v(&["main", "feature/x"])];
         let l = locals(&[("main", true), ("feature/x", false)]);
         assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+    }
+
+    #[test]
+    fn open_pr_filter_withholds_when_tip_on_pr_branch() {
+        let candidates = v(&["origin/pr-fix", "pr-fix"]);
+        let head = v(&["main", "pr-fix", "origin/pr-fix"]);
+        let prs = vec![pr("pr-fix", 42)];
+        assert_eq!(
+            filter_push_withheld_by_open_prs(&candidates, &head, "main", Some(&prs)),
+            Some(PushWithheld {
+                branches: v(&["origin/pr-fix", "pr-fix"]),
+                default_branch: "main".to_string(),
+                head_on_branch: true,
+                prs: vec![pr("pr-fix", 42)],
+            })
+        );
+    }
+
+    #[test]
+    fn open_pr_filter_withholds_with_head_on_branch_false_when_tip_ahead_on_main() {
+        let candidates = v(&["origin/pr-fix", "pr-fix"]);
+        let head = v(&["main"]);
+        let prs = vec![pr("pr-fix", 42)];
+        assert_eq!(
+            filter_push_withheld_by_open_prs(&candidates, &head, "main", Some(&prs)),
+            Some(PushWithheld {
+                branches: v(&["origin/pr-fix", "pr-fix"]),
+                default_branch: "main".to_string(),
+                head_on_branch: false,
+                prs: vec![pr("pr-fix", 42)],
+            })
+        );
+    }
+
+    #[test]
+    fn open_pr_filter_clears_when_no_open_pr_matches() {
+        let candidates = v(&["declare", "origin/declare"]);
+        let prs = vec![pr("other-pr", 99)];
+        assert_eq!(
+            filter_push_withheld_by_open_prs(
+                &candidates,
+                &v(&["main", "declare", "origin/declare"]),
+                "main",
+                Some(&prs),
+            ),
+            None
+        );
+        assert_eq!(
+            filter_push_withheld_by_open_prs(&candidates, &v(&["main"]), "main", Some(&[])),
+            None
+        );
+    }
+
+    #[test]
+    fn open_pr_filter_fails_open_when_forge_unavailable() {
+        let candidates = v(&["origin/pr-fix", "pr-fix"]);
+        let head = v(&["main", "pr-fix", "origin/pr-fix"]);
+        assert_eq!(
+            filter_push_withheld_by_open_prs(&candidates, &head, "main", None),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_gh_and_glab_open_prs() {
+        let gh = br#"[{"headRefName":"pr-fix","number":42},{"headRefName":"feat/two","number":7}]"#;
+        assert_eq!(
+            parse_gh_open_prs(gh).unwrap(),
+            vec![pr("pr-fix", 42), pr("feat/two", 7)]
+        );
+        let glab = br#"[{"source_branch":"mr-fix","iid":13,"title":"ignored"},{"source_branch":"other","iid":5}]"#;
+        assert_eq!(
+            parse_glab_open_mrs(glab).unwrap(),
+            vec![pr("mr-fix", 13), pr("other", 5)]
+        );
+    }
+
+    #[test]
+    fn unpushed_shas_upstream_first_and_fast_forward_count() {
+        let uniq = format!(
+            "bram-unpushed-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(uniq);
+        let _guard = TempDirGuard(root.clone());
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+
+        run_git(&bare, &["init", "--bare", "-b", "main"]);
+        run_git(&work, &["init", "-b", "main"]);
+        run_git(&work, &["config", "user.name", "Test"]);
+        run_git(&work, &["config", "user.email", "test@example.com"]);
+        run_git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+
+        std::fs::write(work.join("f.txt"), "0\n").unwrap();
+        run_git(&work, &["add", "f.txt"]);
+        run_git(&work, &["commit", "-m", "init"]);
+        run_git(&work, &["push", "-u", "origin", "main"]);
+
+        // 1. Push `declare` (2 commits ahead of origin/main).
+        run_git(&work, &["checkout", "-b", "declare"]);
+        std::fs::write(work.join("f.txt"), "1\n").unwrap();
+        run_git(&work, &["commit", "-am", "d1"]);
+        let d1 = run_git(&work, &["rev-parse", "HEAD"]);
+        std::fs::write(work.join("f.txt"), "2\n").unwrap();
+        run_git(&work, &["commit", "-am", "d2"]);
+        let d2 = run_git(&work, &["rev-parse", "HEAD"]);
+        run_git(&work, &["push", "-u", "origin", "declare"]);
+
+        // 2. Fast-forward main onto declare -> 2 unpushed SHAs against origin/main.
+        run_git(&work, &["checkout", "main"]);
+        run_git(&work, &["merge", "--ff-only", "declare"]);
+        let got_ff = git_unpushed_shas_in_dir(&work);
+        assert_eq!(got_ff, HashSet::from([d1.clone(), d2.clone()]));
+
+        // 3. One more commit on main -> 3 unpushed SHAs.
+        std::fs::write(work.join("f.txt"), "3\n").unwrap();
+        run_git(&work, &["commit", "-am", "m1"]);
+        let m1 = run_git(&work, &["rev-parse", "HEAD"]);
+        let got_main = git_unpushed_shas_in_dir(&work);
+        assert_eq!(got_main, HashSet::from([d1, d2, m1]));
+
+        // 4. New branch from origin/main with no upstream, 1 commit -> fallback returns 1 SHA.
+        run_git(
+            &work,
+            &["checkout", "--no-track", "-b", "local-only", "origin/main"],
+        );
+        assert!(
+            !std::process::Command::new("git")
+                .current_dir(&work)
+                .args(["rev-parse", "--abbrev-ref", "@{u}"])
+                .output()
+                .unwrap()
+                .status
+                .success(),
+            "local-only must have no upstream so fallback path is exercised"
+        );
+        std::fs::write(work.join("g.txt"), "1\n").unwrap();
+        run_git(&work, &["add", "g.txt"]);
+        run_git(&work, &["commit", "-m", "l1"]);
+        let l1 = run_git(&work, &["rev-parse", "HEAD"]);
+        let got_local = git_unpushed_shas_in_dir(&work);
+        assert_eq!(got_local, HashSet::from([l1]));
     }
 }
 

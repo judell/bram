@@ -236,17 +236,57 @@ fn settle(mut p: ProviderLimits, now: i64) -> ProviderLimits {
         p.limited = None;
     }
     if p.limited.is_none() {
-        let exhausted = p
-            .windows
-            .iter()
-            .filter(|w| w.used_percent >= 100.0)
-            .filter_map(|w| w.resets_at_ms.filter(|r| *r > now).map(|r| (r, w)))
-            .max_by_key(|(r, _)| *r);
-        if let Some((resets_at_ms, w)) = exhausted {
-            p.limited = Some(Limited {
-                resets_at_ms,
-                message: format!("{} limit used up", w.label),
-            });
+        // Multi-pool providers (Antigravity's model groups) are provider-wide
+        // limited only when every pool has an exhausted live window; one
+        // exhausted pool leaves the other pools usable.
+        let mut groups: Vec<&str> = Vec::new();
+        for w in &p.windows {
+            if let Some(g) = w.group.as_deref() {
+                if !groups.contains(&g) {
+                    groups.push(g);
+                }
+            }
+        }
+        if groups.len() > 1 {
+            let mut per_group_exhausted: Vec<(i64, &str)> = Vec::new();
+            for g in &groups {
+                let exhausted = p
+                    .windows
+                    .iter()
+                    .filter(|w| w.group.as_deref() == Some(*g) && w.used_percent >= 100.0)
+                    .filter_map(|w| {
+                        w.resets_at_ms
+                            .filter(|r| *r > now)
+                            .map(|r| (r, w.label.as_str()))
+                    })
+                    .max_by_key(|(r, _)| *r);
+                if let Some(e) = exhausted {
+                    per_group_exhausted.push(e);
+                }
+            }
+            if per_group_exhausted.len() == groups.len() {
+                if let Some((resets_at_ms, label)) =
+                    per_group_exhausted.into_iter().min_by_key(|(r, _)| *r)
+                {
+                    p.limited = Some(Limited {
+                        resets_at_ms,
+                        message: format!("{label} limit used up"),
+                    });
+                }
+            }
+        } else {
+            let exhausted = p
+                .windows
+                .iter()
+                .filter(|w| w.used_percent >= 100.0)
+                .filter_map(|w| w.resets_at_ms.filter(|r| *r > now).map(|r| (r, w)))
+                .max_by_key(|(r, _)| *r);
+            if let Some((resets_at_ms, w)) = exhausted {
+                p.limited = Some(Limited {
+                    resets_at_ms,
+                    message: format!("{} limit used up", w.label),
+                });
+            }
         }
     }
     p
@@ -929,22 +969,130 @@ fn run_with_timeout(
 static AGY_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// The one `agy` run; dropping it releases the claim on every path out.
-struct AgyRun;
+struct AgyRun(&'static AtomicBool);
+
+/// Claims `running`; `None` while another holds it.
+fn begin_agy_run_with(running: &'static AtomicBool) -> Option<AgyRun> {
+    (!running.swap(true, Ordering::SeqCst)).then_some(AgyRun(running))
+}
 
 /// Claims the run; `None` while another holds it.
 fn begin_agy_run() -> Option<AgyRun> {
-    (!AGY_RUNNING.swap(true, Ordering::SeqCst)).then_some(AgyRun)
+    begin_agy_run_with(&AGY_RUNNING)
 }
 
 impl Drop for AgyRun {
     fn drop(&mut self) {
-        AGY_RUNNING.store(false, Ordering::SeqCst);
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
-/// Run `agy /usage` (up to 30 s). Only Refresh does this; a plain read uses
-/// the shared reading. The caller holds the `AgyRun`.
-fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
+/// Parse a compact `"XhYmZs"` duration token (such as `"2h34m51s"`,
+/// `"125h7m40s"`, `"7m40s"`, `"45s"`, `"2h30m"`), returning milliseconds.
+/// Rejects prose durations like `"1 hour, 39 minutes"`.
+fn parse_compact_duration_ms(token: &str) -> Option<i64> {
+    if token.is_empty() {
+        return None;
+    }
+    let bytes = token.as_bytes();
+    let mut i = 0;
+    let mut prev_rank: i8 = -1;
+    let mut total_secs: u64 = 0;
+    let mut any = false;
+    while i < bytes.len() {
+        let start = i;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+        if i == start || i >= bytes.len() {
+            return None;
+        }
+        let value: u64 = token[start..i].parse().ok()?;
+        let unit = (bytes[i] as char).to_ascii_lowercase();
+        i += 1;
+        let (rank, mult) = match unit {
+            'h' => (0i8, 3600u64),
+            'm' => (1i8, 60u64),
+            's' => (2i8, 1u64),
+            _ => return None,
+        };
+        if rank <= prev_rank {
+            return None;
+        }
+        prev_rank = rank;
+        total_secs = total_secs.checked_add(value.checked_mul(mult)?)?;
+        any = true;
+    }
+    any.then(|| {
+        total_secs
+            .checked_mul(1000)
+            .and_then(|ms| i64::try_from(ms).ok())
+    })
+    .flatten()
+}
+
+/// Parse `"Resets in XhYmZs"` (case-insensitive) from `text`, returning the
+/// duration in milliseconds. Prose like `"1 hour, 39 minutes"` returns `None`.
+pub fn parse_agy_resets_in_ms(text: &str) -> Option<i64> {
+    let lower = text.to_ascii_lowercase();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find("resets in") {
+        let after_idx = offset + rel + "resets in".len();
+        let rest = &text[after_idx..];
+        if !rest.chars().next().is_some_and(char::is_whitespace) {
+            offset = after_idx;
+            continue;
+        }
+        let trimmed = rest.trim_start();
+        let token_end = trimmed
+            .find(|c: char| !c.is_ascii_alphanumeric())
+            .unwrap_or(trimmed.len());
+        if let Some(ms) = parse_compact_duration_ms(&trimmed[..token_end]) {
+            return Some(ms);
+        }
+        offset = after_idx;
+    }
+    None
+}
+
+/// Build a `Limited` reading when an Antigravity error carries quota wording
+/// and a compact `"Resets in XhYmZs"` duration.
+fn antigravity_quota_limit_from_error(text: &str, now: i64) -> Option<Limited> {
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("quota") {
+        return None;
+    }
+    let duration_ms = parse_agy_resets_in_ms(text).filter(|ms| *ms > 0)?;
+    Some(Limited {
+        resets_at_ms: now.checked_add(duration_ms)?,
+        message: text.trim().to_string(),
+    })
+}
+
+fn antigravity_reading_for_error(
+    stored: Option<ProviderLimits>,
+    text: &str,
+    now: i64,
+) -> Option<ProviderLimits> {
+    let limited = antigravity_quota_limit_from_error(text, now)?;
+    let mut out = stored.unwrap_or_else(|| ProviderLimits {
+        provider: "antigravity".into(),
+        source: "agy /usage".into(),
+        ..Default::default()
+    });
+    out.provider = "antigravity".into();
+    if out.source.is_empty() {
+        out.source = "agy /usage".into();
+    }
+    out.as_of_ms = Some(now);
+    out.limited = Some(limited);
+    out.unavailable = None;
+    Some(out)
+}
+
+/// Run `agy /usage` (up to 30 s) on Refresh, turn end, or error. A plain read
+/// uses the shared reading. The caller holds the `AgyRun`.
+fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>, cause: &str) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "antigravity".into(),
         source: "agy /usage".into(),
@@ -974,15 +1122,70 @@ fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>) -> ProviderLimits {
         app,
         "limits",
         &format!(
-            "op={} provider=antigravity",
+            "op={} cause={} provider=antigravity",
             if out.unavailable.is_some() {
                 "agy-fail"
             } else {
                 "agy-run"
-            }
+            },
+            cause
         ),
     );
     out
+}
+
+fn try_spawn_agy_run_with<F>(running: &'static AtomicBool, work: F) -> bool
+where
+    F: FnOnce() + Send + 'static,
+{
+    let Some(run) = begin_agy_run_with(running) else {
+        return false;
+    };
+    std::thread::spawn(move || {
+        let _run = run;
+        work();
+    });
+    true
+}
+
+fn spawn_antigravity_refresh<R: tauri::Runtime>(app: &AppHandle<R>, cause: &'static str) {
+    let app_for_run = app.clone();
+    if !try_spawn_agy_run_with(&AGY_RUNNING, move || {
+        let reading = antigravity_run(&app_for_run, cause);
+        // Never overwrite a live `limited` or stored windows with a transient
+        // `agy /usage` failure on a background refresh.
+        let keep_existing = reading.unavailable.is_some()
+            && read_shared("antigravity").is_some_and(|s| {
+                s.limited
+                    .as_ref()
+                    .is_some_and(|l| l.resets_at_ms > now_ms())
+                    || !s.windows.is_empty()
+            });
+        if !keep_existing {
+            publish(&app_for_run, &reading, true);
+        }
+    }) {
+        crate::append_bram_trace_line(
+            app,
+            "limits",
+            &format!("op=antigravity-busy cause={cause} provider=antigravity"),
+        );
+    }
+}
+
+/// An Antigravity turn ended in this window: refresh `agy /usage` on a
+/// background thread unless another run is already under way.
+pub fn antigravity_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>) {
+    spawn_antigravity_refresh(app, "turn-end");
+}
+
+/// An Antigravity turn reported an error: record a quota `limited` reading
+/// immediately if present, then refresh `agy /usage` in the background.
+pub fn antigravity_note_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str, now: i64) {
+    if let Some(reading) = antigravity_reading_for_error(read_shared("antigravity"), text, now) {
+        publish(app, &reading, true);
+    }
+    spawn_antigravity_refresh(app, "error");
 }
 
 // ---- routes -----------------------------------------------------------------
@@ -992,7 +1195,7 @@ fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) ->
     let switch_order = switch_order(app);
     let antigravity = match (refresh_antigravity, begin_agy_run()) {
         (true, Some(_run)) => {
-            let reading = antigravity_run(app);
+            let reading = antigravity_run(app, "refresh");
             publish(app, &reading, true);
             reading
         }
@@ -1002,7 +1205,7 @@ fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) ->
             crate::append_bram_trace_line(
                 app,
                 "limits",
-                "op=antigravity-busy provider=antigravity",
+                "op=antigravity-busy cause=refresh provider=antigravity",
             );
             read_shared("antigravity").unwrap_or_else(antigravity_placeholder)
         }
@@ -1727,3 +1930,195 @@ pub fn take_model_switch_expectation(reason: &str, now: i64) -> bool {
 #[path = "limits_tests.rs"]
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod antigravity_refresh_tests {
+    use super::*;
+
+    #[test]
+    fn duration_parser_reads_compact_resets_and_rejects_prose() {
+        assert_eq!(
+            parse_agy_resets_in_ms("Individual quota reached. Resets in 2h34m51s."),
+            Some((2 * 3600 + 34 * 60 + 51) * 1000)
+        );
+        assert_eq!(
+            parse_agy_resets_in_ms(
+                "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 125h7m40s."
+            ),
+            Some((125 * 3600 + 7 * 60 + 40) * 1000)
+        );
+        assert_eq!(
+            parse_agy_resets_in_ms("resets in 7m40s"),
+            Some((7 * 60 + 40) * 1000)
+        );
+        assert_eq!(parse_agy_resets_in_ms("RESETS IN 45S"), Some(45_000));
+        assert_eq!(
+            parse_agy_resets_in_ms("Resets in 2h30m"),
+            Some((2 * 3600 + 30 * 60) * 1000)
+        );
+        assert_eq!(parse_agy_resets_in_ms("Resets in 1h5s"), Some(3605 * 1000));
+        assert_eq!(
+            parse_agy_resets_in_ms("Resets in 3h"),
+            Some(3 * 3600 * 1000)
+        );
+
+        // agy's description wording must NOT be parsed.
+        assert_eq!(parse_agy_resets_in_ms("1 hour, 39 minutes"), None);
+        assert_eq!(
+            parse_agy_resets_in_ms("Individual quota reached. Resets in 1 hour, 39 minutes."),
+            None
+        );
+        assert_eq!(parse_agy_resets_in_ms("Resets in 1hour"), None);
+        assert_eq!(parse_agy_resets_in_ms("Resets in 5s2m"), None);
+        assert_eq!(parse_agy_resets_in_ms("Resets in"), None);
+        assert_eq!(parse_agy_resets_in_ms("Resets into 5s"), None);
+    }
+
+    #[test]
+    fn quota_error_writes_limited_and_fresh_windows_clear_it() {
+        let dir = std::env::temp_dir().join(format!(
+            "bram-agy-quota-err-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let now = 1_700_000_000_000;
+        let quota_msg = "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h34m51s.";
+
+        // Non-quota and prose-duration errors do not produce a `limited` reading.
+        assert!(
+            antigravity_reading_for_error(None, "Connection failed. Resets in 10s.", now).is_none()
+        );
+        assert!(antigravity_reading_for_error(None, "(no message)", now).is_none());
+        assert!(antigravity_reading_for_error(
+            None,
+            "Individual quota reached. Resets in 1 hour, 39 minutes.",
+            now
+        )
+        .is_none());
+        assert!(read_shared_in(&dir, "antigravity").is_none());
+
+        // Quota error writes `limited` immediately.
+        let reading = antigravity_reading_for_error(None, quota_msg, now).expect("quota error");
+        assert!(write_shared_in(&dir, &reading, true).unwrap());
+        let stored = read_shared_in(&dir, "antigravity").unwrap();
+        let expected_reset = now + (2 * 3600 + 34 * 60 + 51) * 1000;
+        assert_eq!(
+            stored.limited,
+            Some(Limited {
+                resets_at_ms: expected_reset,
+                message: quota_msg.to_string(),
+            })
+        );
+        assert!(settle(stored.clone(), now + 1_000).limited.is_some());
+        assert!(settle(stored, expected_reset).limited.is_none());
+
+        // Subsequent `agy /usage` success with fresh windows replaces/clears `limited`.
+        let fresh = ProviderLimits {
+            provider: "antigravity".into(),
+            source: "agy /usage".into(),
+            as_of_ms: Some(now + 3_000),
+            windows: vec![window(
+                "weekly".into(),
+                Some("Gemini Models".into()),
+                None,
+                25.0,
+                Some(now + 86_400_000),
+            )],
+            ..Default::default()
+        };
+        assert!(write_shared_in(&dir, &fresh, true).unwrap());
+        let after = read_shared_in(&dir, "antigravity").unwrap();
+        assert_eq!(after.limited, None);
+        assert_eq!(after.windows.len(), 1);
+        assert!(settle(after, now + 3_000).limited.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn turn_end_refresh_skips_when_run_is_already_busy() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::Arc;
+
+        static TEST_RUNNING: AtomicBool = AtomicBool::new(false);
+
+        let held = begin_agy_run_with(&TEST_RUNNING).expect("initial claim free");
+        let ran = Arc::new(AtomicUsize::new(0));
+        let ran_in_skip = ran.clone();
+        assert!(
+            !try_spawn_agy_run_with(&TEST_RUNNING, move || {
+                ran_in_skip.fetch_add(1, Ordering::SeqCst);
+            }),
+            "must skip when a run is already held"
+        );
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+
+        // Releasing the claim allows the next refresh to run and release on completion.
+        drop(held);
+        let ran_after = ran.clone();
+        assert!(try_spawn_agy_run_with(&TEST_RUNNING, move || {
+            ran_after.fetch_add(1, Ordering::SeqCst);
+        }));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while (ran.load(Ordering::SeqCst) == 0 || TEST_RUNNING.load(Ordering::SeqCst))
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert!(begin_agy_run_with(&TEST_RUNNING).is_some());
+    }
+
+    #[test]
+    fn multi_pool_settle_only_limits_provider_when_all_pools_exhausted() {
+        let now = 1_700_000_000_000;
+        let one_pool_exhausted = ProviderLimits {
+            provider: "antigravity".into(),
+            source: "agy /usage".into(),
+            as_of_ms: Some(now),
+            windows: vec![
+                window(
+                    "weekly".into(),
+                    Some("Gemini Models".into()),
+                    None,
+                    27.0,
+                    Some(now + 600_000),
+                ),
+                window(
+                    "5h".into(),
+                    Some("Gemini Models".into()),
+                    None,
+                    7.0,
+                    Some(now + 300_000),
+                ),
+                window(
+                    "weekly".into(),
+                    Some("Claude and GPT models".into()),
+                    None,
+                    50.0,
+                    Some(now + 600_000),
+                ),
+                window(
+                    "5h".into(),
+                    Some("Claude and GPT models".into()),
+                    None,
+                    100.0,
+                    Some(now + 120_000),
+                ),
+            ],
+            ..Default::default()
+        };
+        assert!(
+            settle(one_pool_exhausted.clone(), now).limited.is_none(),
+            "one exhausted pool must not mark all of Antigravity limited"
+        );
+
+        let mut all_exhausted = one_pool_exhausted;
+        all_exhausted.windows[1].used_percent = 100.0;
+        let limited = settle(all_exhausted, now)
+            .limited
+            .expect("all pools exhausted marks provider limited");
+        assert_eq!(limited.resets_at_ms, now + 120_000);
+    }
+}

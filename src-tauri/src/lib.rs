@@ -5739,6 +5739,19 @@ fn emit_talk_session_changed_for_provider<R: tauri::Runtime>(
                     ),
                 );
             }
+            let not_working = agent_status_cell()
+                .lock()
+                .ok()
+                .map(|s| s.state != "working")
+                .unwrap_or(false);
+            if not_working {
+                if matches!(provider, SessionProvider::Antigravity) {
+                    clear_antigravity_turn_cell();
+                }
+                if inflight_claim_ids_and_claimed_at(app).is_some() {
+                    clear_active_sentinel_with_reason(app, "session-rotation");
+                }
+            }
         } else if pending_handoff && bram_trace_enabled() {
             append_bram_trace_line(
                 app,
@@ -13811,6 +13824,9 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
             elapsed_text,
             "pty-turn-finished",
         ) {
+            if provider == "antigravity" {
+                clear_antigravity_turn_cell();
+            }
             // Dedicated "real end-of-turn" signal — distinct from the eager
             // `agent-turn-end` event which fires on any 800 ms silence. The
             // worklist's awaitingResponse gate keys on this; agent-turn-end
@@ -119818,10 +119834,43 @@ fn antigravity_turn_step(
     }
 }
 
-// The open turn's start (ms), from its first `working` marker.
-fn antigravity_turn_cell() -> &'static Mutex<Option<i64>> {
-    static CELL: OnceLock<Mutex<Option<i64>>> = OnceLock::new();
+// Advance `(started_at, last_working_at)` for one Antigravity OSC 7501 marker.
+// A `Working` marker on an already-open turn refreshes `last_working_at`
+// unless it immediately resumes a permission block, so a missed `done`/`idle`
+// does not leave `last_working_at` pinned to an earlier turn's start.
+fn antigravity_advance_turn_cell(
+    current: Option<(i64, i64)>,
+    mark: AntigravityMark,
+    prev_was_permission_block: bool,
+    now: i64,
+) -> (Option<(i64, i64)>, Option<AntigravityTurnEvent>) {
+    let (open, event) = antigravity_turn_step(current.is_some(), mark);
+    let next = match event {
+        Some(AntigravityTurnEvent::Start) => Some((now, now)),
+        Some(AntigravityTurnEvent::End | AntigravityTurnEvent::Reset) => None,
+        None if !open => None,
+        None => match (current, mark) {
+            (Some((started, last_working)), AntigravityMark::Working)
+                if !prev_was_permission_block =>
+            {
+                Some((started, last_working.max(now)))
+            }
+            _ => current,
+        },
+    };
+    (next, event)
+}
+
+// The open turn's `(started_at, last_working_at)` in ms.
+fn antigravity_turn_cell() -> &'static Mutex<Option<(i64, i64)>> {
+    static CELL: OnceLock<Mutex<Option<(i64, i64)>>> = OnceLock::new();
     CELL.get_or_init(|| Mutex::new(None))
+}
+
+fn clear_antigravity_turn_cell() {
+    if let Ok(mut g) = antigravity_turn_cell().lock() {
+        *g = None;
+    }
 }
 
 // antigravity-error-state-surfaced. agy reports a turn that failed before its
@@ -120740,13 +120789,19 @@ fn note_antigravity_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: 
             },
             std::sync::atomic::Ordering::SeqCst,
         );
-        if let Ok(mut latest) = antigravity_latest_state_cell().lock() {
-            *latest = Some(state.clone());
-        }
-        let started = antigravity_turn_cell().lock().ok().and_then(|g| *g);
-        let (open, event) = antigravity_turn_step(started.is_some(), mark);
+        let prev_was_permission_block =
+            if let Ok(mut latest) = antigravity_latest_state_cell().lock() {
+                let was_perm = latest.as_deref().is_some_and(antigravity_permission_state);
+                *latest = Some(state.clone());
+                was_perm
+            } else {
+                false
+            };
+        let prev = antigravity_turn_cell().lock().ok().and_then(|g| *g);
+        let (next, event) =
+            antigravity_advance_turn_cell(prev, mark, prev_was_permission_block, now);
         if let Ok(mut g) = antigravity_turn_cell().lock() {
-            *g = if open { started.or(Some(now)) } else { None };
+            *g = next;
         }
         if mark == AntigravityMark::Error {
             antigravity_note_error(app, &state, now);
@@ -120759,10 +120814,11 @@ fn note_antigravity_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: 
             }
             Some(AntigravityTurnEvent::End) => {
                 clear_antigravity_enrichment();
-                let started_at = started.unwrap_or(now);
+                let (started_at, last_working_at) = prev.unwrap_or((now, now));
                 antigravity_turn_ended(
                     app,
                     started_at,
+                    last_working_at,
                     now,
                     antigravity_end_state(
                         state.split(':').next().unwrap_or("ended"),
@@ -120774,11 +120830,17 @@ fn note_antigravity_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: 
             Some(AntigravityTurnEvent::Reset) => {
                 clear_antigravity_enrichment();
                 stop_antigravity_turn_watch();
+                if inflight_claim_ids_and_claimed_at(app).is_some() {
+                    clear_active_sentinel_with_reason(app, "antigravity-launch");
+                }
                 if bram_trace_enabled() {
                     append_bram_trace_line(
                         app,
                         "antigravity-turn",
-                        &format!("op=reset reason=launch started={}", started.unwrap_or(0)),
+                        &format!(
+                            "op=reset reason=launch started={}",
+                            prev.map(|(s, _)| s).unwrap_or(0)
+                        ),
                     );
                 }
             }
@@ -122220,6 +122282,7 @@ fn antigravity_session_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
 fn antigravity_turn_ended<R: tauri::Runtime>(
     app: &AppHandle<R>,
     started_at: i64,
+    last_working_at: i64,
     at_ms: i64,
     state: &str,
 ) {
@@ -122253,9 +122316,10 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
         return;
     }
     let ids_json = serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string());
-    // The turn's start is its input time: a turn that began before the claim
-    // belongs to earlier work, and the claim waits for its own turn's end.
-    match opencode_end_retires_claim(claimed_at, Some(started_at), at_ms, unix_now_ms()) {
+    // The turn's last working input is compared against the claim: a turn
+    // whose working timestamp predates the claim belongs to earlier work,
+    // and the claim waits for its own turn's end.
+    match opencode_end_retires_claim(claimed_at, Some(last_working_at), at_ms, unix_now_ms()) {
         Ok(()) => {
             if bram_trace_enabled() {
                 append_bram_trace_line(
@@ -122276,8 +122340,8 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
                     app,
                     "inflight-sentinel",
                     &format!(
-                        "op=skip-clear source=osc7501 provider=antigravity reason={} claimed={} started={} ids={}",
-                        reason, claimed_at, started_at, ids_json
+                        "op=skip-clear source=osc7501 provider=antigravity reason={} claimed={} started={} last_working={} ids={}",
+                        reason, claimed_at, started_at, last_working_at, ids_json
                     ),
                 );
             }
@@ -122288,9 +122352,10 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
 #[cfg(test)]
 mod antigravity_turn_tests {
     use super::{
-        antigravity_end_state, antigravity_mark, antigravity_marker_message,
-        antigravity_osc_landing, antigravity_trace_quoted, antigravity_turn_step,
-        osc7501_state_bodies, AntigravityMark, AntigravityTurnEvent,
+        antigravity_advance_turn_cell, antigravity_end_state, antigravity_mark,
+        antigravity_marker_message, antigravity_osc_landing, antigravity_trace_quoted,
+        antigravity_turn_cell, antigravity_turn_step, clear_antigravity_turn_cell,
+        opencode_end_retires_claim, osc7501_state_bodies, AntigravityMark, AntigravityTurnEvent,
     };
 
     fn marker(body: &str) -> Vec<u8> {
@@ -122567,6 +122632,82 @@ mod antigravity_turn_tests {
         stop_antigravity_turn_watch();
         assert!(ANTIGRAVITY_TURN_WATCH_GEN.load(Ordering::SeqCst) > before);
         assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
+    }
+
+    #[test]
+    fn fresh_working_on_open_turn_advances_last_working_for_claim_retirement() {
+        let (cell, ev) =
+            antigravity_advance_turn_cell(None, AntigravityMark::Working, false, 1_000);
+        assert_eq!(cell, Some((1_000, 1_000)));
+        assert_eq!(ev, Some(AntigravityTurnEvent::Start));
+
+        // Previous turn's done/idle was missed; user starts a claimed item at 2_000,
+        // then a fresh Working marker arrives at 2_500.
+        let (cell, ev) =
+            antigravity_advance_turn_cell(cell, AntigravityMark::Working, false, 2_500);
+        assert_eq!(cell, Some((1_000, 2_500)));
+        assert_eq!(ev, None);
+
+        let (next, ev) = antigravity_advance_turn_cell(cell, AntigravityMark::Ended, false, 5_000);
+        assert_eq!(next, None);
+        assert_eq!(ev, Some(AntigravityTurnEvent::End));
+
+        let (_, last_working_at) = cell.unwrap();
+        assert_eq!(
+            opencode_end_retires_claim(2_000, Some(last_working_at), 5_000, 5_100),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn permission_resume_working_preserves_last_working_at() {
+        let (cell, ev) =
+            antigravity_advance_turn_cell(None, AntigravityMark::Working, false, 1_000);
+        assert_eq!(cell, Some((1_000, 1_000)));
+        assert_eq!(ev, Some(AntigravityTurnEvent::Start));
+
+        // Permission prompt arrives (Other) and a queued claim is written at 2_000.
+        let (cell, ev) = antigravity_advance_turn_cell(cell, AntigravityMark::Other, false, 1_500);
+        assert_eq!(cell, Some((1_000, 1_000)));
+        assert_eq!(ev, None);
+
+        // Resuming from the permission dialog must not advance last_working_at.
+        let (cell, ev) = antigravity_advance_turn_cell(cell, AntigravityMark::Working, true, 2_500);
+        assert_eq!(cell, Some((1_000, 1_000)));
+        assert_eq!(ev, None);
+
+        let (next, ev) = antigravity_advance_turn_cell(cell, AntigravityMark::Ended, false, 5_000);
+        assert_eq!(next, None);
+        assert_eq!(ev, Some(AntigravityTurnEvent::End));
+
+        let (_, last_working_at) = cell.unwrap();
+        assert_eq!(
+            opencode_end_retires_claim(2_000, Some(last_working_at), 5_000, 5_100),
+            Err("turn-predates-claim")
+        );
+    }
+
+    #[test]
+    fn clearing_turn_cell_allows_fresh_start_with_new_timestamp() {
+        let (cell, _) = antigravity_advance_turn_cell(None, AntigravityMark::Working, false, 1_000);
+        let (cell, ev) = antigravity_advance_turn_cell(cell, AntigravityMark::Launch, false, 2_000);
+        assert_eq!(cell, None);
+        assert_eq!(ev, Some(AntigravityTurnEvent::Reset));
+
+        let (cell, ev) =
+            antigravity_advance_turn_cell(cell, AntigravityMark::Working, false, 3_000);
+        assert_eq!(cell, Some((3_000, 3_000)));
+        assert_eq!(ev, Some(AntigravityTurnEvent::Start));
+
+        // Simulate pty-turn-finished clearing the global antigravity_turn_cell.
+        *antigravity_turn_cell().lock().unwrap() = Some((1_000, 1_000));
+        clear_antigravity_turn_cell();
+        let current = *antigravity_turn_cell().lock().unwrap();
+        assert_eq!(current, None);
+        assert_eq!(
+            antigravity_advance_turn_cell(current, AntigravityMark::Working, false, 4_000),
+            (Some((4_000, 4_000)), Some(AntigravityTurnEvent::Start))
+        );
     }
 }
 

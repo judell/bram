@@ -18174,6 +18174,9 @@ window.__bramSearchQuery = function (query, mode) {
 // renderer's URL rule reads `C:` as a scheme and drops the href, so the click
 // handler never sees an anchor (Indigo, 2026-11-21, judell/bram#507 check 2);
 // a slash-led spelling survives and the /__open-file route folds it back.
+// The same rule drops `file://` targets, which is how Antigravity writes its
+// file links (file-url-links-open-in-transcript): `](file:///x/y.md#L80-L98)`
+// becomes `](/x/y.md:80)`, the line form the click handler reads.
 // Fenced code is left alone.
 window.__bramLinkTargetsForRender = function (text) {
   if (typeof text !== "string" || text.indexOf("](") < 0) return text;
@@ -18197,6 +18200,8 @@ window.__bramLinkTargetsForRender = function (text) {
     // route then sees a path that doesn't exist. `C:/` is a Windows path.
     lines[i] = line.replace(/\]\(([A-Za-z]:[\\/][^)\s]*)\)/g, function (_, target) {
       return "](/" + target.replace(/\\/g, "/") + ")";
+    }).replace(/\]\(file:\/\/(?:localhost)?(\/[^)\s#?]*)(?:#L(\d+)[^)\s]*)?\)/gi, function (_, path, lineNo) {
+      return "](" + path + (lineNo ? ":" + lineNo : "") + ")";
     });
   }
   return lines.join("\n");

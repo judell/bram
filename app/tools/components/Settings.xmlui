@@ -605,6 +605,14 @@
           labelPosition="end"
           initialValue="{window.__bramCompactSummaryExpanded ? window.__bramCompactSummaryExpanded() : false}"
           onDidChange="(v) => window.__bramSetCompactSummaryExpanded(v)" />
+        <!-- transcript-fold-verbose-thinking: per-user (localStorage,
+             bram.thinkingExpanded). Off: verbose or co-occurring reasoning
+             rows start collapsed to one line; on: they start expanded. -->
+        <Switch
+          label="Show reasoning in full"
+          labelPosition="end"
+          initialValue="{window.__bramThinkingExpanded ? window.__bramThinkingExpanded() : false}"
+          onDidChange="(v) => window.__bramSetThinkingExpanded(v)" />
       </VStack>
         </ExpandableItem>
       </Theme>

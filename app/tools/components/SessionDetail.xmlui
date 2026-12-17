@@ -76,6 +76,8 @@
       height="*"
       maxHeight="{$props.height || '400px'}"
       var.expanded="{[]}"
+      var.thinkingToggled="{[]}"
+      var.thinkingDefaultOpen="{window.__bramThinkingInitial()}"
       data="{(findPlan &amp;&amp; findPlan.rows) || events}"
       idKey="{findPlan ? '__findKey' : 'id'}">
       <property name="emptyListTemplate"><Fragment/></property>
@@ -92,17 +94,46 @@
               highlightText="{window.__bramSearchTerms($item.__needle)}"
               highlightActiveIndex="{$item.__activeOcc}" />
           </VStack>
-          <!-- assistant text, and thinking (transcript-thinking-inline): Claude
-               Code 2.1.280 began writing into thinking blocks the short notes it
-               used to emit as reply text (every earlier version left them empty,
-               and the host drops empty ones), so they render exactly as reply
-               text did before the upgrade -- no fold, no separate styling. -->
+          <!-- assistant text, and inline thinking (transcript-thinking-inline +
+               transcript-fold-verbose-thinking): short standalone single-line
+               thinking notes stay inline; verbose or co-occurring reasoning
+               folds behind a one-line toggle below. -->
           <Markdown
-            when="{$item.kind === 'text' || $item.kind === 'thinking'}"
+            when="{$item.kind === 'text' || ($item.kind === 'thinking' &amp;&amp; !$item.foldThinking)}"
             interpolateBindings="false" allowHtml="false"
             content="{$item.text}"
             highlightText="{window.__bramSearchTerms($item.__needle)}"
             highlightActiveIndex="{$item.__activeOcc}" />
+          <!-- transcript-fold-verbose-thinking: verbose or co-occurring model
+               reasoning folded behind an id-keyed Show/Hide toggle. -->
+          <VStack when="{$item.kind === 'thinking' &amp;&amp; $item.foldThinking}" gap="$space-0_5">
+            <Link noIndicator="true" onClick="thinkingToggled = window.__bramToggleInArray(thinkingToggled, $item.id)">
+              <Text
+                width="*"
+                fontSize="$fontSize-sm"
+                fontStyle="italic"
+                color="$textColor-secondary"
+                value="{window.__bramThinkingHeader(thinkingToggled, $item, thinkingDefaultOpen)}" />
+            </Link>
+            <Text
+              when="{$item.__findPreview}"
+              fontSize="$fontSize-sm"
+              color="$textColor-secondary"
+              value="{$item.__findPreview}"
+              highlightText="{window.__bramSearchTerms($item.__needle)}"
+              highlightActiveIndex="{$item.__activeOcc}" />
+            <VStack
+              when="{window.__bramThinkingOpen(thinkingToggled, $item, thinkingDefaultOpen)}"
+              backgroundColor="$color-surface-50"
+              padding="$space-2"
+              borderRadius="$borderRadius">
+              <Markdown
+                content="{$item.text}"
+                interpolateBindings="false" allowHtml="false"
+                highlightText="{$item.__findPreview ? [] : window.__bramSearchTerms($item.__needle)}"
+                highlightActiveIndex="{$item.__findPreview ? -1 : $item.__activeOcc}" />
+            </VStack>
+          </VStack>
           <!-- task notification -->
           <Text
             when="{$item.kind === 'notification'}"

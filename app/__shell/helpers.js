@@ -4654,7 +4654,7 @@ window.settingsInfoBodies = {
     "## Mirror Worklist lifecycle to GitHub issues\n\nPost Worklist lifecycle comments to linked GitHub issues.\n\n*Project setting, saved in `.bram.json` as `mirrorWorklistLifecycleToIssue` and shared with everyone who works in this repo. Default: off.*" +
     "\n\n## Pause Worklist enforcement for Claude\n\nAn advanced, experimental setting. While it is on, Bram's guard stops denying Claude's edits that no Worklist item covers, and Claude is told the Worklist is paused, so it edits directly and proposes no items. You define the work and manage commits yourself. The guard's other checks (session URLs, forge signatures) still apply. Codex, OpenCode and Antigravity stay enforced. Edits made while paused belong to no item: before turning enforcement back on, commit or stash them, or the next whole-file commit of a begun item may take them.\n\n*Saved for this computer in `.bram/settings.json` as `worklist.enforcement` (`paused` or `on`). A repo can also set it for everyone in a committed `.bram.json`; your own setting wins. Default: on.*",
   ui:
-    "## Terminal open at startup\n\nOpen the terminal pane when Bram launches. The agent pane's Worklist and Transcript are the main surface; the toolbar's terminal button still opens and closes it for the current session.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: off.*\n\n## Agent-pane hot-reload\n\nAuto-reload the agent pane as you edit Bram's own source. For developing Bram.\n\n*Project setting, saved in `.bram.json` as `ui.toolsPaneHotReload` and shared with everyone who works in this repo. Default: off.*\n\n## Show files several items touch\n\nShow the Worklist header's summary of files more than one item touches, its Review overlaps button and the table beneath it. While this is off, all three are hidden. The Commit button and the row strips don't read this setting, so they work the same either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.worklistReviewOverlaps` in localStorage). Default: off.*\n\n## Show tips in the footer\n\nShow rotating tips in the footer.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Soft beep on menus and turn completion\n\nPlay a soft beep when a permission menu appears or a turn finishes.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Dismissed tips return after\n\nHow long a dismissed tip stays hidden before showing again.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: 1 week.*\n\n## Search badges start all on\n\nWhether the Search tab opens with all facet badges selected, or none.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*",
+    "## Terminal open at startup\n\nOpen the terminal pane when Bram launches. The agent pane's Worklist and Transcript are the main surface; the toolbar's terminal button still opens and closes it for the current session.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: off.*\n\n## Agent-pane hot-reload\n\nAuto-reload the agent pane as you edit Bram's own source. For developing Bram.\n\n*Project setting, saved in `.bram.json` as `ui.toolsPaneHotReload` and shared with everyone who works in this repo. Default: off.*\n\n## Show files several items touch\n\nShow the Worklist header's summary of files more than one item touches, its Review overlaps button and the table beneath it. While this is off, all three are hidden. The Commit button and the row strips don't read this setting, so they work the same either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.worklistReviewOverlaps` in localStorage). Default: off.*\n\n## Show tips in the footer\n\nShow rotating tips in the footer.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Soft beep on menus and turn completion\n\nPlay a soft beep when a permission menu appears or a turn finishes.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Dismissed tips return after\n\nHow long a dismissed tip stays hidden before showing again.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: 1 week.*\n\n## Search badges start all on\n\nWhether the Search tab opens with all facet badges selected, or none.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Show reasoning in full\n\nExpand verbose or co-occurring model reasoning blocks in the Transcript and session history by default instead of folding them to one line. Short standalone progress notes stay inline either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.thinkingExpanded` in localStorage). Default: off.*",
   // tool-descriptions-prompt-names-the-agent (Jon, 2026-11-05: "i can
   // barely understand this, peggy never would"). Facts and sources are in
   // that item's draft: per-agent behaviour measured on real sessions; cost
@@ -14433,10 +14433,27 @@ window.__bramAnnotatePrecedingIntent = function (turns) {
       continue;
     }
     var es = t.entries || [];
+    // transcript-fold-verbose-thinking: when an assistant turn has its own
+    // non-empty `text` narration (e.g. Antigravity/OpenCode), do not let a
+    // `thinking` block in that same turn overwrite `lastProse`. Thinking-only
+    // turns (Claude Code 2.1.280 progress notes) still feed `lastProse`.
+    var turnHasText = false;
+    for (var h = 0; h < es.length; h++) {
+      var he = es[h];
+      if (he && he.kind === "text" && he.text && String(he.text).trim()) {
+        turnHasText = true;
+        break;
+      }
+    }
     for (var k = 0; k < es.length; k++) {
       var e = es[k];
       if (!e) continue;
-      if ((e.kind === "text" || e.kind === "thinking") && e.text) {
+      if (e.kind === "text" && e.text && String(e.text).trim()) {
+        lastProse = e.text;
+        lastApplied = "";
+        continue;
+      }
+      if (e.kind === "thinking" && !turnHasText && e.text && String(e.text).trim()) {
         lastProse = e.text;
         lastApplied = "";
         continue;
@@ -17701,6 +17718,14 @@ window.__bramTranscriptEventsFromTurns = function (payload, menu, turnEnd) {
         }
       } else {
         var entries = t.entries || [];
+        var hasText = false;
+        for (var hti = 0; hti < entries.length; hti++) {
+          var he = entries[hti];
+          if (he && he.kind === "text" && he.text && String(he.text).trim()) {
+            hasText = true;
+            break;
+          }
+        }
         for (var ei = 0; ei < entries.length; ei++) {
           var e = entries[ei] || {};
           var eid = baseId + "-" + ei;
@@ -17709,7 +17734,13 @@ window.__bramTranscriptEventsFromTurns = function (payload, menu, turnEnd) {
               slice.push({ id: eid, kind: "text", text: e.text });
             }
           } else if (e.kind === "thinking") {
-            slice.push({ id: eid, kind: "thinking", text: e.text || "" });
+            var txt = e.text || "";
+            var trimmed = String(txt).trim();
+            // transcript-fold-verbose-thinking: short standalone single-line
+            // thinking notes stay inline; verbose or co-occurring reasoning
+            // folds behind a one-line toggle.
+            var foldThinking = hasText || trimmed.length > 180 || trimmed.indexOf("\n") >= 0;
+            slice.push({ id: eid, kind: "thinking", text: txt, foldThinking: foldThinking });
           } else if (e.kind === "tool") {
             // Spread-through, not whitelist: this copy used to enumerate
             // fields, which silently stripped any NEW projection field
@@ -18138,6 +18169,26 @@ window.__bramCompactionLabel = function (item) {
 window.__bramCompactionOpen = function (toggled, item) {
   var flipped = (toggled || []).indexOf(item && item.id) >= 0;
   return window.__bramCompactSummaryExpanded() ? !flipped : flipped;
+};
+
+// transcript-fold-verbose-thinking: whether a folded `thinking` row is open.
+// Pure over its arguments so bindings stay tracked without touching storage.
+window.__bramThinkingOpen = function (toggled, item, defaultOpen) {
+  var flipped = (toggled || []).indexOf(item && item.id) >= 0;
+  return defaultOpen ? !flipped : flipped;
+};
+
+window.__bramThinkingFoldLabel = function (item, isOpen) {
+  if (isOpen) return "▾ Thinking · Hide";
+  var raw = String((item && item.text) || "").trim();
+  var nl = raw.indexOf("\n");
+  var firstLine = (nl >= 0 ? raw.slice(0, nl) : raw).replace(/\s+/g, " ").trim();
+  if (firstLine.length > 80) firstLine = firstLine.slice(0, 79).replace(/\s+$/, "") + "…";
+  return firstLine ? ("▸ Thinking · " + firstLine + " · Show") : "▸ Thinking · Show";
+};
+
+window.__bramThinkingHeader = function (toggled, item, defaultOpen) {
+  return window.__bramThinkingFoldLabel(item, window.__bramThinkingOpen(toggled, item, defaultOpen));
 };
 
 // Pure consumer shim for the Sessions tab: unwrap the /__turns envelope.
@@ -19049,9 +19100,11 @@ window.__bramTranscriptFindPlan = function (events, needle, cursor) {
     for (var b = 0; b < matchIndicesBuilt.length; b++) {
       var ei = matchIndicesBuilt[b];
       var ev = arr[ei] || {};
-      // transcript-thinking-inline: thoughts render inline now, so they are
-      // prose -- counted and highlighted in their visible text, no preview.
-      var isProse = ev.kind === "user" || ev.kind === "text" || ev.kind === "thinking";
+      // transcript-thinking-inline + transcript-fold-verbose-thinking: inline
+      // thinking notes are prose (counted and highlighted in their visible
+      // text); folded thinking rows behave like compaction/tool rows and
+      // surface a compact __findPreview excerpt.
+      var isProse = ev.kind === "user" || ev.kind === "text" || (ev.kind === "thinking" && !ev.foldThinking);
       var preview = isProse ? "" : window.__bramTranscriptFindPreview(ev, terms);
       var surface = isProse ? (ev.text || "") : preview;
       countsBuilt.push(window.__bramCountOccurrences(surface, terms));
@@ -23938,6 +23991,20 @@ window.__bramCompactSummaryExpanded = function () {
 window.__bramSetCompactSummaryExpanded = function (on) {
   __bramWriteLS('bram.compactSummaryExpanded', on ? '1' : '0');
   return !!on;
+};
+
+// transcript-fold-verbose-thinking: whether folded reasoning rows start
+// expanded. Default OFF (collapsed to one line). DECISION, per-user and
+// unscoped: a reading preference that holds in any project.
+window.__bramThinkingExpanded = function () {
+  return __bramReadLS('bram.thinkingExpanded', '0') === '1';
+};
+window.__bramSetThinkingExpanded = function (on) {
+  __bramWriteLS('bram.thinkingExpanded', on ? '1' : '0');
+  return !!on;
+};
+window.__bramThinkingInitial = function () {
+  return window.__bramThinkingExpanded();
 };
 
 // terminal-open-at-startup-setting: whether the terminal pane is open when Bram

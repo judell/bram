@@ -40410,11 +40410,12 @@ fn antigravity_child_finished_via(
 // SYSTEM_MESSAGE: `[Message] timestamp=… sender=<id> priority=… content=<text>`.
 // The parent's brief to its child arrives this way (the child's step 0), and
 // the child's report to the parent. A sender with a `/` is a background task
-// of the conversation itself, whose notice stays a note.
+// of the conversation itself, and `sender=system` is a system notice; both
+// stay notes.
 fn antigravity_message_from_conversation(text: &str) -> Option<&str> {
     let rest = text.trim_start().strip_prefix("[Message]")?;
     let sender = rest.split(" sender=").nth(1)?.split_whitespace().next()?;
-    if sender.is_empty() || sender.contains('/') {
+    if sender.is_empty() || sender.contains('/') || sender.eq_ignore_ascii_case("system") {
         return None;
     }
     rest.split_once("content=")
@@ -40702,12 +40703,14 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // fresh forever. v2: tool results paired, agy's own text as notes; v3: tool
 // calls translated to Claude's names/inputs for Transcript diffs & summaries;
 // v4: the planner step's model on the assistant record, and a message from
-// another conversation (a parent's brief, a child's report) as a user turn.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v4";
+// another conversation (a parent's brief, a child's report) as a user turn;
+// v5: keep `sender=system` notices as notes rather than user speech.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v5";
 const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions",
     "antigravity-sessions-v2",
     "antigravity-sessions-v3",
+    "antigravity-sessions-v4",
 ];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
@@ -41245,9 +41248,39 @@ mod antigravity_transcript_tests {
             None
         );
         assert_eq!(
+            super::antigravity_message_from_conversation(
+                "[Message] timestamp=t sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] Restarted"
+            ),
+            None
+        );
+        assert_eq!(
+            super::antigravity_message_from_conversation(
+                "[Message] timestamp=t sender=SYSTEM priority=MESSAGE_PRIORITY_LOW content=[Notice] Restarted"
+            ),
+            None
+        );
+        assert_eq!(
             super::antigravity_message_from_conversation("plain system text"),
             None
         );
+    }
+
+    #[test]
+    fn system_sender_notice_emits_as_system_notification_note() {
+        let (jsonl, _) = antigravity_transcript_jsonl("agy-restart", RESTART_NOTICE).unwrap();
+        let record: serde_json::Value = serde_json::from_str(jsonl.trim()).unwrap();
+        let content = record["message"]["content"].as_str().unwrap_or("");
+        assert!(content.starts_with("[SYSTEM NOTIFICATION] "), "{content}");
+        assert!(
+            content.contains("[Notice] All your subagents and background tasks have been stopped"),
+            "{content}"
+        );
+
+        let turns = st_parse_lines_to_turns(&jsonl);
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["role"], "system");
+        assert_eq!(turns[0]["notification"], true);
+        assert!(!turns.iter().any(|turn| turn["role"] == "user"));
     }
 
     #[test]

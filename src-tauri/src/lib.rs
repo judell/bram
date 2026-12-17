@@ -33917,28 +33917,44 @@ fn merge_settings_into_config(
     existing: serde_json::Value,
     update: &serde_json::Value,
 ) -> serde_json::Value {
-    fn merge_obj(into: &mut serde_json::Map<String, serde_json::Value>, from: &serde_json::Value) {
+    fn merge_obj(
+        into: &mut serde_json::Map<String, serde_json::Value>,
+        from: &serde_json::Value,
+        parent: Option<&str>,
+    ) {
         let Some(from_obj) = from.as_object() else {
             return;
         };
         for (k, v) in from_obj {
-            // A null for one of the suggestion keys removes it from the file
-            // ("Use the share" drops the legacy absolute override).
-            if v.is_null()
-                && matches!(
-                    k.as_str(),
-                    "suggestAtContextTokens"
-                        | "suggestAtContextShare"
-                        | "compactionPointByProvider"
-                )
-            {
+            // A null removes selected override keys from the local file:
+            // suggestion overrides ("Use the share") and local server overrides
+            // ("Reset to repo default" in Settings -> Companion App).
+            let remove_on_null = matches!(
+                k.as_str(),
+                "suggestAtContextTokens" | "suggestAtContextShare" | "compactionPointByProvider"
+            ) || (parent.is_none() && k == "server")
+                || (parent == Some("server") && matches!(k.as_str(), "command" | "path"));
+            if v.is_null() && remove_on_null {
                 into.remove(k);
                 continue;
             }
             match (into.get_mut(k), v) {
                 (Some(existing_val), serde_json::Value::Object(_)) if existing_val.is_object() => {
                     if let Some(existing_map) = existing_val.as_object_mut() {
-                        merge_obj(existing_map, v);
+                        merge_obj(existing_map, v, Some(k.as_str()));
+                    }
+                    if parent.is_none()
+                        && k == "server"
+                        && existing_val.as_object().is_some_and(|m| m.is_empty())
+                    {
+                        into.remove(k);
+                    }
+                }
+                (_, serde_json::Value::Object(_)) => {
+                    let mut nested = serde_json::Map::new();
+                    merge_obj(&mut nested, v, Some(k.as_str()));
+                    if !(parent.is_none() && k == "server" && nested.is_empty()) {
+                        into.insert(k.clone(), serde_json::Value::Object(nested));
                     }
                 }
                 _ => {
@@ -33951,7 +33967,7 @@ fn merge_settings_into_config(
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
-    merge_obj(&mut base, update);
+    merge_obj(&mut base, update, None);
     serde_json::Value::Object(base)
 }
 
@@ -34911,6 +34927,7 @@ fn handle_project_config_reload<R: tauri::Runtime>(app_handle: &AppHandle<R>, pr
 
     let settings = settings_view_from_config(new_cfg);
     emit_settings_changed(app_handle, &settings);
+    emit_replayable_signal(app_handle, "companion-app-changed");
 }
 
 // voice-setup-check-and-log: what a 🎤 click needs before the engine can
@@ -37687,6 +37704,35 @@ fn handle_settings_post<R: tauri::Runtime>(
             );
         }
     }
+    if let Some(server) = update.get("server") {
+        if !server.is_null() {
+            let Some(obj) = server.as_object() else {
+                return (
+                    400,
+                    "text/plain; charset=utf-8",
+                    b"server must be an object or null".to_vec(),
+                );
+            };
+            if let Some(cmd) = obj.get("command") {
+                if !cmd.is_null() && cmd.as_str().map(|s| s.trim().is_empty()).unwrap_or(true) {
+                    return (
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"server.command must be a non-empty string or null".to_vec(),
+                    );
+                }
+            }
+            if let Some(path) = obj.get("path") {
+                if !path.is_null() && !path.is_string() {
+                    return (
+                        400,
+                        "text/plain; charset=utf-8",
+                        b"server.path must be a string or null".to_vec(),
+                    );
+                }
+            }
+        }
+    }
     let root = match project_root(Some(app)) {
         Some(r) => r,
         None => {
@@ -37699,6 +37745,17 @@ fn handle_settings_post<R: tauri::Runtime>(
     };
     if let Err(e) = write_settings_to_config(&root, &update) {
         return (500, "text/plain; charset=utf-8", e.into_bytes());
+    }
+    if update.get("server").is_some() {
+        // Trigger config reload directly off-thread so a recent unrelated
+        // settings save cannot cause the 300 ms watcher debounce to swallow a
+        // project-server switch. SpawnedServerState's mutex serializes against
+        // the watcher echo so the server never double-spawns.
+        let app_clone = app.clone();
+        let root_clone = root.clone();
+        std::thread::spawn(move || {
+            handle_project_config_reload(&app_clone, &root_clone);
+        });
     }
     if let Some(v) = update.pointer("/worklist/enforcement") {
         if bram_trace_enabled() {
@@ -37742,6 +37799,7 @@ fn handle_settings_post<R: tauri::Runtime>(
     );
     let settings = settings_view_from_config(config);
     emit_settings_changed(app, &settings);
+    emit_replayable_signal(app, "companion-app-changed");
     let body = settings.to_string().into_bytes();
     (200, "application/json; charset=utf-8", body)
 }
@@ -49072,6 +49130,12 @@ struct CompanionAppView {
     app_first: CompanionField<bool>,
     // launch-stop-at-quit: the repo's declaration, read-only in Settings.
     stop_at_quit: CompanionField<bool>,
+    // Project dev server (server.command / server.path / server.port).
+    // Command and path can be overridden locally in .bram/settings.json when
+    // the repo declares a server; port is shown for context.
+    server_command: CompanionField<Option<String>>,
+    server_path: CompanionField<Option<String>>,
+    server_port: CompanionField<Option<u16>>,
 }
 
 fn companion_at<'a>(v: &'a serde_json::Value, pointer: &str) -> Option<&'a serde_json::Value> {
@@ -49243,6 +49307,15 @@ fn companion_app_view_from(
             "/launch/stopAtQuit",
             |v| v.as_bool().unwrap_or(false),
             false,
+        ),
+        server_command: companion_field(root, local, "/server/command", companion_text, None),
+        server_path: companion_field(root, local, "/server/path", companion_text, None),
+        server_port: companion_field(
+            root,
+            local,
+            "/server/port",
+            |v| v.as_u64().and_then(|n| u16::try_from(n).ok()),
+            None,
         ),
     }
 }
@@ -49483,6 +49556,74 @@ mod companion_app_tests {
         let repo = json!({ "launch": { "stop": "./start.sh --stop", "stopAtQuit": true } });
         let w = serde_json::to_value(companion_app_view_from(&repo, &json!({}), "x")).unwrap();
         assert_eq!(w["stopAtQuit"], json!({"value": true, "source": "repo"}));
+    }
+
+    #[test]
+    fn server_override_reads_and_resets_cleanly() {
+        let repo = json!({
+            "server": {
+                "command": "node server.mjs --map maps/architecture",
+                "port": 8300,
+                "path": "/declare/?map=architecture"
+            }
+        });
+        let base = companion_app_view_from(&repo, &json!({}), "cognitive-tours");
+        assert_eq!(
+            base.server_command.value.as_deref(),
+            Some("node server.mjs --map maps/architecture")
+        );
+        assert_eq!(base.server_command.source, ConfigSource::Repo);
+        assert_eq!(
+            base.server_path.value.as_deref(),
+            Some("/declare/?map=architecture")
+        );
+        assert_eq!(base.server_path.source, ConfigSource::Repo);
+        assert_eq!(base.server_port.value, Some(8300));
+
+        // Override command and path locally; port stays from the repo.
+        let local = merge_settings_into_config(
+            json!({}),
+            &json!({
+                "server": {
+                    "command": "node server.mjs --map ../bram-studio/maps/studio",
+                    "path": "/declare/?map=studio"
+                }
+            }),
+        );
+        let overridden = companion_app_view_from(&repo, &local, "cognitive-tours");
+        assert_eq!(
+            overridden.server_command.value.as_deref(),
+            Some("node server.mjs --map ../bram-studio/maps/studio")
+        );
+        assert_eq!(overridden.server_command.source, ConfigSource::Local);
+        assert_eq!(
+            overridden
+                .server_command
+                .repo
+                .as_ref()
+                .and_then(|o| o.as_deref()),
+            Some("node server.mjs --map maps/architecture")
+        );
+        assert_eq!(
+            overridden.server_path.value.as_deref(),
+            Some("/declare/?map=studio")
+        );
+        assert_eq!(overridden.server_path.source, ConfigSource::Local);
+        assert_eq!(overridden.server_port.source, ConfigSource::Repo);
+
+        // Clearing individual fields with null prunes the empty server object.
+        let cleared_fields = merge_settings_into_config(
+            local.clone(),
+            &json!({ "server": { "command": null, "path": null } }),
+        );
+        assert!(cleared_fields.get("server").is_none());
+
+        // Clearing server as a whole removes the local override too.
+        let reset = merge_settings_into_config(local, &json!({ "server": null }));
+        assert!(reset.get("server").is_none());
+        let restored = companion_app_view_from(&repo, &reset, "cognitive-tours");
+        assert_eq!(restored.server_command.source, ConfigSource::Repo);
+        assert_eq!(restored.server_path.source, ConfigSource::Repo);
     }
 
     // launch-stop-at-quit: the stop runs at quit only when the repo asks,

@@ -4645,7 +4645,7 @@ window.settingsInfoBodies = {
   page:
     "Settings for this project. They're saved on this computer in `.bram/settings.json`, over the repo's committed `.bram.json`, so changing one here affects only you.\n\nMost changes save as soon as you make them; agent and retention changes need **Save**.\n\nEach section opens when you click its name. The **i** buttons explain each section and setting.",
   companionApp:
-    "The app this repo is, or carries: Bram Studio's editor, a sketch IDE, or Bram's own site preview. Its settings split in two.\n\n## From the repo\n\nWhat the app's makers set for everyone who clones it, in the committed `.bram.json`: its **name** (`greeting.name`), its first-run **greeting** file and whether it offers **Orient me** (`greeting.file`, `greeting.orientMe`), the **prompts** a page can stage in the message box (`prompts`), whether the app is the main show (`launch.appFirst`: the app shows inside Bram at launch with Bram hidden, unless this computer says otherwise), and the **launch command** and **stop command** (`launch.run`, `launch.stop`). Each says where it came from. They aren't edited here: **Propose a change…** puts a request in the message box, and the agent proposes a Worklist item changing `.bram.json`, which you commit like any change. A value that comes from this computer's `.bram/settings.json` says so.\n\nThe launch command runs once each time Bram opens, from the project folder; it should return quickly and reuse what's already running. Bram doesn't stop what it started when it quits, unless the repo sets `launch.stopAtQuit`: then Bram runs the stop command as it quits, waits up to 5 seconds, and quits either way. Its output goes to `.bram/bram-traces/launch-run.log`, and Status shows how its last run went. The stop command runs when you turn the run switch off (and at quit, with `launch.stopAtQuit`), to stop what the launch command started.\n\n## For this computer\n\nYour preferences, saved in `.bram/settings.json` over the repo's defaults; each says the repo's default when you've changed it.\n\n**Run the launch command each time Bram opens.** Turning it on also allows the command on this computer and runs it right away; off, it never runs, and turning it off runs the stop command if there is one. When a repo's command hasn't been allowed here yet, Bram asks once with a banner; **Don't allow** turns this off. *Default: on when the repo names a command.*\n\n**Start Bram minimized** (`launch.minimized`). *Default: off.*\n\n**Show the app inside Bram** (`ui.showTargetApp`): where the app opens, in Bram's window or in your browser. *Default: off.*\n\n**Open the app when Bram opens** (`launch.openApp`): off, the app's home page, or a specific page, typed as its path (`/architecture`). Whether the app appears when Bram starts, in the place **Show the app inside Bram** picks; Off, it doesn't, and the **app** button in the top bar opens it. *Default: off.*\n\n**Make room for the app's window** (`launch.placement`): Bram fills the left or right half of its screen when it opens the app in your browser. It doesn't move the browser's window. *Default: off.*",
+    "The app this repo is, or carries: Bram Studio's editor, a sketch IDE, or Bram's own site preview. Its settings split in two.\n\n## From the repo\n\nWhat the app's makers set for everyone who clones it, in the committed `.bram.json`: its **name** (`greeting.name`), its first-run **greeting** file and whether it offers **Orient me** (`greeting.file`, `greeting.orientMe`), the **prompts** a page can stage in the message box (`prompts`), whether the app is the main show (`launch.appFirst`: the app shows inside Bram at launch with Bram hidden, unless this computer says otherwise), the **project server** (`server.command`, `server.port`, `server.path`), and the **launch command** and **stop command** (`launch.run`, `launch.stop`). Each says where it came from. They aren't edited here: **Propose a change…** puts a request in the message box, and the agent proposes a Worklist item changing `.bram.json`, which you commit like any change. A value that comes from this computer's `.bram/settings.json` says so.\n\nThe launch command runs once each time Bram opens, from the project folder; it should return quickly and reuse what's already running. Bram doesn't stop what it started when it quits, unless the repo sets `launch.stopAtQuit`: then Bram runs the stop command as it quits, waits up to 5 seconds, and quits either way. Its output goes to `.bram/bram-traces/launch-run.log`, and Status shows how its last run went. The stop command runs when you turn the run switch off (and at quit, with `launch.stopAtQuit`), to stop what the launch command started.\n\n## For this computer\n\nYour preferences, saved in `.bram/settings.json` over the repo's defaults; each says the repo's default when you've changed it.\n\n**Run the launch command each time Bram opens.** Turning it on also allows the command on this computer and runs it right away; off, it never runs, and turning it off runs the stop command if there is one. When a repo's command hasn't been allowed here yet, Bram asks once with a banner; **Don't allow** turns this off. *Default: on when the repo names a command.*\n\n**Start Bram minimized** (`launch.minimized`). *Default: off.*\n\n**Show the app inside Bram** (`ui.showTargetApp`): where the app opens, in Bram's window or in your browser. *Default: off.*\n\n**Open the app when Bram opens** (`launch.openApp`): off, the app's home page, or a specific page, typed as its path (`/architecture`). Whether the app appears when Bram starts, in the place **Show the app inside Bram** picks; Off, it doesn't, and the **app** button in the top bar opens it. *Default: off.*\n\n**Make room for the app's window** (`launch.placement`): Bram fills the left or right half of its screen when it opens the app in your browser. It doesn't move the browser's window. *Default: off.*\n\n**Project server** (`server.command`, `server.path`): override the dev server command and path for this computer without editing `.bram.json` or relaunching Bram. Saving respawns Bram's project server and reloads the app pane; **Reset to repo default** restores `.bram.json`'s server.",
   shell:
     "## Agent\n\nThe default agent used by agent-scoped launch choices and as the fallback when no valid last-active Bram session exists.\n\n*Project setting, saved in `.bram.json` as `shell.agent` and shared with everyone who works in this repo. Default: Claude.*\n\n## On Bram launch\n\n**Resume selected agent's most recent session** uses the Agent selection above.\n\n**Resume most-recently-active agent's session** reopens the exact Claude or Codex session Bram was actually using before shutdown.\n\n**Start a new session** starts the selected Agent fresh.\n\n*Project setting, saved in `.bram.json` as `shell.startupPolicy` and shared with everyone who works in this repo. Default: Resume selected agent's most recent session.*\n\n## Launch arguments\n\nExtra CLI flags for the agent. They apply whichever startup choice is used.\n\n*Project setting, saved in `.bram.json` as `shell.args` and shared with everyone who works in this repo. Default: empty.*\n\n## First command\n\nSent to the agent's TUI after startup, whichever startup choice is used.\n\n*Project setting, saved in `.bram.json` as `shell.firstCommand` and shared with everyone who works in this repo. Default: empty.*",
   sessions:
@@ -22489,7 +22489,24 @@ window.__bramCompanionText = function (view, key, extra) {
   if (key === "placementTag") {
     return "(" + (v.placement && v.placement.value || "off") + "; " + window.__bramCompanionSource(v.placement, function (x) { return x || "off"; }) + ")";
   }
+  if (key === "serverTag") {
+    var overridden = window.__bramCompanionServerOverridden(v);
+    var port = v.serverPort && v.serverPort.value;
+    var portNote = port ? "port " + port + "; " : "";
+    return "(" + portNote + (overridden ? "changed on this computer" : "from the repo") + ")";
+  }
   // Long explanations, for the info dialogs (Markdown).
+  if (key === "serverInfo") {
+    var sc = v.serverCommand || {};
+    var sp = v.serverPath || {};
+    var spo = v.serverPort || {};
+    var repoCmd = sc.repo !== undefined && sc.repo !== null ? sc.repo : sc.value;
+    var repoPath = sp.repo !== undefined && sp.repo !== null ? sp.repo : (sp.value || "/");
+    return "Overrides this repo's project dev server command and path on this computer only (keeps port `" + (spo.value || "") + "` and leaves tracked `.bram.json` untouched).\n\n" +
+      "Saving kills Bram's spawned server, starts the new command, and reloads the app pane live — no Bram relaunch needed. If Bram reused a server that was already running on that port, stop that server first so Bram can spawn the new command.\n\n" +
+      (repoCmd ? "Repo default: `" + repoCmd + "` at `" + repoPath + "`." : "") +
+      saved("server.command / server.path");
+  }
   if (key === "runInfo") {
     var lv = extra || {};
     var cmd = lv.command;
@@ -22525,7 +22542,60 @@ window.__bramCompanionText = function (view, key, extra) {
   if (key === "placementMode") return (v.placement && v.placement.value) || "off";
   if (key === "openMode") return (v.openApp && v.openApp.value && v.openApp.value.mode) || "off";
   if (key === "openPage") return (v.openApp && v.openApp.value && v.openApp.value.page) || "";
+  if (key === "serverCommand") return (v.serverCommand && v.serverCommand.value) || "";
+  if (key === "serverCommandRepo") {
+    var rc = v.serverCommand;
+    return (rc && (rc.repo !== undefined && rc.repo !== null ? rc.repo : rc.value)) || "";
+  }
+  if (key === "serverPath") return (v.serverPath && v.serverPath.value) || "/";
+  if (key === "serverPathRepo") {
+    var rp = v.serverPath;
+    return (rp && (rp.repo !== undefined && rp.repo !== null ? rp.repo : rp.value)) || "/";
+  }
   return "";
+};
+
+// Local project-server override helpers (Settings -> Companion App -> For this
+// computer). Pure: read only their arguments.
+window.__bramCompanionServerConfigured = function (view) {
+  return !!(view && view.serverPort && view.serverPort.value && view.serverCommand && view.serverCommand.value);
+};
+
+window.__bramCompanionServerOverridden = function (view) {
+  return !!(
+    view &&
+    ((view.serverCommand && view.serverCommand.source === "local") ||
+      (view.serverPath && view.serverPath.source === "local"))
+  );
+};
+
+window.__bramNormalizeServerPath = function (path) {
+  var p = String(path || "").trim();
+  if (!p) return "/";
+  return p.charAt(0) === "/" ? p : "/" + p;
+};
+
+window.__bramCompanionServerDirty = function (view, cmd, path) {
+  if (!window.__bramCompanionServerConfigured(view)) return false;
+  var trimmedCmd = String(cmd || "").trim();
+  if (!trimmedCmd) return false;
+  var normPath = window.__bramNormalizeServerPath(path);
+  var curCmd = (view.serverCommand && view.serverCommand.value) || "";
+  var curPath = (view.serverPath && view.serverPath.value) || "/";
+  return trimmedCmd !== curCmd || normPath !== curPath;
+};
+
+window.__bramCompanionServerSaveBody = function (view, cmd, path) {
+  var trimmedCmd = String(cmd || "").trim();
+  var normPath = window.__bramNormalizeServerPath(path);
+  var repoCmd = window.__bramCompanionText(view, "serverCommandRepo");
+  var repoPath = window.__bramNormalizeServerPath(window.__bramCompanionText(view, "serverPathRepo"));
+  return {
+    server: {
+      command: trimmedCmd === repoCmd ? null : trimmedCmd,
+      path: normPath === repoPath ? null : normPath,
+    },
+  };
 };
 
 // The "From the repo" rows: "Title: value (source)", and the long form for
@@ -22587,6 +22657,17 @@ window.__bramCompanionAuthored = function (view) {
     title: "Stop at quit",
     line: "Stop at quit: " + (sq.value ? "yes" + src(sq) : "no" + (sq.source === "default" ? "" : src(sq))),
     info: "Whether Bram also runs the stop command when it quits (launch-stop-at-quit). Yes: as Bram quits it runs the stop command once, waits up to 5 seconds, and quits either way; a stop command that refuses (say, while an export is under way) leaves its server running, and the next launch reuses it. No: what the launch command started outlives Bram. It runs only once the launch command has been allowed on this computer." + key("launch.stopAtQuit"),
+  });
+  var sc = v.serverCommand || {};
+  var sp = v.serverPath || {};
+  var spo = v.serverPort || {};
+  var srvMeta = [];
+  if (spo.value) srvMeta.push("port " + spo.value);
+  if (sp.value) srvMeta.push(sp.value);
+  rows.push({
+    title: "Project server",
+    line: "Project server: " + (sc.value ? sc.value + (srvMeta.length ? " (" + srvMeta.join(", ") + ")" : "") + src(sc) : "none"),
+    info: "The dev server Bram spawns for this repo's app pane (`server.command`, `server.port`, `server.path` in `.bram.json`). You can override its command and path for this computer under **For this computer** below without editing `.bram.json`." + key("server"),
   });
   return rows;
 };

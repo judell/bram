@@ -18,6 +18,11 @@
             value="{window.__bramLocalLinkPreviewMeta(localLinkPreviewEvt.value)}" />
           <SpaceFiller />
           <Button
+            when="{localLinkPreviewEvt.value &amp;&amp; localLinkPreviewEvt.value.githubUrl}"
+            label="Copy plain link"
+            variant="outlined"
+            onClick="window.__bramCopyLocalLinkPreviewPlainLink(localLinkPreviewEvt.value, toast)" />
+          <Button
             when="{localLinkPreviewEvt.value &amp;&amp; localLinkPreviewEvt.value.path}"
             label="Open externally"
             variant="outlined"

@@ -13657,6 +13657,24 @@ window.__bramFormatLocalLinkPreview = function (preview) {
 window.__bramLocalLinkPreviewOverflow = function (preview) {
   return preview && preview.renderMode === "markdown" ? "flow" : "scroll";
 };
+window.__bramPlainDocViewerUrl = function (preview) {
+  var githubUrl = preview && preview.githubUrl ? String(preview.githubUrl).trim() : "";
+  if (!githubUrl) return "";
+  return "https://judell.github.io/bram/doc/?" + githubUrl;
+};
+window.__bramPlainDocViewerToast = function (preview) {
+  if (!preview || !preview.githubUrl) return "";
+  if (preview.githubUrlStale) {
+    return "Copied plain link to the last pushed version — it does not include your latest changes.";
+  }
+  return "Copied plain link";
+};
+window.__bramCopyLocalLinkPreviewPlainLink = function (preview, toastApi) {
+  var url = window.__bramPlainDocViewerUrl(preview);
+  if (!url) return;
+  var msg = window.__bramPlainDocViewerToast(preview);
+  window.__bramCopyText(url, toastApi, msg);
+};
 // With allowHtml="false" an HTML comment (Bram's <!-- bram:start --> markers)
 // renders as literal text. Drop comments outside fenced code; a comment shown
 // inside a code sample stays.
@@ -21705,13 +21723,14 @@ window.__bramDiffExpanded = function (keys, itemId, path) {
 // issue-414: copy text to the clipboard from pane markup (the tools iframe
 // has allow="clipboard-write"). XMLUI has no copy action of its own. Pass
 // XMLUI's `toast` to report the outcome.
-window.__bramCopyText = function (text, toastApi) {
+window.__bramCopyText = function (text, toastApi, successMessage) {
   var s = String(text || "");
   if (!s) return;
   var say = function (msg) { if (typeof toastApi === "function") toastApi(msg); };
+  var okMsg = successMessage ? String(successMessage) : ("Copied " + s);
   try {
     navigator.clipboard.writeText(s).then(
-      function () { say("Copied " + s); },
+      function () { say(okMsg); },
       function (e) { say("Couldn't copy: " + String(e)); }
     );
   } catch (e) {

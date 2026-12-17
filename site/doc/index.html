@@ -1,0 +1,1210 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; connect-src https://api.github.com; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https: data:; base-uri 'none'; form-action 'self'">
+<title>Plain view</title>
+<style>
+  :root {
+    --bg: #fbfaf7;
+    --fg: #2c2b28;
+    --fg-strong: #1f1e1c;
+    --muted: #6f6d66;
+    --rule: #e6e3db;
+    --accent: #3d6282;
+    --accent-fg: #fbfaf7;
+    --card: #ffffff;
+    --code-bg: rgba(29, 29, 27, 0.048);
+    --pre-bg: #f5f3ed;
+    --table-alt: #f7f5ef;
+    --quote-rule: #d6d1c6;
+    --doc-font-size: 15px;
+
+    --alert-note: #3d6282;
+    --alert-tip: #2f7044;
+    --alert-important: #6e50a6;
+    --alert-warning: #8a641c;
+    --alert-caution: #a93b3f;
+
+    /* Muted GitHub Primer light syntax tokens */
+    --pl-c: #6b727a;
+    --pl-c1: #2b5b8c;
+    --pl-s: #2c4a6b;
+    --pl-k: #9e3942;
+    --pl-en: #5f4794;
+    --pl-e: #6e50a6;
+    --pl-ent: #2b663d;
+    --pl-v: #854a24;
+    --pl-smi: #2c2b28;
+    --pl-sr: #2b663d;
+    --pl-bu: #854a24;
+    --pl-ii: #f6f8fa;
+    --pl-ii-bg: #a93b3f;
+    --pl-mh: #2b5b8c;
+    --pl-md: #7a262f;
+    --pl-md-bg: #f9ecea;
+    --pl-mi1: #245c36;
+    --pl-mi1-bg: #eaf5ed;
+    --pl-mc: #2b5b8c;
+    --pl-mc-bg: #eaf2f9;
+  }
+
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #181816;
+      --fg: #c7c5bd;
+      --fg-strong: #d8d6ce;
+      --muted: #848279;
+      --rule: #2a2926;
+      --accent: #7f9db9;
+      --accent-fg: #141514;
+      --card: #1f1f1c;
+      --code-bg: rgba(255, 252, 240, 0.065);
+      --pre-bg: #1e1d1a;
+      --table-alt: #1c1b19;
+      --quote-rule: #3a3832;
+
+      --alert-note: #7f9db9;
+      --alert-tip: #699e74;
+      --alert-important: #9b84c4;
+      --alert-warning: #b89852;
+      --alert-caution: #c46e6a;
+
+      /* Muted GitHub Primer dark syntax tokens */
+      --pl-c: #7c838b;
+      --pl-c1: #83abd0;
+      --pl-s: #9ab9d4;
+      --pl-k: #cf837e;
+      --pl-en: #b299cf;
+      --pl-e: #b299cf;
+      --pl-ent: #82b58b;
+      --pl-v: #cca074;
+      --pl-smi: #c7c5bd;
+      --pl-sr: #82b58b;
+      --pl-bu: #cca074;
+      --pl-ii: #e8ecef;
+      --pl-ii-bg: #7a282b;
+      --pl-mh: #83abd0;
+      --pl-md: #dfb7b2;
+      --pl-md-bg: #3e191b;
+      --pl-mi1: #a4cca9;
+      --pl-mi1-bg: #162e1e;
+      --pl-mc: #83abd0;
+      --pl-mc-bg: #192b42;
+    }
+  }
+
+  * { box-sizing: border-box; }
+
+  html { -webkit-text-size-adjust: 100%; }
+
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 15px/1.62 -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif;
+  }
+
+  main {
+    max-width: 740px;
+    margin: 0 auto;
+    padding: 20px 20px 72px;
+    min-width: 0;
+  }
+
+  a {
+    color: var(--accent);
+    text-underline-offset: 2px;
+    text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
+  }
+  a:hover { text-decoration-color: currentColor; }
+
+  /* Quiet document bar: date + subtle font-size buttons */
+  .doc-meta {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    margin: 0 0 18px;
+    font-size: 12px;
+    line-height: 1;
+    color: var(--muted);
+    opacity: 0.72;
+    transition: opacity 0.15s ease;
+  }
+
+  .doc-meta:hover,
+  .doc-meta:focus-within { opacity: 1; }
+
+  .doc-date {
+    font-variant-numeric: tabular-nums;
+    letter-spacing: 0.01em;
+  }
+
+  .font-controls {
+    display: inline-flex;
+    align-items: center;
+    gap: 2px;
+  }
+
+  .font-btn {
+    padding: 3px 6px;
+    border: 0;
+    border-radius: 4px;
+    background: transparent;
+    color: inherit;
+    font: inherit;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+  }
+
+  .font-btn:hover:not(:disabled) {
+    background: var(--code-bg);
+    color: var(--fg);
+  }
+
+  .font-btn:focus-visible {
+    outline: 1px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .font-btn:disabled {
+    opacity: 0.35;
+    cursor: default;
+  }
+
+  @media print {
+    .doc-meta { display: none; }
+  }
+
+  /* Landing state */
+  .landing h1 {
+    font-size: 2rem;
+    line-height: 1.15;
+    letter-spacing: -0.02em;
+    margin: 0 0 12px;
+  }
+
+  .landing p { margin: 0 0 16px; }
+  .muted { color: var(--muted); }
+
+  .landing-card {
+    margin-top: 22px;
+    padding: 18px 20px;
+    border: 1px solid var(--rule);
+    border-radius: 10px;
+    background: var(--card);
+  }
+
+  .landing-card h2 {
+    font-size: 1rem;
+    margin: 0 0 8px;
+  }
+
+  .btn {
+    display: inline-block;
+    padding: 6px 14px;
+    border-radius: 6px;
+    border: 0;
+    font: inherit;
+    font-size: 0.92rem;
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+    cursor: pointer;
+    background: var(--accent);
+    color: var(--accent-fg);
+  }
+
+  .btn:hover { opacity: 0.92; }
+
+  .bookmark-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+    margin-bottom: 10px;
+  }
+
+  .hint {
+    margin: 8px 0 0;
+    font-size: 0.9rem;
+    color: var(--muted);
+  }
+
+  .paste-form {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    margin-top: 8px;
+  }
+
+  .paste-form input {
+    flex: 1 1 260px;
+    min-width: 0;
+    padding: 8px 12px;
+    border: 1px solid var(--rule);
+    border-radius: 6px;
+    background: var(--bg);
+    color: var(--fg);
+    font: inherit;
+    font-size: 0.95rem;
+  }
+
+  .paste-form input:focus {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  kbd {
+    display: inline-block;
+    padding: 1px 6px;
+    font: 0.82em/1.4 ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: var(--code-bg);
+    border: 1px solid var(--rule);
+    border-radius: 4px;
+  }
+
+  /* Loading and error states */
+  .status {
+    color: var(--muted);
+    margin: 0;
+  }
+
+  .error-box {
+    padding: 18px 20px;
+    border: 1px solid var(--rule);
+    border-left: 3px solid var(--alert-caution);
+    border-radius: 8px;
+    background: var(--card);
+  }
+
+  .error-box p { margin: 0 0 10px; }
+  .error-box p:last-child { margin-bottom: 0; }
+
+  /* Document typography */
+  #doc {
+    font-size: var(--doc-font-size);
+    line-height: 1.62;
+    overflow-wrap: break-word;
+  }
+
+  #doc strong, #doc b { color: var(--fg-strong); font-weight: 600; }
+
+  #doc .markdown-body > *:first-child,
+  #doc > *:first-child { margin-top: 0; }
+
+  #doc h1, #doc h2, #doc h3, #doc h4, #doc h5, #doc h6 {
+    margin: 1.55em 0 0.5em;
+    line-height: 1.28;
+    font-weight: 600;
+    letter-spacing: -0.01em;
+    color: var(--fg-strong);
+    scroll-margin-top: 16px;
+  }
+
+  #doc h1 {
+    font-size: 1.55em;
+    padding-bottom: 0.28em;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  #doc h2 {
+    font-size: 1.25em;
+    padding-bottom: 0.22em;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  #doc h3 { font-size: 1.08em; }
+  #doc h4 { font-size: 1em; }
+  #doc h5 { font-size: 0.92em; }
+  #doc h6 { font-size: 0.88em; color: var(--muted); }
+
+  /* GitHub heading anchor wrappers */
+  #doc .markdown-heading {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    margin: 1.65em 0 0.55em;
+    scroll-margin-top: 16px;
+  }
+
+  #doc .markdown-body > .markdown-heading:first-child,
+  #doc > .markdown-heading:first-child { margin-top: 0; }
+
+  #doc .markdown-heading > h1,
+  #doc .markdown-heading > h2,
+  #doc .markdown-heading > h3,
+  #doc .markdown-heading > h4,
+  #doc .markdown-heading > h5,
+  #doc .markdown-heading > h6 {
+    margin: 0;
+    flex: 0 1 auto;
+    min-width: 0;
+  }
+
+  #doc .markdown-heading:has(> h1),
+  #doc .markdown-heading:has(> h2) {
+    padding-bottom: 0.28em;
+    border-bottom: 1px solid var(--rule);
+  }
+
+  #doc .markdown-heading:has(> h1) > h1,
+  #doc .markdown-heading:has(> h2) > h2 {
+    padding-bottom: 0;
+    border-bottom: 0;
+  }
+
+  #doc .anchor {
+    display: inline-flex;
+    align-items: center;
+    color: var(--muted);
+    text-decoration: none;
+    opacity: 0.35;
+    flex-shrink: 0;
+    transition: opacity 0.12s ease;
+  }
+
+  #doc h1 .anchor, #doc h2 .anchor, #doc h3 .anchor,
+  #doc h4 .anchor, #doc h5 .anchor, #doc h6 .anchor {
+    margin-right: 0.35em;
+    vertical-align: middle;
+  }
+
+  #doc .markdown-heading:hover .anchor,
+  #doc h1:hover .anchor, #doc h2:hover .anchor, #doc h3:hover .anchor,
+  #doc h4:hover .anchor, #doc h5:hover .anchor, #doc h6:hover .anchor,
+  #doc .anchor:focus-visible {
+    opacity: 1;
+    color: var(--accent);
+  }
+
+  #doc .anchor svg,
+  #doc .octicon {
+    width: 16px;
+    height: 16px;
+    fill: currentColor;
+    flex-shrink: 0;
+    vertical-align: text-bottom;
+  }
+
+  #doc p, #doc ul, #doc ol, #doc dl, #doc blockquote, #doc details {
+    margin: 0 0 1em;
+  }
+
+  #doc ul, #doc ol { padding-left: 1.65em; }
+  #doc li + li { margin-top: 0.28em; }
+  #doc li > p { margin: 0.45em 0; }
+  #doc li > ul, #doc li > ol { margin: 0.35em 0 0; }
+
+  #doc ul.contains-task-list {
+    list-style: none;
+    padding-left: 0.4em;
+  }
+
+  #doc .task-list-item-checkbox {
+    margin: 0 0.45em 0 0;
+    vertical-align: middle;
+  }
+
+  #doc blockquote {
+    padding: 0.1em 0 0.1em 1em;
+    border-left: 3px solid var(--quote-rule);
+    color: var(--muted);
+  }
+
+  #doc blockquote > :last-child { margin-bottom: 0; }
+
+  /* GitHub alerts / callouts */
+  #doc .markdown-alert {
+    padding: 0.65em 1em;
+    margin: 0 0 1em;
+    border-left: 3px solid var(--alert-note);
+    background: var(--code-bg);
+    border-radius: 0 6px 6px 0;
+  }
+
+  #doc .markdown-alert > :last-child { margin-bottom: 0; }
+
+  #doc .markdown-alert-title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    font-weight: 600;
+    font-size: 0.92rem;
+    margin: 0 0 0.4em;
+    color: var(--alert-note);
+  }
+
+  #doc .markdown-alert-tip { border-left-color: var(--alert-tip); }
+  #doc .markdown-alert-tip .markdown-alert-title { color: var(--alert-tip); }
+  #doc .markdown-alert-important { border-left-color: var(--alert-important); }
+  #doc .markdown-alert-important .markdown-alert-title { color: var(--alert-important); }
+  #doc .markdown-alert-warning { border-left-color: var(--alert-warning); }
+  #doc .markdown-alert-warning .markdown-alert-title { color: var(--alert-warning); }
+  #doc .markdown-alert-caution { border-left-color: var(--alert-caution); }
+  #doc .markdown-alert-caution .markdown-alert-title { color: var(--alert-caution); }
+
+  #doc details {
+    padding: 0.65em 0.95em;
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+    background: var(--card);
+  }
+
+  #doc details > summary {
+    cursor: pointer;
+    font-weight: 600;
+  }
+
+  #doc details[open] > summary { margin-bottom: 0.6em; }
+  #doc details > :last-child { margin-bottom: 0; }
+
+  #doc hr {
+    height: 1px;
+    border: 0;
+    background: var(--rule);
+    margin: 2em 0;
+  }
+
+  #doc code, #doc tt, #doc pre {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+  }
+
+  #doc code, #doc tt {
+    font-size: 0.86em;
+    padding: 0.1em 0.32em;
+    border-radius: 4px;
+    background: var(--code-bg);
+  }
+
+  #doc h1 code, #doc h2 code, #doc h3 code {
+    font-size: 0.88em;
+    font-weight: 500;
+  }
+
+  #doc pre {
+    margin: 0 0 1.15em;
+    padding: 12px 14px;
+    border: 1px solid var(--rule);
+    border-radius: 8px;
+    background: var(--pre-bg);
+    overflow-x: auto;
+    max-width: 100%;
+    font-size: 0.86em;
+    line-height: 1.5;
+    tab-size: 4;
+  }
+
+  #doc .highlight {
+    margin: 0 0 1.15em;
+    max-width: 100%;
+  }
+
+  #doc .highlight pre { margin-bottom: 0; }
+  #doc .zeroclipboard-container { display: none; }
+
+  #doc pre code, #doc pre tt {
+    padding: 0;
+    border-radius: 0;
+    background: transparent;
+    font-size: inherit;
+  }
+
+  /* GitHub syntax highlighting classes */
+  #doc .pl-c { color: var(--pl-c); }
+  #doc .pl-c1, #doc .pl-s .pl-v { color: var(--pl-c1); }
+  #doc .pl-s, #doc .pl-pds, #doc .pl-s .pl-pse .pl-s1 { color: var(--pl-s); }
+  #doc .pl-k { color: var(--pl-k); }
+  #doc .pl-en { color: var(--pl-en); }
+  #doc .pl-e, #doc .pl-ef { color: var(--pl-e); }
+  #doc .pl-ent { color: var(--pl-ent); }
+  #doc .pl-v, #doc .pl-smw { color: var(--pl-v); }
+  #doc .pl-smi, #doc .pl-s .pl-s1 { color: var(--pl-smi); }
+  #doc .pl-sr, #doc .pl-sr .pl-cce, #doc .pl-sr .pl-sra, #doc .pl-sr .pl-sre { color: var(--pl-sr); }
+  #doc .pl-bu { color: var(--pl-bu); }
+  #doc .pl-ii { color: var(--pl-ii); background: var(--pl-ii-bg); }
+  #doc .pl-c2 { color: var(--pl-ii); background: var(--pl-ii-bg); }
+  #doc .pl-ml { color: var(--pl-v); }
+  #doc .pl-mh, #doc .pl-mh .pl-en, #doc .pl-ms { color: var(--pl-mh); font-weight: 700; }
+  #doc .pl-mi { color: var(--pl-smi); font-style: italic; }
+  #doc .pl-mb { color: var(--pl-smi); font-weight: 700; }
+  #doc .pl-md { color: var(--pl-md); background: var(--pl-md-bg); }
+  #doc .pl-mi1 { color: var(--pl-mi1); background: var(--pl-mi1-bg); }
+  #doc .pl-mc { color: var(--pl-mc); background: var(--pl-mc-bg); }
+  #doc .pl-mi2 { color: var(--pl-ii); background: var(--pl-mh); }
+  #doc .pl-mdr { color: var(--pl-en); font-weight: 700; }
+  #doc .pl-ba { color: var(--pl-c); }
+  #doc .pl-sg { color: var(--pl-c); }
+  #doc .pl-corl { color: var(--pl-s); text-decoration: underline; }
+
+  /* Tables */
+  #doc .table-wrap {
+    max-width: 100%;
+    overflow-x: auto;
+    margin: 0 0 1.2em;
+  }
+
+  #doc table {
+    border-collapse: collapse;
+    width: max-content;
+    min-width: 100%;
+    font-size: 0.92em;
+    line-height: 1.45;
+  }
+
+  #doc th, #doc td {
+    padding: 7px 12px;
+    border: 1px solid var(--rule);
+    text-align: left;
+    vertical-align: top;
+  }
+
+  #doc th {
+    font-weight: 600;
+    background: var(--table-alt);
+  }
+
+  #doc tr:nth-child(2n) td { background: var(--table-alt); }
+
+  #doc img, #doc picture {
+    max-width: 100%;
+    height: auto;
+  }
+
+  #doc img { border-radius: 6px; }
+
+  #doc .footnotes {
+    margin-top: 2.5em;
+    padding-top: 1em;
+    border-top: 1px solid var(--rule);
+    font-size: 0.9rem;
+    color: var(--muted);
+  }
+</style>
+</head>
+<body>
+<main id="app"></main>
+<script>
+(() => {
+  'use strict';
+
+  const app = document.getElementById('app');
+  const viewerBase = location.href.split(/[?#]/)[0];
+
+  function clearApp() {
+    app.textContent = '';
+  }
+
+  function el(tag, attrs, children) {
+    const node = document.createElement(tag);
+    if (attrs) {
+      for (const [k, v] of Object.entries(attrs)) {
+        if (v === undefined || v === null) continue;
+        if (k === 'text') node.textContent = v;
+        else node.setAttribute(k, v);
+      }
+    }
+    if (children) {
+      for (const child of children) {
+        if (child !== null && child !== undefined) {
+          node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+        }
+      }
+    }
+    return node;
+  }
+
+  function renderLanding() {
+    document.title = 'Plain view';
+    clearApp();
+
+    const bookmarkletHref = 'javascript:void(location.href=' + JSON.stringify(viewerBase + '?') + '+location.href)';
+    const bookmarkBtn = el('a', {
+      class: 'btn',
+      href: bookmarkletHref,
+      title: 'Drag to your bookmarks bar',
+      text: 'Plain view'
+    });
+    const dragHint = el('p', {
+      class: 'hint',
+      hidden: ''
+    });
+
+    bookmarkBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      dragHint.removeAttribute('hidden');
+      dragHint.textContent = 'Drag this button to your bookmarks bar instead of clicking it here.';
+    });
+
+    const urlInput = el('input', {
+      type: 'text',
+      inputmode: 'url',
+      name: 'url',
+      placeholder: 'https://github.com/owner/repo/blob/main/README.md',
+      'aria-label': 'GitHub Markdown file URL',
+      autocomplete: 'off',
+      spellcheck: 'false',
+      required: ''
+    });
+
+    const form = el('form', { class: 'paste-form' }, [
+      urlInput,
+      el('button', { type: 'submit', class: 'btn', text: 'Open' })
+    ]);
+
+    form.addEventListener('submit', (e) => {
+      e.preventDefault();
+      let val = urlInput.value.trim();
+      if (!val) {
+        urlInput.focus();
+        return;
+      }
+      if (/^(?:github\.com|raw\.githubusercontent\.com)\//i.test(val)) {
+        val = 'https://' + val;
+      }
+      location.assign(viewerBase + '?' + val);
+    });
+
+    const root = el('section', { class: 'landing' }, [
+      el('h1', { text: 'Plain view' }),
+      el('p', {
+        class: 'muted',
+        text: 'Read any public GitHub Markdown file on a quiet page, with relative links and sections intact.'
+      }),
+      el('div', { class: 'landing-card' }, [
+        el('h2', { text: 'Bookmarklet' }),
+        el('div', { class: 'bookmark-row' }, [bookmarkBtn]),
+        el('p', null, [
+          'Drag ',
+          el('strong', { text: 'Plain view' }),
+          ' to your bookmarks bar so one click on any GitHub file opens it here; press ',
+          el('kbd', { text: 'y' }),
+          ' on GitHub first to pin it to a commit.'
+        ]),
+        dragHint
+      ]),
+      el('div', { class: 'landing-card' }, [
+        el('h2', { text: 'Or paste a GitHub URL' }),
+        form
+      ])
+    ]);
+
+    app.appendChild(root);
+  }
+
+  function renderError(message, githubUrl) {
+    document.title = 'Plain view';
+    clearApp();
+
+    const children = [el('p', { text: message })];
+    if (githubUrl) {
+      children.push(
+        el('p', null, [
+          el('a', {
+            href: githubUrl,
+            rel: 'noopener noreferrer',
+            text: 'Open on GitHub'
+          })
+        ])
+      );
+    }
+
+    app.appendChild(el('div', { class: 'error-box', role: 'alert' }, children));
+  }
+
+  function decodeQueryInput(rawQuery) {
+    if (/^https?%3A/i.test(rawQuery)) {
+      try {
+        return decodeURIComponent(rawQuery);
+      } catch {
+        return rawQuery;
+      }
+    }
+    return rawQuery;
+  }
+
+  function safeDecodeSegment(seg) {
+    try {
+      return decodeURIComponent(seg);
+    } catch {
+      return seg;
+    }
+  }
+
+  function isValidSegment(seg) {
+    return Boolean(seg) && seg !== '.' && seg !== '..' && !/[\x00-\x1f\x7f/\\?#]/.test(seg);
+  }
+
+  function parseGitHubTarget(rawInput, locationHash) {
+    let url;
+    try {
+      url = new URL(rawInput);
+    } catch {
+      return { error: 'That URL could not be parsed as a valid GitHub file link.', githubUrl: null };
+    }
+
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      return { error: 'Only http(s) GitHub file URLs are supported.', githubUrl: null };
+    }
+
+    const host = url.hostname.toLowerCase();
+    const isGitHubHost = host === 'github.com' || host === 'www.github.com';
+    const isRawHost = host === 'raw.githubusercontent.com';
+
+    if (!isGitHubHost && !isRawHost) {
+      return {
+        error: 'This viewer only opens files from github.com or raw.githubusercontent.com.',
+        githubUrl: null
+      };
+    }
+
+    const fallbackGithubUrl = url.href;
+    const rawParts = url.pathname.split('/').filter(Boolean);
+    const parts = rawParts.map(safeDecodeSegment);
+
+    let owner = '';
+    let repo = '';
+    let ref = '';
+    let pathParts = [];
+
+    if (isGitHubHost) {
+      if (parts.length < 5 || (parts[2] !== 'blob' && parts[2] !== 'raw')) {
+        return {
+          error: 'Expected a GitHub file URL of the form github.com/<owner>/<repo>/blob/<ref>/<path>.',
+          githubUrl: fallbackGithubUrl
+        };
+      }
+      owner = parts[0];
+      repo = parts[1];
+      if ((parts[3] === 'refs') && (parts[4] === 'heads' || parts[4] === 'tags') && parts.length >= 7) {
+        ref = parts[5];
+        pathParts = parts.slice(6);
+      } else {
+        ref = parts[3];
+        pathParts = parts.slice(4);
+      }
+    } else {
+      if (parts.length < 4) {
+        return {
+          error: 'Expected a raw GitHub URL of the form raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>.',
+          githubUrl: fallbackGithubUrl
+        };
+      }
+      owner = parts[0];
+      repo = parts[1];
+      if ((parts[2] === 'refs') && (parts[3] === 'heads' || parts[3] === 'tags') && parts.length >= 6) {
+        ref = parts[4];
+        pathParts = parts.slice(5);
+      } else {
+        ref = parts[2];
+        pathParts = parts.slice(3);
+      }
+    }
+
+    const ownerOk = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$/.test(owner);
+    const repoOk = /^[A-Za-z0-9._-]{1,100}$/.test(repo) && repo !== '.' && repo !== '..';
+    const refOk = isValidSegment(ref);
+    const pathOk = pathParts.length > 0 && pathParts.every(isValidSegment);
+
+    if (!ownerOk || !repoOk || !refOk || !pathOk) {
+      return {
+        error: 'The GitHub URL contains an invalid repository, ref, or file path.',
+        githubUrl: fallbackGithubUrl
+      };
+    }
+
+    const encOwner = encodeURIComponent(owner);
+    const encRepo = encodeURIComponent(repo);
+    const encRef = encodeURIComponent(ref);
+    const encPath = pathParts.map(encodeURIComponent).join('/');
+    const hash = locationHash || url.hash || '';
+
+    return {
+      owner,
+      repo,
+      ref,
+      pathParts,
+      encOwner,
+      encRepo,
+      encRef,
+      encPath,
+      hash,
+      apiUrl: `https://api.github.com/repos/${encOwner}/${encRepo}/contents/${encPath}?ref=${encRef}`,
+      githubUrl: `https://github.com/${encOwner}/${encRepo}/blob/${encRef}/${encPath}${hash}`
+    };
+  }
+
+  function isRelativeRef(value) {
+    if (!value) return false;
+    if (value.startsWith('#') || value.startsWith('//')) return false;
+    return !/^[A-Za-z][A-Za-z0-9+.-]*:/.test(value);
+  }
+
+  function resolveRepoPath(relPath, dirParts) {
+    const base = relPath.startsWith('/') ? [] : dirParts.slice();
+    const trimmed = relPath.replace(/^\/+/, '');
+    for (const rawSeg of trimmed.split('/')) {
+      const seg = safeDecodeSegment(rawSeg);
+      if (!seg || seg === '.') continue;
+      if (seg === '..') {
+        if (base.length > 0) base.pop();
+      } else {
+        base.push(seg);
+      }
+    }
+    return base;
+  }
+
+  function splitHref(rawHref) {
+    const hashIdx = rawHref.indexOf('#');
+    const beforeHash = hashIdx >= 0 ? rawHref.slice(0, hashIdx) : rawHref;
+    const hash = hashIdx >= 0 ? rawHref.slice(hashIdx) : '';
+    const queryIdx = beforeHash.indexOf('?');
+    const pathPart = queryIdx >= 0 ? beforeHash.slice(0, queryIdx) : beforeHash;
+    const queryPart = queryIdx >= 0 ? beforeHash.slice(queryIdx) : '';
+    return { pathPart, queryPart, hash };
+  }
+
+  function isSafeHref(href) {
+    if (!href || href.startsWith('#')) return true;
+    if (isRelativeRef(href)) return true;
+    return /^(?:https?:|mailto:|tel:)/i.test(href);
+  }
+
+  function isSafeSrc(src) {
+    if (!src) return false;
+    if (isRelativeRef(src)) return true;
+    return /^(?:https:|data:image\/)/i.test(src);
+  }
+
+  function rewriteRenderedFragment(fragment, target) {
+    const dirParts = target.pathParts.slice(0, -1);
+    const repoBlobPrefix = `https://github.com/${target.encOwner}/${target.encRepo}/blob/${target.encRef}`;
+    const repoTreeUrl = `https://github.com/${target.encOwner}/${target.encRepo}/tree/${target.encRef}`;
+    const rawPrefix = `https://raw.githubusercontent.com/${target.encOwner}/${target.encRepo}/${target.encRef}`;
+
+    for (const bad of fragment.querySelectorAll('script, iframe, object, embed, base, meta, link, style')) {
+      bad.remove();
+    }
+
+    for (const node of fragment.querySelectorAll('*')) {
+      for (const attr of Array.from(node.attributes)) {
+        if (/^on/i.test(attr.name)) {
+          node.removeAttribute(attr.name);
+        }
+      }
+    }
+
+    for (const a of fragment.querySelectorAll('a[href]')) {
+      const rawHref = a.getAttribute('href') || '';
+      if (!isSafeHref(rawHref)) {
+        a.removeAttribute('href');
+        continue;
+      }
+      if (!isRelativeRef(rawHref)) continue;
+
+      const { pathPart, queryPart, hash } = splitHref(rawHref);
+      if (!pathPart) {
+        if (hash) a.setAttribute('href', hash);
+        continue;
+      }
+
+      const resolvedParts = resolveRepoPath(pathPart, dirParts);
+      const encResolved = resolvedParts.map(encodeURIComponent).join('/');
+      const lastSeg = resolvedParts[resolvedParts.length - 1] || '';
+
+      if (/\.(?:md|markdown)$/i.test(lastSeg)) {
+        a.setAttribute('href', `${viewerBase}?${repoBlobPrefix}/${encResolved}${hash}`);
+      } else if (encResolved) {
+        a.setAttribute('href', `${repoBlobPrefix}/${encResolved}${queryPart}${hash}`);
+      } else {
+        a.setAttribute('href', `${repoTreeUrl}${hash}`);
+      }
+    }
+
+    function rewriteImagePath(rawUrl) {
+      if (!isRelativeRef(rawUrl)) return rawUrl;
+      const { pathPart } = splitHref(rawUrl);
+      if (!pathPart) return rawUrl;
+      const resolvedParts = resolveRepoPath(pathPart, dirParts);
+      if (!resolvedParts.length) return rawUrl;
+      return `${rawPrefix}/${resolvedParts.map(encodeURIComponent).join('/')}`;
+    }
+
+    for (const img of fragment.querySelectorAll('img[src]')) {
+      const rawSrc = img.getAttribute('src') || '';
+      if (!isSafeSrc(rawSrc)) {
+        img.removeAttribute('src');
+        continue;
+      }
+      if (isRelativeRef(rawSrc)) {
+        img.setAttribute('src', rewriteImagePath(rawSrc));
+      }
+    }
+
+    for (const elWithSrcset of fragment.querySelectorAll('img[srcset], source[srcset]')) {
+      const rawSrcset = elWithSrcset.getAttribute('srcset') || '';
+      const entries = rawSrcset.split(',').map((item) => {
+        const trimmed = item.trim();
+        if (!trimmed) return '';
+        const spaceIdx = trimmed.search(/\s/);
+        const urlPart = spaceIdx >= 0 ? trimmed.slice(0, spaceIdx) : trimmed;
+        const descPart = spaceIdx >= 0 ? trimmed.slice(spaceIdx) : '';
+        if (!isSafeSrc(urlPart)) return '';
+        const rewritten = isRelativeRef(urlPart) ? rewriteImagePath(urlPart) : urlPart;
+        return rewritten + descPart;
+      }).filter(Boolean);
+      if (entries.length) {
+        elWithSrcset.setAttribute('srcset', entries.join(', '));
+      } else {
+        elWithSrcset.removeAttribute('srcset');
+      }
+    }
+
+    for (const table of fragment.querySelectorAll('table')) {
+      if (table.parentElement && table.parentElement.classList.contains('table-wrap')) continue;
+      const wrap = document.createElement('div');
+      wrap.className = 'table-wrap';
+      table.parentNode.insertBefore(wrap, table);
+      wrap.appendChild(table);
+    }
+  }
+
+  function findAnchorTarget(container, rawHash) {
+    if (!rawHash) return null;
+    let slug = rawHash.startsWith('#') ? rawHash.slice(1) : rawHash;
+    if (!slug) return null;
+    try {
+      slug = decodeURIComponent(slug);
+    } catch {
+      // Keep raw slug if percent-decoding fails.
+    }
+
+    const candidates = [slug];
+    if (!slug.startsWith('user-content-')) {
+      candidates.push('user-content-' + slug);
+    } else {
+      candidates.push(slug.slice('user-content-'.length));
+    }
+
+    for (const id of candidates) {
+      const exact = document.getElementById(id);
+      if (exact && container.contains(exact)) return exact;
+    }
+
+    const lowerCandidates = new Set(candidates.map((c) => c.toLowerCase()));
+    for (const node of container.querySelectorAll('[id], a[name]')) {
+      const id = node.getAttribute('id') || node.getAttribute('name') || '';
+      if (id && lowerCandidates.has(id.toLowerCase())) {
+        return node;
+      }
+    }
+    return null;
+  }
+
+  function scrollToSection(container, rawHash) {
+    const match = findAnchorTarget(container, rawHash);
+    if (!match) return false;
+    const target = match.closest('.markdown-heading, h1, h2, h3, h4, h5, h6') || match;
+    target.scrollIntoView();
+    return true;
+  }
+
+  function pickDocumentTitle(container, target) {
+    const h1 = container.querySelector('h1');
+    if (h1 && h1.textContent.trim()) return h1.textContent.trim();
+    const anyHeading = container.querySelector('h1, h2, h3, h4, h5, h6');
+    if (anyHeading && anyHeading.textContent.trim()) return anyHeading.textContent.trim();
+    return target.pathParts[target.pathParts.length - 1] || 'Plain view';
+  }
+
+  const FONT_MIN = 12;
+  const FONT_MAX = 22;
+  const FONT_DEFAULT = 15;
+  const FONT_KEY = 'bram-plain-doc-font-size';
+
+  function loadFontSize() {
+    try {
+      const saved = parseInt(localStorage.getItem(FONT_KEY) || '', 10);
+      if (Number.isFinite(saved) && saved >= FONT_MIN && saved <= FONT_MAX) {
+        return saved;
+      }
+    } catch {
+      // Storage may be unavailable.
+    }
+    return FONT_DEFAULT;
+  }
+
+  function applyFontSize(size) {
+    const clamped = Math.max(FONT_MIN, Math.min(FONT_MAX, size));
+    document.documentElement.style.setProperty('--doc-font-size', clamped + 'px');
+    try {
+      localStorage.setItem(FONT_KEY, String(clamped));
+    } catch {
+      // Ignore storage write errors.
+    }
+    return clamped;
+  }
+
+  function formatTodayDate() {
+    const d = new Date();
+    const y = d.getFullYear();
+    const m = String(d.getMonth() + 1).padStart(2, '0');
+    const day = String(d.getDate()).padStart(2, '0');
+    return `${y}-${m}-${day}`;
+  }
+
+  function buildDocMetaBar() {
+    let size = applyFontSize(loadFontSize());
+    const decBtn = el('button', {
+      type: 'button',
+      class: 'font-btn',
+      'aria-label': 'Decrease font size',
+      title: 'Smaller text',
+      text: 'A−'
+    });
+    const incBtn = el('button', {
+      type: 'button',
+      class: 'font-btn',
+      'aria-label': 'Increase font size',
+      title: 'Larger text',
+      text: 'A+'
+    });
+
+    function syncButtons() {
+      decBtn.disabled = size <= FONT_MIN;
+      incBtn.disabled = size >= FONT_MAX;
+    }
+
+    decBtn.addEventListener('click', () => {
+      size = applyFontSize(size - 1);
+      syncButtons();
+    });
+    incBtn.addEventListener('click', () => {
+      size = applyFontSize(size + 1);
+      syncButtons();
+    });
+    syncButtons();
+
+    return el('div', { class: 'doc-meta' }, [
+      el('time', { class: 'doc-date', datetime: formatTodayDate(), text: formatTodayDate() }),
+      el('div', { class: 'font-controls', role: 'group', 'aria-label': 'Font size' }, [decBtn, incBtn])
+    ]);
+  }
+
+  async function renderDocument(rawQuery) {
+    const decodedInput = decodeQueryInput(rawQuery);
+    const target = parseGitHubTarget(decodedInput, location.hash);
+    if (target.error) {
+      renderError(target.error, target.githubUrl);
+      return;
+    }
+
+    clearApp();
+    app.appendChild(el('p', { class: 'status', text: 'Loading document…' }));
+
+    let response;
+    try {
+      response = await fetch(target.apiUrl, {
+        headers: { Accept: 'application/vnd.github.html' }
+      });
+    } catch {
+      renderError(
+        'Could not reach GitHub’s API — check your connection or open the file on GitHub.',
+        target.githubUrl
+      );
+      return;
+    }
+
+    if (!response.ok) {
+      const remaining = response.headers.get('x-ratelimit-remaining');
+      if (response.status === 404) {
+        renderError(
+          'GitHub returned 404 Not Found — the file may not exist at that ref, or the repository may be private.',
+          target.githubUrl
+        );
+      } else if (response.status === 429 || (response.status === 403 && remaining === '0')) {
+        renderError(
+          'GitHub’s unauthenticated API rate limit was reached — try again later or open the file on GitHub.',
+          target.githubUrl
+        );
+      } else if (response.status === 403) {
+        renderError(
+          'GitHub denied access (HTTP 403) — the repository may be private or rate-limited.',
+          target.githubUrl
+        );
+      } else {
+        renderError(
+          `GitHub’s API returned HTTP ${response.status} while loading this document.`,
+          target.githubUrl
+        );
+      }
+      return;
+    }
+
+    const contentType = (response.headers.get('content-type') || '').toLowerCase();
+    if (contentType.includes('application/json')) {
+      renderError(
+        'That GitHub path points to a directory or non-renderable entry rather than a Markdown file.',
+        target.githubUrl
+      );
+      return;
+    }
+
+    const html = await response.text();
+    const tpl = document.createElement('template');
+    tpl.innerHTML = html;
+    rewriteRenderedFragment(tpl.content, target);
+
+    const docContainer = el('article', { id: 'doc' });
+    docContainer.appendChild(tpl.content);
+
+    clearApp();
+    app.appendChild(buildDocMetaBar());
+    app.appendChild(docContainer);
+
+    document.title = pickDocumentTitle(docContainer, target);
+
+    docContainer.addEventListener('click', (e) => {
+      if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) {
+        return;
+      }
+      const anchor = e.target.closest('a[href]');
+      if (!anchor) return;
+      const href = anchor.getAttribute('href') || '';
+      if (!href.startsWith('#')) return;
+      if (scrollToSection(docContainer, href)) {
+        e.preventDefault();
+        if (location.hash !== href) {
+          history.pushState(null, '', href);
+        }
+      }
+    });
+
+    window.addEventListener('hashchange', () => {
+      if (location.hash) {
+        scrollToSection(docContainer, location.hash);
+      }
+    });
+
+    if (target.hash) {
+      if (!location.hash) {
+        history.replaceState(null, '', target.hash);
+      }
+      scrollToSection(docContainer, target.hash);
+    }
+  }
+
+  const rawQuery = location.search.slice(1).trim();
+  if (!rawQuery) {
+    renderLanding();
+  } else {
+    renderDocument(rawQuery);
+  }
+})();
+</script>
+</body>
+</html>

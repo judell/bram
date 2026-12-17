@@ -67291,7 +67291,7 @@ fn local_file_preview_language(path: &std::path::Path) -> &'static str {
         "html" => "html",
         "css" => "css",
         "sh" | "bash" => "bash",
-        "md" => "markdown",
+        "md" | "markdown" => "markdown",
         "toml" => "toml",
         "yaml" | "yml" => "yaml",
         "sql" => "sql",
@@ -95465,6 +95465,227 @@ fn save_pending_advance_state<R: tauri::Runtime>(
 
 const PENDING_ADVANCE_EMIT_INTERVAL_MS: i64 = 60_000;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalFileGithubLink {
+    github_url: String,
+    github_url_stale: bool,
+}
+
+enum LocalFileCompareTarget<'a> {
+    WorkingTree(&'a [u8]),
+    Commit(&'a str),
+}
+
+fn is_markdown_preview(path: &std::path::Path, render_mode: &str) -> bool {
+    if render_mode == "markdown" {
+        return true;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"))
+        .unwrap_or(false)
+}
+
+fn git_output_in_dir(root: &std::path::Path, args: &[&str]) -> Option<Vec<u8>> {
+    let t0 = std::time::Instant::now();
+    let out = hidden_command("git").current_dir(root).args(args).output();
+    git_acct_add(t0.elapsed().as_millis());
+    let out = out.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(out.stdout)
+}
+
+fn git_stdout_in_dir(root: &std::path::Path, args: &[&str]) -> Option<String> {
+    let stdout = git_output_in_dir(root, args)?;
+    Some(String::from_utf8_lossy(&stdout).into_owned())
+}
+
+fn github_slug_from_remote(remote: &str) -> Option<String> {
+    let html_base = remote_to_html(remote.trim());
+    let rest = html_base
+        .strip_prefix("https://github.com/")
+        .or_else(|| html_base.strip_prefix("http://github.com/"))?;
+    let rest = rest.trim_matches('/');
+    let (owner, repo) = rest.split_once('/')?;
+    if owner.is_empty() || repo.is_empty() || repo.contains('/') {
+        return None;
+    }
+    Some(format!("{}/{}", owner, repo))
+}
+
+fn resolve_pushed_upstream_in_dir(root: &std::path::Path) -> Option<(String, String)> {
+    let current_branch = git_stdout_in_dir(root, &["symbolic-ref", "--short", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if let Some(full_ref) = git_stdout_in_dir(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--quiet",
+            "--symbolic-full-name",
+            "@{u}",
+        ],
+    ) {
+        let full_ref = full_ref.trim();
+        if full_ref.starts_with("refs/remotes/")
+            && git_stdout_in_dir(
+                root,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("{}^{{commit}}", full_ref),
+                ],
+            )
+            .is_some()
+        {
+            let remote_from_cfg = current_branch.as_deref().and_then(|b| {
+                let key = format!("branch.{}.remote", b);
+                git_stdout_in_dir(root, &["config", "--get", &key])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != ".")
+            });
+            let remote = remote_from_cfg.or_else(|| {
+                full_ref
+                    .strip_prefix("refs/remotes/")
+                    .and_then(|r| r.split_once('/'))
+                    .map(|(rem, _)| rem.to_string())
+                    .filter(|rem| !rem.is_empty())
+            })?;
+            return Some((full_ref.to_string(), remote));
+        }
+    }
+    if let Some(branch) = current_branch {
+        let fallback_ref = format!("refs/remotes/origin/{}", branch);
+        if git_stdout_in_dir(
+            root,
+            &[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{}^{{commit}}", fallback_ref),
+            ],
+        )
+        .is_some()
+        {
+            return Some((fallback_ref, "origin".to_string()));
+        }
+    }
+    None
+}
+
+fn encode_github_blob_path(repo_path: &str) -> Option<String> {
+    let normalized = repo_path.replace('\\', "/");
+    let encoded = normalized
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|seg| !seg.is_empty())
+        .map(percent_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    if encoded.is_empty() {
+        None
+    } else {
+        Some(encoded)
+    }
+}
+
+fn local_file_github_link_in_dir(
+    root: &std::path::Path,
+    repo_path: &str,
+    target: LocalFileCompareTarget<'_>,
+) -> Option<LocalFileGithubLink> {
+    let rel_owned = repo_path.trim().replace('\\', "/");
+    let rel = rel_owned.trim_start_matches("./").trim_start_matches('/');
+    if rel.is_empty() {
+        return None;
+    }
+    let (upstream_ref, remote_name) = resolve_pushed_upstream_in_dir(root)?;
+    let remote_url = git_stdout_in_dir(root, &["remote", "get-url", &remote_name])?;
+    let slug = github_slug_from_remote(&remote_url)?;
+    let prefix = git_stdout_in_dir(root, &["rev-parse", "--show-prefix"])
+        .unwrap_or_default()
+        .trim_end_matches(&['\r', '\n'][..])
+        .trim_start_matches('/')
+        .replace('\\', "/");
+    let (log_path, git_rel_path): (String, String) = match target {
+        LocalFileCompareTarget::WorkingTree(_) => (rel.to_string(), format!("{}{}", prefix, rel)),
+        LocalFileCompareTarget::Commit(_) => {
+            let lp = if prefix.is_empty() {
+                rel.to_string()
+            } else {
+                format!(":/{}", rel)
+            };
+            (lp, rel.to_string())
+        }
+    };
+    let pushed_sha = git_stdout_in_dir(
+        root,
+        &[
+            "log",
+            "-n",
+            "1",
+            "--format=%H",
+            &upstream_ref,
+            "--",
+            &log_path,
+        ],
+    )?;
+    let pushed_sha = pushed_sha.trim();
+    if pushed_sha.is_empty() {
+        return None;
+    }
+    let pushed_spec = format!("{}:{}", pushed_sha, git_rel_path);
+    let obj_type = git_stdout_in_dir(root, &["cat-file", "-t", &pushed_spec])?;
+    if obj_type.trim() != "blob" {
+        return None;
+    }
+    let encoded_path = encode_github_blob_path(&git_rel_path)?;
+    let github_url = format!(
+        "https://github.com/{}/blob/{}/{}",
+        slug, pushed_sha, encoded_path
+    );
+    let github_url_stale = match target {
+        LocalFileCompareTarget::WorkingTree(local_bytes) => {
+            let pushed_bytes = git_output_in_dir(root, &["cat-file", "blob", &pushed_spec])?;
+            local_bytes != pushed_bytes.as_slice()
+        }
+        LocalFileCompareTarget::Commit(preview_sha) => {
+            let pushed_oid =
+                git_stdout_in_dir(root, &["rev-parse", "--verify", "--quiet", &pushed_spec])?;
+            let preview_spec = format!("{}:{}", preview_sha, git_rel_path);
+            let preview_oid =
+                git_stdout_in_dir(root, &["rev-parse", "--verify", "--quiet", &preview_spec]);
+            preview_oid
+                .map(|o| o.trim() != pushed_oid.trim())
+                .unwrap_or(true)
+        }
+    };
+    Some(LocalFileGithubLink {
+        github_url,
+        github_url_stale,
+    })
+}
+
+fn insert_github_link_fields(
+    obj: &mut serde_json::Map<String, serde_json::Value>,
+    link: Option<LocalFileGithubLink>,
+) {
+    if let Some(link) = link {
+        obj.insert(
+            "githubUrl".to_string(),
+            serde_json::Value::String(link.github_url),
+        );
+        obj.insert(
+            "githubUrlStale".to_string(),
+            serde_json::Value::Bool(link.github_url_stale),
+        );
+    }
+}
+
 // Serve a file as of one commit, via `git show <sha>:<path>`.
 //
 // Containment differs from the working-tree path above and is simpler: the
@@ -95473,8 +95694,8 @@ const PENDING_ADVANCE_EMIT_INTERVAL_MS: i64 = 60_000;
 // object, and `..` or a leading `/` simply fails to match an entry. The checks
 // below are belt-and-braces against a malformed request reaching the command
 // line, and the sha is validated as hex so it cannot smuggle arguments.
-fn local_file_preview_at_commit<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+fn local_file_preview_at_commit_in_dir(
+    root: &std::path::Path,
     sha: &str,
     rel_path: &str,
     line: Option<u64>,
@@ -95496,7 +95717,8 @@ fn local_file_preview_at_commit<R: tauri::Runtime>(
     if !sha_ok {
         return err("Not a commit id.");
     }
-    let clean = rel_path.trim().trim_start_matches("./");
+    let clean_owned = rel_path.trim().replace('\\', "/");
+    let clean = clean_owned.trim_start_matches("./");
     if clean.is_empty()
         || clean.starts_with('/')
         || clean.starts_with('~')
@@ -95504,8 +95726,20 @@ fn local_file_preview_at_commit<R: tauri::Runtime>(
     {
         return err("Only repository-relative paths can be shown at a commit.");
     }
-    let content = match git_run(app, &["show", &format!("{}:{}", sha, clean)]) {
-        Ok(text) => text,
+    let spec = format!("{}:{}", sha, clean);
+    let out = hidden_command("git")
+        .current_dir(root)
+        .args(["show", &spec])
+        .output();
+    let content = match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).into_owned(),
+        Ok(o) => {
+            return err(&format!(
+                "Not in commit {}: {}",
+                &sha[..7.min(sha.len())],
+                String::from_utf8_lossy(&o.stderr)
+            ));
+        }
         Err(e) => {
             return err(&format!(
                 "Not in commit {}: {}",
@@ -95536,7 +95770,7 @@ fn local_file_preview_at_commit<R: tauri::Runtime>(
         "code"
     };
     let short = &sha[..7.min(sha.len())];
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "ok": true,
         "path": clean,
         "displayPath": format!("{} @ {}", clean, short),
@@ -95552,6 +95786,184 @@ fn local_file_preview_at_commit<R: tauri::Runtime>(
         "content": content,
         "truncated": truncated,
         "size": content.len(),
+    });
+    if is_markdown_preview(&as_path, render_mode) {
+        if let Some(obj) = payload.as_object_mut() {
+            let link =
+                local_file_github_link_in_dir(root, clean, LocalFileCompareTarget::Commit(sha));
+            insert_github_link_fields(obj, link);
+        }
+    }
+    payload
+}
+
+fn local_file_preview_at_commit<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    sha: &str,
+    rel_path: &str,
+    line: Option<u64>,
+) -> serde_json::Value {
+    let Some(root) = project_root(Some(app)) else {
+        return serde_json::json!({
+            "ok": false,
+            "displayPath": rel_path,
+            "title": "File unavailable",
+            "line": line,
+            "language": "",
+            "renderMode": "error",
+            "content": "",
+            "error": format!(
+                "Not in commit {}: no project root",
+                &sha[..7.min(sha.len())]
+            ),
+        });
+    };
+    local_file_preview_at_commit_in_dir(&root, sha, rel_path, line)
+}
+
+fn local_file_preview_in_dir(
+    root: &std::path::Path,
+    file_path: &str,
+    line: Option<u64>,
+    max_bytes: u64,
+) -> serde_json::Value {
+    let expanded = expand_tilde(file_path);
+    let requested = PathBuf::from(&expanded);
+    let candidate = if requested.is_absolute() {
+        requested
+    } else {
+        root.join(requested)
+    };
+    let candidate = if candidate.exists() {
+        candidate
+    } else if expanded.starts_with('/') {
+        root.join(expanded.trim_start_matches('/'))
+    } else {
+        candidate
+    };
+    (|| -> Result<serde_json::Value, String> {
+        let path = strip_unc_prefix(candidate.canonicalize().map_err(|e| e.to_string())?);
+        // Root containment: the resolved path (canonicalize collapses `..`
+        // and resolves symlinks) must live inside the project root. Blocks
+        // absolute and ~/ escapes (e.g. /etc/passwd, ~/.ssh/id_rsa) and
+        // symlink escapes; preview is scoped to the project directory.
+        let root_canon =
+            strip_unc_prefix(root.canonicalize().unwrap_or_else(|_| root.to_path_buf()));
+        if !path.starts_with(&root_canon) {
+            return Err(
+                "Outside this project — preview is limited to files in the project directory."
+                    .to_string(),
+            );
+        }
+        let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Not a regular file.".to_string());
+        }
+        let repo_path = path
+            .strip_prefix(&root_canon)
+            .or_else(|_| path.strip_prefix(root))
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"));
+        let is_image = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|e| ST_IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
+            .unwrap_or(false);
+        if is_image {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("File")
+                .to_string();
+            return Ok(serde_json::json!({
+                "ok": true,
+                "path": path.to_string_lossy(),
+                "displayPath": path.to_string_lossy(),
+                "repoPath": repo_path,
+                "name": name,
+                "title": name,
+                "renderMode": "image",
+                "size": meta.len()
+            }));
+        }
+        let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
+        let mut bytes = Vec::new();
+        let mut limited = (&mut file).take(max_bytes + 1);
+        limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+        let truncated = bytes.len() as u64 > max_bytes;
+        if truncated {
+            bytes.truncate(max_bytes as usize);
+        }
+        if bytes.iter().any(|b| *b == 0) {
+            return Err(
+                "Binary files are not previewed in Bram. Open it externally instead.".to_string(),
+            );
+        }
+        let content = String::from_utf8_lossy(&bytes).into_owned();
+        let name = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("File")
+            .to_string();
+        let display_path = path.to_string_lossy().into_owned();
+        let language = local_file_preview_language(&path);
+        let render_mode = if language == "markdown" {
+            "markdown"
+        } else {
+            "code"
+        };
+        let mut payload = serde_json::json!({
+            "ok": true,
+            "path": path.to_string_lossy(),
+            "displayPath": display_path,
+            "repoPath": repo_path,
+            "name": name,
+            "title": name,
+            "line": line,
+            "language": language,
+            "renderMode": render_mode,
+            "content": content,
+            "truncated": truncated,
+            "size": meta.len()
+        });
+        if is_markdown_preview(&path, render_mode) {
+            if let Some(rp) = repo_path.as_deref() {
+                let full_bytes;
+                let compare_bytes = if truncated {
+                    match std::fs::read(&path) {
+                        Ok(b) => {
+                            full_bytes = b;
+                            full_bytes.as_slice()
+                        }
+                        Err(_) => bytes.as_slice(),
+                    }
+                } else {
+                    bytes.as_slice()
+                };
+                if let Some(obj) = payload.as_object_mut() {
+                    let link = local_file_github_link_in_dir(
+                        root,
+                        rp,
+                        LocalFileCompareTarget::WorkingTree(compare_bytes),
+                    );
+                    insert_github_link_fields(obj, link);
+                }
+            }
+        }
+        Ok(payload)
+    })()
+    .unwrap_or_else(|e| {
+        serde_json::json!({
+            "ok": false,
+            "path": candidate.to_string_lossy(),
+            "displayPath": file_path,
+            "title": "File unavailable",
+            "line": line,
+            "language": "",
+            "renderMode": "error",
+            "content": "",
+            "error": e
+        })
     })
 }
 
@@ -101331,122 +101743,7 @@ fn route_request<R: tauri::Runtime>(
             return (200, "application/json; charset=utf-8", body);
         }
         let root = project_root(Some(app)).unwrap_or_else(|| PathBuf::from("."));
-        let expanded = expand_tilde(&file_path);
-        let requested = PathBuf::from(&expanded);
-        let candidate = if requested.is_absolute() {
-            requested
-        } else {
-            root.join(requested)
-        };
-        let candidate = if candidate.exists() {
-            candidate
-        } else if expanded.starts_with('/') {
-            root.join(expanded.trim_start_matches('/'))
-        } else {
-            candidate
-        };
-        let result = (|| -> Result<serde_json::Value, String> {
-            let path = strip_unc_prefix(candidate.canonicalize().map_err(|e| e.to_string())?);
-            // Root containment: the resolved path (canonicalize collapses `..`
-            // and resolves symlinks) must live inside the project root. Blocks
-            // absolute and ~/ escapes (e.g. /etc/passwd, ~/.ssh/id_rsa) and
-            // symlink escapes; preview is scoped to the project directory.
-            let root_canon = strip_unc_prefix(root.canonicalize().unwrap_or_else(|_| root.clone()));
-            if !path.starts_with(&root_canon) {
-                return Err(
-                    "Outside this project — preview is limited to files in the project directory."
-                        .to_string(),
-                );
-            }
-            let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-            if !meta.is_file() {
-                return Err("Not a regular file.".to_string());
-            }
-            let is_image = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| ST_IMAGE_EXTS.contains(&e.to_ascii_lowercase().as_str()))
-                .unwrap_or(false);
-            if is_image {
-                let name = path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("File")
-                    .to_string();
-                let repo_path = path
-                    .strip_prefix(&root)
-                    .ok()
-                    .map(|p| p.to_string_lossy().into_owned());
-                return Ok(serde_json::json!({
-                    "ok": true,
-                    "path": path.to_string_lossy(),
-                    "displayPath": path.to_string_lossy(),
-                    "repoPath": repo_path,
-                    "name": name,
-                    "title": name,
-                    "renderMode": "image",
-                    "size": meta.len()
-                }));
-            }
-            let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-            let mut bytes = Vec::new();
-            let mut limited = (&mut file).take(max_bytes + 1);
-            limited.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
-            let truncated = bytes.len() as u64 > max_bytes;
-            if truncated {
-                bytes.truncate(max_bytes as usize);
-            }
-            if bytes.iter().any(|b| *b == 0) {
-                return Err(
-                    "Binary files are not previewed in Bram. Open it externally instead."
-                        .to_string(),
-                );
-            }
-            let content = String::from_utf8_lossy(&bytes).into_owned();
-            let name = path
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("File")
-                .to_string();
-            let display_path = path.to_string_lossy().into_owned();
-            let repo_path = path
-                .strip_prefix(&root)
-                .ok()
-                .map(|p| p.to_string_lossy().into_owned());
-            let language = local_file_preview_language(&path);
-            let render_mode = if language == "markdown" {
-                "markdown"
-            } else {
-                "code"
-            };
-            Ok(serde_json::json!({
-                "ok": true,
-                "path": path.to_string_lossy(),
-                "displayPath": display_path,
-                "repoPath": repo_path,
-                "name": name,
-                "title": name,
-                "line": line,
-                "language": language,
-                "renderMode": render_mode,
-                "content": content,
-                "truncated": truncated,
-                "size": meta.len()
-            }))
-        })()
-        .unwrap_or_else(|e| {
-            serde_json::json!({
-                "ok": false,
-                "path": candidate.to_string_lossy(),
-                "displayPath": file_path,
-                "title": "File unavailable",
-                "line": line,
-                "language": "",
-                "renderMode": "error",
-                "content": "",
-                "error": e
-            })
-        });
+        let result = local_file_preview_in_dir(&root, &file_path, line, max_bytes);
         let body = serde_json::to_vec(&result).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
     }
@@ -135280,5 +135577,310 @@ mod st_project_files_tests {
             );
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod local_file_preview_github_link_tests {
+    use super::{local_file_preview_at_commit_in_dir, local_file_preview_in_dir};
+    use std::path::{Path, PathBuf};
+
+    struct TempDirGuard(PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git command");
+        assert!(
+            out.status.success(),
+            "git {:?} in {:?} failed:\nstdout: {}\nstderr: {}",
+            args,
+            dir,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn temp_workspace(label: &str) -> (PathBuf, TempDirGuard) {
+        let uniq = format!(
+            "bram-preview-gh-{}-{}-{}",
+            label,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(uniq);
+        std::fs::create_dir_all(&root).unwrap();
+        let guard = TempDirGuard(root.clone());
+        (root, guard)
+    }
+
+    fn init_pushed_repo(root: &Path, remote_url: &str) -> (PathBuf, PathBuf) {
+        let bare = root.join("origin.git");
+        let work = root.join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        git(&bare, &["init", "--bare", "-b", "main"]);
+        git(&work, &["init", "-b", "main"]);
+        git(&work, &["config", "user.name", "Test"]);
+        git(&work, &["config", "user.email", "test@example.com"]);
+        git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        std::fs::write(work.join("README.md"), "# Hello\n").unwrap();
+        git(&work, &["add", "README.md"]);
+        git(&work, &["commit", "-m", "initial"]);
+        git(&work, &["push", "-u", "origin", "main"]);
+        git(&work, &["remote", "set-url", "origin", remote_url]);
+        (bare, work)
+    }
+
+    #[test]
+    fn pushed_unchanged_markdown_returns_github_url_not_stale() {
+        let (root, _guard) = temp_workspace("pushed-clean");
+        let (_, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
+
+        let resp = local_file_preview_in_dir(&work, "README.md", None, 200_000);
+        assert_eq!(resp.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(
+            resp.get("githubUrl").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "https://github.com/judell/demo/blob/{}/README.md",
+                    pushed_sha
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            resp.get("githubUrlStale").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn pushed_markdown_edited_in_working_tree_is_stale() {
+        let (root, _guard) = temp_workspace("dirty-wt");
+        let (_, work) = init_pushed_repo(&root, "git@github.com:judell/demo.git");
+        let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
+
+        std::fs::write(work.join("README.md"), "# Hello\n\nUncommitted edit\n").unwrap();
+
+        let resp = local_file_preview_in_dir(&work, "README.md", None, 200_000);
+        assert_eq!(
+            resp.get("githubUrl").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "https://github.com/judell/demo/blob/{}/README.md",
+                    pushed_sha
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            resp.get("githubUrlStale").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn pushed_markdown_with_unpushed_commit_points_to_pushed_sha_and_is_stale() {
+        let (root, _guard) = temp_workspace("unpushed-commit");
+        let (_, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
+
+        std::fs::write(work.join("README.md"), "# Hello\n\nLocal commit\n").unwrap();
+        git(&work, &["commit", "-am", "local unpushed change"]);
+        let local_sha = git(&work, &["rev-parse", "HEAD"]);
+        assert_ne!(local_sha, pushed_sha);
+
+        let resp = local_file_preview_in_dir(&work, "README.md", None, 200_000);
+        assert_eq!(
+            resp.get("githubUrl").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "https://github.com/judell/demo/blob/{}/README.md",
+                    pushed_sha
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            resp.get("githubUrlStale").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let at_pushed = local_file_preview_at_commit_in_dir(&work, &pushed_sha, "README.md", None);
+        assert_eq!(
+            at_pushed.get("githubUrl").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "https://github.com/judell/demo/blob/{}/README.md",
+                    pushed_sha
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            at_pushed.get("githubUrlStale").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+
+        let at_local = local_file_preview_at_commit_in_dir(&work, &local_sha, "README.md", None);
+        assert_eq!(
+            at_local.get("githubUrl").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "https://github.com/judell/demo/blob/{}/README.md",
+                    pushed_sha
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            at_local.get("githubUrlStale").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn never_pushed_or_deleted_markdown_omits_github_url() {
+        let (root, _guard) = temp_workspace("never-pushed");
+        let (bare, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+
+        // Untracked markdown file.
+        std::fs::write(work.join("untracked.md"), "# New\n").unwrap();
+        let resp_untracked = local_file_preview_in_dir(&work, "untracked.md", None, 200_000);
+        assert_eq!(
+            resp_untracked.get("ok").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(resp_untracked.get("githubUrl").is_none());
+        assert!(resp_untracked.get("githubUrlStale").is_none());
+
+        // Committed locally only (never pushed).
+        std::fs::write(work.join("local-only.md"), "# Local only\n").unwrap();
+        git(&work, &["add", "local-only.md"]);
+        git(&work, &["commit", "-m", "local only"]);
+        let resp_local = local_file_preview_in_dir(&work, "local-only.md", None, 200_000);
+        assert!(resp_local.get("githubUrl").is_none());
+
+        // Deleted at the pushed ref, then recreated locally.
+        git(
+            &work,
+            &["remote", "set-url", "origin", bare.to_str().unwrap()],
+        );
+        git(&work, &["rm", "README.md"]);
+        git(&work, &["commit", "-m", "remove README"]);
+        git(&work, &["push", "origin", "main"]);
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/judell/demo.git",
+            ],
+        );
+        std::fs::write(work.join("README.md"), "# Recreated\n").unwrap();
+        let resp_deleted = local_file_preview_in_dir(&work, "README.md", None, 200_000);
+        assert!(resp_deleted.get("githubUrl").is_none());
+    }
+
+    #[test]
+    fn path_with_spaces_is_percent_encoded_in_github_url() {
+        let (root, _guard) = temp_workspace("spaces");
+        let (bare, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        git(
+            &work,
+            &["remote", "set-url", "origin", bare.to_str().unwrap()],
+        );
+
+        std::fs::create_dir_all(work.join("docs/my folder")).unwrap();
+        std::fs::write(work.join("docs/my folder/user guide.markdown"), "# Guide\n").unwrap();
+        git(&work, &["add", "docs/my folder/user guide.markdown"]);
+        git(&work, &["commit", "-m", "add guide with spaces"]);
+        git(&work, &["push", "origin", "main"]);
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/judell/demo.git",
+            ],
+        );
+        let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
+
+        let resp =
+            local_file_preview_in_dir(&work, "docs/my folder/user guide.markdown", None, 200_000);
+        assert_eq!(
+            resp.get("renderMode").and_then(|v| v.as_str()),
+            Some("markdown")
+        );
+        assert_eq!(
+            resp.get("githubUrl").and_then(|v| v.as_str()),
+            Some(
+                format!(
+                    "https://github.com/judell/demo/blob/{}/docs/my%20folder/user%20guide.markdown",
+                    pushed_sha
+                )
+                .as_str()
+            )
+        );
+        assert_eq!(
+            resp.get("githubUrlStale").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn non_markdown_and_non_github_remotes_omit_github_url() {
+        let (root, _guard) = temp_workspace("non-md-gitlab");
+        let (bare, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        git(
+            &work,
+            &["remote", "set-url", "origin", bare.to_str().unwrap()],
+        );
+
+        std::fs::write(work.join("code.rs"), "fn main() {}\n").unwrap();
+        git(&work, &["add", "code.rs"]);
+        git(&work, &["commit", "-m", "add rust file"]);
+        git(&work, &["push", "origin", "main"]);
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://github.com/judell/demo.git",
+            ],
+        );
+
+        let resp_code = local_file_preview_in_dir(&work, "code.rs", None, 200_000);
+        assert_eq!(resp_code.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(resp_code.get("githubUrl").is_none());
+
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "origin",
+                "https://gitlab.com/judell/demo.git",
+            ],
+        );
+        let resp_gitlab = local_file_preview_in_dir(&work, "README.md", None, 200_000);
+        assert_eq!(resp_gitlab.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert!(resp_gitlab.get("githubUrl").is_none());
     }
 }

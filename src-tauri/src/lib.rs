@@ -34211,6 +34211,39 @@ fn publish_bram_port_files(
     Ok(None)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum PortReclaim {
+    AlreadyOwner,
+    StateDirMissing,
+    Preserved(u16),
+    Reclaimed { previous: Option<u16> },
+}
+
+// Re-check `.bram-port` on a healthy running instance. Fast-paths when this
+// instance already owns the file or the state directory is absent (e.g.
+// uninstalled); otherwise delegates to `publish_bram_port_files` so a live
+// same-project owner stays preserved while a dead or foreign record is
+// reclaimed automatically.
+fn reclaim_bram_port_if_stale(
+    proj: &Path,
+    git_dir: &Path,
+    port: u16,
+    started_at_ms: i64,
+) -> Result<PortReclaim, String> {
+    let port_path = resource_relative_path(proj, ".bram-port");
+    if !port_path.parent().is_some_and(|p| p.exists()) {
+        return Ok(PortReclaim::StateDirMissing);
+    }
+    let previous = recorded_bram_port_at(&port_path);
+    if previous == Some(port) {
+        return Ok(PortReclaim::AlreadyOwner);
+    }
+    match publish_bram_port_files(proj, git_dir, port, started_at_ms)? {
+        Some(owner_port) => Ok(PortReclaim::Preserved(owner_port)),
+        None => Ok(PortReclaim::Reclaimed { previous }),
+    }
+}
+
 #[cfg(test)]
 mod bram_port_publication_tests {
     use super::*;
@@ -34427,6 +34460,56 @@ mod bram_port_publication_tests {
             serde_json::from_slice::<serde_json::Value>(&meta).unwrap()["port"],
             owner
         );
+    }
+
+    #[test]
+    fn surviving_instance_reclaims_port_after_preserved_owner_exits() {
+        let project = Project::new();
+        let git_dir = project.0.join(".git");
+        let old = Server::project(&project);
+        let new = Server::project(&project);
+        let old_port = old.port;
+
+        // First instance publishes; second instance preserves it while alive.
+        assert_eq!(project.publish(old_port).unwrap(), None);
+        assert_eq!(project.publish(new.port).unwrap(), Some(old_port));
+        assert_eq!(
+            reclaim_bram_port_if_stale(&project.0, &git_dir, new.port, 456).unwrap(),
+            PortReclaim::Preserved(old_port)
+        );
+
+        // Once the first owner exits, the surviving instance reclaims `.bram-port`.
+        drop(old);
+        assert_eq!(
+            reclaim_bram_port_if_stale(&project.0, &git_dir, new.port, 456).unwrap(),
+            PortReclaim::Reclaimed {
+                previous: Some(old_port)
+            }
+        );
+        let (plain, meta) = project.bytes();
+        assert_eq!(String::from_utf8(plain).unwrap(), new.port.to_string());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&meta).unwrap()["port"],
+            new.port
+        );
+
+        // Subsequent ticks take the fast path without touching the file.
+        assert_eq!(
+            reclaim_bram_port_if_stale(&project.0, &git_dir, new.port, 456).unwrap(),
+            PortReclaim::AlreadyOwner
+        );
+    }
+
+    #[test]
+    fn reclaim_skips_when_state_dir_is_absent() {
+        let project = Project::new();
+        let git_dir = project.0.join(".git");
+        let srv = Server::project(&project);
+        assert_eq!(
+            reclaim_bram_port_if_stale(&project.0, &git_dir, srv.port, 789).unwrap(),
+            PortReclaim::StateDirMissing
+        );
+        assert!(!super::bram_state_dir(&project.0).exists());
     }
 }
 
@@ -123895,13 +123978,14 @@ fn run_self_probe(port: u16) -> ProbeOutcome {
     }
 }
 
-fn spawn_self_probe<R: tauri::Runtime>(app: AppHandle<R>, port: u16) {
+fn spawn_self_probe<R: tauri::Runtime>(app: AppHandle<R>, port: u16, started_at_ms: i64) {
     let _ = std::thread::Builder::new()
         .name("self-probe".to_string())
         .spawn(move || {
             let started = std::time::Instant::now();
             let mut last_heartbeat = started;
             let mut stats = ProbeStats::default();
+            let mut last_reclaim_err: Option<String> = None;
             loop {
                 std::thread::sleep(std::time::Duration::from_secs(SELF_PROBE_INTERVAL_SECS));
                 let outcome = run_self_probe(port);
@@ -123909,6 +123993,54 @@ fn spawn_self_probe<R: tauri::Runtime>(app: AppHandle<R>, port: u16) {
                 if !(in_grace && matches!(outcome, ProbeOutcome::Fail { .. })) {
                     if let Some(line) = stats.record(&outcome) {
                         append_bram_trace_line(&app, "http", &line);
+                    }
+                }
+                if matches!(outcome, ProbeOutcome::Ok { .. })
+                    && !quitting()
+                    && !uninstall::is_uninstalled()
+                    && project_folder().is_ok()
+                    && state_hold().is_none()
+                {
+                    if let Some(proj) = project_root(Some(&app)) {
+                        let lock_dir = git_dir_path(&app).unwrap_or_else(|| {
+                            resource_relative_path(&proj, "bram-port.lock")
+                                .parent()
+                                .map(Path::to_path_buf)
+                                .unwrap_or_else(|| proj.join(BRAM_STATE_DIR_NEW))
+                        });
+                        match reclaim_bram_port_if_stale(&proj, &lock_dir, port, started_at_ms) {
+                            Ok(PortReclaim::Reclaimed { previous }) => {
+                                last_reclaim_err = None;
+                                let prev_str = previous
+                                    .map(|p| p.to_string())
+                                    .unwrap_or_else(|| "-".to_string());
+                                let detail = format!(
+                                    "op=reclaim port={} previous_port={} pid={} started_at_ms={}",
+                                    port,
+                                    prev_str,
+                                    std::process::id(),
+                                    started_at_ms
+                                );
+                                eprintln!("[bram-port] {}", detail);
+                                append_bram_trace_line(&app, "bram-port", &detail);
+                            }
+                            Ok(_) => {
+                                last_reclaim_err = None;
+                            }
+                            Err(e) => {
+                                if last_reclaim_err.as_deref() != Some(e.as_str()) {
+                                    let detail = format!(
+                                        "op=reclaim-error port={} pid={} error={:?}",
+                                        port,
+                                        std::process::id(),
+                                        e
+                                    );
+                                    eprintln!("[bram-port] {}", detail);
+                                    append_bram_trace_line(&app, "bram-port", &detail);
+                                    last_reclaim_err = Some(e);
+                                }
+                            }
+                        }
                     }
                 }
                 if last_heartbeat.elapsed().as_secs() >= SELF_PROBE_HEARTBEAT_SECS {
@@ -127349,7 +127481,7 @@ pub fn run() {
                     std::thread::spawn(move || handle_http(&app, request));
                 }
             });
-            spawn_self_probe(app.handle().clone(), port);
+            spawn_self_probe(app.handle().clone(), port, started_at_ms);
             // Publish the loopback port only after the accept loop is
             // actually serving HTTP, and preserve a live same-project owner.
             // Leave the old files in place until this decision: deleting them

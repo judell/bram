@@ -258,6 +258,7 @@ block loopback by default; write `<state>/.worklist-intent.json` and read
 
 - **Why these flags; a port that keeps refusing; repeated 5xx** → read `.claude/bram-reference/worklist-mechanics.md` (§Claude transport: flag rationale and stale ports).
 - **Intent/result schema and all 11 routes (Codex and Antigravity)** → read `.claude/bram-reference/worklist-mechanics.md` (§Codex and Antigravity transport: filesystem intent/result files).
+- **Antigravity, asked to commit directly: run git writes outside the sandbox the first time** (it blocks `.git`) → read `.claude/bram-reference/worklist-mechanics.md` (§Codex and Antigravity transport: filesystem intent/result files).
 
 ### Notice when feedback drifts from its item
 

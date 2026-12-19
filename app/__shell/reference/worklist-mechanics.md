@@ -366,6 +366,16 @@ dispatch through the same host-side handlers, so response kinds,
 consume-on-read, the inflight sentinel, and the auth checks are
 identical.
 
+Antigravity's sandbox also refuses writes under `.git`, so a plain `git add`
+or `git commit` fails with `Unable to create '.git/index.lock': Operation
+not permitted`. That is the sandbox, not a fault in the repo. When the user
+has asked you to commit directly, request to run that git command outside
+the sandbox the first time, rather than failing once and retrying. Read the
+message before acting: `Operation not permitted` is the sandbox, `File
+exists` is another git process. Never delete the lock for either (see
+§Claude transport: flag rationale and stale ports). A Worklist item's
+commit still goes through the `worklist-commit` intent, never plain git.
+
 1. **Write** `<state>/.worklist-intent.json`:
 
    ```json

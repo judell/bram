@@ -4654,7 +4654,7 @@ window.settingsInfoBodies = {
     "## Mirror Worklist lifecycle to GitHub issues\n\nPost Worklist lifecycle comments to linked GitHub issues.\n\n*Project setting, saved in `.bram.json` as `mirrorWorklistLifecycleToIssue` and shared with everyone who works in this repo. Default: off.*" +
     "\n\n## Pause Worklist enforcement for Claude\n\nAn advanced, experimental setting. While it is on, Bram's guard stops denying Claude's edits that no Worklist item covers, and Claude is told the Worklist is paused, so it edits directly and proposes no items. You define the work and manage commits yourself. The guard's other checks (session URLs, forge signatures) still apply. Codex, OpenCode and Antigravity stay enforced. Edits made while paused belong to no item: before turning enforcement back on, commit or stash them, or the next whole-file commit of a begun item may take them.\n\n*Saved for this computer in `.bram/settings.json` as `worklist.enforcement` (`paused` or `on`). A repo can also set it for everyone in a committed `.bram.json`; your own setting wins. Default: on.*",
   ui:
-    "## Terminal open at startup\n\nOpen the terminal pane when Bram launches. The agent pane's Worklist and Transcript are the main surface; the toolbar's terminal button still opens and closes it for the current session.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: off.*\n\n## Agent-pane hot-reload\n\nAuto-reload the agent pane as you edit Bram's own source. For developing Bram.\n\n*Project setting, saved in `.bram.json` as `ui.toolsPaneHotReload` and shared with everyone who works in this repo. Default: off.*\n\n## Show files several items touch\n\nShow the Worklist header's summary of files more than one item touches, its Review overlaps button and the table beneath it. While this is off, all three are hidden. The Commit button and the row strips don't read this setting, so they work the same either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.worklistReviewOverlaps` in localStorage). Default: off.*\n\n## Show tips in the footer\n\nShow rotating tips in the footer.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Soft beep on menus and turn completion\n\nPlay a soft beep when a permission menu appears or a turn finishes.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Dismissed tips return after\n\nHow long a dismissed tip stays hidden before showing again.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: 1 week.*\n\n## Search badges start all on\n\nWhether the Search tab opens with all facet badges selected, or none.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Show reasoning in full\n\nExpand verbose or co-occurring model reasoning blocks in the Transcript and session history by default instead of folding them to one line. Short standalone progress notes stay inline either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.thinkingExpanded` in localStorage). Default: off.*",
+    "## Terminal open at startup\n\nOpen the terminal pane when Bram launches. The agent pane's Worklist and Transcript are the main surface; the toolbar's terminal button still opens and closes it for the current session.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: off.*\n\n## Agent-pane hot-reload\n\nAuto-reload the agent pane as you edit Bram's own source. For developing Bram.\n\n*Project setting, saved in `.bram.json` as `ui.toolsPaneHotReload` and shared with everyone who works in this repo. Default: off.*\n\n## Show files several items touch\n\nShow the Worklist header's summary of files more than one item touches, its Review overlaps button and the table beneath it. While this is off, all three are hidden. The Commit button and the row strips don't read this setting, so they work the same either way.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.worklistReviewOverlaps` in localStorage). Default: off.*\n\n## Show tips in the footer\n\nShow rotating tips in the footer.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Soft beep on menus and turn completion\n\nPlay a soft beep when a permission menu appears or a turn finishes.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Dismissed tips return after\n\nHow long a dismissed tip stays hidden before showing again.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: 1 week.*\n\n## Search badges start all on\n\nWhether the Search tab opens with all facet badges selected, or none.\n\n*Your setting, saved on this machine for every Bram window, not in the repo. Default: on.*\n\n## Show reasoning in full\n\nOne switch per agent. On: that agent's reasoning (the notes it writes while it works) shows in the Transcript and session history as ordinary text. Off: long or repeated reasoning folds to one line with a Show link; short standalone notes stay inline.\n\n- **Claude:** its reasoning is short notes written for you. Default: on.\n- **Antigravity:** long, multi-paragraph reasoning. Default: off.\n- **OpenCode:** reasoning from models that write it; none from Anthropic models. Default: off.\n- **Codex:** Codex records no readable reasoning today, so this switch has no effect yet. Default: off.\n\n*Your setting, saved on this machine for every Bram window, not in the repo (`bram.thinkingExpandedByProvider` in localStorage). An earlier single switch left on carries over to any agent you haven't set.*",
   // tool-descriptions-prompt-names-the-agent (Jon, 2026-11-05: "i can
   // barely understand this, peggy never would"). Facts and sources are in
   // that item's draft: per-agent behaviour measured on real sessions; cost
@@ -18173,9 +18173,8 @@ window.__bramCompactionOpen = function (toggled, item) {
 
 // transcript-fold-verbose-thinking: whether a folded `thinking` row is open.
 // Pure over its arguments so bindings stay tracked without touching storage.
-window.__bramThinkingOpen = function (toggled, item, defaultOpen) {
-  var flipped = (toggled || []).indexOf(item && item.id) >= 0;
-  return defaultOpen ? !flipped : flipped;
+window.__bramThinkingOpen = function (toggled, item) {
+  return (toggled || []).indexOf(item && item.id) >= 0;
 };
 
 window.__bramThinkingFoldLabel = function (item, isOpen) {
@@ -18187,8 +18186,8 @@ window.__bramThinkingFoldLabel = function (item, isOpen) {
   return firstLine ? ("▸ Thinking · " + firstLine + " · Show") : "▸ Thinking · Show";
 };
 
-window.__bramThinkingHeader = function (toggled, item, defaultOpen) {
-  return window.__bramThinkingFoldLabel(item, window.__bramThinkingOpen(toggled, item, defaultOpen));
+window.__bramThinkingHeader = function (toggled, item) {
+  return window.__bramThinkingFoldLabel(item, window.__bramThinkingOpen(toggled, item));
 };
 
 // Pure consumer shim for the Sessions tab: unwrap the /__turns envelope.
@@ -20079,6 +20078,24 @@ window.__bramWithdrawIssueClose = function (queueDs, commitsDs, issue, commitSha
     });
 };
 
+// A send that did not arrive. `restored` (from the host) says whether its words
+// are back in the message box; a gate click has none, so it is repeated on the
+// Worklist. A gate line's preview is wire JSON, so name it, don't quote it.
+window.__bramStrandedNotice = function (entry, label) {
+  var pv = String((entry && entry.preview) || "");
+  if (/^(approved|drop):/.test(pv)) return "Your Worklist click didn’t reach the agent. Click it again on the Worklist.";
+  var what = /^iterate:/.test(pv) ? "Your feedback" : "Your message" + label;
+  return what + " didn’t reach the agent. " + (entry.restored
+    ? "It’s back in the message box; send it again when ready."
+    : "Please send it again.");
+};
+// The send landed after its words went back in the box: say so, or the user
+// sends a duplicate.
+window.__bramLateLandingNotice = function (entry, label) {
+  var what = /^iterate:/.test(String(entry.preview || "")) ? "your feedback" : "your message" + label;
+  return "The agent did get " + what + ". Clear the copy in the message box.";
+};
+
 window.__bramSendLedgerNotice = function (payload, dismissedKey) {
   var entries = (payload && payload.entries) || [];
   var nowMs = (payload && payload.nowMs) || Date.now();
@@ -20107,8 +20124,11 @@ window.__bramSendLedgerNotice = function (payload, dismissedKey) {
     if (pv.length > 40) pv = pv.slice(0, 40) + "…";
     if (pv) label = " “" + pv + "”";
   } catch (e) { label = ""; }
-  if (latest.state === "stranded" && latest.cause === "user") {
-    return "Your message" + label + " didn’t go through — it’s back in the composer, edit and send when ready.";
+  if (latest.state === "stranded" && (latest.cause === "user" || latest.cause === "mechanical")) {
+    return window.__bramStrandedNotice(latest, label);
+  }
+  if (latest.state === "landed" && latest.landedLate && latest.restored) {
+    return window.__bramLateLandingNotice(latest, label);
   }
   if (latest.state === "landed" && latest.cause === "retracted") {
     return "Your message" + label + " was interrupted before the agent took it — it's back in the composer.";
@@ -20137,15 +20157,9 @@ window.__bramSendLedgerNotice = function (payload, dismissedKey) {
   if (latest.state === "landed" && latest.retried) {
     return "A lost send" + label + " was redelivered automatically.";
   }
-  if (latest.state === "stranded" && latest.cause === "mechanical") {
-    return "A send" + label + " did not reach the agent; its text is kept in the send ledger on the";
-  }
   return "";
 };
 
-// link-send-notices-to-status: the two notices that point at the send ledger
-// end at "...send ledger on the"; Main.xmlui follows that with a Link to
-// /status and this tail. Both read only their arguments (via the notice).
 // interrupted-notice-resend-button: the interrupted-reply notice carries a
 // Go on button (Jon, 2026-11-25: "this should be a Go on button not an
 // invitation to type words in the box"). It sends "go on" as chat, whatever
@@ -20164,10 +20178,9 @@ window.__bramSendLedgerGoOn = function (payload) {
   if (words) window.__bramClearComposer();
   return window.__bramDismissSendNotice(window.__bramSendLedgerNoticeKey(payload));
 };
-window.__bramSendLedgerNoticeStatusTail = function (payload, dismissedKey) {
-  var n = window.__bramSendLedgerNotice(payload, dismissedKey);
-  if (!n || n.slice(-"send ledger on the".length) !== "send ledger on the") return "";
-  return "tab.";
+// Kept for Main.xmlui, which still calls it: no notice links to Status now.
+window.__bramSendLedgerNoticeStatusTail = function () {
+  return "";
 };
 
 // Apply a host `send-restore` event: the restored text goes into the
@@ -24074,18 +24087,54 @@ window.__bramSetCompactSummaryExpanded = function (on) {
   return !!on;
 };
 
-// transcript-fold-verbose-thinking: whether folded reasoning rows start
-// expanded. Default OFF (collapsed to one line). DECISION, per-user and
-// unscoped: a reading preference that holds in any project.
-window.__bramThinkingExpanded = function () {
-  return __bramReadLS('bram.thinkingExpanded', '0') === '1';
+// reasoning-display-per-provider: per-provider "show reasoning in full".
+// On = that provider's `thinking` rows render inline as plain Markdown, no
+// fold header; off = the fold rule in __bramTranscriptEventsFromTurns. DECISION,
+// per-user and unscoped: a reading preference that holds in any project.
+// Defaults differ because the providers emit different things: Claude's are
+// short narration notes written for the user (on); Antigravity's and
+// OpenCode's are long reasoning (off); Codex records none readable today, so
+// its switch has no effect yet. Keys live under `bram.thinkingExpandedByProvider.`
+// (not `bram.thinkingExpanded.<p>`: the store nests dotted keys inside one JSON
+// object, which would overwrite the legacy string value under `bram.thinkingExpanded`).
+window.__bramThinkingDefaults = { claude: true, antigravity: false, opencode: false, codex: false };
+// Storage read; call it once into a var., never from a binding helper.
+window.__bramThinkingExpandedFor = function (provider) {
+  var p = String(provider || "");
+  if (!Object.prototype.hasOwnProperty.call(window.__bramThinkingDefaults, p)) return false;
+  var v = __bramReadLS("bram.thinkingExpandedByProvider." + p, "");
+  if (v === "1") return true;
+  if (v === "0") return false;
+  // No value for this provider: the old single switch, if on, counts as on.
+  if (__bramReadLS("bram.thinkingExpanded", "0") === "1") return true;
+  return window.__bramThinkingDefaults[p];
 };
-window.__bramSetThinkingExpanded = function (on) {
-  __bramWriteLS('bram.thinkingExpanded', on ? '1' : '0');
+window.__bramSetThinkingExpandedFor = function (provider, on) {
+  var p = String(provider || "");
+  if (!Object.prototype.hasOwnProperty.call(window.__bramThinkingDefaults, p)) return !!on;
+  __bramWriteLS("bram.thinkingExpandedByProvider." + p, on ? "1" : "0");
   return !!on;
 };
-window.__bramThinkingInitial = function () {
-  return window.__bramThinkingExpanded();
+// One read for a view: { claude: bool, ... }, held in a var. ("Initial" in the
+// name is what check-bound-helpers.mjs reads as a mount-time initializer.)
+window.__bramThinkingPrefsInitial = function () {
+  var out = {};
+  var ks = Object.keys(window.__bramThinkingDefaults);
+  for (var i = 0; i < ks.length; i++) out[ks[i]] = window.__bramThinkingExpandedFor(ks[i]);
+  return out;
+};
+// Pure: whether `provider` shows reasoning inline. Unknown provider folds.
+window.__bramThinkingOnFor = function (prefs, provider) {
+  return !!(prefs && Object.prototype.hasOwnProperty.call(prefs, provider) && prefs[provider]);
+};
+// Pure: with `on`, every folded thinking event becomes inline. Off returns the
+// input untouched. Callers hold the result in a var., so row identity (and the
+// find cache keyed on it) is stable between recomputes.
+window.__bramThinkingApply = function (events, on) {
+  if (!on || !Array.isArray(events)) return events;
+  return events.map(function (ev) {
+    return ev && ev.kind === "thinking" && ev.foldThinking ? Object.assign({}, ev, { foldThinking: false }) : ev;
+  });
 };
 
 // terminal-open-at-startup-setting: whether the terminal pane is open when Bram

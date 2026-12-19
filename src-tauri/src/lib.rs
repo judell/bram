@@ -11189,6 +11189,9 @@ fn update_turn_state<R: tauri::Runtime, F>(
         guard.source = source.to_string();
         guard.reason = reason.to_string();
         guard.updated_at_ms = unix_now_ms();
+        if turn_phase_open(&prev.phase) && !turn_phase_open(&guard.phase) {
+            TURN_CLOSED_AT_MS.store(guard.updated_at_ms, std::sync::atomic::Ordering::SeqCst);
+        }
         let any_changed = *guard != prev;
         if any_changed {
             let visible_changed = guard.phase != prev.phase
@@ -11212,6 +11215,7 @@ fn update_turn_state<R: tauri::Runtime, F>(
         let opened = turn_phase_open(&next.phase);
         if opened != turn_phase_open(&prev.phase) {
             delegated_note_turn_edge(app, opened);
+            send_ledger_note_turn_edge(app);
         }
         if turn_state_transition_rearms_claim(&prev, &next) {
             rearm_claim_for_live_authorization(app);
@@ -55136,17 +55140,170 @@ fn st_extract_search_queries(cmd: &str) -> Vec<String> {
         if q.is_empty() {
             continue;
         }
-        // Explicit, labeled shape (user spec 2026-07-28):
-        //   [terms] mode:and types:session,issue   (types:all when unfiltered)
-        let disp = format!(
-            "[{}] mode:{} types:{}",
-            q,
-            if mode.is_empty() { "and" } else { &mode },
-            if types.is_empty() { "all" } else { &types },
-        );
-        out.push(disp);
+        out.push(st_search_label(&q, &mode, &types));
     }
     out
+}
+
+// Explicit, labeled shape (user spec 2026-07-28):
+//   [terms] mode:and types:session,issue   (types:all when unfiltered)
+fn st_search_label(q: &str, mode: &str, types: &str) -> String {
+    format!(
+        "[{}] mode:{} types:{}",
+        q,
+        if mode.is_empty() { "and" } else { mode },
+        if types.is_empty() { "all" } else { types },
+    )
+}
+
+// antigravity-search-rows-and-send-notice: an agent whose sandbox blocks
+// loopback searches by writing Bram's intent file, then reading the result
+// file. These helpers label both rows. They key on the file and the route,
+// never on the provider.
+#[derive(serde::Deserialize)]
+struct IntentEnvelope {
+    #[serde(default)]
+    nonce: String,
+    #[serde(default)]
+    route: String,
+    #[serde(default)]
+    body: serde_json::Value,
+}
+
+fn st_path_names_file(path: &str, name: &str) -> bool {
+    path.trim().rsplit(['/', '\\']).next() == Some(name)
+}
+
+fn st_input_path(input: &serde_json::Value) -> &str {
+    ["file_path", "path"]
+        .iter()
+        .find_map(|k| input.get(*k).and_then(|v| v.as_str()))
+        .unwrap_or("")
+}
+
+// The lines a Codex patch adds to the file called `name`.
+fn st_patch_added_text(patch: &str, name: &str) -> String {
+    let mut inside = false;
+    let mut added = Vec::new();
+    for line in patch.lines() {
+        if let Some(header) = line.strip_prefix("*** ") {
+            inside = ["Add File: ", "Update File: "]
+                .iter()
+                .find_map(|h| header.strip_prefix(h))
+                .is_some_and(|path| st_path_names_file(path, name));
+        } else if let Some(text) = line.strip_prefix('+').filter(|_| inside) {
+            added.push(text);
+        }
+    }
+    added.join("\n")
+}
+
+// (nonce, label) when a tool call writes a search request to the intent file.
+// None for every other route, so those rows stay as they are.
+fn st_search_intent(input: &serde_json::Value) -> Option<(String, String)> {
+    let content = match input.as_str() {
+        Some(script) if script.trim_start().starts_with("*** Begin Patch") => {
+            st_patch_added_text(script, WORKLIST_INTENT_REL)
+        }
+        Some(script) => {
+            st_patch_added_text(&exec_wrapped_apply_patch(script)?, WORKLIST_INTENT_REL)
+        }
+        None if st_path_names_file(st_input_path(input), WORKLIST_INTENT_REL) => {
+            input.get("content")?.as_str()?.to_string()
+        }
+        None => return None,
+    };
+    let envelope: IntentEnvelope = serde_json::from_str(content.trim()).ok()?;
+    let label = match parse_worklist_intent_action(&envelope.route, &envelope.body).ok()? {
+        IntentAction::Search(p) if !p.q.trim().is_empty() => {
+            st_search_label(&p.q, &p.mode, &p.types.join(","))
+        }
+        IntentAction::SearchDoc { key } => format!("doc:{}", key),
+        _ => return None,
+    };
+    Some((envelope.nonce, label))
+}
+
+// Does this call read the result file, through a read tool or a shell command?
+fn st_reads_intent_result(input: &serde_json::Value) -> bool {
+    if st_path_names_file(st_input_path(input), WORKLIST_RESULT_REL) {
+        return input.get("content").is_none();
+    }
+    input
+        .as_str()
+        .or_else(|| input.get("command").and_then(|v| v.as_str()))
+        .or_else(|| input.get("cmd").and_then(|v| v.as_str()))
+        .is_some_and(|cmd| cmd.contains(WORKLIST_RESULT_REL))
+}
+
+// Which known search a result-file read shows. The nonce counts only where the
+// envelope puts it: after a `nonce` key, or opening a line (a jq summary). A
+// hit's snippet can quote an older search's nonce, and must not name the row.
+fn st_search_result_label<'a>(
+    text: &str,
+    intents: &'a std::collections::HashMap<String, String>,
+) -> Option<&'a str> {
+    let is_word = |c: char| c.is_alphanumeric() || c == '-' || c == '_';
+    let mut first: Option<(usize, &str)> = None;
+    for (nonce, label) in intents {
+        let found = text.match_indices(nonce.as_str()).find(|(at, _)| {
+            let before = &text[text[..*at].rfind('\n').map_or(0, |i| i + 1)..*at];
+            let lead = before.trim_end_matches(['"', '\'', ' ', ':', '=']);
+            let in_place = lead.ends_with("nonce")
+                || lead
+                    .chars()
+                    .all(|c| c.is_ascii_digit() || c.is_whitespace() || "\"':[{".contains(c));
+            in_place && !before.ends_with(is_word) && !text[at + nonce.len()..].starts_with(is_word)
+        });
+        if let Some((at, _)) = found {
+            if first.map_or(true, |(best, _)| at < best) {
+                first = Some((at, label));
+            }
+        }
+    }
+    first.map(|(_, label)| label)
+}
+
+// One transcript window's searches. A request outside the window leaves its
+// read an ordinary row.
+#[derive(Default)]
+struct IntentSearches {
+    labels: std::collections::HashMap<String, String>, // nonce -> label
+    result_reads: std::collections::HashSet<String>,   // tool call ids
+}
+
+impl IntentSearches {
+    // The label for a call that writes a search request; remembers reads.
+    fn note_call(&mut self, id: &str, input: &serde_json::Value) -> Option<String> {
+        if let Some((nonce, label)) = st_search_intent(input) {
+            if !nonce.is_empty() {
+                self.labels.insert(nonce, label.clone());
+            }
+            return Some(label);
+        }
+        if !id.is_empty() && st_reads_intent_result(input) {
+            self.result_reads.insert(id.to_string());
+        }
+        None
+    }
+
+    fn label_result(
+        &self,
+        id: &str,
+        text: &str,
+        entry: &mut serde_json::Map<String, serde_json::Value>,
+    ) {
+        if !self.result_reads.contains(id) {
+            return;
+        }
+        if let Some(label) = st_search_result_label(text, &self.labels) {
+            entry.insert("name".to_string(), "Search results".into());
+            entry.insert(
+                "nameDetail".to_string(),
+                st_search_name_detail(&[label.to_string()]).into(),
+            );
+        }
+    }
 }
 
 // Codex unified exec wraps one or more nested tool calls in a JS script, so
@@ -55191,6 +55348,187 @@ fn st_search_name_detail(queries: &[String]) -> String {
         return joined;
     }
     format!("{}…", joined.chars().take(297).collect::<String>())
+}
+
+#[cfg(test)]
+mod intent_search_projection_tests {
+    use super::{st_parse_lines_to_turns, st_search_intent};
+    use serde_json::{json, Value};
+
+    const INTENT: &str = "/p/.bram/.worklist-intent.json";
+    const RESULT: &str = "/p/.bram/.worklist-result.json";
+
+    fn call(id: &str, name: &str, input: Value) -> String {
+        json!({"type":"assistant","message":{"role":"assistant","content":[
+            {"type":"tool_use","id":id,"name":name,"input":input}]}})
+        .to_string()
+    }
+    fn result(id: &str, text: &str) -> String {
+        json!({"type":"user","message":{"role":"user","content":[
+            {"type":"tool_result","tool_use_id":id,"content":text,"is_error":false}]}})
+        .to_string()
+    }
+    fn write(id: &str, path: &str, nonce: &str, route: &str, body: Value) -> String {
+        let content = json!({"nonce":nonce,"route":route,"body":body}).to_string();
+        call(id, "Write", json!({"file_path":path,"content":content}))
+    }
+    // (name, nameDetail) of every tool row.
+    fn rows(lines: &[String]) -> Vec<(String, String)> {
+        st_parse_lines_to_turns(&lines.join("\n"))
+            .iter()
+            .flat_map(|t| t["entries"].as_array().cloned().unwrap_or_default())
+            .filter(|e| e["kind"] == "tool")
+            .map(|e| {
+                let s = |k: &str| e[k].as_str().unwrap_or("").to_string();
+                (s("name"), s("nameDetail"))
+            })
+            .collect()
+    }
+    fn row(name: &str, detail: &str) -> (String, String) {
+        (name.to_string(), detail.to_string())
+    }
+
+    // Shapes from Antigravity session 2221a0e4: a Write, a jq read whose first
+    // output line opens with the nonce, then a second search in the same step.
+    #[test]
+    fn antigravity_search_and_its_jq_read_are_labeled() {
+        let jq = json!({"command": format!("jq -r '.nonce, .result[]' {RESULT}")});
+        let first = "Command exited with code 0.\n\nCommand output:\nsearch-thinking-1 ok=true count=1\r\ncommit\tcommit:fc61\tfold reasoning";
+        let lines = [
+            write(
+                "w1",
+                INTENT,
+                "search-thinking-1",
+                "search",
+                json!({"q":"thinking","limit":30}),
+            ),
+            result("w1", "Created file."),
+            call("r1", "Bash", jq.clone()),
+            write(
+                "w2",
+                INTENT,
+                "search-thinking-10",
+                "search",
+                json!({"q":"opencode","types":"session"}),
+            ),
+            result("r1", first),
+            result("w2", "Created file."),
+            call("r2", "Bash", jq),
+            result("r2", &first.replace("thinking-1", "thinking-10")),
+        ];
+        assert_eq!(
+            rows(&lines),
+            [
+                row("Search", "[thinking] mode:and types:all"),
+                row("Search results", "[thinking] mode:and types:all"),
+                row("Search", "[opencode] mode:and types:session"),
+                row("Search results", "[opencode] mode:and types:session"),
+            ]
+        );
+        let turns = st_parse_lines_to_turns(&lines.join("\n"));
+        assert!(turns[1]["entries"][0]["result"]
+            .as_str()
+            .unwrap()
+            .contains("commit:fc61"));
+    }
+
+    #[test]
+    fn windows_paths_search_doc_and_a_read_tool() {
+        let win = |p: &str| p.replace("/p/", "C:\\p\\").replace('/', "\\");
+        let lines = [
+            write(
+                "w",
+                &win(INTENT),
+                "d1",
+                "search-doc",
+                json!({"key":"commit:abc"}),
+            ),
+            call("r", "Read", json!({"file_path": win(RESULT)})),
+            result(
+                "r",
+                "Showing lines 1-1 of 1\n1: {\"completedAtMs\":1,\"nonce\":\"d1\",\"ok\":true}",
+            ),
+        ];
+        assert_eq!(
+            rows(&lines),
+            [
+                row("Search", "doc:commit:abc"),
+                row("Search results", "doc:commit:abc")
+            ]
+        );
+    }
+
+    #[test]
+    fn other_routes_files_and_unpaired_reads_keep_their_rows() {
+        let read = || call("r", "Read", json!({ "file_path": RESULT }));
+        // Another route, and a search body written to some other file.
+        let lines = [
+            write(
+                "a",
+                INTENT,
+                "m1",
+                "worklist-mutate",
+                json!({"op":"advance"}),
+            ),
+            write("b", "/p/notes.json", "s1", "search", json!({"q":"x"})),
+            read(),
+            result("r", r#"{"nonce":"m1","ok":true}"#),
+        ];
+        assert_eq!(
+            rows(&lines),
+            [row("Write", ""), row("Write", ""), row("Read", "")]
+        );
+        // The request fell outside this window.
+        assert_eq!(
+            rows(&[read(), result("r", r#"{"nonce":"s1"}"#)]),
+            [row("Read", "")]
+        );
+        // The nonce appears only in a hit's snippet.
+        let quoted = [
+            write("w", INTENT, "s1", "search", json!({"q":"x"})),
+            read(),
+            result(
+                "r",
+                r#"{"nonce":"other","result":[{"snippet":"{\"nonce\":\"s1\"} and s1"}]}"#,
+            ),
+        ];
+        assert_eq!(rows(&quoted)[1], row("Read", ""));
+    }
+
+    #[test]
+    fn codex_patch_and_write_file_bodies_are_searches() {
+        let body = r#"{"nonce":"c1","route":"search","body":{"q":"footer","mode":"raw"}}"#;
+        let want = Some(("c1".to_string(), "[footer] mode:raw types:all".to_string()));
+        let patch = format!(
+            "*** Begin Patch\n*** Add File: .bram/.worklist-intent.json\n+{body}\n*** End Patch"
+        );
+        assert_eq!(st_search_intent(&json!(patch)), want);
+        let script = format!("text(await tools.apply_patch({}));", json!(patch));
+        assert_eq!(st_search_intent(&json!(script)), want);
+        assert_eq!(
+            st_search_intent(&json!({"path":INTENT,"content":body})),
+            want
+        );
+        let codex = |p: Value| json!({"type":"response_item","payload":p}).to_string();
+        let lines = [
+            codex(
+                json!({"type":"custom_tool_call","call_id":"a","name":"apply_patch","input":patch}),
+            ),
+            codex(
+                json!({"type":"function_call","call_id":"b","name":"exec_command",
+                "arguments":json!({"cmd":"cat .bram/.worklist-result.json"}).to_string()}),
+            ),
+            codex(json!({"type":"function_call_output","call_id":"b",
+                "output":"Output:\n{\"completedAtMs\":1,\"nonce\":\"c1\",\"ok\":true}"})),
+        ];
+        assert_eq!(
+            rows(&lines),
+            [
+                row("Search", "[footer] mode:raw types:all"),
+                row("Search results", "[footer] mode:raw types:all"),
+            ]
+        );
+    }
 }
 
 #[cfg(test)]
@@ -56213,6 +56551,7 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
     // expansion can explain what it is actually monitoring.
     let mut codex_background_commands: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();
+    let mut intent_searches = IntentSearches::default();
     let mut pending_compact_meta: Option<serde_json::Value> = None;
     for line in jsonl_text.lines() {
         if line.is_empty() {
@@ -56328,11 +56667,12 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                         // whose command hits /__search projects as a
                         // Search row with the decoded queries instead.
                         let bash_cmd = input.get("command").and_then(|v| v.as_str()).unwrap_or("");
-                        let search_queries = if name == "Bash" {
+                        let mut search_queries = if name == "Bash" {
                             st_extract_search_queries(bash_cmd)
                         } else {
                             Vec::new()
                         };
+                        search_queries.extend(intent_searches.note_call(id, input));
                         let (proj_name, name_detail) = if !search_queries.is_empty() {
                             ("Search".to_string(), st_search_name_detail(&search_queries))
                         } else if name == "Bash" {
@@ -56404,6 +56744,13 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                                             "isError".to_string(),
                                             serde_json::Value::Bool(errored),
                                         );
+                                        if !errored {
+                                            intent_searches.label_result(
+                                                tool_use_id,
+                                                &txt,
+                                                entry_obj,
+                                            );
+                                        }
                                         if errored {
                                             entry_obj.insert(
                                                 "errored".to_string(),
@@ -56570,7 +56917,9 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                     // transcript-search-tool-rendering: same Search
                     // projection as the Claude side. Codex may use legacy
                     // exec_command(input.cmd) or unified exec(input=JS).
-                    let search_queries = st_codex_search_queries(p);
+                    let intent_search = intent_searches.note_call(id, &st_codex_tool_input(p));
+                    let search_queries =
+                        st_codex_search_queries(p).or_else(|| intent_search.map(|q| vec![q]));
                     let (proj_name, name_detail) = match search_queries {
                         Some(queries) => ("Search".to_string(), st_search_name_detail(&queries)),
                         None => (name.clone(), st_codex_name_detail(p)),
@@ -56650,6 +56999,9 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                                             "resultStructured".to_string(),
                                             serde_json::Value::Bool(structured),
                                         );
+                                        if !errored {
+                                            intent_searches.label_result(id, &text, entry_obj);
+                                        }
                                         if errored {
                                             entry_obj.insert(
                                                 "errored".to_string(),
@@ -59699,6 +60051,10 @@ struct SendLedgerEntry {
     // is distinguishable from delivery trouble (pa11 #7: 8 "slow landings"
     // were all queue waits behind a genuinely open prior turn).
     turn_open_at_inject: bool,
+    // Its words were put back in the message box, and the send then landed
+    // anyway. Both true means the box may hold a copy the agent already has.
+    restored: bool,
+    landed_late: bool,
     // issue-335 phase 1: why this entry last failed to resolve on a sweep
     // ("" until one fails). Held on the entry so the trace emits one line per
     // distinct reason rather than one per sweep — the negative result is on
@@ -59741,6 +60097,158 @@ const SEND_LEDGER_CAP: usize = 50;
 // it at the commit gate. Kept as a single named constant for exactly that
 // reason: changing it is a one-line edit.
 const SEND_LEDGER_STRAND_GRACE_MS: i64 = 60_000;
+
+// The agent's turn as the ledger needs it: is one open, and when did the last
+// one close.
+#[derive(Clone, Copy)]
+struct SendLedgerTurn {
+    open: bool,
+    closed_at_ms: i64,
+}
+
+// Stamped by update_turn_state, under the turn-state lock, when a turn closes.
+static TURN_CLOSED_AT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+fn send_ledger_turn_now() -> SendLedgerTurn {
+    turn_state_cell()
+        .lock()
+        .map(|t| SendLedgerTurn {
+            open: turn_phase_open(&t.phase),
+            closed_at_ms: TURN_CLOSED_AT_MS.load(std::sync::atomic::Ordering::SeqCst),
+        })
+        .unwrap_or(SendLedgerTurn {
+            open: false,
+            closed_at_ms: 0,
+        })
+}
+
+// When this entry's strand grace started, and why. None for a send queued
+// behind a turn while any turn is open: the agent still holds it, however long
+// that takes, and the turn closing is the event that starts its grace.
+fn send_ledger_grace_start(
+    e: &SendLedgerEntry,
+    turn: SendLedgerTurn,
+) -> Option<(i64, &'static str)> {
+    if !e.turn_open_at_inject {
+        Some((e.injected_at_ms, "inject"))
+    } else if turn.open {
+        None
+    } else {
+        Some((turn.closed_at_ms.max(e.injected_at_ms), "turn-end"))
+    }
+}
+
+// Some(why) once the grace has run out with no landing.
+fn send_ledger_grace_expired(
+    e: &SendLedgerEntry,
+    turn: SendLedgerTurn,
+    now: i64,
+) -> Option<&'static str> {
+    send_ledger_grace_start(e, turn)
+        .filter(|(start, _)| now - start > SEND_LEDGER_STRAND_GRACE_MS)
+        .map(|(_, from)| from)
+}
+
+// Is any send's grace running? A send held behind an open turn doesn't count.
+fn send_ledger_sweep_needed(entries: &[SendLedgerEntry], turn: SendLedgerTurn) -> bool {
+    entries
+        .iter()
+        .any(|e| e.resolved_at_ms == 0 && send_ledger_grace_start(e, turn).is_some())
+}
+
+// A turn opened or closed: the event that can settle a queued send (the agent
+// took it, or went idle without it) or show that a stranded one landed after
+// all. Off the caller's thread, since it reads the session.
+fn send_ledger_note_turn_edge<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let waiting = send_ledger_cell()
+            .lock()
+            .map(|l| {
+                l.iter().any(|e| e.state == "injected")
+                    || !send_ledger_late_candidates(&l).is_empty()
+            })
+            .unwrap_or(false);
+        if !waiting {
+            return;
+        }
+        send_ledger_read_session(&app);
+        schedule_send_ledger_sweep(&app);
+    });
+}
+
+// Let the ledger judge against the live session. No Esc happened, so nothing
+// here may classify a strand as user-caused.
+fn send_ledger_read_session<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Ok(Some(path)) = active_session_path(app) {
+        if let Ok(text) = std::fs::read_to_string(&path) {
+            update_send_ledger(app, &text, None);
+        }
+    }
+}
+
+// Stranded entries a late landing may still resolve. One whose words went out
+// again in a newer send is excluded: the record that shows up is the newer
+// send's, and it would be credited to both.
+fn send_ledger_late_candidates(entries: &[SendLedgerEntry]) -> HashSet<String> {
+    entries
+        .iter()
+        .enumerate()
+        .filter(|(i, e)| {
+            e.state == "stranded"
+                && !entries[i + 1..]
+                    .iter()
+                    .any(|newer| newer.payload.contains(e.payload.trim()))
+        })
+        .map(|(_, e)| e.id.clone())
+        .collect()
+}
+
+fn send_ledger_mark_landed(e: &mut SendLedgerEntry, via_queue: bool, now: i64) {
+    e.landed_late = e.state == "stranded";
+    e.state = "landed";
+    e.cause = "";
+    e.resolved_at_ms = now;
+    e.via_queue = via_queue;
+}
+
+// The words a restore puts back for a sent line. A Worklist message is wire
+// JSON: feedback gives back what the user typed (`feedback_by_ref` reads the
+// draft its ref names), a click gives back nothing, since clicking again is
+// the way to resend it. Anything else is the user's own text, without the host
+// notes Bram put in front of it (the greeting kickoff is nothing but a note).
+fn send_ledger_user_words(text: &str, feedback_by_ref: impl Fn(&str) -> Option<String>) -> String {
+    const CLICKS: [&str; 6] = [
+        "approved:",
+        "drop:",
+        "talk:",
+        "save-task:",
+        "voice-setup:",
+        "new-session:",
+    ];
+    let t = strip_host_notes(text).unwrap_or(text);
+    if CLICKS.iter().any(|p| t.starts_with(p)) {
+        return String::new();
+    }
+    let Some(json) = t.strip_prefix("iterate:") else {
+        return t.to_string();
+    };
+    let doc: serde_json::Value = serde_json::from_str(json.trim()).unwrap_or_default();
+    // One message to several items repeats its ref on each of them.
+    let mut words: Vec<String> = Vec::new();
+    for item in doc["items"].as_array().into_iter().flatten() {
+        let said = item["feedbackRef"]
+            .as_str()
+            .and_then(&feedback_by_ref)
+            .or_else(|| item["feedback"].as_str().map(String::from))
+            .unwrap_or_default();
+        let said = said.trim().to_string();
+        if !said.is_empty() && !words.contains(&said) {
+            words.push(said);
+        }
+    }
+    words.join("\n\n")
+}
 
 fn send_ledger_cell() -> &'static Mutex<Vec<SendLedgerEntry>> {
     static CELL: OnceLock<Mutex<Vec<SendLedgerEntry>>> = OnceLock::new();
@@ -60031,7 +60539,13 @@ fn send_ledger_needle(entry: &SendLedgerEntry) -> String {
     if entry.kind == "framed" {
         return format!("outbound-turns/{}.json", entry.id);
     }
-    let escaped = serde_json::Value::String(entry.match_text.clone()).to_string();
+    // `! cmd` runs in the agent's shell mode, which records the command without
+    // its `!`. Unmatched, a command that ran would be restored to run again.
+    let sent = match entry.match_text.trim_start().strip_prefix('!') {
+        Some(cmd) if !cmd.trim().is_empty() => cmd.trim(),
+        _ => entry.match_text.as_str(),
+    };
+    let escaped = serde_json::Value::from(sent).to_string();
     escaped[1..escaped.len() - 1].to_string()
 }
 
@@ -60191,6 +60705,8 @@ fn send_ledger_entry_to_json(e: &SendLedgerEntry) -> serde_json::Value {
         "injectedAtMs": e.injected_at_ms,
         "resolvedAtMs": e.resolved_at_ms,
         "retried": e.retried,
+        "restored": e.restored,
+        "landedLate": e.landed_late,
         "payloadInTail": payload_in_tail,
         "payloadInTailBasis": payload_in_tail_basis,
     })
@@ -60699,6 +61215,151 @@ fn send_ledger_resolve_delivery(
         }
     }
     (None, false)
+}
+
+#[cfg(test)]
+mod send_ledger_queued_send_tests {
+    use super::*;
+
+    const MIN: i64 = 60_000;
+    const T0: i64 = 1_000_000_000;
+    const OPEN: SendLedgerTurn = SendLedgerTurn {
+        open: true,
+        closed_at_ms: 0,
+    };
+    fn closed(at: i64) -> SendLedgerTurn {
+        SendLedgerTurn {
+            open: false,
+            closed_at_ms: at,
+        }
+    }
+
+    fn sent(id: &str, payload: &str, turn_open: bool) -> SendLedgerEntry {
+        SendLedgerEntry {
+            id: id.to_string(),
+            kind: "inline",
+            match_text: payload.to_string(),
+            preview: payload.to_string(),
+            mode: String::new(),
+            injected_at_ms: T0,
+            jsonl_offset_at_inject: 0,
+            session_path_at_inject: String::new(),
+            session_rebuilt: false,
+            session_anchor_uuid: String::new(),
+            state: "injected",
+            resolved_at_ms: 0,
+            via_queue: false,
+            cause: "",
+            payload: payload.to_string(),
+            retried: false,
+            menu_at_inject: false,
+            ms_since_pty_out_at_inject: -1,
+            nudged: false,
+            would_notice_at_ms: 0,
+            turn_open_at_inject: turn_open,
+            restored: false,
+            landed_late: false,
+            last_unresolved_reason: "",
+        }
+    }
+
+    // ~/cognitive-tours 2026-12-17: 60 s passed while Antigravity's turn was
+    // still open; the send landed 28 s after being called stranded.
+    #[test]
+    fn a_queued_send_is_judged_only_once_the_agent_is_idle() {
+        let e = sent("q", "hello", true);
+        let needed =
+            |e: &SendLedgerEntry, turn| send_ledger_sweep_needed(std::slice::from_ref(e), turn);
+        // However long the turn runs, and with no thread waiting on it.
+        assert_eq!(send_ledger_grace_expired(&e, OPEN, T0 + 600 * MIN), None);
+        assert!(!needed(&e, OPEN));
+        // The turn closing starts the grace.
+        let end = T0 + 600 * MIN;
+        assert!(needed(&e, closed(end)));
+        assert_eq!(send_ledger_grace_expired(&e, closed(end), end + MIN), None);
+        assert_eq!(
+            send_ledger_grace_expired(&e, closed(end), end + MIN + 1),
+            Some("turn-end")
+        );
+        // Another turn opens first: the send may be queued behind that one.
+        let reopened = SendLedgerTurn {
+            open: true,
+            closed_at_ms: end,
+        };
+        assert_eq!(send_ledger_grace_expired(&e, reopened, end + 5 * MIN), None);
+        // Sent into an idle agent: the grace is unchanged.
+        let idle = sent("i", "hello", false);
+        assert!(needed(&idle, OPEN));
+        assert_eq!(send_ledger_grace_expired(&idle, OPEN, T0 + MIN), None);
+        assert_eq!(
+            send_ledger_grace_expired(&idle, OPEN, T0 + MIN + 1),
+            Some("inject")
+        );
+    }
+
+    #[test]
+    fn a_late_landing_resolves_a_stranded_send_and_says_so() {
+        let mut e = sent("q", "hello", true);
+        e.state = "stranded";
+        e.cause = "mechanical";
+        e.resolved_at_ms = T0 + MIN;
+        e.restored = true;
+        let record = r#"{"type":"user","message":{"role":"user","content":"hello"}}"#;
+        let (found, _) = send_ledger_resolve_delivery(
+            &send_ledger_needle(&e),
+            (record, 0),
+            None,
+            SendLedgerAnchor::Offset,
+        );
+        assert!(send_ledger_late_candidates(std::slice::from_ref(&e)).contains("q"));
+        send_ledger_mark_landed(&mut e, found.expect("delivered"), T0 + 2 * MIN);
+        assert_eq!((e.state, e.cause), ("landed", ""));
+        let json = send_ledger_entry_to_json(&e);
+        // Both true: the pane says the box still holds a copy.
+        assert_eq!(json["restored"], true);
+        assert_eq!(json["landedLate"], true);
+        assert_eq!(json["resolvedAtMs"], T0 + 2 * MIN);
+    }
+
+    #[test]
+    fn a_resend_of_restored_words_is_not_a_late_landing() {
+        let mut old = sent("old", "hello", true);
+        old.state = "stranded";
+        let resent = sent("new", "my draft\n\nhello", false);
+        assert!(send_ledger_late_candidates(&[old, resent]).is_empty());
+    }
+
+    #[test]
+    fn a_restore_gives_back_only_the_users_words() {
+        let by_ref = |r: &str| (r == "1-a+b").then(|| "make it blue\n".to_string());
+        let words = |t: &str| send_ledger_user_words(t, by_ref);
+        assert_eq!(words("plain message"), "plain message");
+        assert_eq!(words("[bram: closed #1] plain"), "plain");
+        assert_eq!(words("[bram: this session just started.]"), "");
+        assert_eq!(
+            words(
+                r#"iterate: {"items":[{"id":"a","feedbackRef":"1-a+b"},{"id":"b","feedbackRef":"1-a+b"}]}"#
+            ),
+            "make it blue"
+        );
+        assert_eq!(
+            words(r#"iterate: {"items":[{"id":"a","feedback":"inline"}]}"#),
+            "inline"
+        );
+        assert_eq!(
+            words(r#"iterate: {"items":[{"id":"a","feedbackRef":"gone"}]}"#),
+            ""
+        );
+        assert_eq!(words(r#"approved: {"items":[{"id":"a"}]}"#), "");
+        assert_eq!(words(r#"drop: {"items":[{"id":"a"}]}"#), "");
+    }
+
+    #[test]
+    fn a_shell_mode_command_matches_its_record() {
+        let e = sent("s", "! npm i -g x", false);
+        let record = r#"{"type":"user","message":{"role":"user","content":"<bash-input> npm i -g x</bash-input>"}}"#;
+        assert!(record.contains(&send_ledger_needle(&e)));
+    }
 }
 
 #[cfg(test)]
@@ -64020,16 +64681,6 @@ static SEND_LEDGER_SWEEP_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 const SEND_LEDGER_SWEEP_TICK_SECS: u64 = 5;
 
-// An entry nobody has resolved yet. `resolved_at_ms` is stamped by every
-// terminal transition (landed / stranded), and a retry resets it to 0 along
-// with `state`, so this is the one field that means "still in flight".
-fn send_ledger_has_unresolved() -> bool {
-    send_ledger_cell()
-        .lock()
-        .map(|l| l.iter().any(|e| e.resolved_at_ms == 0))
-        .unwrap_or(false)
-}
-
 fn schedule_send_ledger_sweep<R: tauri::Runtime>(app: &AppHandle<R>) {
     use std::sync::atomic::Ordering;
     if SEND_LEDGER_SWEEP_ACTIVE.swap(true, Ordering::AcqRel) {
@@ -64038,24 +64689,26 @@ fn schedule_send_ledger_sweep<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
     let app_handle = app.clone();
     std::thread::spawn(move || {
-        loop {
+        // Runs only while a grace is running. A send held behind an open turn
+        // needs no thread: send_ledger_note_turn_edge starts one at its end.
+        let sweep_needed = || {
+            send_ledger_cell()
+                .lock()
+                .map(|l| send_ledger_sweep_needed(&l, send_ledger_turn_now()))
+                .unwrap_or(false)
+        };
+        while sweep_needed() {
             std::thread::sleep(std::time::Duration::from_secs(SEND_LEDGER_SWEEP_TICK_SECS));
-            if !send_ledger_has_unresolved() {
-                break;
-            }
-            // Same body as the Escape-triggered sweep: resolve the live
-            // session, read it, let the ledger judge. `None` for the escape
-            // timestamp -- no Esc happened, so nothing here may classify a
-            // strand as user-caused.
-            if let Ok(Some(path)) = active_session_path(&app_handle) {
-                if let Ok(text) = std::fs::read_to_string(&path) {
-                    update_send_ledger(&app_handle, &text, None);
-                }
-            }
+            send_ledger_read_session(&app_handle);
         }
         SEND_LEDGER_SWEEP_ACTIVE.store(false, Ordering::Release);
         if bram_trace_enabled() {
             append_bram_trace_line(&app_handle, "send-ledger", "op=sweep-exit");
+        }
+        // A send recorded between the last check and the release above found
+        // the guard still set and started no sweeper of its own.
+        if sweep_needed() {
+            schedule_send_ledger_sweep(&app_handle);
         }
     });
 }
@@ -64111,10 +64764,7 @@ fn record_outbound_send<R: tauri::Runtime>(app: &AppHandle<R>, payload: &str) {
     let last_out = LAST_PTY_OUTPUT_MS.load(std::sync::atomic::Ordering::Relaxed);
     let ms_since_pty_out = if last_out > 0 { now - last_out } else { -1 };
     let menu_at_inject = turn_state_menu_present();
-    let turn_open_at_inject = turn_state_cell()
-        .lock()
-        .map(|t| t.phase == "working" || t.phase == "waiting-for-permission")
-        .unwrap_or(false);
+    let turn_open_at_inject = send_ledger_turn_now().open;
     let entry = match outbound_turn_id_from_frame(payload) {
         Some(id) => SendLedgerEntry {
             id,
@@ -64138,6 +64788,8 @@ fn record_outbound_send<R: tauri::Runtime>(app: &AppHandle<R>, payload: &str) {
             nudged: false,
             would_notice_at_ms: 0,
             turn_open_at_inject,
+            restored: false,
+            landed_late: false,
             last_unresolved_reason: "",
         },
         None => SendLedgerEntry {
@@ -64162,6 +64814,8 @@ fn record_outbound_send<R: tauri::Runtime>(app: &AppHandle<R>, payload: &str) {
             nudged: false,
             would_notice_at_ms: 0,
             turn_open_at_inject,
+            restored: false,
+            landed_late: false,
             last_unresolved_reason: "",
         },
     };
@@ -64412,9 +65066,12 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
     // antigravity-error-state-surfaced: read once per sweep, and only when an
     // entry needs it.
     let mut antigravity_current: Option<bool> = None;
+    let turn = send_ledger_turn_now();
     if let Ok(mut ledger) = send_ledger_cell().lock() {
+        let late_candidates = send_ledger_late_candidates(&ledger);
         for entry in ledger.iter_mut() {
-            if entry.state != "injected" {
+            let late = late_candidates.contains(&entry.id);
+            if entry.state != "injected" && !late {
                 continue;
             }
             // Re-anchor across a session switch: the inject offset only means
@@ -64425,6 +65082,11 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
             let sid_changed = !entry.session_path_at_inject.is_empty()
                 && !current_session_path.is_empty()
                 && current_session_path != entry.session_path_at_inject;
+            // Across a session switch the search reads both files whole, which
+            // is not worth repeating for a send already reported.
+            if late && sid_changed {
+                continue;
+            }
             let (search_text, rel_offset): (&str, usize) = if sid_changed {
                 if current_session_full_text.is_none() {
                     current_session_full_text = std::fs::read_to_string(&current_session_path).ok();
@@ -64486,7 +65148,8 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
             // 2026-11-03 the search ran against the Claude transcript and
             // called two sends agy had refused on quota `stranded`); an error
             // in that turn means it took the send and refused.
-            let osc_landing = if delivered.is_none() {
+            // A stranded send needs its own record: any later turn would pass.
+            let osc_landing = if delivered.is_none() && !late {
                 let is_antigravity = *antigravity_current.get_or_insert_with(|| {
                     current_provider(app) == Some(SessionProvider::Antigravity)
                 });
@@ -64516,10 +65179,12 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
             } else {
                 ""
             };
+            if late && delivered.is_none() {
+                continue;
+            }
+            let grace_expired = send_ledger_grace_expired(entry, turn, now);
             if let Some(via_queue) = delivered {
-                entry.state = "landed";
-                entry.resolved_at_ms = now;
-                entry.via_queue = via_queue;
+                send_ledger_mark_landed(entry, via_queue, now);
                 if osc_landing == Some("osc-error") {
                     entry.cause = "agent-error";
                 }
@@ -64527,10 +65192,15 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                 // drop any stale-input latch from an earlier abort.
                 set_stale_terminal_input_latched_at(0);
                 transitions.push(format!(
-                    "op=transition id={} state=landed via_queue={} elapsed_ms={}{}",
+                    "op=transition id={} state=landed via_queue={} elapsed_ms={}{}{}",
                     entry.id,
                     entry.via_queue,
                     now - entry.injected_at_ms,
+                    if entry.landed_late {
+                        format!(" late=true restored={}", entry.restored)
+                    } else {
+                        String::new()
+                    },
                     match osc_landing {
                         Some("osc-error") => " via=osc-error cause=agent-error",
                         Some(_) => " via=osc-working",
@@ -64570,13 +65240,15 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                     -1
                 };
                 forensics.push(format!(
-                    "op=landed id={} via_queue={} elapsed_ms={} cross_session={} turn_open_at_inject={} queue_wait_ms={}",
+                    "op=landed id={} via_queue={} elapsed_ms={} cross_session={} turn_open_at_inject={} queue_wait_ms={} late={} restored={}",
                     entry.id,
                     entry.via_queue,
                     now - entry.injected_at_ms,
                     sid_changed,
                     entry.turn_open_at_inject,
                     queue_wait_ms,
+                    entry.landed_late,
+                    entry.restored,
                 ));
                 // The send landed while the active session differs from its
                 // inject session. Two distinct auditable shapes (#307):
@@ -64608,7 +65280,7 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                         ));
                     }
                 }
-            } else if now - entry.injected_at_ms > SEND_LEDGER_STRAND_GRACE_MS
+            } else if grace_expired.is_some()
                 || matches!(force_user_strand_before_ms, Some(esc_ms) if entry.injected_at_ms <= esc_ms)
             {
                 // Classification (plan invariant 3): an Esc inside the
@@ -64620,11 +65292,12 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                 entry.state = "stranded";
                 entry.resolved_at_ms = now;
                 transitions.push(format!(
-                    "op=transition id={} state=stranded cause={} elapsed_ms={} unresolved={}",
+                    "op=transition id={} state=stranded cause={} elapsed_ms={} unresolved={} grace_from={}",
                     entry.id,
                     entry.cause,
                     now - entry.injected_at_ms,
                     unresolved_reason,
+                    grace_expired.unwrap_or("esc"),
                 ));
                 // Scene capture: the strand names its own cause. The
                 // decisive bit is payload_in_tail — true means the text is
@@ -64681,9 +65354,11 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                 }
                 if user_caused {
                     user_strand_hit = true;
+                    let text = send_ledger_restore_text(app, entry);
+                    entry.restored = !text.is_empty();
                     actions.push(SendLedgerAction::Restore {
                         id: entry.id.clone(),
-                        text: send_ledger_restore_text(app, entry),
+                        text,
                         aborted: false,
                         input_stale: payload_in_tail,
                     });
@@ -64703,12 +65378,32 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                     // would poison the false-positive rate the retraction
                     // metric exists to report.
                     entry.would_notice_at_ms = 0;
+                    entry.turn_open_at_inject = turn.open;
                     entry.jsonl_offset_at_inject = session_text.len() as u64;
                     forensics.push(format!("op=auto-resend id={}", entry.id));
                     actions.push(SendLedgerAction::AutoResend {
                         id: entry.id.clone(),
                         payload: entry.payload.clone(),
                     });
+                } else {
+                    // Lost for a mechanical reason: the words go back in the
+                    // message box, below any draft already there. No clear
+                    // byte, since no key was pressed and Claude's is Ctrl-C; a
+                    // copy still in an idle agent's input is latched, and the
+                    // next pane send clears it.
+                    if payload_in_tail && !turn.open {
+                        set_stale_terminal_input_latched_at(now);
+                    }
+                    let text = send_ledger_restore_text(app, entry);
+                    entry.restored = !text.is_empty();
+                    if entry.restored {
+                        actions.push(SendLedgerAction::Restore {
+                            id: entry.id.clone(),
+                            text,
+                            aborted: false,
+                            input_stale: false,
+                        });
+                    }
                 }
             } else if unresolved_reason != entry.last_unresolved_reason {
                 // issue-335 phase 1: still in flight and still unmatched. Name
@@ -65051,22 +65746,24 @@ fn schedule_send_ledger_escape_sweep<R: tauri::Runtime>(app: &AppHandle<R>, esca
 
 // The text a Restore puts back in the composer: the envelope's full text
 // for framed sends (mode prefix reattached so a resubmit keeps its
-// semantics), the recorded payload for inline sends.
+// semantics), the recorded payload for inline sends; either way only the
+// user's own words (send_ledger_user_words).
 fn send_ledger_restore_text<R: tauri::Runtime>(
     app: &AppHandle<R>,
     entry: &SendLedgerEntry,
 ) -> String {
+    let by_ref = |fref: &str| feedback_content_by_ref(app, fref);
     if entry.kind == "framed" {
         if let Some(envelope) = read_outbound_turn_by_id(app, &entry.id) {
-            let text = outbound_turn_text(&envelope);
+            let text = send_ledger_user_words(&outbound_turn_text(&envelope), by_ref);
             let mode = envelope.get("mode").and_then(|v| v.as_str()).unwrap_or("");
-            if mode == "skip-worklist" {
+            if mode == "skip-worklist" && !text.is_empty() {
                 return format!("skip-worklist: {}", text);
             }
             return text;
         }
     }
-    entry.payload.clone()
+    send_ledger_user_words(&entry.payload, by_ref)
 }
 
 // Status-tab section: a summary row plus the most recent entries, so the
@@ -92093,6 +92790,8 @@ mod session_turn_tests {
             nudged: false,
             would_notice_at_ms: 0,
             turn_open_at_inject: false,
+            restored: false,
+            landed_late: false,
             last_unresolved_reason: "",
         };
         assert_eq!(
@@ -92141,6 +92840,8 @@ mod session_turn_tests {
             nudged: false,
             would_notice_at_ms: 0,
             turn_open_at_inject: false,
+            restored: false,
+            landed_late: false,
             last_unresolved_reason: "",
         };
         let json = super::send_ledger_entry_to_json(&entry);
@@ -109086,12 +109787,10 @@ fn misaddressed_inline_ref_ok(turn_ref: &str) -> bool {
     }
 }
 
-// The user's words in an inline send's ledger payload, or None when the send
-// is not chat. Host notes prepended to a plain message (`[bram: …]`, collapsed
-// onto the same line) are stripped; a note may hold brackets (ids as JSON), so
-// its end is found by depth. Gate and lifecycle lines, and the gate bar's own
-// sends, are not chat.
-fn inline_chat_text(payload: &str) -> Option<String> {
+// A sent message without the host notes prepended to it (`[bram: …]`, collapsed
+// onto the same line when inline). A note may hold brackets (ids as JSON), so
+// its end is found by depth; None when a note never ends.
+fn strip_host_notes(payload: &str) -> Option<&str> {
     let mut t = payload.trim_start();
     while let Some(rest) = t.strip_prefix("[bram: ") {
         let mut depth = 1usize;
@@ -109111,6 +109810,13 @@ fn inline_chat_text(payload: &str) -> Option<String> {
         }
         t = rest[end? + 1..].trim_start();
     }
+    Some(t)
+}
+
+// The user's words in an inline send's ledger payload, or None when the send
+// is not chat: gate and lifecycle lines, and the gate bar's own sends.
+fn inline_chat_text(payload: &str) -> Option<String> {
+    let t = strip_host_notes(payload)?;
     const NOT_CHAT: [&str; 4] = [
         "What's my next move?",
         "save-task:",

@@ -665,14 +665,34 @@
           labelPosition="end"
           initialValue="{window.__bramCompactSummaryExpanded ? window.__bramCompactSummaryExpanded() : false}"
           onDidChange="(v) => window.__bramSetCompactSummaryExpanded(v)" />
-        <!-- transcript-fold-verbose-thinking: per-user (localStorage,
-             bram.thinkingExpanded). Off: verbose or co-occurring reasoning
-             rows start collapsed to one line; on: they start expanded. -->
+        <!-- reasoning-display-per-provider: per-user, one switch per agent
+             (localStorage, bram.thinkingExpandedByProvider.<agent>). On: that
+             agent's reasoning shows inline; off: long or repeated reasoning
+             folds to one line. Same shape as the switches above.
+             https://www.xmlui.org/docs/reference/components/Switch -->
+        <Text fontWeight="bold" fontSize="$fontSize-sm" value="Show reasoning in full" />
         <Switch
-          label="Show reasoning in full"
+          label="Claude"
           labelPosition="end"
-          initialValue="{window.__bramThinkingExpanded ? window.__bramThinkingExpanded() : false}"
-          onDidChange="(v) => window.__bramSetThinkingExpanded(v)" />
+          initialValue="{window.__bramThinkingExpandedFor ? window.__bramThinkingExpandedFor('claude') : true}"
+          onDidChange="(v) => window.__bramSetThinkingExpandedFor('claude', v)" />
+        <Switch
+          label="Antigravity"
+          labelPosition="end"
+          initialValue="{window.__bramThinkingExpandedFor ? window.__bramThinkingExpandedFor('antigravity') : false}"
+          onDidChange="(v) => window.__bramSetThinkingExpandedFor('antigravity', v)" />
+        <Switch
+          label="OpenCode"
+          labelPosition="end"
+          initialValue="{window.__bramThinkingExpandedFor ? window.__bramThinkingExpandedFor('opencode') : false}"
+          onDidChange="(v) => window.__bramSetThinkingExpandedFor('opencode', v)" />
+        <!-- width="*" so the long label wraps (developing-bram.md, Rows wrap). -->
+        <Switch
+          width="*"
+          label="Codex (it records no readable reasoning today, so this has no effect yet)"
+          labelPosition="end"
+          initialValue="{window.__bramThinkingExpandedFor ? window.__bramThinkingExpandedFor('codex') : false}"
+          onDidChange="(v) => window.__bramSetThinkingExpandedFor('codex', v)" />
       </VStack>
         </ExpandableItem>
       </Theme>

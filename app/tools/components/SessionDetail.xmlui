@@ -22,7 +22,11 @@
        changes (avoids the virtua remount / RO-flood a new array each render
        would cause). -->
   <variable name="events"
-    value="{turns.value ? window.__bramTranscriptEventsFromTurns(turns.value, null) : []}" />
+    value="{turns.value ? window.__bramThinkingApply(window.__bramTranscriptEventsFromTurns(turns.value, null), thinkingOn) : []}" />
+  <!-- reasoning-display-per-provider: storage read once; the helpers read only
+       their arguments. $props.provider is the session's own provider. -->
+  <variable name="thinkingPrefs" value="{window.__bramThinkingPrefsInitial()}" />
+  <variable name="thinkingOn" value="{window.__bramThinkingOnFor(thinkingPrefs, $props.provider)}" />
 
   <!-- Find state. findPlan is COMPUTED (not set in a ChangeListener) so a query
        SEEDED at mount (search deep-link) evaluates immediately — a ChangeListener
@@ -77,7 +81,6 @@
       maxHeight="{$props.height || '400px'}"
       var.expanded="{[]}"
       var.thinkingToggled="{[]}"
-      var.thinkingDefaultOpen="{window.__bramThinkingInitial()}"
       data="{(findPlan &amp;&amp; findPlan.rows) || events}"
       idKey="{findPlan ? '__findKey' : 'id'}">
       <property name="emptyListTemplate"><Fragment/></property>
@@ -113,7 +116,7 @@
                 fontSize="$fontSize-sm"
                 fontStyle="italic"
                 color="$textColor-secondary"
-                value="{window.__bramThinkingHeader(thinkingToggled, $item, thinkingDefaultOpen)}" />
+                value="{window.__bramThinkingHeader(thinkingToggled, $item)}" />
             </Link>
             <Text
               when="{$item.__findPreview}"
@@ -123,7 +126,7 @@
               highlightText="{window.__bramSearchTerms($item.__needle)}"
               highlightActiveIndex="{$item.__activeOcc}" />
             <VStack
-              when="{window.__bramThinkingOpen(thinkingToggled, $item, thinkingDefaultOpen)}"
+              when="{window.__bramThinkingOpen(thinkingToggled, $item)}"
               backgroundColor="$color-surface-50"
               padding="$space-2"
               borderRadius="$borderRadius">

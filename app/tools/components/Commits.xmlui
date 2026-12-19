@@ -6,6 +6,8 @@
   var.pullError="{null}"
   var.pullWarningDismissed="{false}"
   var.pushError="{null}"
+  var.pushingSha="{null}"
+  var.pushing="{!!pushingSha &amp;&amp; (commits.value || []).some(c => c.sha === pushingSha &amp;&amp; !c.pushed)}"
   var.searchNeedle="{searchQuery.trim().toLowerCase()}"
   var.filteredCommits="{filterCommitList(commits.value, searchNeedle)}"
   var.visibleCommits="{filteredCommits.slice(0, searchNeedle ? 999 : (commitsExpanded ? 999 : 20))}"
@@ -127,14 +129,23 @@
             color="$textColor-secondary"
             tooltip="{gitStatus.value.branch}"
             value="{'on ' + gitStatus.value.branch}" />
+          <!-- push-button-spinner: a push is running while the commit that was
+               newest at the click is still listed as unpushed, or until
+               onError. gitPush refetches the list on success, so nothing has
+               to clear the flag, a commit landing mid-push doesn't hold it,
+               and a rebase (that sha is gone) ends it.
+               https://www.xmlui.org/docs/reference/components/Spinner -->
           <Tooltip maxWidth="44ch" markdown="{window.__bramPushTooltip(gitStatus.value)}">
             <Button
               when="{window.__bramPushCount(commits.value, gitStatus.value) > 0}"
               label="{window.__bramPushLabel(commits.value, gitStatus.value)}"
               size="xs"
-              enabled="{!window.__bramPushWithheld(gitStatus.value)}"
-              onClick="pushError = null; gitPush(commits, gitStatus, gitStatus.value &amp;&amp; gitStatus.value.branch, (e) => pushError = e)" />
+              enabled="{!window.__bramPushWithheld(gitStatus.value) &amp;&amp; !pushing}"
+              onClick="pushError = null; pushingSha = commits.value &amp;&amp; commits.value[0] &amp;&amp; commits.value[0].sha; gitPush(commits, gitStatus, gitStatus.value &amp;&amp; gitStatus.value.branch, (e) => { pushingSha = null; pushError = e; })" />
           </Tooltip>
+          <Theme size-Spinner="16px">
+            <Spinner when="{pushing}" />
+          </Theme>
           <!-- local-repo-no-origin-first-class: with no remote, unpushed is
                undefined (the host marks no commit unpushed, so Push never
                renders); say the state plainly instead of offering nothing. -->

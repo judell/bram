@@ -42,6 +42,13 @@ files are rendered from those redacted streams.
 | `capture/schedules/permission-full-screen-44x67.json`, `capture/schedules/permission-short-46x26.json`, `capture/schedules/permission-scrolled-title-46x12.json` | Schedules for the 44×67 full-screen and 46×26 / 46×12 narrow/short permission captures (2026-10-31) |
 | `capture/schedules/command-approval.json` | Schedule that requests a command and captures its forced approval dialog (2026-10-31) |
 | `capture/schedules/permission-digit.json` | Schedule that selects a forced command approval with the digit alone (2026-10-31) |
+| `question.raw`, `question.txt` | `ask_question` with one single-choice question: `blocked:kind=question` with the question in `msg=`, `Question 1/1`, the options, and agy's own `Write-in...` last (1.5.20, 2026-12-19, as are the rows below; `AGY_CLI_OSC7501=on`) |
+| `question-digit.raw`, `question-digit.txt` | A digit alone answers it: `working`, then `done` |
+| `question-skip.raw`, `question-skip.txt` | Esc skips the question; the turn goes on (`working`, `done`), unlike Esc at an approval |
+| `question-two.raw`, `question-two.txt`, `question-two-second.raw`, `question-two-second.txt` | Two questions in one call, the second multi-select. Answering the first redraws only the changed characters, with no new state marker. A digit toggles a multi-select row; Enter submits all |
+| `question-write-in.raw`, `question-write-in.txt` | Choosing `Write-in...` by its digit opens a text input (`enter Submit · esc Back`); typed text and Enter answer |
+| `question-narrow-26x60.raw`, `question-narrow-26x60.txt` | The same at 26×60: agy cuts the footer at the terminal's width (`enter Sel`) |
+| `question-arrow-44x67.raw`, `question-arrow-44x67.txt` | Long options wrapped at 44×67, then `↓`, which redraws two rows with no title or footer |
 | `permission-declined.raw`, `permission-declined.txt` | Choosing option 4 reports `User declined the tool call` |
 | `hook-deny.raw`, `hook-deny.txt` | `PreToolUse` deny reason displayed to the model |
 | `hook-deny-result.raw`, `hook-deny-result.txt` | Replay of the denied-write response |
@@ -260,7 +267,7 @@ Bram reads.
 | Guard failure posture | Fails closed except exit 0 with empty output, which runs the call | `hooks/failure-posture/posture.md` |
 | Tool payload | `write_file` (`Content`, `Overwrite`, `Path`), `edit_file` (`Path`, `Replacement`, `Target`), and `run_command` (`CommandLine`, `WaitMsBeforeAsync`, `toolSummary`) | `hooks/payloads/PreToolUse.jsonl`, `hooks/payloads/PreToolUse-denied.jsonl` |
 | Turn hooks | `PreInvocation`, `PostInvocation` and `Stop` on a completed turn. An interrupted turn fires **no** `Stop` or `PostInvocation`. A background command gets `Stop` with `fullyIdle: false`, then `true` after agy's own follow-up | `hooks/payloads/Stop.jsonl`, `hooks/payloads/Stop-background.jsonl`, `osc7501-turns.md` |
-| Turn state (OSC 7501) | With `AGY_CLI_OSC7501=on`: `state=working\|done\|idle:app=antigravity`. A completed turn ends at `done`, an interrupted one at `idle`. Launch reports `blocked:kind=auth` first, and the folder-trust dialog `blocked:kind=permission`. Without the variable, only the `7501;?` query | `osc7501-turns.md` |
+| Turn state (OSC 7501) | With `AGY_CLI_OSC7501=on`: `state=working\|done\|idle:app=antigravity`. A completed turn ends at `done`, an interrupted one at `idle`. Launch reports `blocked:kind=auth` first, the folder-trust dialog `blocked:kind=permission`, and `ask_question` `blocked:kind=question`. Without the variable, only the `7501;?` query | `osc7501-turns.md` |
 | Menus | `/hooks`, `/resume` conversation list, file approvals, four-choice command approval | `hooks-view.txt`, `renamed-session-list.txt`, `approval.txt`, `tool-write-approval.txt`, `tool-edit-approval.txt`, `tool-shell-approval.txt`, `command-approval.txt` (`permission-prompt.txt` is a working screen) |
 | Screen states | Trust prompt, idle composer, generating, first Ctrl-C hint | corresponding `.txt` screens |
 | Model and version | Gemini 3.8 Flash (High), agy 1.4.12; 1.5.20 names the model on each `PLANNER_RESPONSE` | `idle-composer.txt`, `version.txt`, `hooks/payloads/SessionStart.jsonl`, `subagent-child-records.jsonl` |

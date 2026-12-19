@@ -12465,6 +12465,10 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     if (value && value.shape === "antigravity-permission") {
       return "Antigravity is asking permission in the terminal. Answer it there.";
     }
+    // antigravity-ask-question-card: a form the pane's card can't answer.
+    if (value && value.shape === "antigravity-question") {
+      return "Antigravity is asking you a question in the terminal. Answer it there.";
+    }
     // v080-codex-session-lock: Bram never picks retry or fork for the user.
     if (value && value.shape === "codex-session-lock") {
       return "Codex says this conversation is open in another app. Open the terminal to retry, fork or exit.";

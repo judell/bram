@@ -171,3 +171,8 @@ host's PTY cancel detection. Payload shapes captured until 2026-08-29 are in
 The xterm grid path remains as the fallback and as diagnostic coverage for
 unknown prompt shapes. Unlike Claude AskUserQuestion, Codex has no question
 tool payload for Bram to surface as a choice menu.
+
+Antigravity's `ask_question` does reach `PreToolUse`
+(`toolCall.args.questions[]`: `question`, `options`, `is_multi_select`; agy
+1.5.20, 2026-12-19), but the seeded matcher leaves it out: the card is read from
+the screen with agy's `blocked:kind=question` state. See [`menu.md`](menu.md).

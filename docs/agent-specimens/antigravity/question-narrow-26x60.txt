@@ -1,0 +1,50 @@
+
+
+
+
+
+
+
+ Welcome to the
+ Antigravity CLI. You are
+ currently not signed in.
+
+
+
+
+
+
+
+
+  Antigravity CLI 1.5.20
+  ser-email>       (Google
+  Gemini Neon (High)
+  <workspace>
+
+───────────────────────
+> Use your ask_question
+  tool to ask me to pick
+  a color: Red, Green or
+  Blue. Then reply with
+  only my answer.
+
+▸ Thought for 6s, 207
+tokens
+  Requirement directs...
+
+? Pick a color:
+
+
+Question
+──────────────────────────
+
+Question 1/1: Pick a
+color:
+
+> 1. Red
+  2. Green
+  3. Blue
+  4. Write-in...
+
+  ↑/↓ Navigate · enter Sel
+esc to cancel

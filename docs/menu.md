@@ -168,6 +168,14 @@ AskUserQuestion's own. A form with several questions, a multi-select, or an
 MCP server's form gets no card, but the shape still holds pane sends while it
 is drawn.
 
+**Antigravity's `ask_question`** gets a card read from the screen
+(`antigravity_question_menu`) while agy reports `blocked:kind=question`. Only a
+single-choice `Question 1/1` gets one, and its digit answers at once. Several
+questions or a multi-select get the "asking you a question in the terminal"
+notice instead: agy redraws a second question by its changed characters alone,
+and a multi-select's digit only toggles. "Write-in..." stays in the terminal.
+Pane sends are held while any of them is up.
+
 **If cards stop appearing.** The self-test's `opencode-registration` check
 proves the plugin file is current, not that the running service has loaded
 it, and that service can be days old (#453 review). OpenCode 2.1.4's service

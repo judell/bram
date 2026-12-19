@@ -1,0 +1,30 @@
+
+
+
+
+
+
+
+ Welcome to the Antigravity CLI. You are currently not signed in.
+
+
+                  Antigravity CLI 1.5.20
+                  ser-email>       (Google AI Pro)
+    Gemini Neon (High)
+    <workspace>
+
+
+⚠ Warning
+────────────────────────────────────────────────────────────emini Neon (High)".
+> Use your ask_question tool now to ask me one single-choice question: Pick a color? with options Red, Green, Blue.
+  Then reply with only my answer. Use no other tools.
+
+? Pick a color?
+(skipped)
+
+  User Skipped
+
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+>
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+? for shortcuts                                                                                auto · Gemini Neon · high

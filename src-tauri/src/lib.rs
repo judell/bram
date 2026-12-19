@@ -16460,20 +16460,15 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     // written while Antigravity is current (note_antigravity_state_bodies),
     // and the update reads the provider itself (a file read) and clears a
     // shown menu once Antigravity isn't current.
-    let state_is_permission = antigravity_latest_state_cell()
+    let state_is_dialog = antigravity_latest_state_cell()
         .lock()
         .ok()
-        .and_then(|state| {
-            state.as_deref().map(|state| {
-                state.starts_with("blocked:kind=permission") && state.contains("app=antigravity")
-            })
-        })
-        .unwrap_or(false);
+        .is_some_and(|state| state.as_deref().is_some_and(antigravity_dialog_state));
     let menu_is_shown = antigravity_permission_menu_shown_cell()
         .lock()
         .map(|shown| shown.is_some())
         .unwrap_or(false);
-    if state_is_permission || menu_is_shown {
+    if state_is_dialog || menu_is_shown {
         let collapsed = collapse_tail(&tail, TERMINAL_ATTENTION_TAIL_CHARS);
         antigravity_permission_menu_update(app, &collapsed);
     }
@@ -23816,20 +23811,21 @@ fn pty_spawn(
                     .map(|s| s.pending_menu.is_some())
                     .unwrap_or(false)
                     || PANE_MENU_DISPLAYED.load(Ordering::Relaxed);
-                let permission_block_shape =
-                    if no_pending_menu && codex_permission_blocked_since_launch(live_provider) {
-                        Some("codex-permission")
-                    } else if no_pending_menu
-                        && antigravity_permission_blocked_since_launch(live_provider)
-                    {
-                        let tail = pty_tail_snippet_or_drained(TERMINAL_ATTENTION_TAIL_CHARS);
-                        match prompt_shape_for_provider(&tail, live_provider) {
-                            Some("antigravity-folder-trust") => Some("antigravity-folder-trust"),
-                            _ => Some("antigravity-permission"),
-                        }
-                    } else {
-                        None
-                    };
+                let permission_block_shape = if no_pending_menu
+                    && codex_permission_blocked_since_launch(live_provider)
+                {
+                    Some("codex-permission")
+                } else if let Some(shape) = antigravity_blocked_shape_since_launch(live_provider)
+                    .filter(|_| no_pending_menu)
+                {
+                    let tail = pty_tail_snippet_or_drained(TERMINAL_ATTENTION_TAIL_CHARS);
+                    match prompt_shape_for_provider(&tail, live_provider) {
+                        Some("antigravity-folder-trust") => Some("antigravity-folder-trust"),
+                        _ => Some(shape),
+                    }
+                } else {
+                    None
+                };
                 for transition in terminal_attention.step_with_permission_block_shape(
                     authoritative_open,
                     menu_displayed,
@@ -25333,7 +25329,7 @@ fn drain_pty_intents<R: tauri::Runtime>(
     let prompt_shape = pane_input_blocking_prompt_or_osc(
         &pty_tail_snippet(TERMINAL_ATTENTION_TAIL_CHARS),
         live_provider,
-        antigravity_permission_blocked_since_launch(live_provider),
+        antigravity_blocked_shape_since_launch(live_provider),
     );
     let mut prompt_restores: Vec<(String, String)> = Vec::new();
     let mut esc_held: usize = 0;
@@ -27449,7 +27445,7 @@ static AGENT_LAUNCH_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic
 static AGENT_LAUNCH_BEGAN_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 static CODEX_PERMISSION_BLOCKED_AT_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
-static ANTIGRAVITY_PERMISSION_BLOCKED_AT_MS: std::sync::atomic::AtomicI64 =
+static ANTIGRAVITY_DIALOG_BLOCKED_AT_MS: std::sync::atomic::AtomicI64 =
     std::sync::atomic::AtomicI64::new(0);
 
 fn codex_permission_marker(body: &str) -> bool {
@@ -27474,11 +27470,39 @@ fn antigravity_permission_state(body: &str) -> bool {
         && parts.contains(&"kind=permission")
 }
 
-fn antigravity_permission_blocked_since_launch(provider: Option<SessionProvider>) -> bool {
-    let at = ANTIGRAVITY_PERMISSION_BLOCKED_AT_MS.load(std::sync::atomic::Ordering::SeqCst);
-    provider == Some(SessionProvider::Antigravity)
-        && at > 0
-        && at >= AGENT_LAUNCH_BEGAN_MS.load(std::sync::atomic::Ordering::SeqCst)
+// antigravity-ask-question-card: agy's `ask_question` dialog (question.raw).
+fn antigravity_question_state(body: &str) -> bool {
+    let parts: Vec<&str> = body.split(':').collect();
+    parts.first() == Some(&"blocked")
+        && parts.contains(&"app=antigravity")
+        && parts.contains(&"kind=question")
+}
+
+// Blocked on a dialog the user answers: an approval or a question.
+fn antigravity_dialog_state(body: &str) -> bool {
+    antigravity_permission_state(body) || antigravity_question_state(body)
+}
+
+// The shape of the dialog agy has reported since the newest launch, if any.
+fn antigravity_blocked_shape_since_launch(
+    provider: Option<SessionProvider>,
+) -> Option<&'static str> {
+    let at = ANTIGRAVITY_DIALOG_BLOCKED_AT_MS.load(std::sync::atomic::Ordering::SeqCst);
+    if provider != Some(SessionProvider::Antigravity)
+        || at <= 0
+        || at < AGENT_LAUNCH_BEGAN_MS.load(std::sync::atomic::Ordering::SeqCst)
+    {
+        return None;
+    }
+    let question = antigravity_latest_state_cell()
+        .lock()
+        .ok()
+        .is_some_and(|g| g.as_deref().is_some_and(antigravity_question_state));
+    Some(if question {
+        "antigravity-question"
+    } else {
+        "antigravity-permission"
+    })
 }
 
 fn agent_state_marker_cell() -> &'static Mutex<(String, i64)> {
@@ -27528,7 +27552,7 @@ fn agent_state_marker_since_launch(provider: SessionProvider) -> bool {
 
 fn begin_agent_launch() -> u64 {
     CODEX_PERMISSION_BLOCKED_AT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
-    ANTIGRAVITY_PERMISSION_BLOCKED_AT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+    ANTIGRAVITY_DIALOG_BLOCKED_AT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
     AGENT_LAUNCH_BEGAN_MS.store(unix_now_ms(), std::sync::atomic::Ordering::SeqCst);
     // codex-resume-false-working: a fresh launch hasn't shown its composer.
     CODEX_COMPOSER_SEEN.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -63783,6 +63807,7 @@ fn pane_input_blocking_prompt(
                 | "antigravity-folder-trust"
                 | "antigravity-resume-picker"
                 | "antigravity-permission"
+                | "antigravity-question"
         )
     })
 }
@@ -63790,12 +63815,10 @@ fn pane_input_blocking_prompt(
 fn pane_input_blocking_prompt_or_osc(
     stripped_tail: &str,
     provider: Option<SessionProvider>,
-    agy_permission_blocked: bool,
+    agy_blocked_shape: Option<&'static str>,
 ) -> Option<&'static str> {
-    pane_input_blocking_prompt(stripped_tail, provider).or_else(|| {
-        (provider == Some(SessionProvider::Antigravity) && agy_permission_blocked)
-            .then_some("antigravity-permission")
-    })
+    pane_input_blocking_prompt(stripped_tail, provider)
+        .or_else(|| agy_blocked_shape.filter(|_| provider == Some(SessionProvider::Antigravity)))
 }
 
 #[cfg(test)]
@@ -64431,7 +64454,7 @@ fn maybe_submit_nudge<R: tauri::Runtime>(app: &AppHandle<R>) {
     let prompt_shape = pane_input_blocking_prompt_or_osc(
         &pty_tail_snippet(TERMINAL_ATTENTION_TAIL_CHARS),
         live_provider,
-        antigravity_permission_blocked_since_launch(live_provider),
+        antigravity_blocked_shape_since_launch(live_provider),
     );
     if agent_boot_hold_active()
         || prompt_shape.is_some()
@@ -121152,6 +121175,82 @@ fn antigravity_parse_options(option_text: &str) -> Vec<MenuOption> {
     options
 }
 
+// antigravity-ask-question-card: the card for agy's `ask_question` dialog, read
+// from the screen (question.raw, agy 1.5.20). A digit answers at once. Only
+// a single-choice "Question 1/1" gets one: of several questions,
+// agy redraws the next by changed characters alone (question-two-second.raw),
+// which the tail can't be read back from, and a multi-select's digit only
+// toggles. Those get the terminal-attention notice instead. agy always lists
+// "Write-in..." last, so a list that doesn't end there was misread. It opens a
+// text input in the terminal, so the card names the terminal instead, as
+// OpenCode's does. The footer is matched by its start alone: agy cuts it at the
+// terminal's width ("enter Sel", question-narrow-26x60.raw), so a multi-select
+// is told by its boxes, not by "space Toggle".
+fn antigravity_question_menu(latest_state: Option<&str>, tail: &str) -> Option<PtyMenu> {
+    const TITLE: &str = "Question 1/1: ";
+    const FOOTER: &str = "↑/↓ Navigate";
+
+    if !latest_state.is_some_and(antigravity_question_state) {
+        return None;
+    }
+    let tail: String = tail
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let dialog = &tail[tail.rfind(TITLE)? + TITLE.len()..];
+    let footer_at = dialog.find(FOOTER)?;
+    if !antigravity_after_footer_is_live(&dialog[footer_at + FOOTER.len()..])
+        || antigravity_write_in_open(&tail)
+    {
+        return None;
+    }
+    let body = &dialog[..footer_at];
+    let options_at = body
+        .find("> 1. ")
+        .or_else(|| antigravity_find_option_marker(body, 1))?;
+    let mut options = antigravity_parse_options(&body[options_at..]);
+    let multi_select = |o: &MenuOption| o.label.starts_with("[ ]") || o.label.starts_with("[x]");
+    if options.pop()?.label != "Write-in..."
+        || options.is_empty()
+        || options.iter().any(multi_select)
+    {
+        return None;
+    }
+    Some(PtyMenu {
+        tool: "Question".into(),
+        text: format!(
+            "{}\n\nTo write your own answer, use the terminal.",
+            body[..options_at].trim()
+        ),
+        options,
+        prompt_id: None,
+        tool_call_signature: None,
+        tool_call_diff: None,
+        tool_call_content: None,
+        cache_source: None,
+        at_host_ms: None,
+        signature_source: None,
+        question_count: None,
+    })
+}
+
+// "Write-in..." was chosen in the terminal: digits are text there now.
+fn antigravity_write_in_open(tail: &str) -> bool {
+    tail.rfind("Write-in... Your answer:")
+        .is_some_and(|at| !tail[at..].contains("↑/↓ Navigate"))
+}
+
+// Whether a shown card outlives a chunk its dialog can't be read from (an
+// arrow key redraws two rows): yes while agy still reports the dialog.
+fn antigravity_retain_shown_menu(latest_state: Option<&str>, tail: &str) -> bool {
+    latest_state.is_some_and(antigravity_dialog_state)
+        && !antigravity_write_in_open(tail)
+        && !matches!(
+            terminal_attention_prompt_shape(tail),
+            Some("antigravity-folder-trust" | "antigravity-login" | "antigravity-resume-picker")
+        )
+}
+
 fn antigravity_permission_menu(
     provider_is_antigravity: bool,
     latest_state: Option<&str>,
@@ -121711,25 +121810,23 @@ fn note_antigravity_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: 
     }
     for (mark, state) in marks {
         let now = unix_now_ms();
-        ANTIGRAVITY_PERMISSION_BLOCKED_AT_MS.store(
-            if antigravity_permission_state(&state) {
+        ANTIGRAVITY_DIALOG_BLOCKED_AT_MS.store(
+            if antigravity_dialog_state(&state) {
                 now
             } else {
                 0
             },
             std::sync::atomic::Ordering::SeqCst,
         );
-        let prev_was_permission_block =
-            if let Ok(mut latest) = antigravity_latest_state_cell().lock() {
-                let was_perm = latest.as_deref().is_some_and(antigravity_permission_state);
-                *latest = Some(state.clone());
-                was_perm
-            } else {
-                false
-            };
+        let prev_was_dialog_block = if let Ok(mut latest) = antigravity_latest_state_cell().lock() {
+            let was_dialog = latest.as_deref().is_some_and(antigravity_dialog_state);
+            *latest = Some(state.clone());
+            was_dialog
+        } else {
+            false
+        };
         let prev = antigravity_turn_cell().lock().ok().and_then(|g| *g);
-        let (next, event) =
-            antigravity_advance_turn_cell(prev, mark, prev_was_permission_block, now);
+        let (next, event) = antigravity_advance_turn_cell(prev, mark, prev_was_dialog_block, now);
         if let Ok(mut g) = antigravity_turn_cell().lock() {
             *g = next;
         }
@@ -121871,7 +121968,7 @@ fn antigravity_permission_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, tai
         // Switched away with agy's dialog up: its last state is moot, and
         // keeping it would send every later chunk of the new provider here.
         // A relaunched agy reports fresh states.
-        ANTIGRAVITY_PERMISSION_BLOCKED_AT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
+        ANTIGRAVITY_DIALOG_BLOCKED_AT_MS.store(0, std::sync::atomic::Ordering::SeqCst);
         if let Ok(mut latest) = antigravity_latest_state_cell().lock() {
             *latest = None;
         }
@@ -121882,16 +121979,15 @@ fn antigravity_permission_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, tai
         .lock()
         .ok()
         .and_then(|g| g.clone());
-    let mut menu = antigravity_permission_menu(provider, state.as_deref(), tail);
+    let mut menu = antigravity_permission_menu(provider, state.as_deref(), tail).or_else(|| {
+        provider
+            .then(|| antigravity_question_menu(state.as_deref(), tail))
+            .flatten()
+    });
     if let Some(m) = menu.as_mut() {
         antigravity_enrich_file_dialog(app, m);
     }
-    let retain_shown = provider
-        && state.as_deref().is_some_and(antigravity_permission_state)
-        && !matches!(
-            terminal_attention_prompt_shape(tail),
-            Some("antigravity-folder-trust" | "antigravity-login" | "antigravity-resume-picker")
-        );
+    let retain_shown = provider && antigravity_retain_shown_menu(state.as_deref(), tail);
     let transition = {
         let Ok(mut current) = antigravity_permission_menu_shown_cell().lock() else {
             return;
@@ -121909,7 +122005,12 @@ fn antigravity_permission_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, tai
             shown,
         } => {
             if bram_trace_enabled() {
-                append_bram_trace_line(app, "pty-menu", "op=antigravity-permission-show");
+                let op = if menu.tool == "Question" {
+                    "op=antigravity-question-show"
+                } else {
+                    "op=antigravity-permission-show"
+                };
+                append_bram_trace_line(app, "pty-menu", op);
             }
             if let Some(sup) = superseded {
                 let _ = record_prompt_resolved(app, sup);
@@ -121929,6 +122030,114 @@ fn antigravity_permission_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, tai
             }
             turn_state_set_menu(app, None, "antigravity-permission", "dismissed");
         }
+    }
+}
+
+#[cfg(test)]
+mod antigravity_question_menu_tests {
+    use super::{
+        antigravity_permission_menu, antigravity_question_menu, antigravity_retain_shown_menu,
+        collapse_tail, osc7501_state_bodies,
+    };
+
+    macro_rules! specimen {
+        ($name:literal) => {
+            include_bytes!(concat!(
+                "../../docs/agent-specimens/antigravity/",
+                $name,
+                ".raw"
+            ))
+            .as_slice()
+        };
+    }
+
+    // The tail and the latest reported state at the end of a capture.
+    fn at_end(bytes: &[u8]) -> (String, String) {
+        let state = osc7501_state_bodies(bytes).0.pop().expect("a state marker");
+        (collapse_tail(bytes, 1200), state)
+    }
+
+    #[test]
+    fn a_single_choice_question_gets_a_card_its_digits_answer() {
+        // The narrow one is the demo's terminal width, where agy cuts the footer.
+        let (narrow, narrow_state) = at_end(specimen!("question-narrow-26x60"));
+        let narrow = antigravity_question_menu(Some(&narrow_state), &narrow).expect("narrow card");
+        assert!(narrow.text.starts_with("Pick a color:\n"));
+        let (tail, state) = at_end(specimen!("question"));
+        let menu = antigravity_question_menu(Some(&state), &tail).expect("card");
+        assert_eq!(menu.tool, "Question");
+        assert_eq!(
+            menu.text,
+            "Pick a color?\n\nTo write your own answer, use the terminal."
+        );
+        assert_eq!(narrow.options.len(), menu.options.len());
+        let rows: Vec<_> = menu
+            .options
+            .iter()
+            .map(|o| (o.answer_keys.as_deref().unwrap_or(""), o.label.as_str()))
+            .collect();
+        assert_eq!(rows, vec![("1", "Red"), ("2", "Green"), ("3", "Blue")]);
+        assert!(antigravity_permission_menu(true, Some(&state), &tail).is_none());
+        assert!(
+            antigravity_question_menu(Some("blocked:kind=permission:app=antigravity"), &tail)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn wrapped_options_read_whole_and_an_arrow_key_keeps_the_card() {
+        let bytes = specimen!("question-arrow-44x67");
+        // The arrow key's redraw starts by moving the cursor up 11 rows.
+        let up = b"\x1b[11A";
+        let arrow_at = bytes.windows(up.len()).rposition(|w| w == up).unwrap();
+        let (tail, state) = at_end(&bytes[..arrow_at]);
+        let menu = antigravity_question_menu(Some(&state), &tail).expect("card");
+        assert!(menu
+            .text
+            .starts_with("PR 46 is already merged upstream. Where should the fix land?"));
+        assert_eq!(
+            menu.options
+                .iter()
+                .map(|o| o.label.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "(Recommended) Land on studio-fixes now and stage a new upstream PR branch off upstream/main",
+                "Land on studio-fixes only for now (no upstream PR yet)",
+                "Stage a new upstream PR branch off upstream/main only (leave studio-fixes untouched)",
+            ]
+        );
+        let (after_arrow, state) = at_end(bytes);
+        assert!(antigravity_retain_shown_menu(Some(&state), &after_arrow));
+    }
+
+    #[test]
+    fn answered_skipped_several_and_write_in_get_no_card() {
+        for bytes in [
+            specimen!("question-digit"),
+            specimen!("question-skip"),
+            specimen!("question-two"),
+            specimen!("question-two-second"),
+            specimen!("question-write-in"),
+        ] {
+            let (tail, state) = at_end(bytes);
+            assert!(
+                antigravity_question_menu(Some(&state), &tail).is_none(),
+                "{tail}"
+            );
+        }
+        let (tail, state) = at_end(specimen!("question-digit"));
+        assert!(!antigravity_retain_shown_menu(Some(&state), &tail));
+        let (tail, state) = at_end(specimen!("question-write-in"));
+        assert!(!antigravity_retain_shown_menu(Some(&state), &tail));
+    }
+
+    #[test]
+    fn a_multi_select_gets_no_card() {
+        // question-two-second.txt's rows, as the only question.
+        let tail = "Question 1/1: Pick sizes? > 1. [ ] Small 2. [ ] Medium 3. [ ] Large \
+            4. Write-in... ↑/↓ Navigate · space Toggle · enter Submit · esc Skip";
+        let state = "blocked:kind=question:app=antigravity";
+        assert!(antigravity_question_menu(Some(state), tail).is_none());
     }
 }
 
@@ -122461,7 +122670,7 @@ mod antigravity_permission_menu_tests {
             super::pane_input_blocking_prompt_or_osc(
                 prose_before_paint,
                 Some(super::SessionProvider::Antigravity),
-                true,
+                Some("antigravity-permission"),
             ),
             Some("antigravity-permission")
         );
@@ -122469,7 +122678,7 @@ mod antigravity_permission_menu_tests {
             super::pane_input_blocking_prompt_or_osc(
                 prose_before_paint,
                 Some(super::SessionProvider::Claude),
-                true,
+                Some("antigravity-permission"),
             ),
             None
         );

@@ -1,0 +1,38 @@
+
+
+
+
+
+
+
+ Welcome to the Antigravity CLI. You are currently not signed in.
+
+
+                  Antigravity CLI 1.5.20
+                  ser-email>       (Google AI Pro)
+    Gemini Neon (High)
+    <workspace>
+
+
+────────────────────────────────────────────────────────────
+> Use your ask_question tool once, now, with two questions in one call: first single-choice Pick a color? (Red, Green,
+  Blue); second multi-select Pick sizes? (Small, Medium, Large). Then reply with only my answers. Use no other tools.
+
+▸ Thought for 7s, 281 tokens
+  Request requires invoking an interactive query feature containing both single-choice and multi-select parameters s...
+
+? Pick a color?
+? Pick sizes?
+
+Question
+────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
+
+Question 2/2: Pick sizes?
+
+> 1. [ ] Small
+  2. [ ] Medium
+  3. [ ] Large
+  4. Write-in...
+
+  ↑/↓ Navigate · ← Back · space Toggle · enter Submit All · esc Skip
+esc to cancel                                                                                  auto · Gemini Neon · high

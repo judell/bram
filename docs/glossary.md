@@ -213,7 +213,8 @@ Antigravity), the entry says so.
   per `toTurn` send, kept in memory (`SendLedgerEntry`, capped at
   `SEND_LEDGER_CAP`). It confirms landing by finding the send in the session
   file after the injection offset, and marks an unlanded send stranded after
-  `SEND_LEDGER_STRAND_GRACE_MS`. It drives restoring the composer's text and the
+  `SEND_LEDGER_STRAND_GRACE_MS`. That grace starts at the send or, for a send
+  queued behind an open turn, when the agent's turn closes. It drives restoring the composer's text and the
   "did not reach the agent" notice. Served at `/__send-ledger` (`docs/apis.md`).
   Landing is found per provider's session record (for OpenCode, a rebuilt
   export, so by record identity rather than byte offset). The pane says "send"

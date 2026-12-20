@@ -120,8 +120,7 @@ advisory.
 **Where this sits.** Many parallel-agent setups isolate each change in its
 own checkout and merge afterwards. Bram declares, then locks, in one
 working tree. A design where the agent splits one file's hunks between
-items, and Bram checks the split, is held until there is evidence for it:
-[Agent-proposed hunk splitting](decisions/2026-12-20-agent-proposed-hunk-splitting.md).
+items, and Bram checks the split, is an open proposal, not built.
 
 The files rule and the gate-bar offer belong to the host, so all of this
 is the same for Claude, Codex, OpenCode and Antigravity.

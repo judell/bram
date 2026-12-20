@@ -370,6 +370,41 @@ The samples cannot establish whether the process exited before release.
 This run covered a foreground command. Interrupting a child with a detached
 background job remains unverified.
 
+### Cancelling one Antigravity child
+
+On 2026-12-20 a live Bram demo bound two Antigravity assignments to
+`agy-cancel-beta`. Alpha ran `sleep 12`. Beta ran `sleep 85.432`.
+While Beta's process was still running, its conversation already showed
+`CASCADE_RUN_STATUS_IDLE` with `not_fully_idle=1`. After Alpha finished,
+the parent cancelled Beta with `manage_subagents`. Beta's conversation
+(`18ef923d`) changed to `killed=1`, `not_fully_idle=0`. An independent
+process monitor saw Beta's PID 58944 disappear about 34 seconds into
+the sleep, before either hand-back.
+
+| UTC | Evidence | Assignments held |
+|---|---|---|
+| 17:37:54 | Bram registered separate dispatches | Alpha and Beta |
+| 17:38:14 | Alpha's process exited | Alpha and Beta |
+| 17:38:43 | Parent listed assignments after cancelling Beta | Alpha and Beta |
+| 17:39:16 | Bram recorded Alpha's release with `reason=parent-complete` | Beta |
+| 17:39:43 | Bram recorded Beta's release with the same reason | None |
+
+The parent listed assignments after each hand-back and confirmed the
+remaining IDs. Both completions returned `released: true`.
+
+**Why the chips appeared late.** At 17:37:22, `/__sessions/list` returned
+`[]` even though Bram knew the new parent ID. Bram detected both children
+at 17:37:59. In [Main.xmlui](../app/tools/Main.xmlui), child state changes
+refresh the roster only. [`__bramRosterForSession`](../app/__shell/helpers.js)
+requires a matching current session before showing the roster, so the stale
+empty list hid the whole strip, including Main. The next session list
+request at 17:40:51 returned the parent as the turn ended. All three chips
+then appeared.
+
+Direct reads of `/__turns` at 17:39:47 returned 16 main turns, 6 for Alpha
+and 3 for Beta. The pane's own Main view stayed at one turn until it
+refreshed to 24 at 17:40:52.
+
 ### Shared regression checks
 
 The host tests in `delegated_binding_tests` cover sibling retention, a

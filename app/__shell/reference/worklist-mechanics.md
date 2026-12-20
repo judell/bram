@@ -529,12 +529,17 @@ Parallelize the *work*; serialize the *gates*.
 - Attribution: `worklist.json` has no agent field, so a committable
   item's diff produced by several subagents carries no record of which
   one made which edit. If that matters, commit the items separately.
-- **Hook-enforced on Claude.** A lifecycle call from a delegated
+- **Hook-enforced on all four providers.** A lifecycle call from a delegated
   subagent is denied at `PreToolUse`
   (`decision=deny reason=subagent-lifecycle-call`) and never reaches the
-  host. The check keys on the payload's `agent_id`, populated only for
-  subagent-originated tool calls. Enforcement claims need a *fire*
-  behind them (a deliberate violation), not an inspection.
+  host, as is its write to `worklist.json` or a draft. The check keys on
+  the payload's `agent_id`, populated only for subagent-originated tool
+  calls. On Codex and Antigravity a write to `.worklist-intent.json` is a
+  lifecycle call too, except one naming only `search`, `search-doc` or
+  `worklist-will-commit`. Limit: a Codex child's MCP calls haven't been
+  seen to carry `agent_id`, so they may pass unchecked. Enforcement
+  claims need a *fire* behind them (a deliberate violation), not an
+  inspection.
 - **The host holds delegated rows until the subagent stops (Claude).** A
   subagent spawned while your turn holds a claim is bound to that
   claim's items. When your turn ends, the claim is held on those items

@@ -2979,6 +2979,54 @@ fn subagent_worklist_write_verdict(
     ("skip", None)
 }
 
+/// codex-patch-subagent-rules: the `Bash` / MCP deny text for a subagent's
+/// lifecycle call, shared by every branch that refuses one.
+const SUBAGENT_LIFECYCLE_BODY: &str = "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md.";
+
+/// codex-patch-subagent-rules: intent routes that only read. Anything else
+/// (resolve, mutate, commit, end, plan, wait, misaddressed, sessions-suggest)
+/// changes state, so a subagent may not write it.
+const INTENT_READ_ONLY_ROUTES: &[&str] = &["search", "search-doc", "worklist-will-commit"];
+
+/// True when every `"route": "<name>"` in `text` is read-only, and there is at
+/// least one. A route that can't be read (an Edit fragment, a heredoc built
+/// from variables) is not read-only: the file is a lifecycle channel by default.
+fn intent_text_is_read_only(text: &str) -> bool {
+    // A shell command carries the JSON with escaped quotes.
+    let text = text.replace('\\', "");
+    let mut rest = text.as_str();
+    let mut seen = false;
+    while let Some(i) = rest.find("\"route\"") {
+        rest = &rest[i + 7..];
+        let name = rest
+            .trim_start()
+            .strip_prefix(':')
+            .map(str::trim_start)
+            .and_then(|r| r.strip_prefix('"'))
+            .and_then(|r| r.split_once('"'))
+            .map(|(n, _)| n);
+        match name {
+            Some(n) if INTENT_READ_ONLY_ROUTES.contains(&n) => seen = true,
+            _ => return false,
+        }
+    }
+    seen
+}
+
+/// codex-patch-subagent-rules: Codex and Antigravity make lifecycle calls by
+/// writing the intent file, so a child's write there is one unless `text`
+/// (what it writes) names only read-only routes.
+fn subagent_intent_write_denied(
+    root: &Path,
+    rel: Option<&str>,
+    agent_id: &str,
+    text: &str,
+) -> bool {
+    !agent_id.trim().is_empty()
+        && rel.and_then(|r| state_leaf(root, r)) == Some(WORKLIST_INTENT_LEAF)
+        && !intent_text_is_read_only(text)
+}
+
 // --- MCP surface -------------------------------------------------------------
 
 fn mcp_is_mutation(tool_name: &str) -> bool {
@@ -4516,7 +4564,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
             "Bash",
             &preview,
             &cwd_s,
-            "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md.",
+            SUBAGENT_LIFECYCLE_BODY,
         );
     }
     // freestyle-mode-host: a shell write that names the user's mode record is
@@ -4572,6 +4620,19 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
                     &String::from(SUBAGENT_WORKLIST_WRITE_BODY),
                 );
             }
+        }
+        // codex-patch-subagent-rules: a write to the intent file is a
+        // lifecycle call (Antigravity's channel); this runs before the
+        // lifecycle-channel allow below.
+        if command.contains(WORKLIST_INTENT_LEAF) && !intent_text_is_read_only(&command) {
+            return deny_msg(
+                "subagent-lifecycle-call",
+                "-",
+                "Bash",
+                &preview,
+                &cwd_s,
+                SUBAGENT_LIFECYCLE_BODY,
+            );
         }
     }
     if command.contains(&state_rel(&project_root, WORKLIST_DRAFTS_LEAF))
@@ -4718,6 +4779,17 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
                 &String::from(SUBAGENT_WORKLIST_WRITE_BODY),
             );
         }
+        // codex-patch-subagent-rules
+        if subagent_intent_write_denied(&project_root, Some(&rel), &agent_id, &strings.join("\n")) {
+            return deny_msg(
+                "subagent-lifecycle-call",
+                rel.clone(),
+                tool_name,
+                &rel,
+                &cwd_s,
+                SUBAGENT_LIFECYCLE_BODY,
+            );
+        }
         let (is_covered, _) = coverage_verdict(&covered, &rel);
         if is_lifecycle_path(&project_root, &rel) || is_covered || fresh_bypass(&project_root, &rel)
         {
@@ -4799,6 +4871,23 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
             &rel,
             &hook_cwd,
             &"Worklist proposals and claim edits (.bram/worklist.json, .bram/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly -- it can widen its own item's coverage, author new items, or edit claim state with no denial. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287.".to_string(),
+        );
+    }
+
+    // codex-patch-subagent-rules: Write's `content`, Edit's `new_string`.
+    let written = format!(
+        "{}{}",
+        str_field(&ti, "content"),
+        str_field(&ti, "new_string")
+    );
+    if subagent_intent_write_denied(&project_root, Some(&rel), &agent_id, &written) {
+        return deny_msg(
+            "subagent-lifecycle-call",
+            rel.clone(),
+            tool_name,
+            &rel,
+            &hook_cwd,
+            SUBAGENT_LIFECYCLE_BODY,
         );
     }
 
@@ -5034,9 +5123,11 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 // - **No `gh issue <verb>` entry in `_BASH_WRITE_PATTERNS`,** hence no
 //   `forge_issue_only_write` exemption — `gh issue close 5` is simply not a
 //   write on this side.
-// - **No subagent gates.** The Codex hook payload carries no agent identity
-//   (the Python says so at length at both sites), so #287 has nothing to key
-//   on.
+// - **Subagent gates ahead of the branches** (codex-patch-subagent-rules). The
+//   Python guard saw no agent identity, but codex-cli 0.179.0 sends `agent_id`
+//   for a child's `apply_patch` (specimen PreToolUse.child-edit.json), and
+//   OpenCode's `patch` arrives here with the plugin's. `codex_subagent_verdict`
+//   applies #287 and the lifecycle rule to a child before any branch allows.
 // - **Reason strings are derived, not named.** Codex's `allow()` defaults to
 //   `passed-checks` and its `deny()` traces `message.splitlines()[0][:120]`.
 //   So the shadow builds the Python message verbatim and truncates it the same
@@ -5984,6 +6075,13 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
     let ti = tool_input(payload);
     let covered = worklist_covered_files(&cwd);
 
+    let agent_id = str_field(payload, "agent_id");
+    if !agent_id.trim().is_empty() {
+        if let Some(v) = codex_subagent_verdict(&cwd, &tool_name, &ti, &agent_id) {
+            return v;
+        }
+    }
+
     if tool_name == "apply_patch" {
         return codex_apply_patch_branch(&cwd, &ti, &covered);
     }
@@ -5994,6 +6092,81 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
         return codex_mcp_branch(&cwd, &tool_name, &ti, &covered);
     }
     codex_allow("passed-checks", "-")
+}
+
+/// codex-patch-subagent-rules: the two subagent rules for a call that carries
+/// an `agent_id`. Reasons are the Claude side's stable codes, not the message's
+/// first line, so they grep the same on every provider. `None` leaves the call
+/// to its branch.
+fn codex_subagent_verdict(
+    cwd: &Path,
+    tool_name: &str,
+    tool_input: &Value,
+    agent_id: &str,
+) -> Option<ShadowVerdict> {
+    let refuse = |reason: &str, body: &str, target: &str| {
+        let mut v = deny(reason, codex_target(target));
+        v.message = body.to_string();
+        Some(v)
+    };
+    let worklist_write =
+        |rel: &str| subagent_worklist_write_verdict(cwd, Some(rel), agent_id).0 == "deny";
+    if tool_name == "apply_patch" {
+        let text = patch_text(tool_input);
+        let mut targets = patch_targets(tool_input);
+        // A move writes its destination too; patch_targets reads only the source.
+        targets.extend(
+            py_splitlines(&text)
+                .iter()
+                .filter_map(|l| l.strip_prefix("*** Move to: "))
+                .map(|t| t.trim_end().to_string()),
+        );
+        for t in &targets {
+            let Some(rel) = codex_normalize_target(cwd, t) else {
+                continue;
+            };
+            if worklist_write(&rel) {
+                return refuse(
+                    "subagent-worklist-write",
+                    SUBAGENT_WORKLIST_WRITE_BODY,
+                    &rel,
+                );
+            }
+            if subagent_intent_write_denied(cwd, Some(&rel), agent_id, &text) {
+                return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, &rel);
+            }
+        }
+    } else if tool_name == "Bash" {
+        let command = str_field(tool_input, "command");
+        if subagent_lifecycle_verdict(&command, agent_id).0 == "deny" {
+            return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, "-");
+        }
+        let writes =
+            codex_bash_writes(&command) || (has_redirect(&command) && redirect_is_write(&command));
+        if writes {
+            for raw in redirect_targets(&command) {
+                let rel = codex_normalize_target(cwd, &raw);
+                if rel.as_deref().is_some_and(worklist_write) {
+                    return refuse("subagent-worklist-write", SUBAGENT_WORKLIST_WRITE_BODY, "-");
+                }
+            }
+            if command.contains(WORKLIST_INTENT_LEAF) && !intent_text_is_read_only(&command) {
+                return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, "-");
+            }
+        }
+    } else if tool_name.starts_with("mcp__") && mcp_is_mutation(tool_name) {
+        let mut strings: Vec<String> = Vec::new();
+        collect_strings(tool_input, &mut strings);
+        for rel in &mcp_candidate_paths(tool_input, cwd, |s| codex_normalize_target(cwd, s)) {
+            if worklist_write(rel) {
+                return refuse("subagent-worklist-write", SUBAGENT_WORKLIST_WRITE_BODY, rel);
+            }
+            if subagent_intent_write_denied(cwd, Some(rel), agent_id, &strings.join("\n")) {
+                return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, rel);
+            }
+        }
+    }
+    None
 }
 
 /// The Python guard WRITES a `direct-edit` authorization record on the opt-out
@@ -9350,6 +9523,232 @@ mod guard_policy_tests {
             "mcp__fs__write_file blocked: edits to .bram/worklist.json must use Write/Edit (so the guard can validate prunes, the version bump, and inline prose) or /__worklist/mutate for mechanical transitions."
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // codex-patch-subagent-rules: a child (payload carries `agent_id`, shaped
+    // like docs/agent-specimens/codex/hooks/PreToolUse.child-edit.json) is
+    // refused; the same call from the main session is not.
+    fn child_cases(
+        provider: &str,
+        root: &Path,
+        tool: &str,
+        input: Value,
+    ) -> (ShadowVerdict, ShadowVerdict) {
+        let mk = |child: bool| {
+            let mut p = serde_json::json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": input,
+                "cwd": root.to_string_lossy(),
+            });
+            if child {
+                p["agent_id"] = "01a29171-1894-7800-8525-f858ee19ccef".into();
+            }
+            shadow_worklist_decision(provider, &p).unwrap()
+        };
+        (mk(true), mk(false))
+    }
+
+    #[test]
+    fn subagent_rules_reach_codex_apply_patch_bash_and_mcp() {
+        let root = managed_claude("codex-subagent-rules");
+        std::fs::write(root.join(WORKLIST_REL), r#"{"version":1,"items":[]}"#).unwrap();
+        let patch = |f: &str| format!("*** Begin Patch\n*** Add File: {f}\n+x\n*** End Patch");
+        let lifecycle_body = |v: &ShadowVerdict| v.message.clone();
+        // A patch to the worklist or a draft, a move onto one, a delete of one.
+        for body in [
+            patch(".bram/worklist.json"),
+            patch(".bram/worklist-drafts/a.md"),
+            "*** Begin Patch\n*** Update File: a.txt\n*** Move to: .bram/worklist-drafts/b.md\n@@\n-a\n+b\n*** End Patch".to_string(),
+            "*** Begin Patch\n*** Delete File: .bram/worklist-drafts/a.md\n*** End Patch".to_string(),
+        ] {
+            let (child, _) = child_cases(
+                "codex-rs",
+                &root,
+                "apply_patch",
+                serde_json::json!({ "command": body }),
+            );
+            assert_eq!(child.reason, "subagent-worklist-write", "{body}");
+            assert_eq!(child.message, SUBAGENT_WORKLIST_WRITE_BODY);
+        }
+        // A child's ordinary edit is still the branch's call; the main session's
+        // worklist edit is unchanged by the new rule.
+        let (child, _) = child_cases(
+            "codex-rs",
+            &root,
+            "apply_patch",
+            serde_json::json!({ "command": patch("child.txt") }),
+        );
+        assert_ne!(child.reason, "subagent-worklist-write");
+        assert_ne!(child.reason, "subagent-lifecycle-call");
+        let (_, main) = child_cases(
+            "codex-rs",
+            &root,
+            "apply_patch",
+            serde_json::json!({ "command": patch(".bram/worklist-drafts/a.md") }),
+        );
+        assert_ne!(main.reason, "subagent-worklist-write");
+
+        // OpenCode `patch` is judged by the same branch, with `input` for the text.
+        let (child, main) = child_cases(
+            "codex-rs",
+            &root,
+            "apply_patch",
+            serde_json::json!({ "input": patch(".bram/worklist-drafts/a.md") }),
+        );
+        assert_eq!(child.reason, "subagent-worklist-write");
+        assert_ne!(main.reason, "subagent-worklist-write");
+
+        // Bash: an inline lifecycle route, and a redirect into a draft.
+        let (child, main) = child_cases(
+            "codex-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": "curl -4 http://127.0.0.1:1/__worklist/mutate" }),
+        );
+        assert_eq!(child.reason, "subagent-lifecycle-call");
+        assert_eq!(lifecycle_body(&child), SUBAGENT_LIFECYCLE_BODY);
+        assert_ne!(main.reason, "subagent-lifecycle-call");
+        let (child, main) = child_cases(
+            "codex-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": "echo x > .bram/worklist-drafts/a.md" }),
+        );
+        assert_eq!(child.reason, "subagent-worklist-write");
+        assert_ne!(main.reason, "subagent-worklist-write");
+
+        // MCP: a write onto the worklist.
+        let (child, main) = child_cases(
+            "codex-rs",
+            &root,
+            "mcp__fs__write_file",
+            serde_json::json!({ "path": root.join(WORKLIST_REL).to_string_lossy() }),
+        );
+        assert_eq!(child.reason, "subagent-worklist-write");
+        assert_ne!(main.reason, "subagent-worklist-write");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn subagent_write_to_the_intent_file_is_a_lifecycle_call_unless_read_only() {
+        let root = managed_claude("subagent-intent-file");
+        let intent = root.join(WORKLIST_INTENT_REL).to_string_lossy().to_string();
+        let commit = r#"{"nonce":"n","route":"worklist-commit","body":{"ids":["a"]}}"#;
+        let search = r#"{"nonce":"n","route":"search","body":{"q":"x"}}"#;
+        let patch = |text: &str| {
+            format!(
+                "*** Begin Patch\n*** Add File: .bram/.worklist-intent.json\n+{}\n*** End Patch",
+                text
+            )
+        };
+        // Codex apply_patch and OpenCode patch (the same branch).
+        for key in ["command", "input"] {
+            let (child, main) = child_cases(
+                "codex-rs",
+                &root,
+                "apply_patch",
+                serde_json::json!({ key: patch(commit) }),
+            );
+            assert_eq!(child.reason, "subagent-lifecycle-call");
+            assert_ne!(main.reason, "subagent-lifecycle-call");
+            let (child, _) = child_cases(
+                "codex-rs",
+                &root,
+                "apply_patch",
+                serde_json::json!({ key: patch(search) }),
+            );
+            assert_ne!(child.reason, "subagent-lifecycle-call");
+        }
+        // Codex Bash, JSON quoted the way a shell command carries it.
+        let (child, main) = child_cases(
+            "codex-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": format!("echo '{commit}' > .bram/.worklist-intent.json") }),
+        );
+        assert_eq!(child.reason, "subagent-lifecycle-call");
+        assert_ne!(main.reason, "subagent-lifecycle-call");
+        let (child, _) = child_cases(
+            "codex-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": format!("echo '{search}' > .bram/.worklist-intent.json") }),
+        );
+        assert_ne!(child.reason, "subagent-lifecycle-call");
+        // A read of the file is not a write.
+        let (child, _) = child_cases(
+            "codex-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": "cat .bram/.worklist-intent.json" }),
+        );
+        assert_ne!(child.reason, "subagent-lifecycle-call");
+        // Claude-side branches (Claude, OpenCode, Antigravity map onto them).
+        let (child, main) = child_cases(
+            "claude-rs",
+            &root,
+            "Write",
+            serde_json::json!({ "file_path": intent, "content": commit }),
+        );
+        assert_eq!(child.reason, "subagent-lifecycle-call");
+        assert_eq!(
+            child.message.split_once('\n').unwrap().1,
+            SUBAGENT_LIFECYCLE_BODY
+        );
+        assert_ne!(main.reason, "subagent-lifecycle-call");
+        let (child, _) = child_cases(
+            "claude-rs",
+            &root,
+            "Write",
+            serde_json::json!({ "file_path": intent, "content": search }),
+        );
+        assert_ne!(child.reason, "subagent-lifecycle-call");
+        // An Edit fragment can't show the route: refused.
+        let (child, _) = child_cases(
+            "claude-rs",
+            &root,
+            "Edit",
+            serde_json::json!({ "file_path": intent, "old_string": "a", "new_string": "b" }),
+        );
+        assert_eq!(child.reason, "subagent-lifecycle-call");
+        let (child, main) = child_cases(
+            "claude-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": format!("echo '{commit}' > .bram/.worklist-intent.json") }),
+        );
+        assert_eq!(child.reason, "subagent-lifecycle-call");
+        assert_ne!(main.reason, "subagent-lifecycle-call");
+        let (child, _) = child_cases(
+            "claude-rs",
+            &root,
+            "Bash",
+            serde_json::json!({ "command": format!("echo '{search}' > .bram/.worklist-intent.json") }),
+        );
+        assert_ne!(child.reason, "subagent-lifecycle-call");
+        let (child, main) = child_cases(
+            "claude-rs",
+            &root,
+            "mcp__fs__write_file",
+            serde_json::json!({ "path": intent, "content": commit }),
+        );
+        assert_eq!(child.reason, "subagent-lifecycle-call");
+        assert_ne!(main.reason, "subagent-lifecycle-call");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn intent_route_reading_is_all_or_nothing() {
+        assert!(intent_text_is_read_only(r#"{"route": "search-doc"}"#));
+        assert!(intent_text_is_read_only(
+            r#"{\"route\":\"worklist-will-commit\"}"#
+        ));
+        assert!(!intent_text_is_read_only(
+            r#"{"route":"search"} {"route":"worklist-end"}"#
+        ));
+        assert!(!intent_text_is_read_only("no route here"));
+        assert!(!intent_text_is_read_only(r#"{"route":"#));
     }
 
     #[test]

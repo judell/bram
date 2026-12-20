@@ -352,6 +352,22 @@ when `rootConversationId` is present and differs from `conversationId`. An
 older agy without that field, and an OpenCode lookup that fails or times out,
 are judged as a main session, so for them the rule does not apply; the
 OpenCode failure is breadcrumbed (`identity=unknown` in `hook-events.log`).
+Codex (seen on codex-cli 0.179.0) sends `agent_id` on a child's `apply_patch`
+(`docs/agent-specimens/codex/hooks/PreToolUse.child-edit.json`); the main
+session's call has none. `codex_decision` reads it ahead of its branches
+(`codex_subagent_verdict`), for `apply_patch` (every target, including a move's
+destination and a delete), `Bash` and `mcp__*`. OpenCode's `patch` is judged by
+that same branch. A child's shell call carries it too (same version); its MCP
+calls haven't been captured.
+
+**A subagent's write to `.worklist-intent.json` is a lifecycle call.** Codex and
+Antigravity make lifecycle calls through that file, so every provider's
+`write` / `edit` / shell write / `apply_patch` / MCP write of it by a child is
+refused with `reason=subagent-lifecycle-call`, before the lifecycle-channel
+allow. The file also carries read-only routes, so the write is allowed when its
+text names only `search`, `search-doc` or `worklist-will-commit`
+(`intent_text_is_read_only`); an Edit fragment or a command that doesn't show
+the route is refused. Same inline-text limit as above: a script file hides it.
 
 **The grant does not encode every policy distinction.** Both Start and
 Commit use kind `approved`; only apply-and-commit adds `commitToo`.

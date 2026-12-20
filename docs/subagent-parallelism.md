@@ -71,6 +71,61 @@ Why not standardize on one boundary adapter today?
   that adapter toward automatic release and per-item narrowing rather than
   treating manual hand-back as permanent.
 
+## Before Start: shaping a batch
+
+Items that declare the same file can't start together. Splitting the
+batch into items that can is partly mechanical and partly judgement.
+**Bram computes the facts and enforces the result. The agent judges the
+part in between, and the user approves it.** The release side below works
+the same way: Claude and OpenCode release on evidence, and Codex and
+Antigravity parents judge that every writer has exited.
+
+**What Bram does.** When two or more ticked, unstarted items declare the
+same file, the [gate bar](../app/tools/components/WorklistGateBar.xmlui)
+refuses to start them together and shows "Recommended: Restructure for
+parallel execution" (`__bramReshapeShown`). **Why?** lists each shared
+file and the items that declare it. **Do recommended** (`__bramReshapeSend`)
+sends one message to exactly those items, and the message starts nothing.
+After the user approves the reshaped batch, the host holds each item's
+files, stages only declared files at commit, and releases.
+
+**What the agent judges.** For each shared file, the agent decides:
+
+- whether the items really depend on each other in that file
+- which reshaping fits: one part gets its own file, a shared artifact
+  tolerates the others, or a shared helper becomes its own first item
+- or that reshaping isn't worth it, and the items run in sequence
+
+It edits drafts and `files` only, then posts the start plan. The rules
+are in [Recommending a parallel start](../app/__shell/reference/worklist-mechanics.md#recommending-next-steps).
+
+**"Not worth it" is a real answer.** On 2026-12-20,
+`scope-opencode-usage-limits` (`16e9612d`) and
+`render-context-stack-details` (`2541bb6d`) both edited
+`app/__shell/helpers.js` and ran in sequence. Splitting them would have
+cost a second helpers file and a change to its checker.
+
+**What isn't enforced.** "Never drop a file from `files` that the item
+will edit" is a rule the agent is told. The [guard](../src-tauri/src/guard_policy.rs)
+denies an edit to a file that no proposed or applied item declares. It
+allows an edit to a file that any item on the board declares, even an
+item the turn doesn't address. Two signals follow, and neither blocks: a
+`would-deny` breadcrumb in the hook log when no live authorization covers
+the file (`trace_would_deny_unaddressed`), and an advisory to the agent
+after the edit when the addressed items don't declare it
+(`addressed_advisory_for`). So an item that drops a file still shared
+with another item can edit it, and Bram's only signal is that late
+advisory.
+
+**Where this sits.** Many parallel-agent setups isolate each change in its
+own checkout and merge afterwards. Bram declares, then locks, in one
+working tree. A design where the agent splits one file's hunks between
+items, and Bram checks the split, is held until there is evidence for it:
+[Agent-proposed hunk splitting](decisions/2026-12-20-agent-proposed-hunk-splitting.md).
+
+The files rule and the gate-bar offer belong to the host, so all of this
+is the same for Claude, Codex, OpenCode and Antigravity.
+
 ## How a batch runs
 
 1. **Start independent items together.** In the [host](../src-tauri/src/lib.rs),

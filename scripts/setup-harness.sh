@@ -473,6 +473,18 @@ assert_setup_landed() {
     else
       bad "Antigravity hooks register the guard" "$(head -12 "$dir/.agents/hooks.json" 2>/dev/null)"
     fi
+    if [ "$IS_WINDOWS" = 1 ]; then
+      # The file the Windows command prints when the guard fails must exist
+      # and hold a deny, or a crashed guard lets the tool call through.
+      local agy_deny_file
+      agy_deny_file="$(jq -r '.["bram-worklist-guard"].PreToolUse[0].hooks[0].command | sub("^.* \\|\\| type "; "")' \
+        "$dir/.agents/hooks.json" 2>/dev/null)"
+      if [ -n "$agy_deny_file" ] && grep -q '"decision":"deny"' "$(cygpath -u "$agy_deny_file")" 2>/dev/null; then
+        ok "Antigravity's Windows deny file exists and denies"
+      else
+        bad "Antigravity's Windows deny file exists and denies" "${agy_deny_file:-no deny file in the hook command}"
+      fi
+    fi
     # antigravity-signature-and-conventions: agy loads the conventions as
     # always-on rules, cut in two to fit its 24,000-byte limit, which it
     # enforces by truncating silently. Each slice must fit, and the slices

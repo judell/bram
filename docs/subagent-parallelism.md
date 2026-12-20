@@ -347,7 +347,28 @@ recorded `reason=job-running` for both children and retained the item
 when the parent turn ended. When Alpha reported `Alpha-done`, Bram
 released Alpha and kept Beta's hold. When Beta reported `Beta-done`,
 Bram released the last hold automatically. Both jobs finished normally.
-Child interruption remains untested in this OpenCode scenario.
+
+### Interrupting one OpenCode child
+
+In a second live demo on 2026-12-20, OpenCode 2.4.3 ran two foreground
+commands under the same Worklist item. Bram retained both bindings when
+the parent turn ended. Alpha finished `sleep 12` and Bram released only
+Alpha. A temporary demo plugin then called `api.session.interrupt` with
+Beta's session ID (`ses_d6b7c2343ffeHVUaPVZnH9ZNDb`) while its
+`sleep 87.321` had been running for 13 seconds.
+
+| Time (UTC) | Observation |
+|---|---|
+| 17:33:34.710 | The interrupt call returned. PID 54915 was still visible. |
+| 17:33:34.726–.731 | OpenCode marked the shell job completed and reported a tool failure. |
+| 17:33:34.856–.857 | OpenCode marked Beta cancelled and emitted `session.execution.interrupted` for Beta. |
+| 17:33:34.861 | Bram released Beta's binding, the last one on the item. |
+| 17:33:35.128 | The next process sample showed no matching sleep process and no bindings. |
+
+The hold survived Alpha's completion and cleared after Beta's interruption.
+The samples cannot establish whether the process exited before release.
+This run covered a foreground command. Interrupting a child with a detached
+background job remains unverified.
 
 ### Shared regression checks
 

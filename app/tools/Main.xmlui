@@ -178,6 +178,12 @@
     url="/__agents"
     onError="() => null" />
   <variable name="sessionRoster" value="{window.__bramRosterForSession(footerAgents.value, footerSessions.value, enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider)}" />
+  <!-- The first session list can be empty even after the parent ID is known.
+       Retry on new children, keeping the sessionRoster identity check above.
+       https://www.xmlui.org/docs/reference/components/ChangeListener -->
+  <ChangeListener
+    listenTo="{window.__bramFooterChildKey(footerAgents.value, enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider)}"
+    onDidChange="(c) => { if (c.newValue &amp;&amp; !sessionRoster) footerSessions.refetch(); }" />
   <!-- The selected stream returns to Main when the session changes or its
        agent leaves the visible roster. -->
   <ChangeListener

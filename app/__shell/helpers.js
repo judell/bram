@@ -19357,6 +19357,14 @@ window.__bramRosterForSession = function (roster, sessions, activeProvider) {
   return roster.mainProvider === current.provider && roster.sessionId === current.id ? roster : null;
 };
 
+// Only a change in child membership should trigger the extra session lookup.
+// Keep the session list out of this key so the refetch cannot trigger itself.
+window.__bramFooterChildKey = function (roster, activeProvider) {
+  if (!roster || !roster.sessionId || !roster.mainProvider || !roster.agents || !roster.agents.length) return "";
+  if (activeProvider && roster.mainProvider !== activeProvider) return "";
+  return JSON.stringify([roster.mainProvider, roster.sessionId, roster.agents.map(function (a) { return a.agentId; }).sort()]);
+};
+
 window.__bramVisibleFooterAgents = function (roster, dismissed) {
   var agents = (roster && roster.agents) || [];
   if (!dismissed || !dismissed.length) return agents;

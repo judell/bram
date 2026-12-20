@@ -87,6 +87,8 @@ command-line overrides, so no hook block was written to any config file.
 | `PostToolUse.json` | `tool_response` is a plain string (`"hello-specimen\n"`). |
 | `PostToolUse-sandbox-denied.json` | Same event for the sandboxed attempt that failed: `"/bin/bash: specimen.txt: Operation not permitted\n"`. A failed command still fires `PostToolUse`. |
 | `PreToolUse-apply_patch.json` | `tool_name: "apply_patch"`; `tool_input` is `{"command": "*** Begin Patch\n*** Add File: <abs path>\n+hello-patch\n*** End Patch"}`: the patch text sits under the key `command`, with **absolute paths** in the file headers. Bram's guard matcher covers it. |
+| `PreToolUse.main-edit.json` | codex-cli 0.179.0, 2026-12-19, `codex exec`. The **main** session's `apply_patch` call (`Add File: main.txt`). Keys: `session_id, turn_id, transcript_path, cwd, hook_event_name, model, permission_mode, tool_name, tool_input, tool_use_id, tool_target_is_remote`. **No `agent_id`/`agent_type`.** |
+| `PreToolUse.child-edit.json` | Same run: a **subagent's** `apply_patch` call (`Add File: child.txt`). Same keys **plus `agent_id` and `agent_type: "default"`**. `agent_id` equals the `agent_id` of that run's `SubagentStart`/`SubagentStop`; `session_id` is the parent's; `transcript_path` is the child's own rollout; `turn_id` equals the `SubagentStart` `turn_id`. |
 | `PostToolUse-apply_patch.json` | Same `tool_input`; `tool_response` is a plain string `"Exit code: 0\nWall time: 0.1 seconds\nOutput:\nSuccess. Updated the following files:\nA <abs path>\n"` (`A`/`M`/`D` per file). `tool_use_id` is `exec-...`, like Bash. |
 | `PermissionRequest-apply_patch.json` | Raised only under `-a on-request -s read-only`. `tool_input` is the same `{command: <patch>}`; unlike the Bash request it has **no `description`**. |
 | `SessionStart-resume.json` | `source: "resume"`, `session_id` is the **same id** as the resumed session. Fired with the first message after resume, not when the resumed transcript is shown. |
@@ -213,6 +215,7 @@ The model did not retry. The failure arrives as a normal `PostToolUse`.
   `send_message`, `interrupt_agent`, `list_agents` and `wait_agent`, and nothing in
   a rollout marks a child done. `interrupt_agent` on a completed child left only a
   parent `SubAgentActivity` with `kind:"interrupted"`.
+- **Does a child's own tool call say it is a subagent?** Yes (codex-cli 0.179.0, 2026-12-19, `codex exec -s workspace-write`, hooks passed with `-c`, `--dangerously-bypass-hook-trust`): the child's `PreToolUse` carries top-level `agent_id` (and `agent_type`), matching its `SubagentStart`; the main session's `PreToolUse` has neither field. Both files really appeared (`main.txt`, `child.txt`). Specimens: `hooks/PreToolUse.main-edit.json`, `hooks/PreToolUse.child-edit.json`.
 - **The fork:** a child's rollout has a second `session_meta` (the parent's) and
   replays the parent's history, up to a developer message starting `You are now a
   newly spawned child agent`.

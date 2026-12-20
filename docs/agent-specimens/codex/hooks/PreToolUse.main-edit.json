@@ -1,0 +1,15 @@
+{
+ "session_id": "01a29171-03e2-7642-9293-6bf115840802",
+ "turn_id": "01a29171-06e0-7801-8c87-213e9503ce6b",
+ "transcript_path": "~/.codex/sessions/2026/12/19/rollout-2026-12-19T19-13-52-01a29171-03e2-7642-9293-6bf115840802.jsonl",
+ "cwd": "<workspace>",
+ "hook_event_name": "PreToolUse",
+ "model": "gpt-6.2-astra",
+ "permission_mode": "default",
+ "tool_name": "apply_patch",
+ "tool_input": {
+  "command": "*** Begin Patch\n*** Add File: main.txt\n+main\n*** End Patch"
+ },
+ "tool_use_id": "exec-8fd57540-820b-42a4-bf38-1c224192000b",
+ "tool_target_is_remote": false
+}

@@ -459,11 +459,13 @@ assert_setup_landed() {
     # The command wraps the guard so that no decision (an older guard that
     # doesn't know the hook) becomes a deny; agy lets empty output through.
     # Mirrors antigravity_guard_command (src-tauri/src/lib.rs): on Windows the
-    # command is the bare `<exe> guard antigravity-worklist`, with no deny wrapper.
+    # command is `<exe> guard antigravity-worklist || type <deny file>`, so the
+    # deny is in the file Setup writes, not inline.
     local agy_deny='and (.hooks[0].command | contains("\"decision\":\"deny\""))'
-    [ "$IS_WINDOWS" = 1 ] && agy_deny='and (.hooks[0].command | contains("\"decision\":\"deny\"") | not)'
+    [ "$IS_WINDOWS" = 1 ] && agy_deny='and (.hooks[0].command | contains("\"decision\":\"deny\"") | not)
+                and (.hooks[0].command | contains(" || type "))'
     if jq -e ".[\"bram-worklist-guard\"].PreToolUse[0]
-              | (.matcher == \"^(write_file|edit_file|run_command|call_mcp_tool)\$\")
+              | (.matcher == \"^(write_file|edit_file|run_command|call_mcp_tool|invoke_subagent|send_message)\$\")
                 and (.hooks[0].command | contains(\"guard antigravity-worklist\"))
                 $agy_deny" \
          "$dir/.agents/hooks.json" > /dev/null 2>&1; then

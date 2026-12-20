@@ -22651,7 +22651,9 @@ window.__bramCompanionText = function (view, key, extra) {
     var cmd = lv.command;
     if (!cmd) return "The repo names no launch command, so there's nothing to run. A repo sets one in `.bram.json` as `launch.run`.";
     var stop = lv.stopCommand;
-    var last = window.__bramLaunchRunText(lv, "line").replace(/ Change it in Settings\.$/, "");
+    // issue-509: "Output goes to `log`." already precedes this, so a failed
+    // run's line drops its own naming of the log.
+    var last = window.__bramLaunchRunText(lv, "line").replace(/ Change it in Settings\.$/, "").replace(/; the output is in `[^`]*`\.$/, ".");
     return "Runs `" + cmd + "` from the project folder each time Bram opens, typically to start the app's back end. Bram doesn't wait for it, and doesn't stop it when Bram quits.\n\n" +
       (stop ? "Turning this off runs `" + stop + "` to stop what it started." : "Turning this off stops future runs, but not what's already running: the repo names no stop command.") +
       "\n\nTurning it on also allows the command on this computer and runs it now. A repo's command that hasn't been allowed here yet is asked about once, with a banner; **Don't allow** turns this off.\n\n" +
@@ -22905,6 +22907,21 @@ window.__bramLaunchRunText = function (view, key) {
     if (run && run.state === "running") last = what === "stop" ? " Stopping now." : " Running now.";
     else if (run && run.state === "exited") last = " Last " + what + " exited " + run.code + ".";
     else if (run && run.state === "failed") last = " Last " + what + " didn't start.";
+    // issue-509-failed-launch-run-shows-output: a failed run shows its last
+    // output and an action a person can take, not "Change it in Settings".
+    var failed = !!run && (run.state === "failed" || (run.state === "exited" && run.code !== 0));
+    if (failed) {
+      var said = String(run.state === "failed" ? (run.error || run.lastLine || "") : (run.lastLine || "")).trim();
+      if (said.length > 160) said = said.slice(0, 160).replace(/\s+$/, "") + "\u2026";
+      // The quote's own closing punctuation ends the sentence.
+      if (said) last += " It said: \"" + said + "\"" + (/[.!?\u2026]$/.test(said) ? "" : ".");
+      var root = String(v.projectRoot || "");
+      var winRoot = /^[A-Za-z]:[\\/]/.test(root) || root.indexOf("\\") >= 0;
+      if (winRoot && (cmd.indexOf("./") === 0 || /\.sh$/.test(cmd))) {
+        last += " Bram runs launch commands with `cmd` on Windows, which can't run a shell script.";
+      }
+      return "Runs " + cmd + " at each launch: " + verdict + "." + last + " Ask the agent why it failed; the output is in `" + (v.logPath || ".bram/bram-traces/launch-run.log") + "`.";
+    }
     return "Runs " + cmd + " at each launch: " + verdict + "." + last + " Change it in Settings.";
   }
   return "";

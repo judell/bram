@@ -26535,6 +26535,7 @@ mod worklist_wait_tests {
         assert!(release_reason_is_subagent_end("stop"));
         assert!(release_reason_is_subagent_end("task-stopped"));
         assert!(release_reason_is_subagent_end("parent-complete"));
+        assert!(release_reason_is_subagent_end("agent-died"));
         assert!(!release_reason_is_subagent_end("manual"));
     }
 
@@ -57899,6 +57900,25 @@ fn st_subagent_finished(jsonl_path: &Path) -> bool {
     false
 }
 
+// issue-528: a subagent that dies on an API error (429 usage limit, ...)
+// never reports SubagentStop. Claude Code ends its transcript with an
+// assistant record carrying `isApiErrorMessage: true`. A resumed agent
+// appends later records, so only the LAST assistant record counts.
+fn st_subagent_died_on_api_error(jsonl_path: &Path) -> bool {
+    let Some(tail) = st_read_tail(jsonl_path, 64 * 1024) else {
+        return false;
+    };
+    for line in tail.lines().rev() {
+        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if r.get("type").and_then(|v| v.as_str()) == Some("assistant") {
+            return r.get("isApiErrorMessage").and_then(|v| v.as_bool()) == Some(true);
+        }
+    }
+    false
+}
+
 // issue-244: the tail heuristic above can misreport `finished` — a subagent
 // whose last visible content is a bare text block reads as finished even
 // when it is actually paused awaiting ITS OWN background work (a nested
@@ -85771,6 +85791,12 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
             ),
         );
     }
+    // issue-528: only Claude Code's subagent transcripts carry the
+    // `isApiErrorMessage` record; Codex and Antigravity hold no automatic
+    // bindings, and OpenCode releases on its child's execution.failed event.
+    if provider == JsonlCompletionProvider::Claude {
+        delegated_release_dead_agents(app);
+    }
     clear_inflight_claim_sentinel(app, &claimed_ids, "turn-end");
     set_pending_agents(None);
 }
@@ -86686,6 +86712,38 @@ fn release_locked(
     released.len()
 }
 
+// issue-528: the bindings whose subagent transcript ends in an API-error
+// record. Such an agent is gone but never sent SubagentStop.
+fn delegated_dead_agents(sessions_dir: &Path, bindings: &DelegatedBindings) -> Vec<String> {
+    bindings
+        .bindings
+        .iter()
+        .filter(|(agent, b)| {
+            !b.session_id.is_empty()
+                && session_id_is_safe(&b.session_id)
+                && delegated_subagent_file(sessions_dir, agent, b)
+                    .is_some_and(|f| st_subagent_died_on_api_error(&f.jsonl_path))
+        })
+        .map(|(agent, _)| agent.clone())
+        .collect()
+}
+
+// Run at turn end, before the claim retires and keeps held ids, never on a
+// timer: a merely quiet agent is not evidence of death.
+fn delegated_release_dead_agents<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let bindings = read_delegated_bindings(app);
+    if bindings.bindings.is_empty() {
+        return;
+    }
+    let Ok(lookup) = claude_sessions_dir_lookup(app) else {
+        return;
+    };
+    let dead = delegated_dead_agents(&lookup.chosen, &bindings);
+    if !dead.is_empty() {
+        delegated_release(app, ReleaseScope::Agents(&dead), "agent-died");
+    }
+}
+
 fn delegated_release<R: tauri::Runtime>(
     app: &AppHandle<R>,
     scope: ReleaseScope,
@@ -86725,7 +86783,10 @@ fn ids_no_longer_bound(before: &[String], after: &[String]) -> Vec<String> {
 // through here (delegated_release_all_and_clear): a gone session has no
 // agent to use the window, and startup clears the wait itself.
 fn release_reason_is_subagent_end(reason: &str) -> bool {
-    matches!(reason, "stop" | "task-stopped" | "parent-complete")
+    matches!(
+        reason,
+        "stop" | "task-stopped" | "parent-complete" | "agent-died"
+    )
 }
 
 // authorization-outlasts-declared-wait: the last subagent bound to `freed`
@@ -88693,6 +88754,44 @@ mod delegated_binding_tests {
             ..Default::default()
         };
         (root, b)
+    }
+
+    // The last record of the transcript in issue #528, text trimmed.
+    const API_ERROR_RECORD: &str = r#"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","message":{"stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your limit"}]}}"#;
+    const TOOL_USE_RECORD: &str = r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use","id":"t1","name":"Bash","input":{}}]}}"#;
+    const RESUMED_RECORD: &str = r#"{"type":"assistant","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"back"}]}}"#;
+
+    fn died_after(name: &str, records: &[&str]) -> (bool, Vec<String>) {
+        let (root, b) = narrow_fixture(name, "d", "{}");
+        let file = delegated_subagent_file(&root, "X", &b).unwrap();
+        std::fs::write(&file.jsonl_path, records.join("\n") + "\n").unwrap();
+        let mut bindings = DelegatedBindings::default();
+        bindings.bindings.insert("X".to_string(), b);
+        let dead = delegated_dead_agents(&root, &bindings);
+        let died = st_subagent_died_on_api_error(&file.jsonl_path);
+        let _ = std::fs::remove_dir_all(&root);
+        (died, dead)
+    }
+
+    #[test]
+    fn api_error_record_reads_as_died_and_releases() {
+        let (died, dead) = died_after("died", &[TOOL_USE_RECORD, API_ERROR_RECORD]);
+        assert!(died);
+        assert_eq!(dead, s(&["X"]));
+    }
+
+    #[test]
+    fn pending_tool_use_is_not_died() {
+        let (died, dead) = died_after("tool", &[API_ERROR_RECORD, TOOL_USE_RECORD]);
+        assert!(!died);
+        assert!(dead.is_empty());
+    }
+
+    #[test]
+    fn resumed_agent_after_an_error_record_is_not_died() {
+        let (died, dead) = died_after("resumed", &[API_ERROR_RECORD, RESUMED_RECORD]);
+        assert!(!died);
+        assert!(dead.is_empty());
     }
 
     #[test]

@@ -1676,3 +1676,22 @@ fn antigravity_transcript_prefers_the_full_file_then_its_chunks() {
     assert_eq!(antigravity_transcript(&dir, "missing"), None);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// opencode-replies-from-session-part: 2.4.3 keeps the blocks in
+// `session_part`; the records carry them in `content` all the same.
+#[test]
+fn opencode_parts_fill_an_empty_content() {
+    let conn = rusqlite::Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE session_message (id text, session_id text, type text, seq integer, time_created integer, time_updated integer, data text);
+         CREATE TABLE session_part (message_id text, session_id text, ordinal integer, type text, data text);
+         INSERT INTO session_message VALUES ('m1','s','assistant',1,0,0,'{\"time\":{\"created\":1},\"content\":[]}');
+         INSERT INTO session_part VALUES ('m1','s',1,'text','{\"type\":\"text\",\"text\":\"b\"}');
+         INSERT INTO session_part VALUES ('m1','s',0,'text','{\"type\":\"text\",\"text\":\"a\"}');",
+    )
+    .unwrap();
+    let text = opencode_records(&conn, "s").unwrap();
+    let rec: serde_json::Value = serde_json::from_str(text.lines().next().unwrap()).unwrap();
+    assert_eq!(rec["data"]["content"][0]["text"], "a");
+    assert_eq!(rec["data"]["content"][1]["text"], "b");
+}

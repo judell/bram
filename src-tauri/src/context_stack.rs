@@ -655,6 +655,9 @@ pub fn opencode_records(conn: &rusqlite::Connection, sid: &str) -> Result<String
             &mut out,
         );
     }
+    // opencode-replies-from-session-part: 2.4.3 keeps an assistant message's
+    // blocks in `session_part`; the shared reader fills them into `content`.
+    let (parts, _) = crate::opencode_session_parts(conn, sid);
     let mut stmt = conn
         .prepare(
             "SELECT id, type, seq, data FROM session_message WHERE session_id = ?1 ORDER BY seq",
@@ -671,7 +674,8 @@ pub fn opencode_records(conn: &rusqlite::Connection, sid: &str) -> Result<String
         })
         .map_err(|e| e.to_string())?;
     for (id, kind, seq, data) in rows.flatten() {
-        let data = serde_json::from_str(&data).unwrap_or(Value::Null);
+        let mut data = serde_json::from_str(&data).unwrap_or(Value::Null);
+        crate::opencode_fill_content(&mut data, &id, &parts);
         line(
             &OpenCodeRecord {
                 kind,

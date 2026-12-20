@@ -101,6 +101,19 @@ rejected prompt, a form, and a session that never finished), with `time_idle`.
 Sessions made with `--standalone` land in the same database as the
 background service's.
 
+**2.4.3 moved the content out of the row (checked 2026-12-19, this
+machine's `opencode.db`).** An assistant row's `data.content` is `[]`;
+its blocks are rows of `session_part` (`message_id`, `session_id`,
+`ordinal`, `type`, `call_id`, `time_created`, `time_updated`, `data`;
+primary key `(message_id, ordinal)`), each `data` the same block JSON the
+row used to hold (`{type:"text"|"reasoning"|"tool", …}`). A failed tool's
+`state` is `{status:"error", input, error:{type, message}}`. All 109
+assistant rows from 2.4.3 had parts and none had both; user rows have no
+parts. Parts' `time_updated` never passed the row's `time.completed`
+(222 parts, latest 12 ms before). **2.1.4's shape is still read:** the
+row's own `content` when it has any, else its parts, and a database
+without `session_part` gives none.
+
 ## Plugin events (`hooks/`)
 
 Bram's integration is the project plugin `.opencode/plugins/bram.js`

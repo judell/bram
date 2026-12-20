@@ -29196,14 +29196,17 @@ mod footer_model_provider_tests {
     fn main_provider_labels_each_providers_session_path() {
         let claude = Path::new("/home/me/.claude/projects/-home-me-bram/a.jsonl");
         let codex = Path::new("/home/me/.codex/sessions/2026/11/02/rollout-x.jsonl");
-        let opencode = Path::new("/cache/opencode-sessions/-home-me-bram/ses_1.jsonl");
+        let opencode = Path::new("/cache")
+            .join(crate::OPENCODE_EXPORT_DIR)
+            .join("-home-me-bram")
+            .join("ses_1.jsonl");
         let agy = Path::new("/cache")
             .join(ANTIGRAVITY_EXPORT_DIR)
             .join("-home-me-bram")
             .join("3c7851eb.jsonl");
         assert_eq!(projected_turns_provider_label(claude), "claude");
         assert_eq!(projected_turns_provider_label(codex), "codex");
-        assert_eq!(projected_turns_provider_label(opencode), "opencode");
+        assert_eq!(projected_turns_provider_label(&opencode), "opencode");
         assert_eq!(projected_turns_provider_label(&agy), "antigravity");
     }
 }
@@ -39642,9 +39645,27 @@ fn opencode_export_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf,
     let abs = strip_unc_prefix(root.canonicalize().map_err(|e| e.to_string())?);
     let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     Ok(cache_dir
-        .join("opencode-sessions")
+        .join(OPENCODE_EXPORT_DIR)
         .join(encode_path_for_filename(&abs)))
 }
+
+// opencode-replies-from-session-part: exports written before the reader knew
+// `session_part` have empty replies. `dir` is this project's current folder.
+fn retire_stale_opencode_exports(dir: &Path) {
+    let (Some(project), Some(cache)) = (dir.file_name(), dir.parent().and_then(|p| p.parent()))
+    else {
+        return;
+    };
+    let stale = cache.join(OPENCODE_RETIRED_EXPORT_DIR).join(project);
+    if stale.exists() {
+        let _ = std::fs::remove_dir_all(&stale);
+    }
+}
+
+// opencode-replies-from-session-part: raise the suffix when the projection
+// changes, as for ANTIGRAVITY_EXPORT_DIR. v2: replies read from `session_part`.
+const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v2";
+const OPENCODE_RETIRED_EXPORT_DIR: &str = "opencode-sessions";
 
 fn opencode_directory_spellings(canonical: &str, raw: &str) -> [String; 4] {
     let normalized = |path: &str| {
@@ -39810,12 +39831,66 @@ fn opencode_tool_as_claude(name: &str, input: &serde_json::Value) -> (String, se
     }
 }
 
-// One OpenCode session as Claude-shaped JSONL lines.
+// opencode-replies-from-session-part: OpenCode 2.4.3 keeps an assistant
+// message's blocks in `session_part` (one row per block, `data` the block's
+// JSON) and leaves the row's `content` as `[]`; 2.1.4 kept them in the row
+// and has no such table. One query reads a session's parts, grouped by
+// message in `ordinal` order; a missing table is an empty map, so the old
+// shape needs no version check. Returns the map and the unparseable count.
+pub(crate) fn opencode_session_parts(
+    conn: &rusqlite::Connection,
+    sid: &str,
+) -> (HashMap<String, Vec<serde_json::Value>>, usize) {
+    let mut parts: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    let mut skipped = 0usize;
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT message_id, data FROM session_part WHERE session_id = ?1 \
+         ORDER BY message_id, ordinal",
+    ) else {
+        return (parts, skipped);
+    };
+    let Ok(rows) = stmt.query_map(rusqlite::params![sid], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return (parts, skipped);
+    };
+    for (message_id, data) in rows.flatten() {
+        match serde_json::from_str(&data) {
+            Ok(block) => parts.entry(message_id).or_default().push(block),
+            Err(_) => skipped += 1,
+        }
+    }
+    (parts, skipped)
+}
+
+// The message's blocks: its own `content` when it has any, else its parts.
+// Fills `d["content"]` so readers of the row's shape work unchanged.
+pub(crate) fn opencode_fill_content(
+    d: &mut serde_json::Value,
+    id: &str,
+    parts: &HashMap<String, Vec<serde_json::Value>>,
+) {
+    let has_own = d
+        .get("content")
+        .and_then(|v| v.as_array())
+        .is_some_and(|a| !a.is_empty());
+    if has_own {
+        return;
+    }
+    if let (Some(blocks), Some(obj)) = (parts.get(id), d.as_object_mut()) {
+        obj.insert("content".into(), serde_json::Value::Array(blocks.clone()));
+    }
+}
+
+// One OpenCode session as Claude-shaped JSONL lines. Returns the text, the
+// count of skipped records, and the count of completed replies with no
+// content in the row or in `session_part` (a failed one, `finish: "error"`,
+// is expected to have none).
 fn opencode_session_jsonl(
     conn: &rusqlite::Connection,
     sid: &str,
     title: &str,
-) -> Result<(String, usize), String> {
+) -> Result<(String, usize, usize), String> {
     let mut stmt = conn
         .prepare("SELECT id, type, data FROM session_message WHERE session_id = ?1 ORDER BY seq")
         .map_err(|e| e.to_string())?;
@@ -39830,11 +39905,12 @@ fn opencode_session_jsonl(
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+    let (parts, mut skipped) = opencode_session_parts(conn, sid);
+    let mut empty = 0usize;
     let mut lines: Vec<serde_json::Value> = Vec::new();
-    let mut skipped = 0usize;
     let mut last_assistant: Option<usize> = None;
     for (id, kind, data) in rows {
-        let Ok(d) = serde_json::from_str::<serde_json::Value>(&data) else {
+        let Ok(mut d) = serde_json::from_str::<serde_json::Value>(&data) else {
             skipped += 1;
             continue;
         };
@@ -39857,6 +39933,14 @@ fn opencode_session_jsonl(
                 // and the export must only grow; it is picked up once done.
                 if d.pointer("/time/completed").is_none() {
                     continue;
+                }
+                opencode_fill_content(&mut d, &id, &parts);
+                let no_content = d
+                    .get("content")
+                    .and_then(|v| v.as_array())
+                    .is_none_or(|a| a.is_empty());
+                if no_content && d.get("finish").and_then(|v| v.as_str()) != Some("error") {
+                    empty += 1;
                 }
                 let mut content: Vec<serde_json::Value> = Vec::new();
                 let mut results: Vec<serde_json::Value> = Vec::new();
@@ -39948,7 +40032,7 @@ fn opencode_session_jsonl(
         );
         out.push('\n');
     }
-    Ok((out, skipped))
+    Ok((out, skipped, empty))
 }
 
 // Write (or refresh) a session's export when OpenCode has changed it since.
@@ -39975,7 +40059,7 @@ fn opencode_export_session<R: tauri::Runtime>(
     if current {
         return Some(path);
     }
-    let (text, skipped) = match opencode_session_jsonl(conn, sid, title) {
+    let (text, skipped, empty) = match opencode_session_jsonl(conn, sid, title) {
         Ok(v) => v,
         Err(e) => {
             if bram_trace_enabled() {
@@ -39998,10 +40082,11 @@ fn opencode_export_session<R: tauri::Runtime>(
             app,
             "opencode-sessions",
             &format!(
-                "op=export session={} bytes={} skipped={}",
+                "op=export session={} bytes={} skipped={} empty={}",
                 sid,
                 text.len(),
-                skipped
+                skipped,
+                empty
             ),
         );
     }
@@ -40016,6 +40101,7 @@ fn discover_opencode_sessions<R: tauri::Runtime>(
         return Ok(Vec::new());
     };
     let dir = opencode_export_dir(app)?;
+    retire_stale_opencode_exports(&dir);
     let mut sessions = Vec::new();
     for (sid, title, updated_ms) in opencode_project_session_rows(app, &conn, limit) {
         let Some(path) = opencode_export_session(app, &conn, &dir, &sid, &title, updated_ms) else {
@@ -42411,7 +42497,9 @@ mod opencode_export_tests {
 
     #[test]
     fn exports_a_session_in_claudes_record_shape() {
-        let (text, skipped) = opencode_session_jsonl(&db(), "ses_a", "Notes test").unwrap();
+        // This database has no `session_part` table: the 2.1.4 shape.
+        let (text, skipped, empty) = opencode_session_jsonl(&db(), "ses_a", "Notes test").unwrap();
+        assert_eq!(empty, 0);
         let lines: Vec<serde_json::Value> = text
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -42447,6 +42535,78 @@ mod opencode_export_tests {
             roles.contains(&"user") && roles.contains(&"assistant"),
             "roles: {roles:?}"
         );
+    }
+
+    // opencode-replies-from-session-part: the 2.4.3 shape, content in
+    // `session_part`, inserted out of order, with a failed tool call, a part
+    // that doesn't parse, an unfinished-content reply and a failed reply.
+    #[test]
+    fn replies_come_from_session_part_in_ordinal_order() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);
+             CREATE TABLE session_part (message_id TEXT, session_id TEXT, ordinal INTEGER, type TEXT, data TEXT);",
+        )
+        .unwrap();
+        let done = r#"{"time":{"created":1,"completed":2},"content":[]"#;
+        for (id, seq, data) in [
+            ("m1", 1, format!("{done}}}")),
+            ("m2", 2, format!("{done}}}")),
+            ("m3", 3, format!("{done},\"finish\":\"error\"}}")),
+            ("m4", 4, format!("{done}}}")),
+        ] {
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1, 'ses_p', 'assistant', ?2, ?3)",
+                rusqlite::params![id, seq, data],
+            )
+            .unwrap();
+        }
+        for (mid, ordinal, data) in [
+            ("m1", 1, r#"{"type":"text","text":"second"}"#),
+            ("m1", 0, r#"{"type":"reasoning","text":"first"}"#),
+            ("m1", 2, "not json"),
+            (
+                "m2",
+                0,
+                r#"{"type":"tool","id":"c1","name":"bash","state":{"status":"error","input":{"command":"x"},"error":{"type":"aborted","message":"interrupted"}}}"#,
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO session_part VALUES (?1, 'ses_p', ?2, 'x', ?3)",
+                rusqlite::params![mid, ordinal, data],
+            )
+            .unwrap();
+        }
+        let (text, skipped, empty) = opencode_session_jsonl(&conn, "ses_p", "").unwrap();
+        let lines: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let c = &lines[0]["message"]["content"];
+        assert_eq!(c[0]["thinking"], "first");
+        assert_eq!(c[1]["text"], "second");
+        assert_eq!(skipped, 1, "the unparseable part");
+        assert_eq!(lines[1]["message"]["content"][0]["name"], "Bash");
+        let r = &lines[2]["message"]["content"][0];
+        assert_eq!(
+            (r["is_error"].clone(), r["content"].clone()),
+            (true.into(), "interrupted".into())
+        );
+        assert_eq!(empty, 1, "m4 is empty; m3's error finish is not counted");
+    }
+
+    #[test]
+    fn only_this_projects_old_exports_are_retired() {
+        let cache = std::env::temp_dir().join(format!("bram-oc-retire-{}", uuid::Uuid::new_v4()));
+        for d in ["opencode-sessions/a", "opencode-sessions/b"] {
+            std::fs::create_dir_all(cache.join(d)).unwrap();
+        }
+        let current = cache.join(super::OPENCODE_EXPORT_DIR).join("a");
+        std::fs::create_dir_all(&current).unwrap();
+        super::retire_stale_opencode_exports(&current);
+        assert!(!cache.join("opencode-sessions/a").exists());
+        assert!(cache.join("opencode-sessions/b").exists() && current.exists());
+        let _ = std::fs::remove_dir_all(&cache);
     }
 
     #[test]
@@ -67470,7 +67630,7 @@ fn projected_turns_provider_label(path: &Path) -> &'static str {
         "codex"
     } else if path
         .components()
-        .any(|c| c.as_os_str() == "opencode-sessions")
+        .any(|c| c.as_os_str() == OPENCODE_EXPORT_DIR)
     {
         // opencode-sessions-browser: Bram's export of an OpenCode session.
         "opencode"

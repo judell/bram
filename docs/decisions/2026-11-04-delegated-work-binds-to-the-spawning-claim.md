@@ -1,6 +1,6 @@
 # Delegated work binds to the claim it was spawned under, and is released only on evidence
 
-Status: decided 2026-11-04 · revisit when one turn routinely sends different subagents to different items, or when another provider offers subagent start and stop evidence
+Status: decided 2026-11-04 · reopened 2026-12-19 for other providers, pending a live OpenCode run
 
 **Question:** when the orchestrator hands an item's work to a subagent, how does the host know which items the subagent is working on, and when the subagent is done? Today it knows neither. The main claim retires when the orchestrator's turn ends, so the rows' Commit and Drop re-enable while the subagent is still editing, and the subagent's lines are credited to no item.
 
@@ -49,4 +49,19 @@ Status: decided 2026-11-04 · revisit when one turn routinely sends different su
 **What it doesn't change:** line credit is by claim interval, and the claim holds the union of live bindings. While two narrowed subagents run at once, each one's lines still credit both items. Credit tightens only as bindings release.
 
 **Still rejected:** the declare route. Naming the item in the description or brief is the same information without a call to forget: forgetting it falls back to the whole claim, which errs safe.
+
+## Amendment, 2026-12-19: reopened for other providers
+
+**The revisit trigger fired.** Research found that OpenCode records start and stop evidence for its subagents. Claude-only binding stays in force until a live run shows how OpenCode behaves.
+
+**Agreed order:** record a live OpenCode subagent run, and give the guard a child's identity. Binding waits for the run. The design for OpenCode isn't settled.
+
+**Evidence:**
+
+- OpenCode 2.4.3 runs subagents in the background and records `parent_id`, `idle_outcome` and a `job` table. This is from research; no live child was run.
+- `opencode_turn_ended` (`src-tauri/src/lib.rs`) clears the claim when the parent's turn ends (checked in code).
+- `opencode_policy_payload` (`src-tauri/src/guard.rs`) drops the child's session id (checked in code).
+- `antigravity_policy_payload`, in the same file, drops `conversationId` the same way (checked in code). A subagent there runs under a conversation id of its own.
+
+**Rejected:** telling OpenCode agents to delegate first. **Commit** and **Drop** could reopen while a child is still editing.
 

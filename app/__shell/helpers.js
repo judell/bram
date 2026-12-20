@@ -4116,8 +4116,10 @@ window.__bramShowSequenceButton = function (board, sel) {
 // line if it's showing, else the take line if that's showing, else a row of
 // its own; "" when the button isn't shown at all. Each row's `when` asks for
 // its own slot, so exactly one draws it.
-window.__bramNextMoveSlot = function (board, sel, claim, pred) {
+window.__bramNextMoveSlot = function (board, sel, claim, pred, reshapeDismissed) {
   if (!window.__bramShowSequenceButton(board, sel)) return "";
+  // offer-parallel-reshape-on-selection: one choice at a time.
+  if (window.__bramReshapeOffer(board, sel, claim, reshapeDismissed)) return "";
   if (window.__bramStartConsequence(board && board.items, sel, claim)) return "consequence";
   if (window.__bramSelectionTakeLine(pred, sel, board)) return "take";
   return "own";
@@ -4268,6 +4270,118 @@ window.__bramDismissPlan = function () {
       body: JSON.stringify({ steps: [] }),
     })
     .catch(function () {});
+};
+
+// offer-parallel-reshape-on-selection: ticked proposals that declare the same
+// files can't start together, and the reshaping that would let them was
+// offered only when the user asked "What's my next move?". The gate bar now
+// offers it from the board alone. The files two or more ticked items declare,
+// each with those items: [{ path, ids }]. A directory covers what is under it,
+// as in __bramSharedFilesBlock.
+window.__bramReshapeShares = function (sel, items) {
+  var ids = sel || [];
+  var files = {};
+  (items || []).forEach(function (it) {
+    if (it && ids.indexOf(it.id) !== -1) files[it.id] = window.__bramDeclaredFiles(it);
+  });
+  var byPath = {};
+  for (var i = 0; i < ids.length; i++) {
+    for (var j = i + 1; j < ids.length; j++) {
+      (files[ids[i]] || []).forEach(function (x) {
+        (files[ids[j]] || []).forEach(function (y) {
+          var hit = window.__bramDeclaredCovers(x, y) ? y : (window.__bramDeclaredCovers(y, x) ? x : "");
+          if (!hit) return;
+          var at = byPath[hit] || (byPath[hit] = []);
+          [ids[i], ids[j]].forEach(function (id) { if (at.indexOf(id) === -1) at.push(id); });
+        });
+      });
+    }
+  }
+  return Object.keys(byPath).sort().map(function (p) { return { path: p, ids: byPath[p] }; });
+};
+// The offer for this selection, or null: two or more ticked items, every one
+// an unstarted proposal, at least two sharing a declared file. It steps aside
+// for a plan that answers the selection, for an item held by started or
+// delegated work (the gate's own line says the way out), and for a selection
+// whose offer was sent or dismissed (`dismissed` is that offer's key; a
+// changed selection or changed files make a new key, so the offer returns).
+window.__bramReshapeOffer = function (board, sel, claim, dismissed) {
+  var ids = (sel || []).slice();
+  var items = (board && board.items) || [];
+  if (ids.length < 2) return null;
+  if (window.__bramPlanVisible(board, sel)) return null;
+  if (window.__bramDelegatedBlocker(claim, sel)) return null;
+  for (var i = 0; i < ids.length; i++) {
+    var it = items.filter(function (x) { return x && x.id === ids[i]; })[0];
+    if (!it || (it.status || "proposed") !== "proposed" || window.__bramWorklist2Begun(it, claim)) return null;
+    // Alone, an item can only be blocked by started or delegated work.
+    if (window.__bramSharedFilesBlock(claim, [ids[i]], items)) return null;
+  }
+  var shares = window.__bramReshapeShares(ids, items);
+  if (!shares.length) return null;
+  var key = ids.slice().sort().join("+") + "|" +
+    shares.map(function (s) { return s.path + "=" + s.ids.slice().sort().join("+"); }).join(",");
+  return key === dismissed ? null : { ids: ids, shares: shares, key: key };
+};
+window.__bramReshapeShown = function (board, sel, claim, dismissed) {
+  return !!window.__bramReshapeOffer(board, sel, claim, dismissed);
+};
+// The gate's blocked-start line (a subagent's hold, or shared files) gives
+// way to the offer, which names the same files with a way out.
+window.__bramGateBlockLineShown = function (board, sel, claim, dismissed) {
+  if (window.__bramDelegatedBlocker(claim, sel)) return true;
+  if (!window.__bramSharedFilesBlocker(claim, sel, board && board.items)) return false;
+  return !window.__bramReshapeOffer(board, sel, claim, dismissed);
+};
+function __bramReshapeShareList(offer) {
+  return offer.shares.map(function (s) {
+    return "- `" + s.path + "`: " + s.ids.join(", ");
+  }).join("\n");
+}
+// What the offer's Why? opens: { title, body } for the gate's dialog.
+window.__bramReshapeWhy = function (board, sel, claim) {
+  var offer = window.__bramReshapeOffer(board, sel, claim, "");
+  if (!offer) return { title: "Why restructure", body: "" };
+  return {
+    title: "Why restructure",
+    body: "These items can't start together, because more than one of them declares the same file:\n\n" +
+      __bramReshapeShareList(offer) +
+      "\n\n**Do recommended** asks the agent to look at each shared file and restructure the items " +
+      "so that as many as possible can run at the same time. It sends that request and nothing else: " +
+      "no item starts until you click again.",
+  };
+};
+// The feedback Do recommended sends, to exactly the ticked items.
+window.__bramReshapeFeedback = function (offer) {
+  return "Restructure these items so they can run in parallel. They can't start together, " +
+    "because more than one of them declares the same file:\n\n" + __bramReshapeShareList(offer) +
+    "\n\nFor each shared file, work out whether the items really depend on each other there. " +
+    "Remove the overlap where that is worthwhile: give a part its own file, or move a helper " +
+    "several items need into its own item that goes first. Keep each item's intent and its own " +
+    "commit, and never leave out a file an item will edit.\n\n" +
+    "Then say what you changed, and post a start plan: one subagent for each independent batch. " +
+    "Where a share is necessary, say why, and make only the dependent work wait. " +
+    "Don't start anything; I'll click to start.";
+};
+// Do recommended on the offer: one feedback message, as the composer would
+// send it with these items ticked. Returns the offer's key, which the gate
+// keeps so the offer steps aside while the agent answers.
+window.__bramReshapeSend = function (board, sel, claim) {
+  var offer = window.__bramReshapeOffer(board, sel, claim, "");
+  if (!offer) return "";
+  var words = window.__bramBoxWords();
+  window.__bramIframeTrace("click", {
+    target: "gatebar-reshape", selected: offer.ids.length, files: offer.shares.length, text: words.length,
+  });
+  var extra = words ? window.__bramWithStagedImageMarkers(words, "feedback") : "";
+  window.__bramWorklist2BatchIterate(offer.ids, window.__bramWithBoxWords(window.__bramReshapeFeedback(offer), extra));
+  if (words) window.__bramClearComposer();
+  return offer.key;
+};
+window.__bramReshapeDismiss = function (board, sel, claim) {
+  var offer = window.__bramReshapeOffer(board, sel, claim, "");
+  window.__bramIframeTrace("click", { target: "gatebar-reshape-dismiss", selected: (sel || []).length });
+  return offer ? offer.key : "";
 };
 
 window.__bramGateAct = function (kind, items, sel, claim, opt) {

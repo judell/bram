@@ -1,4 +1,4 @@
-<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}">
+<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}" var.gateReshapeDismissed="{''}">
   <!-- issue-278: the Worklist gate, in the Footer.
        The gate row cannot be pinned where it lived - `position: sticky` cannot
        escape its containing block, and `dock` needs a bounded parent height
@@ -150,7 +150,7 @@
       textColor-Button-primary-outlined--hover="$textColor-primary"
       fontSize-Button="$fontSize-sm">
       <Button
-        when="{window.__bramNextMoveSlot(gateWorklist.value, gateSel.value, gateClaim.value, gateTake.value) === 'consequence'}"
+        when="{window.__bramNextMoveSlot(gateWorklist.value, gateSel.value, gateClaim.value, gateTake.value, gateReshapeDismissed) === 'consequence'}"
         label="What's my next move?"
         variant="outlined"
         size="xs"
@@ -224,7 +224,7 @@
       textColor-Button-primary-outlined--hover="$textColor-primary"
       fontSize-Button="$fontSize-sm">
       <Button
-        when="{window.__bramNextMoveSlot(gateWorklist.value, gateSel.value, gateClaim.value, gateTake.value) === 'take'}"
+        when="{window.__bramNextMoveSlot(gateWorklist.value, gateSel.value, gateClaim.value, gateTake.value, gateReshapeDismissed) === 'take'}"
         label="What's my next move?"
         variant="outlined"
         size="xs"
@@ -354,7 +354,7 @@
        https://www.xmlui.org/docs/howto/know-when-to-use-fit-content
        https://www.xmlui.org/docs/howto/center-content-on-the-page -->
   <VStack
-    when="{!!window.__bramDelegatedBlocker(gateClaim.value, gateSel.value) || !!window.__bramSharedFilesBlocker(gateClaim.value, gateSel.value, gateWorklist.value.items)}"
+    when="{window.__bramGateBlockLineShown(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)}"
     horizontalAlignment="center"
     gap="$space-1"
     paddingHorizontal="$space-2"
@@ -512,6 +512,43 @@
       onClick="window.__bramDismissPlan()" />
     </HStack>
   </VStack>
+  <!-- offer-parallel-reshape-on-selection: ticked proposals that declare the
+       same files can't start together. The bar offers the reshaping itself,
+       in the plan line's layout; it takes the place of the shared-files line
+       and of What's my next move?, so one choice shows. Do recommended sends
+       one feedback message to the ticked items and starts nothing. The var
+       holds the key of the offer sent or dismissed, so a changed selection
+       or changed files bring the offer back.
+       https://www.xmlui.org/docs/howto/know-when-to-use-fit-content -->
+  <VStack
+    when="{window.__bramReshapeShown(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)}"
+    horizontalAlignment="center"
+    gap="$space-1"
+    paddingHorizontal="$space-2"
+    paddingTop="$space-1">
+    <Text width="fit-content" textAlign="left" fontSize="$fontSize-base" value="Recommended: Restructure for parallel execution" />
+    <HStack horizontalAlignment="center" verticalAlignment="center" gap="$space-2">
+      <Tooltip maxWidth="44ch" markdown="Asks the agent to restructure the ticked items so they can run at the same time. Nothing starts.">
+        <Button
+          label="Do recommended"
+          size="xs"
+          enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramAgentWorking(gateAgent.value)}"
+          onClick="gateReshapeDismissed = window.__bramReshapeSend(gateWorklist.value, gateSel.value, gateClaim.value)" />
+      </Tooltip>
+      <Button
+        label="Why?"
+        variant="outlined"
+        size="xs"
+        tooltip="Which files are shared"
+        onClick="gateOutsideDialog.open(window.__bramReshapeWhy(gateWorklist.value, gateSel.value, gateClaim.value))" />
+      <Button
+        label="×"
+        variant="ghost"
+        size="xs"
+        tooltip="Dismiss the recommendation"
+        onClick="gateReshapeDismissed = window.__bramReshapeDismiss(gateWorklist.value, gateSel.value, gateClaim.value)" />
+    </HStack>
+  </VStack>
   <!-- plan-phases-start-when-predecessors-land: after Do recommended on a
        plan whose starts wait on other items (`after`), the host holds the
        later phases and starts each when the items it waits for have been
@@ -549,7 +586,7 @@
        this line. Dimmed while the agent works, like Do recommended, since it
        starts a turn. -->
   <HStack
-    when="{window.__bramNextMoveSlot(gateWorklist.value, gateSel.value, gateClaim.value, gateTake.value) === 'own'}"
+    when="{window.__bramNextMoveSlot(gateWorklist.value, gateSel.value, gateClaim.value, gateTake.value, gateReshapeDismissed) === 'own'}"
     horizontalAlignment="center"
     verticalAlignment="center"
     paddingHorizontal="$space-2"

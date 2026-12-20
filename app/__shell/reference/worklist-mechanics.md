@@ -909,6 +909,21 @@ the other", had to send "give me optimal parallelization", and then got
 
   **Do recommended** sends it as the user's feedback. Reshape, say what
   changed, then post the start plan.
+- **The gate bar makes the same offer itself.** When two or more ticked,
+  unstarted proposals declare the same file, it shows "Recommended:
+  Restructure for parallel execution". **Do recommended** there sends one
+  `iterate:` message to exactly those items, naming each shared file and
+  the items that declare it. When it arrives:
+  - Work out, per shared file, whether the items really depend on each
+    other there. Remove the overlap where that is worthwhile; keep each
+    item's intent and its own commit.
+  - **Never drop a file from `files` that the item will edit.** That hides
+    the conflict instead of removing it.
+  - Edit drafts and `files` only: the message starts nothing.
+  - Say what changed, then post the start plan for those items: one `start`
+    step for the independent ones, and an `after` only where a share is
+    necessary, with the reason in `why`. If nothing is worth reshaping, say
+    so and post the phased plan as it stands.
 - **Every provider makes the offer.** Claude, Codex, Antigravity and
   OpenCode can all delegate. If this session lacks subagent tools, post
   the plan anyway and say the parts will run in order. Describe only the

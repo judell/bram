@@ -95,7 +95,51 @@ async function mcpIdentity(api, toolId) {
   }
 }
 
-function askGuard(evt, mcp) {
+// guard-subagent-identity: the guard's subagent rules (no Worklist lifecycle
+// calls, no Worklist edits) act on an `agent_id`, so each call says whether its
+// session is a child. `evt.agent` alone doesn't prove it: the main session
+// runs as "build" and a user can switch it to any agent. A child session has a
+// `parentID`; `api.session.get({ sessionID })` returns the session object
+// itself (OpenCode 2.4.3; a `{data}` wrapper is accepted too) with `parentID`
+// set for a child and absent for a top-level session. A session's parent never
+// changes, so both answers are cached for the plugin's life. A failure is
+// never cached: the call goes without an `agent_id` (judged as a main-session
+// call, as before this check) and carries `identityFault`, which the guard
+// writes to its breadcrumb log (hook-events.log).
+const IDENTITY_TIMEOUT_MS = 1000;
+const parents = new Map(); // sessionID -> parentID, "" for a top-level session
+
+async function sessionIdentity(api, sessionID) {
+  if (typeof sessionID !== "string" || !sessionID) return { fault: "no-session-id" };
+  if (parents.has(sessionID)) return { parentID: parents.get(sessionID) };
+  let timer;
+  try {
+    const got = await Promise.race([
+      api.session.get({ sessionID }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), IDENTITY_TIMEOUT_MS);
+      }),
+    ]);
+    const session = (got && got.data) || got;
+    if (!session || session.id !== sessionID) return { fault: "unexpected-session-shape" };
+    const parentID = typeof session.parentID === "string" ? session.parentID : "";
+    parents.set(sessionID, parentID);
+    return { parentID };
+  } catch (e) {
+    return { fault: String((e && e.message) || e).slice(0, 80) };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+// The fields a guard payload carries for the call's session identity.
+async function identityFields(api, evt) {
+  const id = await sessionIdentity(api, evt.sessionID);
+  if (id.fault) return { identityFault: id.fault };
+  return id.parentID ? { agent_id: evt.sessionID } : {};
+}
+
+function askGuard(evt, mcp, identity) {
   if (!existsSync(GUARD) && !bramManagedHere()) {
     return Promise.resolve({ allow: true, message: "" });
   }
@@ -106,6 +150,7 @@ function askGuard(evt, mcp) {
     agent: evt.agent,
     cwd: ROOT,
     ...(mcp ? { mcp } : {}),
+    ...identity,
   });
   return new Promise((resolve) => {
     let child;
@@ -159,7 +204,7 @@ const EDIT_TOOLS = new Set(["edit", "write", "patch"]);
 // The model waits on this after every edit; the guard answers in milliseconds.
 const ADVISORY_TIMEOUT_MS = 3000;
 
-function askAdvisory(evt) {
+function askAdvisory(evt, identity) {
   if (!existsSync(GUARD)) return Promise.resolve(null);
   const payload = JSON.stringify({
     tool: evt.tool,
@@ -167,6 +212,7 @@ function askAdvisory(evt) {
     sessionID: evt.sessionID,
     agent: evt.agent,
     cwd: ROOT,
+    ...identity,
   });
   return new Promise((resolve) => {
     let child;
@@ -261,7 +307,11 @@ async function forwardTurns(api) {
     // form.created nests its session inside the form.
     const sid = data.sessionID || (data.form && data.form.sessionID);
     if (!sid) continue;
-    if (evt.type === "session.created" && data.parentID) children.add(sid);
+    if (evt.type === "session.created") {
+      // Seeds the identity cache; a failed or missed lookup is not the only way to learn it.
+      parents.set(sid, typeof data.parentID === "string" ? data.parentID : "");
+      if (data.parentID) children.add(sid);
+    }
     const dir = (evt.location && evt.location.directory) || (data.location && data.location.directory);
     if (inProject(dir)) ours.add(sid);
     if (!FORWARDED.has(evt.type) || !ours.has(sid) || children.has(sid)) continue;
@@ -293,7 +343,7 @@ export default {
   setup(api) {
     api.tool.hook("execute.before", async (evt) => {
       if (READ_ONLY_TOOLS.has(evt.tool)) return;
-      const verdict = await askGuard(evt, await mcpIdentity(api, evt.tool));
+      const verdict = await askGuard(evt, await mcpIdentity(api, evt.tool), await identityFields(api, evt));
       if (!verdict.allow) throw new Error(verdict.message);
     });
     // Never throws: a failing execute.after must not turn a finished edit
@@ -303,7 +353,7 @@ export default {
         if (!EDIT_TOOLS.has(evt.tool) || evt.status !== "completed") return;
         const content = evt.result && evt.result.content;
         if (!Array.isArray(content)) return;
-        const note = await askAdvisory(evt);
+        const note = await askAdvisory(evt, await identityFields(api, evt));
         if (note) content.push({ type: "text", text: note });
       } catch {}
     });

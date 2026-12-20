@@ -134,7 +134,7 @@ their gaps. TTLs and the consumption distinction are explained below.
 | Drop / verified cleanup | `handle_worklist_drop_direct`, `handle_worklist_clear_landed`, `worklist_item_landed_since` |
 | Recommendation | `validate_worklist_plan_steps`, `worklist_plan_current`; pane executes the current plan |
 | Codex filesystem transport | `drain_worklist_intent` dispatches to the same handlers |
-| Tool enforcement | [guard.rs](../src-tauri/src/guard.rs) dispatches hooks and translates OpenCode's and Antigravity's tool calls into Claude's or Codex's shapes; [guard_policy.rs](../src-tauri/src/guard_policy.rs) implements the decisions for every provider. Registrations: Claude's `.claude/settings.local.json`, Codex's `~/.codex/config.toml`, OpenCode's seeded plugin, Antigravity's group in the project's `.agents/hooks.json` |
+| Tool enforcement | [guard.rs](../src-tauri/src/guard.rs) dispatches hooks and translates OpenCode's and Antigravity's tool calls into Claude's or Codex's shapes, and carries a child's `agent_id` (OpenCode: the plugin's `parentID` lookup; Antigravity: `rootConversationId` differing from `conversationId`) so the subagent rules apply to them; [guard_policy.rs](../src-tauri/src/guard_policy.rs) implements the decisions for every provider. Registrations: Claude's `.claude/settings.local.json`, Codex's `~/.codex/config.toml`, OpenCode's seeded plugin, Antigravity's group in the project's `.agents/hooks.json` |
 | Retirement / interruption | `retire_worklist_authorization_record`, `shrink_inflight_claim_sentinel`, `invalidate_worklist_authorization`, `worklist_auth_freshness_ok` |
 | Parked grants | `park_displaced_grant`, `worklist_grant_for`, `read_parked_grants` (pruning), `retire_parked_authorization_ids` |
 
@@ -340,6 +340,18 @@ then run from a file. The diff held no lifecycle call, but the detour is the
 routing-around the conventions forbid, whatever the content: a subagent that
 meets the denial reports it and stops. Trace: `[hook] … decision=deny
 reason=subagent-lifecycle-call`.
+
+**Who counts as a subagent.** The lifecycle rule and the Worklist-edit rule
+(`subagent_worklist_write_verdict`) both key on `agent_id`. Each
+provider says who the child is differently: Claude's hooks carry `agent_id`;
+for OpenCode the plugin looks up the session's `parentID`
+(`api.session.get`, cached per session, one second at most) and sends the
+session id as `agent_id` only for a child; for Antigravity (seen on agy
+1.6.1) `antigravity_policy_payload` sends the conversation id as `agent_id`
+when `rootConversationId` is present and differs from `conversationId`. An
+older agy without that field, and an OpenCode lookup that fails or times out,
+are judged as a main session, so for them the rule does not apply; the
+OpenCode failure is breadcrumbed (`identity=unknown` in `hook-events.log`).
 
 **The grant does not encode every policy distinction.** Both Start and
 Commit use kind `approved`; only apply-and-commit adds `commitToo`.

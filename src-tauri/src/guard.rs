@@ -69,16 +69,22 @@ pub fn run_guard_mode(args: &[String]) -> i32 {
         }
         // opencode-worklist-guard: called by the Bram OpenCode plugin's
         // `execute.before` hook with OpenCode's own tool event.
-        "opencode-worklist" => authority_guarded_dispatch(
-            "opencode-rs",
-            &opencode_policy_payload(&payload),
-            stdin_error,
-            started,
-            authority_worklist_hook,
-        ),
+        "opencode-worklist" => {
+            note_opencode_identity_fault(&payload, "PreToolUse");
+            authority_guarded_dispatch(
+                "opencode-rs",
+                &opencode_policy_payload(&payload),
+                stdin_error,
+                started,
+                authority_worklist_hook,
+            )
+        }
         // opencode-edit-advisory: called by the plugin's `execute.after` once
         // an OpenCode edit has landed.
-        "opencode-after" => opencode_after_hook(&opencode_policy_payload(&payload), started),
+        "opencode-after" => {
+            note_opencode_identity_fault(&payload, "PostToolUse");
+            opencode_after_hook(&opencode_policy_payload(&payload), started)
+        }
         // antigravity-worklist-guard: registered by Setup in the project's
         // .agents/hooks.json as agy's PreToolUse hook. agy spawns hooks from
         // `<workspace>/.agents` rather than `workspacePaths[0]`, and Claude's
@@ -451,6 +457,29 @@ fn post_hook_trace(root: &Path, tool: &str, target: &str, decision: &str, reason
     post_json_fail_silent(port, "/__hook-trace", &body.to_string());
 }
 
+// guard-subagent-identity: the plugin sends `agent_id` (the session's own id)
+// only when OpenCode says the session has a parent, and `identityFault` when
+// it could not find out. The subagent rules act on `agent_id`; a fault leaves
+// the call judged as a main-session call, so it is breadcrumbed, where a
+// reader of hook-events.log can see why a child's call wasn't recognized.
+fn note_opencode_identity_fault(payload: &serde_json::Value, event: &str) {
+    let fault = str_field(payload, "identityFault");
+    if fault.is_empty() {
+        return;
+    }
+    append_breadcrumb(
+        &resolve_project_root("opencode-rs", payload),
+        "opencode-rs",
+        event,
+        &str_field(payload, "tool"),
+        &format!(
+            "identity=unknown session={} reason={}",
+            str_field(payload, "sessionID"),
+            fault
+        ),
+    );
+}
+
 // opencode-worklist-guard: OpenCode's tool events in the vocabulary the
 // policy already judges, so OpenCode gets the same gate rather than a third
 // copy of it. `edit` / `write` / `shell` take Claude's shapes; `patch` carries
@@ -475,13 +504,22 @@ fn opencode_policy_payload(payload: &serde_json::Value) -> serde_json::Value {
         let tool = m.get("tool")?.as_str()?;
         (!server.is_empty() && !tool.is_empty()).then(|| format!("mcp__{}__{}", server, tool))
     });
+    // Only the two subagent rules read `agent_id` (guard_policy.rs); the
+    // session reports read the raw payload, not this one.
+    let agent_id = str_field(payload, "agent_id");
+    let with_agent = |mut p: serde_json::Value| {
+        if !agent_id.is_empty() {
+            p["agent_id"] = serde_json::Value::String(agent_id.clone());
+        }
+        p
+    };
     if let Some(tool_name) = mcp {
-        return serde_json::json!({
+        return with_agent(serde_json::json!({
             "hook_event_name": "PreToolUse",
             "tool_name": tool_name,
             "tool_input": input,
             "cwd": cwd,
-        });
+        }));
     }
     let field = |k: &str| input.get(k).cloned().unwrap_or(serde_json::Value::Null);
     // The plugin sends absolute paths today; a relative one is resolved the
@@ -521,12 +559,12 @@ fn opencode_policy_payload(payload: &serde_json::Value) -> serde_json::Value {
         ),
         other => (other.to_string(), input.clone()),
     };
-    serde_json::json!({
+    with_agent(serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": tool_name,
         "tool_input": tool_input,
         "cwd": cwd,
-    })
+    }))
 }
 
 // antigravity-worklist-guard: agy's PreToolUse payload in the vocabulary the
@@ -594,12 +632,25 @@ fn antigravity_policy_payload(payload: &serde_json::Value) -> serde_json::Value 
         ),
         other => (other.to_string(), args.clone()),
     };
-    serde_json::json!({
+    let mut out = serde_json::json!({
         "hook_event_name": "PreToolUse",
         "tool_name": tool_name,
         "tool_input": tool_input,
         "cwd": cwd,
-    })
+    });
+    // guard-subagent-identity: agy 1.6.1 names a subagent's parent in
+    // `rootConversationId` (a main session's equals its `conversationId`).
+    // The subagent rules take the child's own conversation id as `agent_id`.
+    // An older agy sends no `rootConversationId` and is judged as before.
+    let conversation = str_field(payload, "conversationId");
+    let root_conversation = str_field(payload, "rootConversationId");
+    if !conversation.is_empty()
+        && !root_conversation.is_empty()
+        && root_conversation != conversation
+    {
+        out["agent_id"] = serde_json::Value::String(conversation);
+    }
+    out
 }
 
 // agy-guard-fail-closed-on-drift: what's wrong with a payload that doesn't
@@ -998,9 +1049,10 @@ fn authority_fail_closed(
         eprintln!("{}", message);
         return opencode_answer("deny", &message);
     }
-    // agy would block a crashed guard anyway (the spike: any nonzero exit,
-    // a kill at the timeout, or invalid JSON blocks the call), but an
-    // explicit deny carries the reason to the model.
+    // Since agy 1.5.25 a crashed guard no longer blocks the call (any nonzero
+    // exit, a kill at the timeout or invalid JSON runs it anyway; measured on
+    // 1.6.1), so this explicit deny is what blocks it, and carries the reason
+    // to the model.
     if provider == "antigravity-rs" {
         eprintln!("{}", message);
         return antigravity_answer("deny", &message);
@@ -2152,6 +2204,150 @@ mod guard_mode_tests {
         }));
         assert_eq!(bare["cwd"], "");
         assert_eq!(bare["tool_input"]["file_path"], "/p/a.txt");
+    }
+
+    // guard-subagent-identity
+    #[test]
+    fn antigravity_child_is_named_by_its_root_conversation() {
+        let t = |extra: serde_json::Value| {
+            let mut p = serde_json::json!({
+                "conversationId": "bee51539",
+                "workspacePaths": ["/p"],
+                "toolCall": { "name": "write_file", "args": { "Path": "/p/a.txt", "Content": "x" } }
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            antigravity_policy_payload(&p)
+        };
+        // Child: the root differs, so its own conversation id is the agent id.
+        let child = t(serde_json::json!({ "rootConversationId": "6d463bd3" }));
+        assert_eq!(child["agent_id"], "bee51539");
+        assert_eq!(child["tool_name"], "Write");
+        // Main session: the root is itself.
+        let main = t(serde_json::json!({ "rootConversationId": "bee51539" }));
+        assert!(main.get("agent_id").is_none());
+        // An older agy sends no rootConversationId; so does an empty one.
+        assert!(t(serde_json::json!({})).get("agent_id").is_none());
+        assert!(t(serde_json::json!({ "rootConversationId": "" }))
+            .get("agent_id")
+            .is_none());
+    }
+
+    // guard-subagent-identity
+    #[test]
+    fn opencode_carries_the_agent_id_the_plugin_sent() {
+        let base = |extra: serde_json::Value| {
+            let mut p = serde_json::json!({
+                "tool": "write",
+                "input": { "path": "/p/a.txt", "content": "x" },
+                "sessionID": "ses_child",
+                "cwd": "/p",
+            });
+            for (k, v) in extra.as_object().unwrap() {
+                p[k] = v.clone();
+            }
+            opencode_policy_payload(&p)
+        };
+        assert_eq!(
+            base(serde_json::json!({ "agent_id": "ses_child" }))["agent_id"],
+            "ses_child"
+        );
+        // The session id alone, or the fault note, does not make a child.
+        assert!(base(serde_json::json!({})).get("agent_id").is_none());
+        assert!(base(serde_json::json!({ "identityFault": "timeout" }))
+            .get("agent_id")
+            .is_none());
+        // The MCP branch carries it too.
+        let mcp = base(serde_json::json!({
+            "agent_id": "ses_child",
+            "mcp": { "server": "fs", "tool": "write_file" }
+        }));
+        assert_eq!(mcp["tool_name"], "mcp__fs__write_file");
+        assert_eq!(mcp["agent_id"], "ses_child");
+        let mcp_main = base(serde_json::json!({ "mcp": { "server": "fs", "tool": "write_file" } }));
+        assert!(mcp_main.get("agent_id").is_none());
+        // The after hook's payload is built the same way.
+        assert_eq!(
+            opencode_policy_payload(&serde_json::json!({
+                "tool": "edit", "input": {}, "agent_id": "ses_child", "cwd": "/p"
+            }))["agent_id"],
+            "ses_child"
+        );
+    }
+
+    // guard-subagent-identity: end to end, a child's lifecycle command and
+    // Worklist write are denied through each provider's translation, and a
+    // main session's are not.
+    #[test]
+    fn a_translated_child_cannot_call_the_lifecycle_or_write_the_worklist() {
+        let root = scratch("subagent-identity");
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
+        std::fs::write(root.join(".bram/.worklist-authorization.json"), "{}").unwrap();
+        std::fs::write(
+            root.join(".bram/worklist.json"),
+            r#"{"version":1,"items":[{"id":"x","status":"proposed","files":["covered.txt"]}]}"#,
+        )
+        .unwrap();
+        let cwd = root.to_string_lossy().into_owned();
+        let wl = root
+            .join(".bram/worklist.json")
+            .to_string_lossy()
+            .into_owned();
+        let curl = "curl -4 -sS -X POST http://127.0.0.1:61455/__worklist/mutate -d @/tmp/b.json";
+        let decide = |p: serde_json::Value| {
+            crate::guard_policy::shadow_worklist_decision("claude-rs", &p).unwrap()
+        };
+        let opencode = |tool: &str, input: serde_json::Value, child: bool| {
+            let mut p = serde_json::json!({ "tool": tool, "input": input, "cwd": cwd });
+            if child {
+                p["agent_id"] = "ses_child".into();
+            }
+            opencode_policy_payload(&p)
+        };
+        let agy = |name: &str, args: serde_json::Value, child: bool| {
+            antigravity_policy_payload(&serde_json::json!({
+                "conversationId": "bee51539",
+                "rootConversationId": if child { "6d463bd3" } else { "bee51539" },
+                "workspacePaths": [cwd],
+                "toolCall": { "name": name, "args": args }
+            }))
+        };
+        let shell = serde_json::json!({ "command": curl });
+        let run = serde_json::json!({ "CommandLine": curl });
+        let v = decide(opencode("shell", shell.clone(), true));
+        assert_eq!(
+            (v.decision.as_str(), v.reason.as_str()),
+            ("deny", "subagent-lifecycle-call")
+        );
+        assert_eq!(decide(opencode("shell", shell, false)).decision, "allow");
+        let v = decide(agy("run_command", run.clone(), true));
+        assert_eq!(
+            (v.decision.as_str(), v.reason.as_str()),
+            ("deny", "subagent-lifecycle-call")
+        );
+        assert_eq!(decide(agy("run_command", run, false)).decision, "allow");
+
+        let write = serde_json::json!({ "path": wl, "content": "{}" });
+        let write_agy = serde_json::json!({ "Path": wl, "Content": "{}" });
+        let v = decide(opencode("write", write.clone(), true));
+        assert_eq!(
+            (v.decision.as_str(), v.reason.as_str()),
+            ("deny", "subagent-worklist-write")
+        );
+        assert_ne!(
+            decide(opencode("write", write, false)).reason,
+            "subagent-worklist-write"
+        );
+        let v = decide(agy("write_file", write_agy.clone(), true));
+        assert_eq!(
+            (v.decision.as_str(), v.reason.as_str()),
+            ("deny", "subagent-worklist-write")
+        );
+        assert_ne!(
+            decide(agy("write_file", write_agy, false)).reason,
+            "subagent-worklist-write"
+        );
     }
 
     #[test]

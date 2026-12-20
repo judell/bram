@@ -227,14 +227,17 @@ started item also changes a file, commit them together or Drop the other.
 
 ### Delegate well-specified edits by default
 
-When your provider supports subagents (Claude, Codex and Antigravity
-today; OpenCode when it does), hand a started item's edits to a subagent
+When your session supports subagents, hand a started item's edits to a subagent
 on a cheaper model if the draft names the files, the change at each site,
 and how to verify; say so in one line. Items from one stretch of work
 share no files where the work allows, so one **Start** can fan them out,
 whichever provider you are (§Recommending next steps, "Recommending a
 parallel start").
-Details → read `.claude/bram-reference/worklist-mechanics.md` (§Delegating worklist items to subagents).
+Wait for delegated edits and any background commands that can still write
+before handing back the item. Claude and OpenCode can hold items across
+parent turns. Codex and Antigravity show children but have no automatic
+hold. See `.claude/bram-reference/worklist-mechanics.md` (§Delegating
+worklist items to subagents) for the differences.
 
 ### Transports
 

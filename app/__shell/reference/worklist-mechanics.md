@@ -195,20 +195,20 @@ worklist routes (Codex and Antigravity: `worklist-wait` intent,
   response says `capped: true` when it was clamped), and no run of
   redeclarations extends one click past 24 hours; after that the user
   clicks again.
-- **A subagent's return releases it.** While a subagent is bound to the
+- **The last bound child's return releases it.** While a child is bound to the
   item its grant stays alive, and when it hands back the host clears the
   wait for that item and starts the 30-minute window there, so Commit
   reopens without your call. Your own clear stays the ordinary path.
 - **Name only the items the work is for.** A wait is tied to the ids you
-  list and spreads nowhere else. (Subagents, by contrast, are bound to the
-  whole claim, #478.)
+  list and spreads nowhere else.
 - **Clear it yourself when the work lands:** post `{"ids":[]}`. It also
   clears when the user Starts/Resumes (`approved:`) or Drops the item,
   when the item leaves the board, and at Bram's startup. Feedback
   (`iterate:`) doesn't clear it: a question about a waiting item is
   conversation, and the work is still running.
-- **Not for subagents:** Bram already sees them and keeps their items
-  locked.
+- **Delegated work.** Claude and OpenCode can keep bound items locked.
+  On Codex and Antigravity, wait for the children in the parent turn.
+  A declared wait does not track individual children.
 
 ## Commit together
 
@@ -491,13 +491,10 @@ Parallelize the *work*; serialize the *gates*.
   batch, not independent concurrent claimants. An approved resolve
   consumes the whole record for later resolver reads. Keep lifecycle
   calls in the orchestrator so those effects stay coordinated.
-- **Name the item id in the subagent's description or brief.** A
-  subagent starts bound to every item of the claim it was spawned
-  under; once its description (or, failing that, its brief) names some
-  of those ids, the binding narrows to them, so its row label, the
-  Commit and Drop lock, and early release follow the one item it works
-  on. Naming none, or every id, keeps the whole claim, so forgetting
-  costs over-locking, never safety.
+- **Name the exact item ID in each brief.** Claude can narrow a binding
+  using the description or brief. An ambiguous brief keeps the full set.
+  OpenCode holds the full inherited batch. Codex and Antigravity use the
+  brief for guidance and have no automatic Worklist binding.
 - Before delegating in parallel, intersect the `files` lists of the
   candidate items. **Non-empty intersection → do not parallelize those
   two**; run them in sequence.
@@ -511,7 +508,7 @@ Parallelize the *work*; serialize the *gates*.
   never route around it through another tool or scripted write. A
   blocked worktree with zero changes is eligible for harness cleanup,
   so report promptly rather than waiting in place.
-- **Delegate well-specified edits by default (Claude).** Well-specified
+- **Delegate well-specified edits by default when available.** Well-specified
   means the draft names the files, the change at each site, and how to
   verify. Pick the cheaper model that fits: the smallest for mechanical
   edits, the middle tier for ordinary code. Say in one line that you're
@@ -540,31 +537,29 @@ Parallelize the *work*; serialize the *gates*.
   seen to carry `agent_id`, so they may pass unchecked. Enforcement
   claims need a *fire* behind them (a deliberate violation), not an
   inspection.
-- **The host holds delegated rows until the subagent stops (Claude).** A
-  subagent spawned while your turn holds a claim is bound to that
-  claim's items. When your turn ends, the claim is held on those items
-  instead of cleared, so their rows stay locked and the subagent's
-  lines are credited to them, not to "no item". `SubagentStop`, the
-  session ending or a Bram restart releases the binding. While it's
-  live, commit, drop and prune of those ids answer 409
-  `refuse-delegated-live`. The user can release it from the row. So you
-  no longer need to commit delegated items together to place their
-  lines, and you can advance and commit once the subagent has returned.
-  Other providers don't bind yet, so for them the old advice stands:
-  commit delegated items together.
+- **Wait for the work to finish.** Have each child confirm that all
+  commands capable of editing the files have exited. Check the diff before
+  advancing or committing. An interim report or a completed turn can leave
+  background work running. Keep the parent turn open on Codex and
+  Antigravity while delegated edits run.
+- **Automatic holds.** Claude and OpenCode with the current plugin can
+  retain claimed items after the parent turn ends. Claude checks the
+  child's background tasks on stop. OpenCode checks for running jobs
+  owned by the child on each execution end and retains the hold on a read
+  failure. Run Setup and restart OpenCode to refresh an older plugin.
+  Commit, Drop and prune refuse bound IDs until the last holder releases
+  them. Session teardown and Bram restart clear holds. The row's
+  **Release** removes a hold without stopping the writer.
 - **Start also refuses on shared files.** The gate refuses Start and
   Start & commit on an item whose `files` overlap those of any started
   item still on the board. When a running subagent holds that item the
   op is `refuse-shared-files-busy`; otherwise
   `refuse-shared-files-started`. Start it after the busy item is
   committed.
-- **The pane's view.** Running subagents appear as buttons; the user
-  activates one to follow its transcript. The roster reads running /
-  waiting / finished, and a resumed subagent reads running again
-  (`853176e9`). The pane shows Claude's and Codex's subagents
-  (`2fc53700`); only Claude's are bound to their items. Delegate whenever
-  your provider can spawn agents; when yours isn't bound, the old advice
-  below stands: commit delegated items together.
+- **The pane's view.** Claude, Codex and Antigravity show child transcript
+  buttons. A child can resume after appearing finished. The Worklist
+  decides holds separately. OpenCode shows holds without child transcript
+  buttons or child permission cards.
 - **Resume with context.** A subagent can be sent a follow-up and keeps
   its context. Send review feedback back to the subagent that did the
   work, not to a fresh one.
@@ -873,19 +868,10 @@ the other", had to send "give me optimal parallelization", and then got
 
   **Do recommended** sends it as the user's feedback. Reshape, say what
   changed, then post the start plan.
-- **Every provider makes the offer.** Shaping the items and posting the
-  start plan are the host's mechanisms, so they are the same whichever
-  agent you are. The one-subagent-each line goes with them whenever your
-  provider can run the parts at once: Claude and Codex both can, and both
-  have (Jon, 2026-12-14: "claude code and codex are both demonstrably
-  parallelizable, i've done both"), and Antigravity can
-  (`invoke_subagent`, seen 2026-12-15). OpenCode is the unknown to fill
-  in: if yours can spawn agents, make the same offer; if not, post the
-  plan anyway, since one **Start** is still one click, and say the parts
-  will run in order inside your turn. What does differ by provider is in
-  §Delegating worklist items to subagents: the pane shows Claude's,
-  Codex's and Antigravity's subagents, and only Claude's are bound to
-  their items.
+- **Every provider makes the offer.** Claude, Codex, Antigravity and
+  OpenCode can all delegate. If this session lacks subagent tools, post
+  the plan anyway and say the parts will run in order. Describe only the
+  controls the provider supports (§Delegating worklist items to subagents).
 - **The line shows only once the items are ticked** (§"The plan line shows
   only while two or more items are ticked"), so fresh proposals need a tick
   first; the chat says so. A plan whose items the user never ticks is simply
@@ -954,18 +940,17 @@ Then:
 - when there is more than one batch, why they're grouped this way: items
   that share a file go in the same batch, done one after another by that
   batch's subagent, and different batches share no file, so they run at once;
-- that all the batches start with one **Start**;
-- that the user can follow each subagent's transcript by activating its button
-  in the pane;
+- which independent items start together and which wait for an earlier
+  commit because they share a file;
+- how to follow each child in the pane on Claude, Codex and Antigravity,
+  or how to see the Worklist hold on OpenCode;
 - that delegating leaves the main thread free for continued work and
   conversation;
 - that when a subagent asks for direction, you relay the question to the user
   with a recommendation (§Delegating worklist items to subagents).
 
-Make this offer whenever your provider can run the parts at once: Claude,
-Codex and Antigravity today, OpenCode once it can. A provider that
-can't still answers the next move with the batches, and says the parts
-will run in order inside its turn.
+When the session cannot delegate, give the same batches and explain
+which steps will run in sequence.
 
 A step a plan can't hold (Start & commit, Push) goes in the chat
 answer as a click to make.

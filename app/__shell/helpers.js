@@ -26752,9 +26752,35 @@ function __bramLimitsScopedLive(item, nowTick) {
   }
   return live;
 }
+// scope-opencode-usage-limits: OpenCode runs many models through many
+// services, so its limit is one model's or one pool's (`limited.scope`:
+// "free" is its free usage, shared by its free models; "model" the one model
+// named; "unknown" a limit whose record named no model). A session answering
+// with a model the limit doesn't cover isn't limited. With no session model
+// to compare (the dialog's rows, an unconfirmed session) the limit is shown,
+// worded by what it covers. A limit with no scope is the whole provider's.
+function __bramLimitsModelKey(m) {
+  return String(m || "").toLowerCase().replace(/[^a-z0-9]+/g, "");
+}
+function __bramLimitsScopeCovers(l, sessionModel) {
+  if (!l || !l.scope || l.scope === "unknown" || !sessionModel) return true;
+  if (__bramLimitsModelMatches(sessionModel, l.model)) return true;
+  // OpenCode's free models carry "free" in their ids ("…-flash-free").
+  return l.scope === "free" && /free/i.test(String(sessionModel));
+}
 function __bramLimitsProviderLimited(item, nowTick) {
   var l = item && item.limited;
-  return (l && !(typeof l.resetsAtMs === "number" && l.resetsAtMs <= nowTick)) ? l : null;
+  if (!l || (typeof l.resetsAtMs === "number" && l.resetsAtMs <= nowTick)) return null;
+  if (!__bramLimitsScopeCovers(l, item.sessionModel)) return null;
+  if (l.scope === "free") return Object.assign({}, l, { group: "Free models" });
+  if (l.scope === "model" && l.model) return Object.assign({}, l, { group: l.model });
+  return l;
+}
+// "limited", "Free models limited", or for a limit of unknown scope "last
+// reply hit a limit": it doesn't say the whole agent is stopped.
+function __bramLimitsLimitedPhrase(lim) {
+  if (lim.scope === "unknown") return "last reply hit a limit";
+  return lim.group ? lim.group + " limited" : "limited";
 }
 // When a multi-pool provider is scoped to the active model's pool, that pool
 // hitting 100% limits this session even though other pools still have room.
@@ -26864,8 +26890,10 @@ function __bramLimitsCapLive(cap, nowTick) {
   return typeof cap.seenAtMs === "number" && cap.seenAtMs + 5 * 3600000 > nowTick;
 }
 function __bramLimitsModelMatches(a, b) {
-  var x = String(a || "").toLowerCase();
-  var y = String(b || "").toLowerCase();
+  // Letters and digits only: the footer shows "Deepseek v4.1.flash.free"
+  // for the id "deepseek-v4.1-flash-free".
+  var x = __bramLimitsModelKey(a);
+  var y = __bramLimitsModelKey(b);
   return !!x && !!y && (x.indexOf(y) >= 0 || y.indexOf(x) >= 0);
 }
 // The cap on the model the agent is answering with. A reading taken after
@@ -26934,8 +26962,7 @@ window.__bramLimitsFooterText = function (data, session, nowTick) {
   var lim = __bramLimitsLimitedInfo(item, nowTick);
   if (lim) {
     var r = __bramLimitsResets(lim.resetsAtMs, nowTick);
-    var who = lim.group ? lim.group + " limited" : "limited";
-    return "· " + who + (r ? " · " + r : "");
+    return "· " + __bramLimitsLimitedPhrase(lim) + (r ? " · " + r : "");
   }
   var cap = __bramLimitsModelCap(item, nowTick);
   if (cap) return "· " + __bramLimitsCapText(cap, nowTick);
@@ -27072,7 +27099,7 @@ window.__bramLimitsSwitchWhy = function (data, session, nowTick) {
   if (lim) {
     var r = __bramLimitsResets(lim.resetsAtMs, nowTick);
     var who = lim.group ? current + " (" + lim.group + ")" : current;
-    lines.push(who + " is limited" + (r ? ", and " + r : "") + ".");
+    lines.push((lim.scope === "unknown" ? current + "'s last reply hit a limit" : who + " is limited") + (r ? ", and " + r : "") + ".");
   } else if (__bramLimitsModelCap(item, nowTick)) {
     lines.push(current + "'s " + __bramLimitsCapText(__bramLimitsModelCap(item, nowTick), nowTick) + ".");
   } else {
@@ -27178,7 +27205,9 @@ window.__bramLimitsProviderSummary = function (item, nowTick) {
   var lim = __bramLimitsProviderLimited(item, nowTick);
   if (lim) {
     var r = __bramLimitsResets(lim.resetsAtMs, nowTick);
-    return name + " · limited" + (r ? " · " + r : "");
+    // The free pool's limit also names the model that ran into it.
+    var hitOn = lim.scope === "free" && lim.model ? " (hit on " + lim.model + ")" : "";
+    return name + " · " + __bramLimitsLimitedPhrase(lim) + hitOn + (r ? " · " + r : "");
   }
   var live = __bramLimitsLive(item, nowTick);
   if (!live.length) return name + " · nothing reported";

@@ -106,13 +106,75 @@ fn a_used_up_window_marks_the_provider_limited_until_its_last_reset() {
     assert!(later.windows.iter().all(|w| w.reset_passed));
 }
 
+fn opencode_free_hit() -> serde_json::Value {
+    // The stored message from 2026-12-20, trimmed.
+    serde_json::json!({
+        "model": {"id": "deepseek-v4.1-flash-free", "providerID": "opencode", "variant": "default"},
+        "finish": "error",
+        "error": {"type": "provider.free-limit", "status": 429, "retryAfterMs": 3_600_000}
+    })
+}
+
 #[test]
 fn an_expired_opencode_limit_is_not_shown_as_limited() {
-    let live = opencode_from_hit(Some((1_000, 3_600_000)), 2_000, None);
+    let hit = opencode_hit(1_000, &opencode_free_hit());
+    let live = opencode_from_hit(hit.clone(), 2_000, None);
     assert_eq!(live.limited.unwrap().resets_at_ms, 3_601_000);
-    let over = opencode_from_hit(Some((1_000, 3_600_000)), 3_601_000, None);
+    let over = opencode_from_hit(hit, 3_601_000, None);
     assert!(over.limited.is_none());
     assert!(over.unavailable.is_some());
+}
+
+// scope-opencode-usage-limits
+#[test]
+fn an_opencode_limit_names_the_model_and_what_it_covers() {
+    let free = opencode_from_hit(opencode_hit(1_000, &opencode_free_hit()), 2_000, None)
+        .limited
+        .unwrap();
+    assert_eq!(free.scope, Some(LimitScope::Free));
+    assert_eq!(free.model.as_deref(), Some("deepseek-v4.1-flash-free"));
+    assert_eq!(free.model_provider.as_deref(), Some("opencode"));
+    assert_eq!(
+        serde_json::to_value(&free).unwrap(),
+        serde_json::json!({
+            "resetsAtMs": 3_601_000,
+            "message": "Free usage limit reached on deepseek-v4.1-flash-free",
+            "scope": "free",
+            "model": "deepseek-v4.1-flash-free",
+            "modelProvider": "opencode"
+        })
+    );
+    // A paid model's own 429 covers that model.
+    let paid = serde_json::json!({
+        "model": {"id": "gpt-6.2-astra", "providerID": "openai"},
+        "error": {"type": "provider.quota", "status": 429, "retryAfterMs": 60_000}
+    });
+    let paid = opencode_hit(1_000, &paid).unwrap();
+    assert_eq!(paid.scope, LimitScope::Model);
+    // No model on the record: the limit is reported without a claim about scope.
+    let bare = serde_json::json!({"error": {"status": 429, "retryAfterMs": 60_000}});
+    let bare = opencode_from_hit(opencode_hit(1_000, &bare), 2_000, None)
+        .limited
+        .unwrap();
+    assert_eq!(bare.scope, Some(LimitScope::Unknown));
+    assert_eq!(bare.model, None);
+    // A reply that isn't a limit is no hit.
+    let ok = serde_json::json!({"model": {"id": "gpt-6.2-astra"}, "finish": "stop"});
+    assert_eq!(opencode_hit(1_000, &ok), None);
+}
+
+// Every other provider's limit keeps its wire shape: no scope fields.
+#[test]
+fn a_provider_wide_limit_serializes_without_scope_fields() {
+    let l = Limited {
+        resets_at_ms: 5,
+        message: "weekly limit used up".into(),
+        ..Default::default()
+    };
+    assert_eq!(
+        serde_json::to_value(&l).unwrap(),
+        serde_json::json!({"resetsAtMs": 5, "message": "weekly limit used up"})
+    );
 }
 
 #[test]

@@ -68,11 +68,32 @@ pub struct LimitWindow {
     pub reset_passed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Limited {
     pub resets_at_ms: i64,
     pub message: String,
+    /// scope-opencode-usage-limits: what the limit covers, when it isn't the
+    /// whole provider. Absent for a provider-wide limit.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<LimitScope>,
+    /// The model whose call reported the limit (OpenCode's `model.id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    /// The service that model was reached through (OpenCode's `providerID`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_provider: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum LimitScope {
+    /// OpenCode's free usage, shared by its free models.
+    Free,
+    /// The one model named.
+    Model,
+    /// The error named no model: the last reply hit a limit, no more is known.
+    Unknown,
 }
 
 /// limits-model-cap-offers-another-model: one model of an agent at its own
@@ -271,6 +292,7 @@ fn settle(mut p: ProviderLimits, now: i64) -> ProviderLimits {
                     p.limited = Some(Limited {
                         resets_at_ms,
                         message: format!("{label} limit used up"),
+                        ..Default::default()
                     });
                 }
             }
@@ -285,6 +307,7 @@ fn settle(mut p: ProviderLimits, now: i64) -> ProviderLimits {
                 p.limited = Some(Limited {
                     resets_at_ms,
                     message: format!("{} limit used up", w.label),
+                    ..Default::default()
                 });
             }
         }
@@ -789,7 +812,7 @@ fn opencode() -> ProviderLimits {
                 .ok()?;
             rows.flatten().find_map(|(created, data)| {
                 let value = serde_json::from_str::<serde_json::Value>(&data).ok()?;
-                open_code_limit(&value).map(|retry| (created, retry))
+                opencode_hit(created, &value)
             })
         });
     opencode_from_hit(hit, now_ms(), None)
@@ -805,26 +828,74 @@ pub fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
+/// One OpenCode limit error: when it came, how long it lasts, and what it
+/// covers. OpenCode runs many models through many services, so a limit is
+/// one model's or one pool's, never OpenCode's as a whole (2026-12-20: its
+/// free model was limited at 8:56 while a paid one answered at 9:33).
+#[derive(Clone, Debug, PartialEq)]
+struct OpencodeHit {
+    created_ms: i64,
+    retry_ms: i64,
+    scope: LimitScope,
+    model: Option<String>,
+    model_provider: Option<String>,
+}
+
+/// The limit a stored assistant message records, if it records one. The
+/// message's own `model` (`{"id", "providerID"}`) names what was limited;
+/// `provider.free-limit` is OpenCode's free usage, shared by its free models.
+fn opencode_hit(created_ms: i64, v: &serde_json::Value) -> Option<OpencodeHit> {
+    let retry_ms = open_code_limit(v)?;
+    let text = |key: &str| {
+        v.pointer(&format!("/model/{key}"))
+            .and_then(|x| x.as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let model = text("id");
+    let free = v.pointer("/error/type").and_then(|x| x.as_str()) == Some("provider.free-limit");
+    let scope = match (free, model.is_some()) {
+        (true, _) => LimitScope::Free,
+        (false, true) => LimitScope::Model,
+        (false, false) => LimitScope::Unknown,
+    };
+    Some(OpencodeHit {
+        created_ms,
+        retry_ms,
+        scope,
+        model,
+        model_provider: text("providerID"),
+    })
+}
+
 /// OpenCode's newest limit error, as a reading. A limit whose retry time has
 /// passed is over, so it reads as no limit, not as "Limited".
-fn opencode_from_hit(hit: Option<(i64, i64)>, now: i64, missing: Option<&str>) -> ProviderLimits {
+fn opencode_from_hit(hit: Option<OpencodeHit>, now: i64, missing: Option<&str>) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "opencode".into(),
         source: "OpenCode error database".into(),
         ..Default::default()
     };
     match hit {
-        Some((created, retry)) if created.saturating_add(retry) > now => {
-            out.as_of_ms = Some(created);
+        Some(hit) if hit.created_ms.saturating_add(hit.retry_ms) > now => {
+            out.as_of_ms = Some(hit.created_ms);
+            let on = hit.model.as_deref().unwrap_or("a model");
             out.limited = Some(Limited {
-                resets_at_ms: created.saturating_add(retry),
-                message: "OpenCode reported a provider limit".into(),
+                resets_at_ms: hit.created_ms.saturating_add(hit.retry_ms),
+                message: match hit.scope {
+                    LimitScope::Free => format!("Free usage limit reached on {on}"),
+                    LimitScope::Model => format!("{on} reported a usage limit"),
+                    LimitScope::Unknown => "The last reply reported a usage limit".into(),
+                },
+                scope: Some(hit.scope),
+                model: hit.model,
+                model_provider: hit.model_provider,
             });
         }
         _ => {
             out.unavailable = Some(
                 missing
-                    .unwrap_or("OpenCode reports its free-model limit only after a limit is hit")
+                    .unwrap_or("OpenCode reports a limit only after one of its models hits it")
                     .into(),
             );
         }
@@ -1066,6 +1137,7 @@ fn antigravity_quota_limit_from_error(text: &str, now: i64) -> Option<Limited> {
     Some(Limited {
         resets_at_ms: now.checked_add(duration_ms)?,
         message: text.trim().to_string(),
+        ..Default::default()
     })
 }
 
@@ -2008,6 +2080,7 @@ mod antigravity_refresh_tests {
             Some(Limited {
                 resets_at_ms: expected_reset,
                 message: quota_msg.to_string(),
+                ..Default::default()
             })
         );
         assert!(settle(stored.clone(), now + 1_000).limited.is_some());

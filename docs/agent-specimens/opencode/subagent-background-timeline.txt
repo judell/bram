@@ -1,0 +1,233 @@
+# OpenCode 2.4.3: background subagents, event and hook timeline (2026-12-19)
+# Seconds since the parent's session.created. Columns: time, session, source, name, detail.
+# event = plugin bus (api.event.subscribe); hook = plugin tool hook; key/ps = what the driver typed, and its process check.
+# "job" events carry no sessionID at top level; the session shown is info.sessionID, the job's owner.
+# Omitted: step start/stream, tool.called/success, usage, rename, instruction and catalogue events.
+# Clock: the logger's, at receipt. Events of one instant can be a few ms out of order.
+
+## Run A: two children, one backgrounding a sleep, one asking a permission, then a follow-up
+
+   0.000  PARENT  event session.created                ses_d6e9894afffep2ZzwuKJvhZaTF parentID=(absent) agent=build title=None
+   0.051  PARENT  event session.inbox.enqueued         user delivery=steer "This is a scripted exercise; do exactly these steps and nothing else. ..."
+   0.080  PARENT  event session.execution.started      {}
+   0.084  PARENT  event session.inbox.delivered        {}
+   1.776  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Alpha child", "prompt": "Do exactly this. 1) Use the write tool to create alpha.tx..."}  session.get -> parentID=(absent)
+   1.776  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Beta child", "prompt": "Do exactly this. 1) Use the write tool to create beta.txt..."}  session.get -> parentID=(absent)
+   1.785  PARENT  hook  execute.after                  subagent status=completed
+   1.787  Beta    event session.created                ses_d6e988dacffeE6quH1zUp579To parentID=PARENT agent=general title='Beta child'
+   1.787  Beta    event session.inbox.enqueued         user delivery=steer "You are a subagent spawned by another session.\nDo exactly this. 1) Use..."
+   1.788  PARENT  event experimental.job.updated       subagent 'Beta child' status=running
+   1.791  PARENT  hook  execute.after                  subagent status=completed
+   1.793  Alpha   event session.created                ses_d6e988dadffe14RXqzBaipG5Kx parentID=PARENT agent=general title='Alpha child'
+   1.793  Alpha   event session.inbox.enqueued         user delivery=steer "You are a subagent spawned by another session.\nDo exactly this. 1) Use..."
+   1.793  PARENT  event experimental.job.updated       subagent 'Alpha child' status=running
+   1.809  Beta    event session.execution.started      {}
+   1.809  Beta    event session.inbox.delivered        {}
+   1.822  Alpha   event session.execution.started      {}
+   1.822  Alpha   event session.inbox.delivered        {}
+   1.873  PARENT  event session.step.ended             finish=tool-calls
+   2.416  PARENT  event session.step.ended             finish=stop
+   2.416  PARENT  event session.execution.succeeded    {}
+   2.699  Beta    hook  execute.before                 write {"path": "beta.txt", "content": "beta"}  session.get -> parentID=PARENT
+   2.699  Beta    hook  execute.before                 shell {"command": "touch beta-marker.txt"}  session.get -> parentID=PARENT
+   2.702  Beta    event permission.asked               {"id": "per_2916775ef001bVBb82qHiZSkEa", "action": "shell", "resources": ["touch beta-marker.txt"], "save": ["touch *"]}
+   2.704  Beta    hook  execute.after                  write status=completed
+   2.997  Alpha   hook  execute.before                 write {"path": "alpha.txt", "content": "alpha"}  session.get -> parentID=PARENT
+   2.998  Alpha   hook  execute.before                 shell {"command": "sleep 60; echo alpha-bg-done", "background": true}  session.get -> parentID=PARENT
+   3.000  Alpha   hook  execute.after                  write status=completed
+   3.070  Alpha   hook  execute.after                  shell status=completed
+   3.073  -       event shell.created                  status='running' command='sleep 60; echo alpha-bg-done'
+   3.073  Alpha   event experimental.job.updated       shell 'sleep 60; echo alpha-bg-done' status=running
+   3.204  Alpha   event session.step.ended             finish=tool-calls
+   4.108  Alpha   event session.step.ended             finish=stop
+   4.108  Alpha   event session.execution.succeeded    {}
+   4.108  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e988dadffe14RXqzBaipG5Kx\" state=\"running\" description=\"Alpha child\">\nALPHA LAUNCHED\n\nBackground work still running:\n- shell (sh_291677719001JylaDX6yQH5JsC): sleep 60; echo alpha-bg-done\n</background-result>" metadata.state=completed
+   4.109  PARENT  event experimental.job.updated       subagent 'Alpha child' status=completed
+   4.119  PARENT  event session.execution.started      {}
+   4.119  PARENT  event session.inbox.delivered        {}
+   5.177  PARENT  event session.step.ended             finish=stop
+   5.178  PARENT  event session.execution.succeeded    {}
+   9.668  driver  key                                  Enter on the prompt as drawn
+   9.671  Beta    event permission.replied             {"requestID": "per_2916775ef001bVBb82qHiZSkEa", "reply": "once"}
+   9.677  -       event shell.created                  status='running' command='touch beta-marker.txt'
+   9.691  -       event shell.exited                   exit=0 status='exited'
+   9.692  Beta    hook  execute.after                  shell status=completed
+   9.694  Beta    event experimental.job.updated       shell 'touch beta-marker.txt' status=completed
+   9.768  Beta    event session.step.ended             finish=tool-calls
+  10.216  Beta    event session.step.ended             finish=stop
+  10.216  Beta    event session.execution.succeeded    {}
+  10.217  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e988dacffeE6quH1zUp579To\" state=\"completed\" description=\"Beta child\">\nBETA DONE\n</background-result>" metadata.state=completed
+  10.217  PARENT  event experimental.job.updated       subagent 'Beta child' status=completed
+  10.229  PARENT  event session.execution.started      {}
+  10.229  PARENT  event session.inbox.delivered        {}
+  11.220  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Beta follow-up", "sessionID": "ses_d6e988dacffeE6quH1zUp579To", "prompt": "Use the shell tool to run: echo follow-up >> beta.txt. Th..."}  session.get -> parentID=(absent)
+  11.223  PARENT  hook  execute.after                  subagent status=completed
+  11.224  Beta    event session.inbox.enqueued         user delivery=steer "Use the shell tool to run: echo follow-up >> beta.txt. Then reply with..."
+  11.224  PARENT  event experimental.job.updated       subagent 'Beta follow-up' status=running
+  11.236  Beta    event session.execution.started      {}
+  11.236  Beta    event session.inbox.delivered        {}
+  11.261  PARENT  event session.step.ended             finish=tool-calls
+  11.741  PARENT  event session.step.ended             finish=stop
+  11.741  PARENT  event session.execution.succeeded    {}
+  11.799  Beta    hook  execute.before                 shell {"command": "echo follow-up >> beta.txt"}  session.get -> parentID=PARENT
+  11.804  -       event shell.created                  status='running' command='echo follow-up >> beta.txt'
+  11.813  -       event shell.exited                   exit=0 status='exited'
+  11.813  Beta    hook  execute.after                  shell status=completed
+  11.815  Beta    event experimental.job.updated       shell 'echo follow-up >> beta.txt' status=completed
+  11.889  Beta    event session.step.ended             finish=tool-calls
+  12.312  Beta    event session.step.ended             finish=stop
+  12.313  Beta    event session.execution.succeeded    {}
+  12.313  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e988dacffeE6quH1zUp579To\" state=\"completed\" description=\"Beta follow-up\">\nBETA FOLLOWUP DONE\n</background-result>" metadata.state=completed
+  12.313  PARENT  event experimental.job.updated       subagent 'Beta follow-up' status=completed
+  12.324  PARENT  event session.execution.started      {}
+  12.325  PARENT  event session.inbox.delivered        {}
+  13.115  PARENT  event session.step.ended             finish=stop
+  13.115  PARENT  event session.execution.succeeded    {}
+  63.093  -       event shell.exited                   exit=0 status='exited'
+  63.097  Alpha   event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"shell\" id=\"sh_291677719001JylaDX6yQH5JsC\" state=\"completed\" command=\"sleep 60; echo alpha-bg-done\">\nalpha-bg-done\n\n</background-result>" metadata.state=completed
+  63.097  Alpha   event experimental.job.updated       shell 'sleep 60; echo alpha-bg-done' status=completed
+  63.108  Alpha   event session.execution.started      {}
+  63.108  Alpha   event session.inbox.delivered        {}
+  64.526  Alpha   event session.step.ended             finish=stop
+  64.526  Alpha   event session.execution.succeeded    {}
+  64.526  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e988dadffe14RXqzBaipG5Kx\" state=\"completed\" description=\"Alpha child\">\nALPHA FINISHED\n</background-result>" metadata.state=completed
+  64.537  PARENT  event session.execution.started      {}
+  64.538  PARENT  event session.inbox.delivered        {}
+  65.098  PARENT  event session.step.ended             finish=stop
+  65.098  PARENT  event session.execution.succeeded    {}
+
+## Run B: Esc twice on the parent while both children work, then Esc twice on the idle parent
+
+   0.000  PARENT  event session.created                ses_d6e96dbaeffeuqpJn9CqUCYn49 parentID=(absent) agent=build title=None
+   0.029  PARENT  event session.inbox.enqueued         user delivery=steer "This is a scripted exercise; do exactly these steps and nothing else. ..."
+   0.046  PARENT  event session.execution.started      {}
+   0.049  PARENT  event session.inbox.delivered        {}
+   1.862  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Short child", "prompt": "Do exactly this. Call the shell tool in the foreground wi..."}  session.get -> parentID=(absent)
+   1.863  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Long child", "prompt": "Do exactly this. Call the shell tool in the foreground wi..."}  session.get -> parentID=(absent)
+   1.869  PARENT  hook  execute.after                  subagent status=completed
+   1.871  Short   event session.created                ses_d6e96d44effeacF1GDVu88mY7w parentID=PARENT agent=general title='Short child'
+   1.871  Short   event session.inbox.enqueued         user delivery=steer "You are a subagent spawned by another session.\nDo exactly this. Call t..."
+   1.871  PARENT  event experimental.job.updated       subagent 'Short child' status=running
+   1.873  PARENT  hook  execute.after                  subagent status=completed
+   1.874  Long    event session.created                ses_d6e96d44effd3s3bztu6iRfJj9 parentID=PARENT agent=general title='Long child'
+   1.874  Long    event session.inbox.enqueued         user delivery=steer "You are a subagent spawned by another session.\nDo exactly this. Call t..."
+   1.874  PARENT  event experimental.job.updated       subagent 'Long child' status=running
+   1.886  Short   event session.execution.started      {}
+   1.887  Short   event session.inbox.delivered        {}
+   1.896  Long    event session.execution.started      {}
+   1.896  Long    event session.inbox.delivered        {}
+   1.923  PARENT  event session.step.ended             finish=tool-calls
+   2.851  Short   hook  execute.before                 shell {"command": "sleep 23; echo short-done > short.txt"}  session.get -> parentID=PARENT
+   2.915  -       event shell.created                  status='running' command='sleep 23; echo short-done > short.txt'
+   3.004  Long    hook  execute.before                 shell {"command": "sleep 53; echo long-done > long.txt", "timeout": 120000}  session.get -> parentID=PARENT
+   3.008  -       event shell.created                  status='running' command='sleep 53; echo long-done > long.txt'
+   3.964  PARENT  hook  execute.before                 shell {"command": "sleep 91", "timeout": 120000}  session.get -> parentID=(absent)
+   3.972  -       event shell.created                  status='running' command='sleep 91'
+   6.213  driver  ps                                   before esc ['12561 12558 /opt/homebrew/bin/bash -c sleep 23; echo short-done > short.txt', '12562 12561 sleep 23', '12565 12558 /opt/homebrew/bin/bash -c sleep 53; echo long-done > long.txt', '12566 12565 sleep 53', '12567 12558 sleep 91']
+   6.213  driver  key                                  Esc 1
+   7.220  driver  key                                  Esc 2
+   7.251  -       event shell.exited                   status='killed'
+   7.252  PARENT  event experimental.job.updated       shell 'sleep 91' status=completed
+   7.252  PARENT  hook  execute.after                  shell status=error
+   7.254  PARENT  event session.tool.failed            {"id": "call_463398c55e5847dca1456cc1", "error": {"type": "tool.execution", "message": "[no output; output file: ~/.local/share/opencode/shell/1b4d758a39a95aaa5fbe54277703dd03c7c5b3d2/sh_2916933e7001qOnEg6qlYtEirb.out]\n\nCommand interrupted by the user (shell ID: sh_2916933e7001qOnEg6qlYtEirb)."}, "metadata": {"shellID": "sh_2916933e7001qOnEg6qlYtEirb", "interrupted": true, "truncated": false, "notice": "[no output; output file: ~/.local/share/opencode/shell/1b4d758a39a95aaa5fbe54277703dd03c7c5b3d2/sh_2916933e7001qOnEg6qlYtEirb.out]\n\nCommand interrupted by the user (shell ID: sh_2916933e7001qOnEg6qlYtEirb)."}, "executed": false}
+   7.272  PARENT  event session.step.failed            {"error": {"type": "aborted", "message": "Step interrupted"}, "rawFinish": "tool_calls", "cost": 0, "tokens": {"input": 7587, "output": 57, "reasoning": 113, "cache": {"read": 2816, "write": 0}}, "snapshot": "25c44bbb1aa7e6dcdc84ead8325ef365cbfc4d8d", "files": []}
+   7.272  PARENT  event session.execution.interrupted  {"reason": "user"}
+   9.544  driver  ps                                   after esc esc ['12561 12558 /opt/homebrew/bin/bash -c sleep 23; echo short-done > short.txt', '12562 12561 sleep 23', '12565 12558 /opt/homebrew/bin/bash -c sleep 53; echo long-done > long.txt', '12566 12565 sleep 53']
+  25.934  -       event shell.exited                   exit=0 status='exited'
+  25.936  Short   hook  execute.after                  shell status=completed
+  25.941  Short   event experimental.job.updated       shell 'sleep 23; echo short-done > short.txt' status=completed
+  26.013  Short   event session.step.ended             finish=tool-calls
+  26.677  Short   event session.step.ended             finish=stop
+  26.678  Short   event session.execution.succeeded    {}
+  26.678  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e96d44effeacF1GDVu88mY7w\" state=\"completed\" description=\"Short child\">\nSHORT DONE\n</background-result>" metadata.state=completed
+  26.678  PARENT  event experimental.job.updated       subagent 'Short child' status=completed
+  26.689  PARENT  event session.execution.started      {}
+  26.689  PARENT  event session.inbox.delivered        {}
+  28.122  PARENT  event session.step.ended             finish=stop
+  28.122  PARENT  event session.execution.succeeded    {}
+  29.299  driver  ps                                   parent idle, long child working ['12565 12558 /opt/homebrew/bin/bash -c sleep 53; echo long-done > long.txt', '12566 12565 sleep 53']
+  29.300  driver  key                                  Esc on idle parent
+  30.344  driver  key                                  Esc 2 on idle parent
+  32.497  driver  ps                                   after esc esc on idle parent ['12565 12558 /opt/homebrew/bin/bash -c sleep 53; echo long-done > long.txt', '12566 12565 sleep 53']
+  56.027  -       event shell.exited                   exit=0 status='exited'
+  56.028  Long    hook  execute.after                  shell status=completed
+  56.033  Long    event experimental.job.updated       shell 'sleep 53; echo long-done > long.txt' status=completed
+  56.113  Long    event session.step.ended             finish=tool-calls
+  56.720  Long    event session.step.ended             finish=stop
+  56.721  Long    event session.execution.succeeded    {}
+  56.721  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e96d44effd3s3bztu6iRfJj9\" state=\"completed\" description=\"Long child\">\nLONG DONE\n</background-result>" metadata.state=completed
+  56.721  PARENT  event experimental.job.updated       subagent 'Long child' status=completed
+  56.732  PARENT  event session.execution.started      {}
+  56.732  PARENT  event session.inbox.delivered        {}
+  57.178  PARENT  event session.step.ended             finish=stop
+  57.178  PARENT  event session.execution.succeeded    {}
+  62.907  driver  ps                                   end []
+
+## Run C: the committed Bram plugin (cc925987) posting to a stub listener; Esc on a child's prompt
+
+   0.000  PARENT  event session.created                ses_d6e952e17ffe4UstE9PVtd1Uvn parentID=(absent) agent=build title=None
+   0.030  PARENT  event session.inbox.enqueued         user delivery=steer "This is a scripted exercise; do exactly these steps and nothing else. ..."
+   0.043  PARENT  event session.execution.started      {}
+   0.045  PARENT  event session.inbox.delivered        {}
+   2.158  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Asking child", "prompt": "Do exactly this. Call the shell tool with the command: to..."}  session.get -> parentID=(absent)
+   2.160  PARENT  hook  execute.before                 subagent {"agent": "general", "description": "Plain child", "prompt": "Do exactly this. Call the shell tool in the foreground wi..."}  session.get -> parentID=(absent)
+   2.165  PARENT  hook  execute.after                  subagent status=completed
+   2.165  Asking  event session.created                ses_d6e95259affeF4q484EX70A0M9 parentID=PARENT agent=general title='Asking child'
+   2.167  Asking  event session.inbox.enqueued         user delivery=steer "You are a subagent spawned by another session.\nDo exactly this. Call t..."
+   2.167  PARENT  event experimental.job.updated       subagent 'Asking child' status=running
+   2.169  PARENT  hook  execute.after                  subagent status=completed
+   2.170  Plain   event session.created                ses_d6e952599ffeMAh01dHFGtKkfy parentID=PARENT agent=general title='Plain child'
+   2.171  Plain   event session.inbox.enqueued         user delivery=steer "You are a subagent spawned by another session.\nDo exactly this. Call t..."
+   2.171  PARENT  event experimental.job.updated       subagent 'Plain child' status=running
+   2.182  Asking  event session.execution.started      {}
+   2.182  Asking  event session.inbox.delivered        {}
+   2.192  Plain   event session.execution.started      {}
+   2.192  Plain   event session.inbox.delivered        {}
+   2.218  PARENT  event session.step.ended             finish=tool-calls
+   2.946  PARENT  event session.step.ended             finish=stop
+   2.946  PARENT  event session.execution.succeeded    {}
+   2.967  Plain   hook  execute.before                 shell {"command": "sleep 12"}  session.get -> parentID=PARENT
+   3.032  -       event shell.created                  status='running' command='sleep 12'
+   3.581  Asking  hook  execute.before                 shell {"command": "touch asked.txt"}  session.get -> parentID=PARENT
+   3.582  Asking  event permission.asked               {"id": "per_2916adff4001ni5K9N6X4V0coe", "action": "shell", "resources": ["touch asked.txt"], "save": ["touch *"]}
+   5.424  driver  key                                  Esc on the child's prompt
+  15.050  -       event shell.exited                   exit=0 status='exited'
+  15.052  Plain   hook  execute.after                  shell status=completed
+  15.059  Plain   event experimental.job.updated       shell 'sleep 12' status=completed
+  15.089  Plain   event session.step.ended             finish=tool-calls
+  15.553  Plain   event session.step.ended             finish=stop
+  15.554  Plain   event session.execution.succeeded    {}
+  15.554  PARENT  event session.inbox.enqueued         synthetic delivery=steer "<background-result kind=\"subagent\" sessionID=\"ses_d6e952599ffeMAh01dHFGtKkfy\" state=\"completed\" description=\"Plain child\">\nPLAIN DONE\n</background-result>" metadata.state=completed
+  15.554  PARENT  event experimental.job.updated       subagent 'Plain child' status=completed
+  15.565  PARENT  event session.execution.started      {}
+  15.565  PARENT  event session.inbox.delivered        {}
+  17.189  PARENT  event session.step.ended             finish=stop
+  17.190  PARENT  event session.execution.succeeded    {}
+  23.682  Asking  event permission.replied             {"requestID": "per_2916adff4001ni5K9N6X4V0coe", "reply": "reject"}
+  23.683  Asking  event session.tool.failed            {"id": "call_8756bc3a9ffd4a20a429dd3a", "error": {"type": "aborted", "message": "Interaction cancelled because the location shut down"}, "executed": false}
+
+## Run C: the screen 12 s after that Esc (bottom rows)
+
+  ┃
+  ┃  △ Reject permission
+  ┃
+  ┃  Tell OpenCode what to do differently
+  ┃
+  ┃
+  ┃                                                                                       enter confirm  esc cancel
+  ┃
+
+## Run C: everything the Bram plugin POSTed to /__opencode/event (stub listener, not Bram)
+
+   0.000  session.execution.started  PARENT
+   0.009  session.inbox.delivered  PARENT
+   2.071  session.step.started  PARENT
+   2.176  session.step.ended  PARENT
+   2.858  session.step.started  PARENT
+   2.895  session.step.ended  PARENT
+   2.914  session.execution.succeeded  PARENT
+  15.525  session.execution.started  PARENT
+  15.528  session.inbox.delivered  PARENT
+  16.914  session.step.started  PARENT
+  17.156  session.step.ended  PARENT
+  17.158  session.execution.succeeded  PARENT

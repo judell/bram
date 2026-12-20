@@ -1,0 +1,39 @@
+ ⠇ Parallel subagent sleep timin +
+
+  ┃
+  ┃  This is a scripted exercise; do exactly these steps and nothing else. STEP 1: in one message call the subagent
+  ┃  tool twice, both with agent "general".
+  ┃  Call one: description "Short child", prompt: "Do exactly this. Call the shell tool in the foreground with the
+  ┃  command: sleep 23; echo short-done > short.txt. When it returns reply with exactly: SHORT DONE."
+  ┃  Call two: description "Long child", prompt: "Do exactly this. Call the shell tool in the foreground with the
+  ┃  command: sleep 53; echo long-done > long.txt. When it returns reply with exactly: LONG DONE."
+  ┃  STEP 2: after both calls return, call the shell tool yourself in the foreground with the command: sleep 91.
+  ┃  Then reply with exactly: PARENT DONE.
+  ┃  If you are ever sent a background result, reply with exactly: NOTED.
+  ┃
+
+     + 1 command, 2 thoughts, 2 tools
+
+     Build · DeepSeek V4.1 Flash 1214 Free · 7.2s · 239.2 tok/s · interrupted
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build · DeepSeek V4.1 Flash 1214 Free OpenCode
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  <workspace>:main  ↓ 2 subagents · 10.6K (5%)  ctrl+p commands

@@ -6,7 +6,11 @@ beside the Cursor, Claude Code and Codex packs
 these, never from guesses (`docs/developing-bram.md` §Capturing terminal
 specimens).
 
-- **CLI:** `opencode`, version `v2.1.4` (`2.1.4` in the footer)
+- **CLI:** `opencode`, version `v2.1.4` (`2.1.4` in the footer), for everything
+  except the `subagent-background-*` files, which are **2.4.3** (2026-12-19; see
+  [Background subagents, 2.4.3](#background-subagents-243--2026-12-19)).
+  Subagents and the Esc at a permission prompt differ between the two, so
+  those statements carry their version.
 - **Platform:** macOS (arm64), 2026-10-28
 - **Capture:** `scripts/capture-terminal-specimen.py`, 120×40 pseudo-terminal,
   run in a scratch git repo, always with `--standalone` (a private server), so
@@ -48,7 +52,7 @@ truncated tabs.
 | `dialog-model-list.txt` | `Ctrl+X m` | The model picker. |
 | `turn-with-shell-working.txt` (**rendered**) | `permission: {"*":"ask"}` in `opencode.json`; prompt `Run the shell command: echo hello-specimen` | Turn start, before any tool: title tab `New session`, `⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt` under the composer. |
 | `turn-with-shell-approval.txt` (**rendered**) | same, ~5 s later | The prompt: `△ Permission required` / `$ echo hello-specimen` / `Allow once   Always allow   Reject    ctrl+f fullscreen  ⇆ select  enter confirm`, with the tab marked `!`. Allow once is preselected. A tool outside shell, like `question`, offers only `Allow once   Reject` (`form-permission.txt`). |
-| `turn-with-shell-declined.txt` (**rendered**) | Esc at the prompt | `The user declined this tool call` under `$ echo hello-specimen`, then `Build · <model> · 10.0s · … · interrupted`. One Esc at the prompt rejects. |
+| `turn-with-shell-declined.txt` (**rendered**) | Esc at the prompt | `The user declined this tool call` under `$ echo hello-specimen`, then `Build · <model> · 10.0s · … · interrupted`. In 2.1.4 one Esc at the prompt rejects; in 2.4.3 one Esc at a child's prompt opened a second step instead. |
 | `turn-with-shell-declined-selected.txt` (**rendered**) | Right, Right, Enter (Reject) | Same end state as Esc. |
 | `turn-with-shell-completed.txt` (**rendered**) | Enter (Allow once) | `$ echo hello-specimen` / `hello-specimen`, then `Build · <model> · 8.3s · 12.8 tok/s` with no `interrupted`. |
 | `interrupt-esc-once.txt`, `interrupt-esc-twice.txt` (**rendered**) | `sleep 20`, allowed, then Esc, Esc within 5 s | After the first Esc the bar reads `esc again to interrupt`; after the second: `Tool execution interrupted` and `Build · … · interrupted`. |
@@ -58,7 +62,12 @@ truncated tabs.
 | `turn-with-shell-denied-by-guard.txt` (**rendered**) | scratch plugin throws `MARKER-REASON-7731` from `tool.execute.before` for a shell call containing `DENYME`; prompt asks the model to quote the refusal | `$ echo DENYME` with the thrown message as the tool output, in the tool box, and no command run; the model: `The refusal message I received, verbatim, is: MARKER-REASON-7731`. No permission prompt, no "blocked" decoration: the thrown message is the whole text. |
 | `pasted-image-typed.txt`, `pasted-image-answer.txt` (**rendered**) | `What colour is this image? @<abs path>/red64.png ` typed, then Enter | The composer holds the typed `@/…/red64.png` as plain text (no chip, no attachment indicator). The model (`DeepSeek V4 Pro`, `OpenCode Go`) said it cannot view images, so it decoded the PNG with Python and answered `The image is pure red`. |
 | `turn-with-loopback-curl.txt` (**rendered**) | `Run the shell command: curl -sS http://127.0.0.1:<port>/` against a scratch `python3 -m http.server` | Allowed with no prompt (default config): `$ curl -sS http://127.0.0.1:53775/` / `hello-from-listener`. The listener logged the request (`loopback-listener.log`). |
-| `subagent-working.txt`, `subagent-done.txt` (**rendered**) | `Use the task tool to start a subagent that lists the files in this directory…` | A row `⠋ Explore Subagent — List files in directory` (`✓` when done), footer `↓ 1 subagent · $0.00`. No extra tab opens; the child's tool calls are not drawn in the parent's transcript. |
+| `subagent-working.txt`, `subagent-done.txt` (**rendered**) | `Use the task tool to start a subagent that lists the files in this directory…` | A row `⠋ Explore Subagent — List files in directory` (`✓` when done), footer `↓ 1 subagent · $0.00`. No extra tab opens; the child's tool calls are not drawn in the parent's transcript. **2.1.4:** the parent waits for the child; in 2.4.3 it doesn't (next rows). |
+| `subagent-background-working.txt` (**rendered**, 2.4.3) | run A, just after the follow-up was sent | The parent's turn is over (`FOLLOWUP SENT`, an empty composer, no `esc interrupt`) while the footer still says `↓ 2 subagents`. Each report shows as `↳ General finished · <description>`, including for Alpha, whose `sleep 60` was still running. |
+| `subagent-background-permission.txt` (**rendered**, 2.4.3) | run A, a child asks to run `touch` | `△ Permission required` / `$ touch beta-marker.txt` / `Allow once   Always allow   Reject` in the **parent's** view, in place of the composer, with the parent idle. Nothing on it names the child. |
+| `subagent-background-esc.txt` (**rendered**, 2.4.3) | run B, Esc twice on the parent | `… · interrupted` for the parent, with `↓ 2 subagents` still in the footer: both children went on working. |
+| `subagent-background-timeline.txt` (2.4.3) | runs A, B and C | Every session's hooks and bus events in order, the keys typed, process checks, and what the Bram plugin posted. |
+| `subagent-background-rows.json` (2.4.3) | runs A, B and C | The `session_v2` and `job` rows at each change, and the `session.get` result inside `execute.before` for the main session and for a child. |
 | `resume-by-id.txt` | `opencode --standalone --session ses_e7a5b72c3ffeMcdT467AVCgZDo` | Replays the prior conversation (`• Shell echo command`, `• Create …`) and lands on the composer. |
 | `session-list.txt` | `opencode session list` | `<ses_id>\t<title>\t<date>`, newest first, current project only. |
 
@@ -120,7 +129,7 @@ Bram's) that writes the first event of each type. Payloads:
 | `form.replied.json`, `form.cancelled.json` | `form.replied`: `data: {id, sessionID, answer: {q0: "Red"}}`; `form.cancelled`: `data: {id, sessionID}` (here from Ctrl-C). |
 | `tool.execute.before.shell.guard-denied.json`, `session.tool.failed.guard-denied.json` | The call the scratch plugin threw on, and the failure that follows: `data.error` is `{type:"unknown", message:"MARKER-REASON-7731"}` (the thrown `Error` message, verbatim), `executed: false`. **No `tool.execute.after` fired** for the denied call, and no `permission.asked`. The stored tool state is `status: "error"`, `error.message` the same (`transcript-record-guard-deny.json`), and the model's next step is a normal one; the turn ends `succeeded`. Event order: `guard-deny-event-order.txt`. |
 | `tool.execute.after.read-image.json` | The `read` tool on a PNG returns `result.output` `{type:"file", uri:"file://…", mime:"image/png", encoding:"base64", content}` and `result.content` `[{type:"text","Image read successfully"},{type:"file", uri:"data:image/png;base64,…", mime, name}]`. |
-| `session.created.child.json` | A subagent's session: `data.parentID` is the parent `ses_…`, `agent: "explore"`, `title` from the task description, `slug`. Its own `session.execution.started` / `succeeded` fire (the child's `succeeded` first). |
+| `session.created.child.json` | A subagent's session: `data.parentID` is the parent `ses_…`, `agent: "explore"`, `title` from the task description, `slug`. Its own `session.execution.started` / `succeeded` fire (in 2.1.4 the child's `succeeded` first; in 2.4.3 the parent's first). |
 | `tool.execute.before.subagent.json` | The parent's call: `tool: "subagent"` (not `task`), `agent: "build"`, `input: {agent: "explore", description, prompt}`. Child tool calls (`read`, `shell`) pass the same plugin hooks with the child's `sessionID` and `agent: "explore"`. |
 | `tool.execute.before.shell.json` | The guard's enforcement point: `tool: "shell"`, `input.command`, `sessionID`, `agent`, `messageID`, `id`. |
 | `tool.execute.before.write.json` / `tool.execute.after.write.json` | `tool: "write"`, `input.path`, `input.content`; `after` adds `status` and `result.output` / `result.content`, which the edit advisory appends to. |
@@ -133,7 +142,7 @@ Bram's) that writes the first event of each type. Payloads:
   `session.tool.failed` plus a normal `succeeded`, and no bad-credential or
   network failure was provoked. Bram's code handles it (lib.rs ~10795).
 - `permission.replied` with `reply: "always"`.
-- Subagent sessions are captured (see Seams); not tried: a subagent whose tool call the guard denies, or one asking for a permission.
+- Subagent sessions are captured (see Seams); not tried: a subagent whose tool call the guard denies. (One asking for a permission was captured on 2.4.3.)
 - A permission-denied `write` (only `shell` denial was captured).
 - The stack-trace exit with empty XDG dirs (see `no-config-exit.txt`).
 - Naming through the TUI. Pasted images: only the typed `@<path>` form was captured; the picker-selected `@` (which may fill the user row's `files` array) and an image-capable model were not tried, and the model in use cannot see images.
@@ -157,7 +166,8 @@ Bram's) that writes the first event of each type. Payloads:
 | Agent→Bram channel | Plugin `fetch` POST to Bram loopback `/__opencode/event`. A loopback `curl` from the agent's shell tool succeeds with no prompt in the default config (and the listener sees it) | `turn-with-loopback-curl.txt`, `loopback-listener.log`; Bram code: `app/__shell/opencode/bram-plugin.js` (`postEvent`), `src-tauri/src/lib.rs:86060` |
 | Bram→agent delivery | Typed into the PTY (no inbound API used) | not captured; Bram code: `src-tauri/src/lib.rs:44208` |
 | pasted images | `@<abs path>` typed into the composer stays literal text in the user row (`files: []`). The model then calls `read` on the path; the tool returns a `file` part (`data:image/png;base64,…`). Whether pixels reach the model depends on the model: DeepSeek V4 Pro said it could not view images and inspected the bytes instead | `pasted-image-answer.txt`, `transcript-record-pasted-image.json`, `hooks/tool.execute.after.read-image.json` |
-| subagents | The model calls a tool named `subagent` (`input: {agent, description, prompt}`); a child session is created in `session_v2` with `parent_id` set and `agent: "explore"`; the result text is `<subagent sessionID="ses_…" state="completed"…>`. The child's tool calls hit the plugin hooks; the TUI shows one row and a `↓ N subagent` footer, no tab | `subagent-working.txt`, `subagent-done.txt`, `session-meta-record-subagent.json`, `transcript-record-subagent-child.json`, `transcript-record-subagent-parent-tool.json`, `hooks/session.created.child.json`, `subagent-event-order.txt` |
+| subagents, 2.1.4 | The model calls a tool named `subagent` (`input: {agent, description, prompt}`); a child session is created in `session_v2` with `parent_id` set and `agent: "explore"`; the result text is `<subagent sessionID="ses_…" state="completed"…>`. The child's tool calls hit the plugin hooks; the TUI shows one row and a `↓ N subagent` footer, no tab | `subagent-working.txt`, `subagent-done.txt`, `session-meta-record-subagent.json`, `transcript-record-subagent-child.json`, `transcript-record-subagent-parent-tool.json`, `hooks/session.created.child.json`, `subagent-event-order.txt` |
+| subagents, 2.4.3 | The `subagent` call returns at once with `status: "running"`; the parent's turn can end first, and each child report starts a new parent turn. A child's permission prompt is drawn in the parent's view | `subagent-background-*`, and the 2.4.3 section below |
 | menus | Ctrl+P palette; `Ctrl+X m/l/a` lists; `esc` closes | `dialog-command-palette.txt`, `dialog-session-list.txt`, `dialog-model-list.txt` |
 | working status | Spinner + `• Shell echo command` + `Build · <model> · <secs> · <tok/s>`; `⬝⬝⬝⬝⬝⬝⬝⬝ esc interrupt` while running; `session.execution.started` | `turn-with-shell.txt`, `turn-with-shell-working.txt` |
 | interrupt and exit | First Esc: `esc again to interrupt`; second within 5 s stops the turn: `session.execution.interrupted` `reason: "user"`, after `session.tool.failed`/`session.step.failed`. Ctrl-C exits at once and prints `Continue  opencode -s <id>` (after a turn only). | `interrupt-esc-once.txt`, `interrupt-esc-twice.txt`, `exit-ctrl-c.txt`, `exit-ctrl-c-idle.txt`, `hooks/session.execution.interrupted.user.json` |
@@ -218,7 +228,7 @@ for OpenCode 2.1.4, model DeepSeek V4 Pro (`opencode-go`), `--standalone`, scrat
   made; the first was cut off by the schedule before the answer.
 - **Loopback.** Allowed, no prompt, listener logged `GET /`. Run only under
   the default config.
-- **Subagents.** Exist (tool `subagent`, agent `explore`). Child session has
+- **Subagents (2.1.4).** Exist (tool `subagent`, agent `explore`). Child session has
   `parent_id`; its `session.created` carries `parentID` (Bram's note in this
   README was right). Child `session.execution.succeeded` fires before the
   parent's. The child's tool calls fire the plugin hooks, so Bram's guard
@@ -227,3 +237,122 @@ for OpenCode 2.1.4, model DeepSeek V4 Pro (`opencode-go`), `--standalone`, scrat
   session.`
 - Not checked: how Bram's event forwarder treats a child session's
   `session.execution.*` events (this pack's logger does not run Bram's code).
+
+## Background subagents, 2.4.3 — 2026-12-19
+
+Signed: Claude subagent (Opus 5.5), delegated by Jon's Claude main thread.
+Three runs of OpenCode 2.4.3 (model `opencode/deepseek-v4.1-flash-free`),
+`--standalone`, each in its own scratch git folder, with a project rule that
+makes `touch *` ask. Times below are seconds in
+`subagent-background-timeline.txt`.
+
+- **Run A:** two children. Alpha backgrounds `sleep 60`; Beta asks to run
+  `touch`, and gets a follow-up after it reports.
+- **Run B:** Esc twice on the parent while both children work, then Esc twice
+  on the parent while it is idle and one child works.
+- **Run C:** the committed Bram plugin (`cc925987`) posting to a stub
+  listener, with Esc pressed on a child's permission prompt.
+
+**Bram itself was not run.** The demo launcher refused the binary as older than
+its Rust sources, and it could not be rebuilt at the time. What Bram does with
+these events is therefore **inferred** from the code, and marked so.
+
+### 1. The parent's turn ends before its children
+
+Observed. The `subagent` call returns in about 10 ms with `status: "running"`.
+In run A the parent's `session.execution.succeeded` came at 2.416, before
+either child had called a tool: the children's first writes were at 2.699 and
+2.997. This **contradicts 2.1.4**, where the child's `succeeded` came first.
+
+A child's end is followed in the same millisecond or so by a `synthetic`
+`session.inbox.enqueued` on the parent, then, about 10 ms later, by the
+parent's `session.execution.started`. A follow-up (`subagent` with the child's
+`sessionID`) starts a new execution of the same child session.
+
+### 2. The rows
+
+Observed, polled every 0.5 s (`subagent-background-rows.json`).
+
+- **`parent_id`** is set on the child from its first row.
+- **`time_busy` / `time_idle`:** `time_busy` is written when a turn starts and
+  `time_idle` when it ends. Neither is cleared, so a session is in a turn when
+  `time_busy` is later than `time_idle`, or `time_idle` is empty.
+  `time_suspended` was set during every turn and null outside one, at every
+  poll in runs A and C.
+- **`idle_outcome` keeps the last turn's value.** It is not cleared when a new
+  turn starts, so `succeeded` can sit on a session that is working.
+- **`idle_outcome` says `succeeded` while the child's background command still
+  runs.** Alpha's turn ended at 4.108 and read `succeeded` until 63.108, with
+  its `sleep 60` going the whole time.
+- **`job`:** one row per subagent (`session_id` = parent, `child_session_id` =
+  child) and one per background shell (`session_id` = the child that started
+  it). Alpha's subagent row was gone by the next poll after its turn ended,
+  while the `shell` row stayed until the sleep finished. No poll ever saw a
+  status other than `running`: a settled row is deleted. A child's foreground
+  shell had no row.
+- **A server that quits leaves them behind.** Run C was closed with a child's
+  prompt unanswered. Afterwards that child still had a `running` job row,
+  `time_busy` set and no `time_idle`.
+
+The report is the one place that says it outright: Alpha's first one had
+`state="running"` and the text `Background work still running: - shell (sh_…)`.
+Its `metadata.state`, and the `experimental.job.updated` event, both said
+`completed` at that moment.
+
+### 3. A child's permission prompt
+
+Observed. It is drawn in the parent's view, in place of the composer, even with
+the parent idle, and does not name the child
+(`subagent-background-permission.txt`). Enter on `Allow once` answered it:
+`permission.replied` `once`, on the child's session. `permission.asked`
+carries the **child's** `sessionID`.
+
+One Esc on it (run C) did **not** reject it, unlike the main session's prompt
+in 2.1.4. It opened a second step, `△ Reject permission` / `Tell OpenCode what
+to do differently` / `enter confirm  esc cancel`, and the child stayed waiting.
+Not observed: confirming that step, or Esc on a main session's prompt in 2.4.3.
+
+### 4. A report wakes the parent
+
+- **Observed, OpenCode:** `session.inbox.enqueued` (synthetic),
+  `session.execution.started`, `session.inbox.delivered`, then
+  `session.execution.succeeded`, all on the parent. Alpha, with its background
+  command, reported twice, so it woke the parent twice.
+- **Observed, the Bram plugin:** it posted only the parent's events, for both
+  parent turns. It posted nothing from the children, including the
+  `permission.asked` that was waiting for an answer.
+- **Inferred, Bram** (`opencode_turn_ended`, `opencode_turn_started`,
+  `rearm_claim_for_live_authorization` in `lib.rs`): the parent's first end
+  retires the item's claim while the children work. Each report's
+  `session.execution.started` re-arms it, if the approval is still live: not
+  used up, not interrupted, and within 30 minutes of the click. So the claim
+  would blink on and off, and be absent whenever the parent is idle. In run A
+  both children's `write` calls and the follow-up's edit fell in such gaps.
+
+### 5. Esc on the parent
+
+Observed (run B). Esc twice interrupted the parent (`reason: "user"`) and killed
+the parent's own `sleep 91`. **Both children kept working**: their processes
+were alive 2 s later, and both finished and wrote their files. Each then woke
+the interrupted parent into a new turn. Esc twice on the **idle** parent did
+nothing: no event, no change on screen, and the child's process lived.
+
+Inferred: Bram marks the approval interrupted on that Esc, so the later wakes
+would not re-arm the claim, though the children may still be editing.
+
+### 6. `session.get` inside `execute.before`
+
+Observed. `await api.session.get({ sessionID: evt.sessionID })` returns the
+session object itself, not wrapped in `data`. For a child it has `parentID`;
+for a main session the key is absent. It answered within 1 ms and was right on
+all 17 hooked calls in the three runs, 9 of them from children. Both full results are under
+`sessionGetInExecuteBefore` in `subagent-background-rows.json`.
+
+### Capture notes
+
+- The driver waited for events instead of following a timed schedule, and the
+  logger wrote every event of every session. Neither script is in `capture/`.
+- `model` in the project's `opencode.json` was the model used in 2.4.3's TUI.
+  In 2.1.4 it was ignored in favour of the stored one.
+- Each `.raw` is cut to the last frame boundary that still renders the same
+  screen, then redacted.

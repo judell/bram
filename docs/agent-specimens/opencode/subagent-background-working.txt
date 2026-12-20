@@ -1,0 +1,39 @@
+ ⠙ Alpha and Beta subagent follo +
+  ┃  STEP 2: right after both calls return, reply with exactly: LAUNCHED. Then end your turn.
+  ┃  STEP 3: when you get the first background result from the Beta child, call the subagent tool once more with
+  ┃  that child's sessionID, agent "general", description "Beta follow-up", prompt: "Use the shell tool to run: echo
+  ┃  follow-up >> beta.txt. Then reply with exactly: BETA FOLLOWUP DONE." Then reply with exactly: FOLLOWUP SENT.
+  ┃  Never send a second follow-up.
+  ┃  For every other background result just reply with exactly: NOTED.
+  ┃
+
+     I'll launch both children in one message.
+
+     + 2 tools
+
+     LAUNCHED
+
+     Build · DeepSeek V4.1 Flash 1214 Free · 2.3s · 305.2 tok/s
+
+     ↳ General finished · Alpha child
+
+     + 1 thought
+
+     NOTED
+
+     Build · DeepSeek V4.1 Flash 1214 Free · 1.1s · 186.8 tok/s
+
+     ↳ General finished · Beta child
+
+     + 1 thought, 1 tool
+
+     FOLLOWUP SENT
+
+     Build · DeepSeek V4.1 Flash 1214 Free · 1.5s · 370.4 tok/s
+
+  ┃
+  ┃
+  ┃
+  ┃  Build · DeepSeek V4.1 Flash 1214 Free OpenCode
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  <workspace>:main  ↓ 2 subagents · 11.0K (5%)  ctrl+p commands

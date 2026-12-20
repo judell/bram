@@ -1,0 +1,267 @@
+{"note": "OpenCode 2.4.3. session_v2 and job rows polled read-only every 0.5 s; one entry per change. Columns not listed are dropped. A job row that is gone was deleted, not filtered.",
+"sessionGetInExecuteBefore": {
+ "call": "await api.session.get({ sessionID: evt.sessionID })",
+ "mainSession": {
+  "id": "ses_d6e9894afffep2ZzwuKJvhZaTF",
+  "projectID": "1b4d758a39a95aaa5fbe54277703dd03c7c5b3d2",
+  "agent": "build",
+  "model": {
+   "id": "deepseek-v4.1-flash-free",
+   "providerID": "opencode",
+   "variant": "default"
+  },
+  "cost": 0,
+  "tokens": {
+   "input": 399,
+   "output": 9,
+   "reasoning": 142,
+   "cache": {
+    "read": 384,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1797735803741,
+   "updated": 1797735805244,
+   "busy": 1797735803798
+  },
+  "title": "Alpha and Beta subagent follow-up",
+  "location": {
+   "directory": "<workspace>"
+  }
+ },
+ "child": {
+  "id": "ses_d6e988dacffeE6quH1zUp579To",
+  "parentID": "ses_d6e9894afffep2ZzwuKJvhZaTF",
+  "projectID": "1b4d758a39a95aaa5fbe54277703dd03c7c5b3d2",
+  "agent": "general",
+  "model": {
+   "id": "deepseek-v4.1-flash-free",
+   "providerID": "opencode",
+   "variant": "default"
+  },
+  "cost": 0,
+  "tokens": {
+   "input": 0,
+   "output": 0,
+   "reasoning": 0,
+   "cache": {
+    "read": 0,
+    "write": 0
+   }
+  },
+  "time": {
+   "created": 1797735805526,
+   "updated": 1797735806428,
+   "busy": 1797735805539
+  },
+  "title": "Beta child",
+  "location": {
+   "directory": "<workspace>"
+  }
+ }
+},
+"runs": {
+ "A": [
+  {"at": 1797735804040,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": null, "time_busy": 1797735803798, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735803798}],
+   "job": []},
+  {"at": 1797735805554,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735803798, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735803798},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805539},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": null, "time_idle": null, "idle_outcome": null, "time_suspended": null}],
+   "job": [
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta child", "status": "running", "output": null, "error": null, "time_created": 1797735805529, "time_updated": 1797735805529, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta child"}},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "kind": "subagent", "title": "Alpha child", "status": "running", "output": null, "error": null, "time_created": 1797735805536, "time_updated": 1797735805536, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "agent": "General", "description": "Alpha child"}}]},
+  {"at": 1797735806060,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735803798, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735803798},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805539},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805555}],
+   "job": [
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta child", "status": "running", "output": null, "error": null, "time_created": 1797735805529, "time_updated": 1797735805529, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta child"}},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "kind": "subagent", "title": "Alpha child", "status": "running", "output": null, "error": null, "time_created": 1797735805536, "time_updated": 1797735805536, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "agent": "General", "description": "Alpha child"}}]},
+  {"at": 1797735806566,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735803798, "time_idle": 1797735806159, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805539},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805555}],
+   "job": [
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta child", "status": "running", "output": null, "error": null, "time_created": 1797735805529, "time_updated": 1797735805529, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta child"}},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "kind": "subagent", "title": "Alpha child", "status": "running", "output": null, "error": null, "time_created": 1797735805536, "time_updated": 1797735805536, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "agent": "General", "description": "Alpha child"}}]},
+  {"at": 1797735807069,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735803798, "time_idle": 1797735806159, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805539},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805555}],
+   "job": [
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta child", "status": "running", "output": null, "error": null, "time_created": 1797735805529, "time_updated": 1797735805529, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta child"}},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "kind": "subagent", "title": "Alpha child", "status": "running", "output": null, "error": null, "time_created": 1797735805536, "time_updated": 1797735805536, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "agent": "General", "description": "Alpha child"}},
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}}]},
+  {"at": 1797735808077,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735807854, "time_idle": 1797735806159, "idle_outcome": "succeeded", "time_suspended": 1797735807854},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805539},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta child", "status": "running", "output": null, "error": null, "time_created": 1797735805529, "time_updated": 1797735805529, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta child"}},
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}}]},
+  {"at": 1797735809086,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735807854, "time_idle": 1797735808921, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735805539},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta child", "status": "running", "output": null, "error": null, "time_created": 1797735805529, "time_updated": 1797735805529, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta child"}},
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}}]},
+  {"at": 1797735814120,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735813962, "time_idle": 1797735808921, "idle_outcome": "succeeded", "time_suspended": 1797735813962},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735805539, "time_idle": 1797735813959, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}}]},
+  {"at": 1797735815128,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735813962, "time_idle": 1797735808921, "idle_outcome": "succeeded", "time_suspended": 1797735813962},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735813959, "idle_outcome": "succeeded", "time_suspended": 1797735814970},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta follow-up", "status": "running", "output": null, "error": null, "time_created": 1797735814968, "time_updated": 1797735814968, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta follow-up"}}]},
+  {"at": 1797735815633,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735813962, "time_idle": 1797735815485, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735813959, "idle_outcome": "succeeded", "time_suspended": 1797735814970},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "session_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "child_session_id": "ses_d6e988dacffeE6quH1zUp579To", "kind": "subagent", "title": "Beta follow-up", "status": "running", "output": null, "error": null, "time_created": 1797735814968, "time_updated": 1797735814968, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e9894afffep2ZzwuKJvhZaTF", "childSessionID": "ses_d6e988dacffeE6quH1zUp579To", "agent": "General", "description": "Beta follow-up"}}]},
+  {"at": 1797735816138,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735816059, "time_idle": 1797735815485, "idle_outcome": "succeeded", "time_suspended": 1797735816059},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735816054, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}}]},
+  {"at": 1797735817147,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735816059, "time_idle": 1797735816859, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735816054, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735805554, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "sh_291677719001JylaDX6yQH5JsC", "session_id": "ses_d6e988dadffe14RXqzBaipG5Kx", "child_session_id": null, "kind": "shell", "title": "sleep 60; echo alpha-bg-done", "status": "running", "output": null, "error": null, "time_created": 1797735806813, "time_updated": 1797735806814, "recovery": {"kind": "shell", "sessionID": "ses_d6e988dadffe14RXqzBaipG5Kx", "shellID": "sh_291677719001JylaDX6yQH5JsC", "command": "sleep 60; echo alpha-bg-done"}}]},
+  {"at": 1797735867044,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735816059, "time_idle": 1797735816859, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735816054, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735866842, "time_idle": 1797735807850, "idle_outcome": "succeeded", "time_suspended": 1797735866842}],
+   "job": []},
+  {"at": 1797735868556,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735868271, "time_idle": 1797735816859, "idle_outcome": "succeeded", "time_suspended": 1797735868271},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735816054, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735866842, "time_idle": 1797735868268, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": []},
+  {"at": 1797735869057,
+   "session_v2": [
+    {"id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "parent_id": null, "agent": "build", "title": "Alpha and Beta subagent follow-up", "time_busy": 1797735868271, "time_idle": 1797735868842, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dacffeE6quH1zUp579To", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Beta child", "time_busy": 1797735814970, "time_idle": 1797735816054, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e988dadffe14RXqzBaipG5Kx", "parent_id": "ses_d6e9894afffep2ZzwuKJvhZaTF", "agent": "general", "title": "Alpha child", "time_busy": 1797735866842, "time_idle": 1797735868268, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": []}
+ ],
+ "B": [
+  {"at": 1797735917041,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": null, "time_busy": 1797735916679, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735916679}],
+   "job": []},
+  {"at": 1797735918052,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735916679, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735916679}],
+   "job": []},
+  {"at": 1797735918557,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735916679, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735916679},
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Short child", "time_busy": 1797735918524, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735918524},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Long child", "time_busy": 1797735918536, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735918536}],
+   "job": [
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "session_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "child_session_id": "ses_d6e96d44effeacF1GDVu88mY7w", "kind": "subagent", "title": "Short child", "status": "running", "output": null, "error": null, "time_created": 1797735918518, "time_updated": 1797735918518, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "childSessionID": "ses_d6e96d44effeacF1GDVu88mY7w", "agent": "General", "description": "Short child"}},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "session_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "child_session_id": "ses_d6e96d44effd3s3bztu6iRfJj9", "kind": "subagent", "title": "Long child", "status": "running", "output": null, "error": null, "time_created": 1797735918522, "time_updated": 1797735918522, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "childSessionID": "ses_d6e96d44effd3s3bztu6iRfJj9", "agent": "General", "description": "Long child"}}]},
+  {"at": 1797735924097,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735916679, "time_idle": 1797735923919, "idle_outcome": "interrupted", "time_suspended": null},
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Short child", "time_busy": 1797735918524, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735918524},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Long child", "time_busy": 1797735918536, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735918536}],
+   "job": [
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "session_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "child_session_id": "ses_d6e96d44effeacF1GDVu88mY7w", "kind": "subagent", "title": "Short child", "status": "running", "output": null, "error": null, "time_created": 1797735918518, "time_updated": 1797735918518, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "childSessionID": "ses_d6e96d44effeacF1GDVu88mY7w", "agent": "General", "description": "Short child"}},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "session_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "child_session_id": "ses_d6e96d44effd3s3bztu6iRfJj9", "kind": "subagent", "title": "Long child", "status": "running", "output": null, "error": null, "time_created": 1797735918522, "time_updated": 1797735918522, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "childSessionID": "ses_d6e96d44effd3s3bztu6iRfJj9", "agent": "General", "description": "Long child"}}]},
+  {"at": 1797735943766,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735943328, "time_idle": 1797735923919, "idle_outcome": "interrupted", "time_suspended": 1797735943328},
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Short child", "time_busy": 1797735918524, "time_idle": 1797735943324, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Long child", "time_busy": 1797735918536, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735918536}],
+   "job": [
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "session_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "child_session_id": "ses_d6e96d44effd3s3bztu6iRfJj9", "kind": "subagent", "title": "Long child", "status": "running", "output": null, "error": null, "time_created": 1797735918522, "time_updated": 1797735918522, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "childSessionID": "ses_d6e96d44effd3s3bztu6iRfJj9", "agent": "General", "description": "Long child"}}]},
+  {"at": 1797735944775,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735943328, "time_idle": 1797735944769, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Short child", "time_busy": 1797735918524, "time_idle": 1797735943324, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Long child", "time_busy": 1797735918536, "time_idle": null, "idle_outcome": null, "time_suspended": 1797735918536}],
+   "job": [
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "session_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "child_session_id": "ses_d6e96d44effd3s3bztu6iRfJj9", "kind": "subagent", "title": "Long child", "status": "running", "output": null, "error": null, "time_created": 1797735918522, "time_updated": 1797735918522, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "childSessionID": "ses_d6e96d44effd3s3bztu6iRfJj9", "agent": "General", "description": "Long child"}}]},
+  {"at": 1797735973510,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735973370, "time_idle": 1797735944769, "idle_outcome": "succeeded", "time_suspended": 1797735973370},
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Short child", "time_busy": 1797735918524, "time_idle": 1797735943324, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Long child", "time_busy": 1797735918536, "time_idle": 1797735973367, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": []},
+  {"at": 1797735974012,
+   "session_v2": [
+    {"id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "parent_id": null, "agent": "build", "title": "Parallel subagent sleep timing", "time_busy": 1797735973370, "time_idle": 1797735973826, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e96d44effeacF1GDVu88mY7w", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Short child", "time_busy": 1797735918524, "time_idle": 1797735943324, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e96d44effd3s3bztu6iRfJj9", "parent_id": "ses_d6e96dbaeffeuqpJn9CqUCYn49", "agent": "general", "title": "Long child", "time_busy": 1797735918536, "time_idle": 1797735973367, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": []}
+ ],
+ "C": [
+  {"at": 1797736026812,
+   "session_v2": [
+    {"id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "parent_id": null, "agent": "build", "title": null, "time_busy": 1797736026644, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736026645}],
+   "job": []},
+  {"at": 1797736028321,
+   "session_v2": [
+    {"id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "parent_id": null, "agent": "build", "title": "Scripted two-subagent launch test", "time_busy": 1797736026644, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736026645}],
+   "job": []},
+  {"at": 1797736028826,
+   "session_v2": [
+    {"id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "parent_id": null, "agent": "build", "title": "Scripted two-subagent launch test", "time_busy": 1797736026644, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736026645},
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Asking child", "time_busy": 1797736028785, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736028786},
+    {"id": "ses_d6e952599ffeMAh01dHFGtKkfy", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Plain child", "time_busy": 1797736028797, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736028797}],
+   "job": [
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "session_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "child_session_id": "ses_d6e95259affeF4q484EX70A0M9", "kind": "subagent", "title": "Asking child", "status": "running", "output": null, "error": null, "time_created": 1797736028779, "time_updated": 1797736028779, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "childSessionID": "ses_d6e95259affeF4q484EX70A0M9", "agent": "General", "description": "Asking child"}},
+    {"id": "ses_d6e952599ffeMAh01dHFGtKkfy", "session_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "child_session_id": "ses_d6e952599ffeMAh01dHFGtKkfy", "kind": "subagent", "title": "Plain child", "status": "running", "output": null, "error": null, "time_created": 1797736028783, "time_updated": 1797736028783, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "childSessionID": "ses_d6e952599ffeMAh01dHFGtKkfy", "agent": "General", "description": "Plain child"}}]},
+  {"at": 1797736029834,
+   "session_v2": [
+    {"id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "parent_id": null, "agent": "build", "title": "Scripted two-subagent launch test", "time_busy": 1797736026644, "time_idle": 1797736029558, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Asking child", "time_busy": 1797736028785, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736028786},
+    {"id": "ses_d6e952599ffeMAh01dHFGtKkfy", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Plain child", "time_busy": 1797736028797, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736028797}],
+   "job": [
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "session_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "child_session_id": "ses_d6e95259affeF4q484EX70A0M9", "kind": "subagent", "title": "Asking child", "status": "running", "output": null, "error": null, "time_created": 1797736028779, "time_updated": 1797736028779, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "childSessionID": "ses_d6e95259affeF4q484EX70A0M9", "agent": "General", "description": "Asking child"}},
+    {"id": "ses_d6e952599ffeMAh01dHFGtKkfy", "session_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "child_session_id": "ses_d6e952599ffeMAh01dHFGtKkfy", "kind": "subagent", "title": "Plain child", "status": "running", "output": null, "error": null, "time_created": 1797736028783, "time_updated": 1797736028783, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "childSessionID": "ses_d6e952599ffeMAh01dHFGtKkfy", "agent": "General", "description": "Plain child"}}]},
+  {"at": 1797736042431,
+   "session_v2": [
+    {"id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "parent_id": null, "agent": "build", "title": "Scripted two-subagent launch test", "time_busy": 1797736042169, "time_idle": 1797736029558, "idle_outcome": "succeeded", "time_suspended": 1797736042169},
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Asking child", "time_busy": 1797736028785, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736028786},
+    {"id": "ses_d6e952599ffeMAh01dHFGtKkfy", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Plain child", "time_busy": 1797736028797, "time_idle": 1797736042165, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "session_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "child_session_id": "ses_d6e95259affeF4q484EX70A0M9", "kind": "subagent", "title": "Asking child", "status": "running", "output": null, "error": null, "time_created": 1797736028779, "time_updated": 1797736028779, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "childSessionID": "ses_d6e95259affeF4q484EX70A0M9", "agent": "General", "description": "Asking child"}}]},
+  {"at": 1797736043942,
+   "session_v2": [
+    {"id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "parent_id": null, "agent": "build", "title": "Scripted two-subagent launch test", "time_busy": 1797736042169, "time_idle": 1797736043802, "idle_outcome": "succeeded", "time_suspended": null},
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Asking child", "time_busy": 1797736028785, "time_idle": null, "idle_outcome": null, "time_suspended": 1797736028786},
+    {"id": "ses_d6e952599ffeMAh01dHFGtKkfy", "parent_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "agent": "general", "title": "Plain child", "time_busy": 1797736028797, "time_idle": 1797736042165, "idle_outcome": "succeeded", "time_suspended": null}],
+   "job": [
+    {"id": "ses_d6e95259affeF4q484EX70A0M9", "session_id": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "child_session_id": "ses_d6e95259affeF4q484EX70A0M9", "kind": "subagent", "title": "Asking child", "status": "running", "output": null, "error": null, "time_created": 1797736028779, "time_updated": 1797736028779, "recovery": {"kind": "subagent", "parentSessionID": "ses_d6e952e17ffe4UstE9PVtd1Uvn", "childSessionID": "ses_d6e95259affeF4q484EX70A0M9", "agent": "General", "description": "Asking child"}}]}
+ ]
+}}

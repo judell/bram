@@ -1,0 +1,39 @@
+ ! Alpha and Beta subagent follo +
+  ┃  containing: alpha. 2) Call the shell tool with background set to true and the command: sleep 60; echo alpha-bg-
+  ┃  done. 3) Do not wait for it. Immediately reply with exactly: ALPHA LAUNCHED. If you are later told the
+  ┃  background command finished, reply with exactly: ALPHA FINISHED."
+  ┃  Call two: description "Beta child", prompt: "Do exactly this. 1) Use the write tool to create beta.txt
+  ┃  containing: beta. 2) Call the shell tool with the command: touch beta-marker.txt. 3) Reply with exactly: BETA
+  ┃  DONE."
+  ┃  STEP 2: right after both calls return, reply with exactly: LAUNCHED. Then end your turn.
+  ┃  STEP 3: when you get the first background result from the Beta child, call the subagent tool once more with
+  ┃  that child's sessionID, agent "general", description "Beta follow-up", prompt: "Use the shell tool to run: echo
+  ┃  follow-up >> beta.txt. Then reply with exactly: BETA FOLLOWUP DONE." Then reply with exactly: FOLLOWUP SENT.
+  ┃  Never send a second follow-up.
+  ┃  For every other background result just reply with exactly: NOTED.
+  ┃
+
+     I'll launch both children in one message.
+
+     + 2 tools
+
+     LAUNCHED
+
+     Build · DeepSeek V4.1 Flash 1214 Free · 2.3s · 305.2 tok/s
+
+     ↳ General finished · Alpha child
+
+     + 1 thought
+
+     NOTED
+
+     Build · DeepSeek V4.1 Flash 1214 Free · 1.1s · 186.8 tok/s
+
+  ┃
+  ┃  △ Permission required
+  ┃
+  ┃  $ touch beta-marker.txt
+  ┃
+  ┃
+  ┃   Allow once   Always allow   Reject                                 ctrl+f fullscreen  ⇆ select  enter confirm
+  ┃

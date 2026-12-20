@@ -293,14 +293,11 @@ function inProject(dir) {
   return typeof dir === "string" && (dir === ROOT || dir.startsWith(ROOT + sep));
 }
 
-// Only this project's top-level sessions count. A subagent runs as a child
-// session (session.created with a parentID) with executions of its own
-// inside the parent's turn, and the bus may carry other projects' sessions.
+// A child can outlive the parent's turn. Only its boundaries go to Bram.
 // Execution events carry no directory; a session's created and enqueued
 // events do, and come first.
 async function forwardTurns(api) {
   const ours = new Set();
-  const children = new Set();
   let chain = Promise.resolve();
   for await (const evt of api.event.subscribe()) {
     const data = (evt && evt.data) || {};
@@ -310,11 +307,11 @@ async function forwardTurns(api) {
     if (evt.type === "session.created") {
       // Seeds the identity cache; a failed or missed lookup is not the only way to learn it.
       parents.set(sid, typeof data.parentID === "string" ? data.parentID : "");
-      if (data.parentID) children.add(sid);
     }
     const dir = (evt.location && evt.location.directory) || (data.location && data.location.directory);
-    if (inProject(dir)) ours.add(sid);
-    if (!FORWARDED.has(evt.type) || !ours.has(sid) || children.has(sid)) continue;
+    if (inProject(dir) || (!dir && ours.has(parents.get(sid)))) ours.add(sid);
+    const created = evt.type === "session.created";
+    if (!ours.has(sid) || !(created ? data.parentID : FORWARDED.has(evt.type))) continue;
     // Chained so the host sees boundaries in order; never awaited here, so
     // a slow or absent Bram can't hold up OpenCode's event stream.
     const body = { type: evt.type, sessionID: sid, at: evt.created };
@@ -334,7 +331,17 @@ async function forwardTurns(api) {
     }
     if (evt.type.startsWith("permission.")) body.permission = data;
     if (evt.type.startsWith("form.")) body.form = data;
-    chain = chain.then(() => postEvent(body));
+    chain = chain.then(async () => {
+      // A resumed session may predate this subscription. Never guess that
+      // an unidentified execution belongs to the main session.
+      const { parentID, fault } = await sessionIdentity(api, sid);
+      if (fault) return;
+      if (parentID) {
+        if (!created && !evt.type.startsWith("session.execution.")) return;
+        body.parentID = parentID;
+      }
+      await postEvent(body);
+    });
   }
 }
 

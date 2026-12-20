@@ -86313,7 +86313,8 @@ fn delegated_narrow_pending<R: tauri::Runtime>(app: &AppHandle<R>) {
     let pending: Vec<(String, DelegatedBinding)> = bindings
         .bindings
         .into_iter()
-        .filter(|(_, b)| !b.narrow_checked)
+        // OpenCode has no Claude sidecar or brief to wait for.
+        .filter(|(id, b)| !b.narrow_checked && !id.starts_with("ses_"))
         .collect();
     if pending.is_empty() {
         return;
@@ -87744,6 +87745,24 @@ fn handle_agent_subagent_release<R: tauri::Runtime>(
 #[cfg(test)]
 mod delegated_binding_tests {
     use super::*;
+
+    #[test]
+    fn opencode_wake_keeps_the_original_batch() {
+        let files = temp_files("opencode-wake");
+        seed(&files, &["a"], &[]);
+        let fx = Fx::default();
+        let g = claim_lock();
+        for child in ["ses_x", "ses_y"] {
+            opencode_bind_locked(&g, &files, &fx, child, "ses_parent", &[]);
+        }
+        let snapshot = turn_start_bound_of(&read_delegated_bindings_at(&files.bindings));
+        write_claim_locked(&g, &files, &fx, &s(&["b"]), "approved", true);
+        opencode_bind_locked(&g, &files, &fx, "ses_x", "ses_parent", &snapshot);
+        assert_eq!(
+            read_delegated_bindings_at(&files.bindings).bindings["ses_x"].ids,
+            s(&["a"])
+        );
+    }
 
     #[test]
     fn a_stop_waits_only_on_real_background_work() {
@@ -120638,7 +120657,7 @@ fn handle_describe_command<R: tauri::Runtime>(
 // --- opencode-turn-lifecycle ------------------------------------------------
 // OpenCode writes no transcript file, so its turns reach the host as events
 // the Bram plugin (.opencode/plugins/bram.js) forwards from OpenCode's own
-// bus, for this project's top-level sessions only. session.execution.started
+// bus. Child boundaries are routed separately. session.execution.started
 // opens a turn; .succeeded, .failed and .interrupted end it. They drive the
 // calls check_jsonl_for_turn_end makes for Codex: working status and claim
 // re-arm at the start, finished status and claim retirement at the end.
@@ -124479,6 +124498,137 @@ fn clear_opencode_prompt_claims<R: tauri::Runtime>(
     }
 }
 
+fn opencode_bind_locked(
+    g: &ClaimGuard,
+    files: &ClaimFiles,
+    fx: &dyn ClaimEffects,
+    child: &str,
+    parent: &str,
+    snapshot: &[(String, Vec<String>)],
+) {
+    // A background job can wake its child during an unrelated parent turn.
+    if !read_delegated_bindings_at(&files.bindings)
+        .bindings
+        .contains_key(child)
+    {
+        bind_locked(g, files, fx, child, "OpenCode", parent, snapshot);
+    }
+}
+
+// OpenCode 2.4.3 records the subagent job against the parent. Only jobs
+// owned by the child itself can keep it working after this execution.
+fn opencode_child_busy(db: &rusqlite::Connection, child: &str) -> Option<bool> {
+    db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM job WHERE session_id = ?1 AND status = 'running')",
+        [child],
+        |r| r.get(0),
+    )
+    .ok()
+}
+
+// Only an absent parentID routes an event to the main turn. Never use
+// a sanitized trace token as a binding key for malformed child input.
+fn opencode_event_parent(v: &serde_json::Value) -> Result<Option<&str>, ()> {
+    let Some(parent) = v.get("parentID") else {
+        return Ok(None);
+    };
+    let parent = parent.as_str().ok_or(())?;
+    let child = v["sessionID"].as_str().ok_or(())?;
+    if parent == child
+        || [parent, child]
+            .iter()
+            .any(|id| id.len() > 80 || !id.starts_with("ses_") || !delegated_agent_id_is_safe(id))
+    {
+        return Err(());
+    }
+    Ok(Some(parent))
+}
+
+#[cfg(test)]
+mod opencode_child_tests {
+    use super::*;
+
+    #[test]
+    fn child_interrupt_never_routes_to_the_main_turn() {
+        let mut event =
+            serde_json::json!({"type":"session.execution.interrupted","sessionID":"ses_child"});
+        assert_eq!(opencode_event_parent(&event), Ok(None));
+        event["parentID"] = "ses_parent".into();
+        assert_eq!(opencode_event_parent(&event), Ok(Some("ses_parent")));
+        event["parentID"] = serde_json::Value::Null;
+        assert!(opencode_event_parent(&event).is_err());
+    }
+
+    #[test]
+    fn only_a_readable_table_without_own_jobs_allows_release() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        assert_eq!(opencode_child_busy(&db, "c"), None);
+        db.execute_batch("CREATE TABLE job(session_id, child_session_id, status)")
+            .unwrap();
+        assert_eq!(opencode_child_busy(&db, "c"), Some(false));
+        db.execute_batch("INSERT INTO job VALUES ('p','c','running'), ('c',NULL,'completed')")
+            .unwrap();
+        assert_eq!(opencode_child_busy(&db, "c"), Some(false));
+        db.execute_batch("INSERT INTO job VALUES ('c',NULL,'running')")
+            .unwrap();
+        assert_eq!(opencode_child_busy(&db, "c"), Some(true));
+    }
+}
+
+fn opencode_child_event<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    kind: &str,
+    sid: &str,
+    parent: &str,
+) {
+    match kind {
+        "session.created" | "session.execution.started" => {
+            // A fresh binding belongs to the spawning turn. A wake after
+            // that turn has closed already has its binding.
+            if !opencode_turn_cell()
+                .lock()
+                .is_ok_and(|t| t.as_ref().is_some_and(|(id, _, _)| id == parent))
+            {
+                return;
+            }
+            let snapshot = turn_start_bound_cell()
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            if let Some(files) = claim_files(app) {
+                opencode_bind_locked(&claim_lock(), &files, app, sid, parent, &snapshot);
+            }
+        }
+        "session.execution.succeeded"
+        | "session.execution.failed"
+        | "session.execution.interrupted" => {
+            let bindings = read_delegated_bindings(app);
+            if !bindings
+                .bindings
+                .get(sid)
+                .is_some_and(|b| b.session_id == parent)
+            {
+                return;
+            }
+            let busy = opencode_open_db().and_then(|db| opencode_child_busy(&db, sid));
+            if busy == Some(false) {
+                delegated_release(app, ReleaseScope::Agents(&[sid.to_owned()]), "stop");
+            } else {
+                let reason = if busy.is_some() {
+                    "job-running"
+                } else {
+                    "job-unreadable"
+                };
+                app.trace(
+                    "delegated",
+                    &format!("op=opencode-hold agent={sid} reason={reason}"),
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
 fn handle_opencode_event<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -124542,6 +124692,13 @@ fn handle_opencode_event<R: tauri::Runtime>(
     }
     if !active || sid.is_empty() {
         return (200, JSON, b"{\"ok\":true,\"handled\":false}".to_vec());
+    }
+    let Ok(parent) = opencode_event_parent(&v) else {
+        return (400, JSON, br#"{"ok":false}"#.to_vec());
+    };
+    if let Some(parent) = parent {
+        opencode_child_event(app, &kind, &sid, parent);
+        return (200, JSON, br#"{"ok":true,"handled":true}"#.to_vec());
     }
     match kind.as_str() {
         "session.execution.started" => opencode_turn_started(app, &sid, at_ms),

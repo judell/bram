@@ -29,10 +29,9 @@ child's activity is never the main session's activity.
 | Completion | `<task-notification>` in the parent | none: `task_complete` ends a turn, so idle stands in for finished | the child's `send_message`: a `SYSTEM_MESSAGE` in the parent with `sender=<child id>` | child's `idle_outcome`, and the parent's `<subagent … state="completed">` result |
 | Evidence | `st_subagent_files` | [`codex` specimens](agent-specimens/codex/README.md), rollouts `01a18d7d…` and `01a18ddf…` | [`antigravity` specimens](agent-specimens/antigravity/README.md#subagents), conversations `25f3af97…` and `56c15607…` (2026-12-15, agy 1.5.20) | [`opencode` specimens](agent-specimens/opencode/README.md) |
 
-A specimen is not proof of behaviour on a real project: this machine's
-OpenCode database had no child rows on 2026-10-30, so the OpenCode column rests
-on one captured run (2.1.4). The Antigravity column comes from a real
-delegation on a real project, watched live. Cursor is out of scope here.
+The OpenCode column describes the 2.1.4 transcript. The [2.4.3 runs](agent-specimens/opencode/README.md)
+show children working beyond the parent turn. See [Subagent parallelism](subagent-parallelism.md)
+for Worklist holds and the four providers' completion signals.
 
 ## Where the code is provider-specific
 
@@ -184,9 +183,11 @@ asking for TaskStop, then reads "Stopping…" until the host releases the
 binding through `reason=task-stopped`. In any other session the line names
 Release alone. Release leaves the command running; Stop ends it.
 
-Only Claude defers: its `SubagentStop` is the only hook that reports
-`background_tasks`, and only its `SubagentStart` creates bindings. Codex,
-OpenCode and Antigravity have no deferral to end.
+Only Claude records this task-level deferral. OpenCode keeps the binding
+while a child owns a running job or the job table cannot be read. Its next
+execution end checks again. A missed wake-up leaves **Release** as the manual
+recovery. OpenCode has no stalled hint or **Stop** control. Codex and
+Antigravity have no binding to defer.
 
 ## Ending the session ends its subagents
 
@@ -286,14 +287,12 @@ separate path.
   An Antigravity child could be joined through its parent's `invoke_subagent`
   result, which names the child's `conversationId`; not done yet.
 - How OpenCode child transcripts get exported, and how the host learns they
-  changed. OpenCode is the one provider still without a roster branch: this
-  machine's database has shown no child rows, so there is no live run to
-  build against.
+  changed. The plugin forwards child boundaries for holds. The roster and
+  its session-switch warning still lack an OpenCode branch.
 - Antigravity children reach the roster on the spine's tick
   (`SUBAGENT_SPINE_TICK_MS`), not on a file event: the parent's watcher runs
   only during the parent's turn, and a child works while the parent is idle.
 - Whether prompt sweeps should cover Codex and OpenCode children. Unsettled
   until the `no-key-match` cause is known.
-- Dimming Commit and Drop during delegated work
-  (`delegated-work-action-gates`), which is separate from showing transcripts
-  and touches #454's area.
+- Extending Commit and Drop holds to Codex and Antigravity once each has
+  reliable evidence of child start and final completion.

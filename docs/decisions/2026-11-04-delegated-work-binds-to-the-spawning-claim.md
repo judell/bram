@@ -1,6 +1,6 @@
 # Delegated work binds to the claim it was spawned under, and is released only on evidence
 
-Status: decided 2026-11-04 · reopened 2026-12-19 for other providers, pending a live OpenCode run
+Status: decided 2026-11-04 · amended 2026-12-19 for OpenCode
 
 **Question:** when the orchestrator hands an item's work to a subagent, how does the host know which items the subagent is working on, and when the subagent is done? Today it knows neither. The main claim retires when the orchestrator's turn ends, so the rows' Commit and Drop re-enable while the subagent is still editing, and the subagent's lines are credited to no item.
 
@@ -50,18 +50,21 @@ Status: decided 2026-11-04 · reopened 2026-12-19 for other providers, pending a
 
 **Still rejected:** the declare route. Naming the item in the description or brief is the same information without a call to forget: forgetting it falls back to the whole claim, which errs safe.
 
-## Amendment, 2026-12-19: reopened for other providers
+## Amendment, 2026-12-19 — OpenCode background work
 
-**The revisit trigger fired.** Research found that OpenCode records start and stop evidence for its subagents. Claude-only binding stays in force until a live run shows how OpenCode behaves.
+The [2.4.3 timeline](../agent-specimens/opencode/subagent-background-timeline.txt)
+shows the parent finishing at 2.416 seconds, before either child wrote.
+Both creation events arrived first. A child with a background sleep resumed
+when its command finished. Esc on the parent left the children running.
 
-**Agreed order:** record a live OpenCode subagent run, and give the guard a child's identity. Binding waits for the run. The design for OpenCode isn't settled.
+Bind on creation or execution start under the running parent. Preserve
+an existing binding on wake-up. Route child events separately so they
+cannot finish or replace the live parent. On each child execution end,
+check for running jobs owned by that session. Counting the parent's job
+for the child would keep an otherwise finished child locked. Keep the
+binding if the check fails. Use the next execution end, manual Release or
+session teardown to settle it. No timer guesses completion.
 
-**Evidence:**
-
-- OpenCode 2.4.3 runs subagents in the background and records `parent_id`, `idle_outcome` and a `job` table. This is from research; no live child was run.
-- `opencode_turn_ended` (`src-tauri/src/lib.rs`) clears the claim when the parent's turn ends (checked in code).
-- `opencode_policy_payload` (`src-tauri/src/guard.rs`) drops the child's session id (checked in code).
-- `antigravity_policy_payload`, in the same file, drops `conversationId` the same way (checked in code). A subagent there runs under a conversation id of its own.
-
-**Rejected:** telling OpenCode agents to delegate first. **Commit** and **Drop** could reopen while a child is still editing.
-
+OpenCode holds the whole inherited batch until we have reliable brief
+evidence for narrowing. Codex and Antigravity still need evidence for
+safe release. See [Subagent parallelism](../subagent-parallelism.md).

@@ -28374,6 +28374,151 @@ window.__bramStackBlockBody = function (block, payload) {
   }
   return text;
 };
+// render-context-stack-details: the detail pane's formatted view. Each
+// helper returns Markdown for the pane's data-safe <Markdown> (bindings and
+// HTML off), or "" when the format is uncertain, and then the pane shows the
+// exact text as before. The exact text stays one click away (Show source).
+window.__bramStackMdCode = function (s) {
+  return "`" + String(s).replace(/`/g, "'") + "`";
+};
+// Whole-text JSON only: an object or array that parses. Anything else
+// (JSON lines, a cut-off document) is null.
+window.__bramStackMdParse = function (text) {
+  var t = String(text || "").trim();
+  var open = t.charAt(0), close = t.charAt(t.length - 1);
+  if (!((open === "{" && close === "}") || (open === "[" && close === "]"))) return null;
+  try {
+    var v = JSON.parse(t);
+    return v && typeof v === "object" ? v : null;
+  } catch (e) {
+    return null;
+  }
+};
+// Does prose carry Markdown structure? A heading, a fence, bold, a link, or
+// two list lines. Without one, Markdown would only run its lines together.
+window.__bramStackMdLooksMarkdown = function (text) {
+  var t = String(text || "");
+  if (/^#{1,6} \S/m.test(t) || /^(```|~~~)/m.test(t)) return true;
+  if (/\*\*[^*\n]+\*\*/.test(t) || /\[[^\]\n]+\]\([^)\s]+\)/.test(t)) return true;
+  var lists = t.match(/^\s*(?:[-*]|\d+\.) \S/gm);
+  return !!lists && lists.length >= 2;
+};
+// A tool description's own headings go under the tool's name: three levels
+// down, outside fenced code.
+window.__bramStackMdDemote = function (text) {
+  var fence = "";
+  return String(text || "").split("\n").map(function (line) {
+    var m = line.match(/^\s*(`{3,}|~{3,})/);
+    if (m) {
+      if (!fence) fence = m[1].charAt(0);
+      else if (m[1].charAt(0) === fence) fence = "";
+      return line;
+    }
+    var h = fence ? null : line.match(/^(#{1,6})( \S.*)$/);
+    return h ? "######".slice(0, Math.min(6, h[1].length + 3)) + h[2] : line;
+  }).join("\n");
+};
+// One tool definition under its name: the description as Markdown, the
+// schema as JSON, and whatever else the definition carries. A namespace
+// (Codex) lists its tools a level down. OpenAI-style definitions keep the
+// fields under `function`.
+window.__bramStackMdTool = function (tool, level) {
+  var t = tool && tool.function && typeof tool.function === "object" ? tool.function : tool;
+  var parts = ["######".slice(0, level) + " " + window.__bramStackMdCode(t.name)];
+  if (typeof t.description === "string" && t.description.trim()) {
+    parts.push(window.__bramStackMdDemote(t.description));
+  }
+  if (Array.isArray(t.tools)) {
+    t.tools.forEach(function (inner) {
+      if (inner && typeof inner === "object") parts.push(window.__bramStackMdTool(inner, Math.min(6, level + 1)));
+    });
+  }
+  var schema = t.input_schema || t.parameters;
+  if (schema && typeof schema === "object") {
+    parts.push("**Schema**\n\n" + window.__bramFenceMarkdown(JSON.stringify(schema, null, 2), "json"));
+  }
+  var rest = {}, extra = 0;
+  Object.keys(t).forEach(function (k) {
+    if (["name", "description", "tools", "input_schema", "parameters"].indexOf(k) < 0) { rest[k] = t[k]; extra++; }
+  });
+  if (extra) parts.push("**Other fields**\n\n" + window.__bramFenceMarkdown(JSON.stringify(rest, null, 2), "json"));
+  return parts.join("\n\n");
+};
+// A list of tool definitions: every entry an object with a name. The names
+// come first, so a long list can be scanned before it is read.
+window.__bramStackMdToolList = function (list) {
+  if (!Array.isArray(list) || !list.length) return "";
+  var named = list.every(function (t) {
+    var f = t && t.function && typeof t.function === "object" ? t.function : t;
+    return !!f && typeof f === "object" && typeof f.name === "string" && !!f.name;
+  });
+  if (!named) return "";
+  var names = list.map(function (t) { return window.__bramStackMdCode((t.function || t).name); });
+  var head = "**" + list.length + (list.length === 1 ? " entry" : " entries") + ":** " + names.join(" · ");
+  return [head].concat(list.map(function (t) { return window.__bramStackMdTool(t, 2); })).join("\n\n");
+};
+// A tool call is its name, then its input as JSON. Long or multi-line
+// string values (a command, a file's content) are shown unescaped in their
+// own code blocks; the rest stays JSON.
+window.__bramStackMdToolCall = function (text) {
+  var nl = text.indexOf("\n");
+  if (nl < 0) return "";
+  var name = text.slice(0, nl).trim();
+  var input = window.__bramStackMdParse(text.slice(nl + 1));
+  if (!name || !input || Array.isArray(input)) return "";
+  var fileLang = window.__bramLangFromHint(input.file_path || input.path || "");
+  var rest = {}, restCount = 0, long = [];
+  Object.keys(input).forEach(function (k) {
+    var v = input[k];
+    if (typeof v === "string" && (v.indexOf("\n") >= 0 || v.length > 120)) {
+      var lang = k === "command" ? "bash" : (/^(content|new_string|old_string|file_text)$/.test(k) ? fileLang : "");
+      long.push("**" + window.__bramStackMdCode(k) + "**\n\n" + window.__bramFenceMarkdown(v, lang));
+    } else {
+      rest[k] = v;
+      restCount++;
+    }
+  });
+  var parts = ["### " + window.__bramStackMdCode(name)];
+  if (restCount) parts.push(window.__bramFenceMarkdown(JSON.stringify(rest, null, 2), "json"));
+  return parts.concat(long).join("\n\n");
+};
+// The formatted view of a block, or "" to show its exact text.
+window.__bramStackBlockMarkdown = function (block, payload) {
+  var text = window.__bramStackBlockBody(block, payload);
+  // Past this size a formatted view costs more than it helps.
+  if (!text || !text.trim() || text.length > 400000) return "";
+  if (block.kind === "thinking" && block.opaqueBytes > 0) return "";
+  if (block.label === "Pasted image" || block.kind === "image") return "";
+  var disk = block.onDisk ? String(block.onDisk) : "";
+  if (/\.(md|markdown)$/i.test(disk)) return text;
+  if (disk) {
+    var lang = window.__bramLangFromHint(disk.slice(disk.lastIndexOf("/") + 1));
+    return lang ? window.__bramFenceMarkdown(text, lang) : "";
+  }
+  if (block.kind === "tool-call") {
+    var call = window.__bramStackMdToolCall(text);
+    if (call) return call;
+  }
+  var parsed = window.__bramStackMdParse(text);
+  if (parsed) {
+    return window.__bramStackMdToolList(parsed) || window.__bramFenceMarkdown(JSON.stringify(parsed, null, 2), "json");
+  }
+  if (/^diff --git /m.test(text) || /^@@ -\d+(,\d+)? \+\d+(,\d+)? @@/m.test(text)) {
+    return window.__bramFenceMarkdown(text, "diff");
+  }
+  // A tool's output is shown exactly: it is as often a listing as prose.
+  if (block.kind === "tool-result") return "";
+  return window.__bramStackMdLooksMarkdown(text) ? text : "";
+};
+// The same for a file the memory selector opened: Markdown as Markdown, a
+// known source type as highlighted code, anything else as plain text.
+window.__bramStackFileMarkdown = function (display, file) {
+  var content = file && typeof file.content === "string" ? file.content : "";
+  if (!display || !content) return "";
+  if (/\.(md|markdown)$/i.test(display)) return content;
+  var lang = window.__bramLangFromHint(String(display).slice(String(display).lastIndexOf("/") + 1));
+  return lang ? window.__bramFenceMarkdown(content, lang) : "";
+};
 // Under a "you" block that shows what the user said: how it was really
 // sent, so the size above it makes sense. Says where the words went only
 // as "where the agent read the file", since that block differs by

@@ -9,13 +9,19 @@
   var.selectedPath="{null}"
   var.selectedDisplay="{null}"
   var.selectedSession=""
-  var.selectedBlock="{null}">
+  var.selectedBlock="{null}"
+  var.showSource="{false}">
   <!-- session-links-by-id: /context?session=<provider>:<id> shows that
        session's stack without switching the agent; no param, the active one.
        A derived <variable>, not a var., so it follows the route as it changes
        (Back, or another session link) without a remount.
        https://docs.xmlui.org/howto/deep-link-to-a-tab-or-section -->
   <variable name="linked" value="{window.__bramSessionAddress($queryParams.session)}" />
+  <!-- render-context-stack-details: the formatted view of the open block or
+       file, as Markdown, or "" when its format is uncertain and the exact
+       text is shown instead. -->
+  <variable name="blockMd" value="{window.__bramStackBlockMarkdown(selectedBlock, blockText.value)}" />
+  <variable name="fileMd" value="{window.__bramStackFileMarkdown(selectedDisplay, ctxFile.value)}" />
 
   <!-- The stack for the active session; refetched when the host samples a
        new context reading at turn end (push over polling).
@@ -66,7 +72,7 @@
       <ContextStack
         stack="{stack.value}"
         settings="{contextSettings.value &amp;&amp; contextSettings.value.payload}"
-        onSelect="(b) => { selectedSession = stack.value.session; selectedBlock = b; selectedPath = null; selectedDisplay = null; }" />
+        onSelect="(b) => { selectedSession = stack.value.session; selectedBlock = b; selectedPath = null; selectedDisplay = null; showSource = false; }" />
     </VStack>
 
     <VStack when="{selectedPath || selectedBlock}" padding="$space-4" gap="$space-2" overflowY="auto">
@@ -81,12 +87,22 @@
         <Text value="{window.__bramStackRowLabel(selectedBlock)}" fontWeight="$fontWeight-bold" />
         <Text fontSize="$fontSize-xs" color="$textColor-secondary" value="{window.__bramStackBlockHeader(selectedBlock, selectedSession.split(':')[0])}" />
         <Text when="{selectedBlock.onDisk}" value="{selectedBlock.onDisk}" variant="code" fontSize="$fontSize-xs" color="$textColor-secondary" />
+        <!-- Formatted by what the text is (tool definitions under their
+             names, Markdown, highlighted code and JSON), with the exact text
+             one click away. Captured content is data: bindings and HTML off.
+             https://www.xmlui.org/docs/reference/components/Markdown
+             https://www.xmlui.org/docs/howto/display-preformatted-text -->
+        <HStack when="{!!blockMd}">
+          <Button when="{!showSource}" label="Show source" variant="outlined" size="xs" onClick="showSource = true" />
+          <Button when="{showSource}" label="Show formatted" variant="outlined" size="xs" onClick="showSource = false" />
+        </HStack>
         <Markdown
-          when="{selectedBlock.onDisk &amp;&amp; selectedBlock.onDisk.endsWith('.md')}"
-          content="{window.__bramStackBlockBody(selectedBlock, blockText.value)}"
+          when="{!!blockMd &amp;&amp; !showSource}"
+          content="{blockMd}"
+          breakMode="word"
           interpolateBindings="false" allowHtml="false" />
         <Text
-          when="{!(selectedBlock.onDisk &amp;&amp; selectedBlock.onDisk.endsWith('.md'))}"
+          when="{!blockMd || showSource}"
           fontFamily="$fontFamily-monospace"
           fontSize="$fontSize-sm"
           whiteSpace="pre-wrap"
@@ -111,14 +127,15 @@
       <VStack when="{!!selectedPath}" gap="$space-2">
         <Text value="{selectedPath}" variant="code" fontSize="$fontSize-xs" color="$textColor-secondary" />
         <Markdown
-          when="{selectedDisplay &amp;&amp; selectedDisplay.endsWith('.md')}"
-          content="{ctxFile.value &amp;&amp; ctxFile.value.content}"
+          when="{!!fileMd}"
+          content="{fileMd}"
+          breakMode="word"
           interpolateBindings="false" allowHtml="false" />
         <Text
-          when="{selectedDisplay &amp;&amp; !selectedDisplay.endsWith('.md')}"
+          when="{!fileMd}"
           fontFamily="$fontFamily-monospace"
           fontSize="$fontSize-sm"
-          whiteSpace="pre"
+          whiteSpace="pre-wrap"
           value="{ctxFile.value &amp;&amp; ctxFile.value.content}" />
       </VStack>
     </VStack>

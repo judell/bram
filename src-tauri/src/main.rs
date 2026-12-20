@@ -7,6 +7,7 @@ fn main() {
     // webview, PTY, port-file, or trace side effect can run.
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 2 && args[1] == "guard" {
+        bram_lib::guard_deadline::start(&args[2..]);
         std::process::exit(bram_lib::guard::run_guard_mode(&args[2..]));
     }
     bram_lib::run()

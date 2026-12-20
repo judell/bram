@@ -325,18 +325,29 @@ both a global `xmlui` server and a throwaway plugin `filesystem` server in
 `PreToolUse.jsonl`; because agy spawns `.agents/hooks.json` hooks from
 `<workspace>/.agents`, the guard switches to `workspacePaths[0]` first so
 whitespace-free content strings aren't resolved as `.agents/<token>` candidate
-paths). A spike on agy 1.4.12 (2026-10-31)
-settled the failure modes: a hook that crashes, exits nonzero, hangs past its
-`timeout` or prints invalid JSON blocks the call, and only exit 0 with empty
-output lets it through. So the guard always prints a decision, and the
-self-test fails a guard that doesn't. That isn't enough on its own: a guard
-that predates this change answers `antigravity-worklist` with exit 0 and no
-output (measured on 0.8.1), and `~/.bram/bram-guard` follows whichever
-running Bram re-pointed it last. So the registered command wraps the guard in
-a shell test that turns empty output into a deny naming the cause, the same
-role OpenCode's plugin plays by denying any non-decision. Windows registers
-the bare command until a capture shows which shell agy uses there. The
-self-test runs the link directly, so with an older Bram running it can read
+paths). agy's failure posture changed between versions
+(antigravity-guard-fails-closed-again). On 1.4.12 (2026-10-31) a hook that
+crashed, exited nonzero, hung past its `timeout` or printed invalid JSON
+blocked the call, and only exit 0 with empty output let it through. Since
+1.5.25 agy fails open on all of those, and a rerun on 1.6.1 (2026-12-19, macOS,
+print mode, `write_file`) ran the call for exit 1, exit 2, invalid JSON, a
+hang and a missing binary; only a printed deny blocks. So Bram answers every
+failure itself. The guard always prints a decision, and the self-test fails a
+guard that doesn't. For a guard that hangs, the Antigravity hook has a
+deadline inside the guard (`guard_deadline.rs`): at 8 seconds, under the hook's
+10-second `timeout`, it prints a deny and exits 0, and a guard routed to the
+project's own build passes the deadline on so only one answers. For a guard
+that crashes, is missing, or predates this change (it answers
+`antigravity-worklist` with exit 0 and no output, measured on 0.8.1;
+`~/.bram/bram-guard` follows whichever running Bram re-pointed it last), the
+Unix registered command wraps the guard in a shell test that turns empty
+output into a deny naming the cause, the same role OpenCode's plugin plays by
+denying any non-decision. On Windows, agy runs the hook through cmd.exe, which
+can't take quotes there, so the command is `<guard> guard antigravity-worklist
+|| type <deny file>`: a guard that exits non-zero, crashes or is missing
+prints a deny from the file Setup writes next to the link. That half is
+unrun on Windows, and a guard that exits 0 with no output still gets through
+there, because the empty-output test needs quotes. The self-test runs the link directly, so with an older Bram running it can read
 red for the Antigravity cases (and for the signed forge cases, whose version
 the older guard rejects); that red is accurate about the link at that moment.
 An explicit `allow` doesn't skip agy's

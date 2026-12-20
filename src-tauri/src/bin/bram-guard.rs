@@ -18,5 +18,6 @@ fn main() {
     if args.first().map(String::as_str) == Some("guard") {
         args.remove(0);
     }
+    bram_lib::guard_deadline::start(&args);
     std::process::exit(bram_lib::guard::run_guard_mode(&args));
 }

@@ -7,6 +7,7 @@ use std::thread;
 // issue-230-sqlite-fts-foundation: embedded SQLite + FTS5 search index.
 // Foundation only (schema + smoke test); not yet wired into the app.
 pub mod guard;
+pub mod guard_deadline;
 pub mod guard_policy;
 mod search_index;
 
@@ -73517,6 +73518,13 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         // setup-skips-absent-provider-cli: say so, as for Codex.
         skipped.push("antigravity: not installed".to_string());
     } else {
+        if cfg!(windows) {
+            if let Some(link) = guard_link_if_installed() {
+                if let Err(e) = ensure_antigravity_deny_file(&link) {
+                    skipped.push(format!("antigravity deny file: {}", e));
+                }
+            }
+        }
         if let Some(command) = expected_antigravity_guard_command() {
             seed_antigravity_hooks(&proj, &command, &mut wrote, &mut skipped)?;
         }
@@ -74430,9 +74438,13 @@ const ANTIGRAVITY_HOOKS_GROUP: &str = "bram-worklist-guard";
 // Subagents need no matcher of their own: their writes reach this hook as
 // `write_file` (docs/agent-specimens/antigravity/hooks/failure-posture/posture.md).
 const ANTIGRAVITY_GUARD_MATCHER: &str = "^(write_file|edit_file|run_command|call_mcp_tool)$";
-// agy kills a hook at its timeout and blocks the call (the 2026-10-31 spike),
-// so this only bounds a hung guard. Codex's registration uses 10 s too.
+// agy 1.4.12 killed a hook at its timeout and blocked the call; since 1.5.25
+// it runs the call (measured on 1.6.1, 2026-12-19). A hung guard is therefore
+// answered by the guard's own deadline (guard_deadline.rs, 8 s), which must
+// stay below this. Codex's registration uses 10 s too.
 const ANTIGRAVITY_GUARD_TIMEOUT_SECS: u64 = 10;
+// Next to the guard link; what the Windows command prints when the guard fails.
+const ANTIGRAVITY_DENY_FILE_NAME: &str = "bram-guard-deny.json";
 
 fn expected_antigravity_guard_command() -> Option<String> {
     guard_link_if_installed().map(|link| antigravity_guard_command(&link))
@@ -74451,14 +74463,19 @@ fn expected_antigravity_guard_command() -> Option<String> {
 // then sees `\"C:\…\bram-guard.exe\"` and reports it "is not recognized as an
 // internal or external command" (agy 1.4.12's own log, captured in
 // docs/agent-specimens/antigravity/hooks/windows-cmd-shell.md). So the
-// Windows command carries no quotes at all, and no wrapper: with agy failing
-// closed on a non-zero exit, a quoting mistake blocks every tool call.
+// Windows command carries no quotes at all.
+// agy 1.5.25 and later run the call when the hook fails (exit 1 or 2, a
+// crash, a missing binary, a hang), so the guard's failure exit is answered
+// by `|| type <deny file>`, which prints a deny and exits 0. Not covered on
+// Windows: a guard that exits 0 with empty output (the Unix wrapper's
+// `[ -n "$out" ]` test needs quotes); a hang is covered by the guard's own
+// deadline (guard_deadline.rs). Not run on Windows yet.
 fn antigravity_guard_command(link: &Path) -> String {
     #[cfg(windows)]
     {
-        return format!(
-            "{} guard antigravity-worklist",
-            windows_unquoted_hook_path(link)
+        return windows_antigravity_command(
+            &windows_unquoted_hook_path(link),
+            &windows_unquoted_hook_path(&antigravity_deny_file(link)),
         );
     }
     #[cfg(not(windows))]
@@ -74470,6 +74487,32 @@ fn antigravity_guard_command(link: &Path) -> String {
         )
     }
 }
+
+// Plain string building, so a test can run it on any OS with Windows paths.
+// No double quotes anywhere: agy's Windows launch backslash-escapes them.
+#[cfg_attr(not(windows), allow(dead_code))] // built on every OS so a test can run it
+fn windows_antigravity_command(guard: &str, deny_file: &str) -> String {
+    format!("{} guard antigravity-worklist || type {}", guard, deny_file)
+}
+
+fn antigravity_deny_file(link: &Path) -> PathBuf {
+    link.with_file_name(ANTIGRAVITY_DENY_FILE_NAME)
+}
+
+// Writes the deny file the Windows command prints (on every OS, as the seeded
+// command differs only by platform). Setup calls it before computing the
+// command, so the short-name lookup of a path with spaces finds the file.
+fn ensure_antigravity_deny_file(link: &Path) -> std::io::Result<()> {
+    let line = guard_deadline::deny_line(ANTIGRAVITY_GUARD_FAILED_REASON);
+    let path = antigravity_deny_file(link);
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(line.as_str()) {
+        return Ok(());
+    }
+    std::fs::write(path, line)
+}
+
+const ANTIGRAVITY_GUARD_FAILED_REASON: &str =
+    "Blocked: the Bram worklist guard failed or is missing. Relaunch Bram, run Setup, then retry.";
 
 // An unquoted path cmd.exe can run: the path as is, or its 8.3 short name
 // when it contains a space (a user profile like `C:\Users\Jon Udell`). The
@@ -74514,15 +74557,16 @@ fn antigravity_guard_link(guard_command: &str) -> &str {
 }
 
 // Single-quoted in the shell, so no apostrophes. Unix only: the Windows
-// command has no wrapper (see antigravity_guard_command).
+// command prints a deny file instead (see antigravity_guard_command).
 #[cfg(not(windows))]
 const ANTIGRAVITY_NO_DECISION_DENY: &str = r#"{"decision":"deny","reason":"Blocked: the Bram worklist guard gave no decision. The guard ~/.bram/bram-guard reaches is probably from an older Bram that predates Antigravity support. Update or relaunch every running Bram, then retry."}"#;
 
 // agy-reads-conversation-id: reports the running conversation at each model
 // invocation. It shares the guard's link, so it's cut from the guard command.
 // Never the guard's wrapper: that turns empty output into a deny, and empty
-// is this hook's normal answer. agy blocks on a failing hook, so nothing here
-// can fail: an older guard's "unknown hook" exits 0 with no output too.
+// is this hook's normal answer. agy 1.5.25 and later run the call when a hook
+// fails anyway; this hook has nothing to protect, and `exit 0` keeps a failure
+// from adding noise. An older guard's "unknown hook" exits 0 with no output too.
 fn antigravity_session_hook_command(guard_command: &str) -> String {
     let link = antigravity_guard_link(guard_command);
     #[cfg(windows)]
@@ -74767,6 +74811,48 @@ mod antigravity_hooks_tests {
         );
     }
 
+    // The Windows command and its deny file, with Windows spellings on any OS.
+    #[test]
+    fn windows_command_falls_back_to_the_deny_file_without_quotes() {
+        use super::{antigravity_deny_file, windows_antigravity_command};
+        let link = std::path::Path::new(r"C:\Users\jon\.bram\bram-guard.exe");
+        let deny = antigravity_deny_file(link);
+        assert_eq!(deny.file_name().unwrap(), "bram-guard-deny.json");
+        let cmd = windows_antigravity_command(
+            r"C:\PROGRA~1\Bram\bram-guard.exe",
+            r"C:\PROGRA~1\Bram\bram-guard-deny.json",
+        );
+        assert_eq!(
+            cmd,
+            r"C:\PROGRA~1\Bram\bram-guard.exe guard antigravity-worklist || type C:\PROGRA~1\Bram\bram-guard-deny.json"
+        );
+        assert!(!cmd.contains('"'));
+        // The registered command still yields the link, and a command from
+        // before the fallback reads as stale so Setup refreshes it.
+        assert_eq!(
+            super::antigravity_guard_link(&cmd),
+            r"C:\PROGRA~1\Bram\bram-guard.exe"
+        );
+        let old = r"C:\PROGRA~1\Bram\bram-guard.exe guard antigravity-worklist";
+        let text = serde_json::to_string(&serde_json::json!({
+            ANTIGRAVITY_HOOKS_GROUP: antigravity_hooks_group(old)
+        }))
+        .unwrap();
+        assert_eq!(antigravity_hooks_state_of(Some(&text), Some(&cmd)), Stale);
+    }
+
+    #[test]
+    fn deny_file_is_written_once_next_to_the_link() {
+        let dir = scratch("deny-file");
+        let link = dir.join("bram-guard");
+        super::ensure_antigravity_deny_file(&link).unwrap();
+        let text = std::fs::read_to_string(dir.join("bram-guard-deny.json")).unwrap();
+        let v: serde_json::Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(v["decision"], "deny");
+        assert!(!text.trim().contains('\n'));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // windows-antigravity-hook-command-under-cmd: agy runs hooks through
     // cmd.exe with every `"` escaped, so the Windows commands carry none
     // (agy 1.4.12's log: `'\"C:\…\bram-guard.exe\"' is not recognized`).
@@ -74777,7 +74863,7 @@ mod antigravity_hooks_tests {
         let guard = antigravity_guard_command(link);
         assert_eq!(
             guard,
-            r"C:\Users\jon\.bram\bram-guard.exe guard antigravity-worklist"
+            r"C:\Users\jon\.bram\bram-guard.exe guard antigravity-worklist || type C:\Users\jon\.bram\bram-guard-deny.json"
         );
         let session = super::antigravity_session_hook_command(&guard);
         assert_eq!(

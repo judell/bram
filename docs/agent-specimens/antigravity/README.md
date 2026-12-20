@@ -69,9 +69,11 @@ files are rendered from those redacted streams.
 | `hooks/permission-hooks.json` | Hook configuration that forced the captured approval prompt |
 | `hooks/deny-hooks.json`, `hooks/deny-hook.py` | Hook configuration and recorder that produced the captured deny payload |
 | `hooks/log-hook.sh` | Logger used by the probe; it records input JSON and returns `allow` for `PreToolUse` |
-| `hooks/failure-posture/posture.md` | What agy does when its `PreToolUse` guard breaks: crash, exit 2, invalid JSON and timeout block; empty output runs (2026-10-31, from the #462 spike) |
+| `hooks/failure-posture/posture.md` | What agy does when its `PreToolUse` guard breaks: 1.4.12 blocked every failure but empty output; 1.6.1 runs the call on every failure (2026-12-19) |
+| `hooks/failure-posture/run.sh`, `hook.sh` | Rerun the failure-posture table: one agy run per case, in a fresh workspace |
 | `hooks/payloads/SessionStart.jsonl` | Session id, workspace, transcript and model fields from the first prompted session |
 | `hooks/payloads/PreToolUse.jsonl` | Observed `write_file` call and its `Content`, `Overwrite`, and `Path` arguments |
+| `hooks/payloads/PreToolUse-subagent.jsonl` | A subagent's `write_file` call: `rootConversationId` names the parent and differs from `conversationId`; `lastUserInput` is empty |
 | `hooks/payloads/PreToolUse-denied.jsonl` | Denied `write_file` input, including the same argument fields |
 | `hooks/payloads/PreInvocation.jsonl` | Invocation number and trajectory step count |
 | `hooks/payloads/PostInvocation.jsonl` | Completed model invocation |
@@ -148,8 +150,9 @@ throwaway `HOME` on 2026-10-30. Rendering its terminal stream reproduced
   directory and blocked later calls; the model saw that failure. A separate
   deterministic `deny` hook showed its `reason` to the model and recorded the
   incoming tool call. Hook crash, timeout and invalid JSON were run later
-  (2026-10-31) and all block the call; only exit 0 with empty output lets it
-  run ([`hooks/failure-posture/posture.md`](hooks/failure-posture/posture.md)).
+  (2026-10-31) and all blocked the call on 1.4.12; only exit 0 with empty
+  output let it run. On 1.6.1 (2026-12-19) every one of them runs the call; only
+  a printed deny blocks ([`hooks/failure-posture/posture.md`](hooks/failure-posture/posture.md)).
   Shell-command `PostToolUse` remains uncaptured.
 - A `PreToolUse` hook returning `force_ask` produced a four-choice command
   approval menu. Pressing Escape interrupted the turn; selecting option 4
@@ -264,7 +267,7 @@ Bram reads.
 | Session store | Transcript JSONL under `brain/<id>/.system_generated/logs/`; `SessionStart` carries `workspacePaths`, durable project mapping not identified | `transcript-record.jsonl`, `hooks/payloads/SessionStart.jsonl` |
 | Session metadata and naming | `/rename` changes the title shown by `/resume`; the title lives in `annotations/<id>.pbtxt` (see *Title store*) | `rename-result.txt`, `renamed-session-list.txt` |
 | Guard hook | Workspace `.agents/hooks.json`; failed command stopped later calls, and `deny.reason` reached the model | `hooks/hooks.json`, `hooks/deny-hooks.json`, `hook-deny.txt` |
-| Guard failure posture | Fails closed except exit 0 with empty output, which runs the call | `hooks/failure-posture/posture.md` |
+| Guard failure posture | 1.4.12: closed except exit 0 with empty output. 1.6.1: open on every failure; only a printed deny blocks | `hooks/failure-posture/posture.md` |
 | Tool payload | `write_file` (`Content`, `Overwrite`, `Path`), `edit_file` (`Path`, `Replacement`, `Target`), and `run_command` (`CommandLine`, `WaitMsBeforeAsync`, `toolSummary`) | `hooks/payloads/PreToolUse.jsonl`, `hooks/payloads/PreToolUse-denied.jsonl` |
 | Turn hooks | `PreInvocation`, `PostInvocation` and `Stop` on a completed turn. An interrupted turn fires **no** `Stop` or `PostInvocation`. A background command gets `Stop` with `fullyIdle: false`, then `true` after agy's own follow-up | `hooks/payloads/Stop.jsonl`, `hooks/payloads/Stop-background.jsonl`, `osc7501-turns.md` |
 | Turn state (OSC 7501) | With `AGY_CLI_OSC7501=on`: `state=working\|done\|idle:app=antigravity`. A completed turn ends at `done`, an interrupted one at `idle`. Launch reports `blocked:kind=auth` first, the folder-trust dialog `blocked:kind=permission`, and `ask_question` `blocked:kind=question`. Without the variable, only the `7501;?` query | `osc7501-turns.md` |
@@ -345,13 +348,15 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `hooks-view.txt` | agy 1.4.12 |
 | `hooks/deny-hook.py` | agy 1.4.12 |
 | `hooks/deny-hooks.json` | agy 1.4.12 |
-| `hooks/failure-posture/posture.md` | agy 1.4.12 (2026-10-31) |
+| `hooks/failure-posture/posture.md` | agy 1.4.12 (2026-10-31), 1.6.1 (2026-12-19) |
+| `hooks/failure-posture/run.sh`, `hook.sh` | agy 1.6.1 (2026-12-19) |
 | `hooks/hooks.json` | agy 1.4.12 |
 | `hooks/lifecycle-hooks.json` | agy 1.4.12 |
 | `hooks/log-hook.sh` | agy 1.4.12 |
 | `hooks/payloads/PostInvocation.jsonl` | agy 1.4.12 |
 | `hooks/payloads/PostToolUse.jsonl` | agy 1.4.12 |
 | `hooks/payloads/PreInvocation.jsonl` | agy 1.4.12 |
+| `hooks/payloads/PreToolUse-subagent.jsonl` | agy 1.6.1 (2026-12-19) |
 | `hooks/payloads/PreToolUse-denied.jsonl` | agy 1.4.12 |
 | `hooks/payloads/PreToolUse.jsonl` | agy 1.4.12 |
 | `hooks/payloads/SessionStart.jsonl` | agy 1.4.12 |

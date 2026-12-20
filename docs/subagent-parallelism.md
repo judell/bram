@@ -324,6 +324,31 @@ a different parent, stale completion, follow-up and return to the shell.
 The interruption and background command runs above used logging hooks.
 The host relies on parent verification for those cases.
 
+In a live Codex run on 2026-12-20, Alpha and Beta shared one approved
+Worklist item. Alpha reported 41 and Beta reported 19 before sleeping.
+After Alpha finished its 30-second sleep, the parent
+interrupted Beta. Codex marked Beta interrupted, but the parent tracked
+Beta's `sleep 90` PID with `ps` and saw it run the full 90 seconds.
+The parent waited for the PID to disappear before returning either
+assignment. An interrupted agent can still have a running command.
+
+| Parent check | Outstanding assignments on the item |
+|---|---|
+| Both dispatched | 2 (Alpha and Beta) |
+| Alpha finished | 2 (Alpha and Beta) |
+| Beta interrupted | 2 (Alpha and Beta) |
+| Beta's process verified gone | 2 (Alpha and Beta) |
+| Alpha handed back | 1 (Beta) |
+| Beta handed back | 0 |
+
+In a separate live OpenCode demo on 2026-12-20, Alpha and Beta launched
+30- and 90-second background jobs under one approved item. Bram's trace
+recorded `reason=job-running` for both children and retained the item
+when the parent turn ended. When Alpha reported `Alpha-done`, Bram
+released Alpha and kept Beta's hold. When Beta reported `Beta-done`,
+Bram released the last hold automatically. Both jobs finished normally.
+Child interruption remains untested in this OpenCode scenario.
+
 ### Shared regression checks
 
 The host tests in `delegated_binding_tests` cover sibling retention, a

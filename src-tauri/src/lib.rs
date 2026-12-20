@@ -26534,6 +26534,7 @@ mod worklist_wait_tests {
 
         assert!(release_reason_is_subagent_end("stop"));
         assert!(release_reason_is_subagent_end("task-stopped"));
+        assert!(release_reason_is_subagent_end("parent-complete"));
         assert!(!release_reason_is_subagent_end("manual"));
     }
 
@@ -40091,6 +40092,139 @@ fn opencode_export_session<R: tauri::Runtime>(
         );
     }
     Some(path)
+}
+
+// opencode-subagent-roster: OpenCode records each subagent as a `session_v2`
+// row whose `parent_id` names the parent session. The pane's roster and
+// transcript reader use those rows the way Codex uses `parent_thread_id` and
+// Antigravity uses its summaries rows. A child's transcript is exported
+// through the same Claude-shaped projection as a top-level session, into the
+// parent's export folder; the sessions list never enumerates it because it
+// reads top-level rows only.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct OpencodeChildRow {
+    id: String,
+    title: String,
+    agent: String,
+    model: String,
+    created_ms: i64,
+    updated_ms: i64,
+    busy_ms: i64,
+    idle_ms: i64,
+}
+
+// A child's roster state and wait reason. OpenCode stamps `time_busy` when a
+// turn starts and `time_idle` when it ends, and clears neither, so the later
+// one says which. `idle_outcome` is no evidence: it keeps the last turn's
+// value while a resumed child works. Finished needs an ended turn and a
+// readable `job` table with no running job of the child's own. A working child
+// can be quiet for long; a live hold vouches for it, and without one silence
+// reads waiting, since a quit OpenCode leaves its children mid-turn.
+fn opencode_child_state(
+    child: &OpencodeChildRow,
+    own_job: Option<bool>,
+    bound: bool,
+    now_ms: i64,
+) -> (&'static str, &'static str) {
+    let in_turn = child.idle_ms == 0 || child.busy_ms > child.idle_ms;
+    let state = match (in_turn, own_job) {
+        (false, Some(false)) => "finished",
+        (false, _) => "waiting",
+        (true, _) if bound => "running",
+        (true, _) => st_subagent_state_str(false, child.updated_ms.max(child.busy_ms), now_ms),
+    };
+    let paused = !in_turn && own_job == Some(true);
+    (state, st_subagent_wait_reason(state, paused))
+}
+
+#[cfg(test)]
+mod opencode_child_roster_tests {
+    use super::*;
+
+    #[test]
+    fn a_child_is_finished_only_out_of_its_turn_with_no_job_of_its_own() {
+        let now = 10_000_000;
+        let row = |busy_ms, idle_ms| OpencodeChildRow {
+            busy_ms,
+            idle_ms,
+            updated_ms: busy_ms.max(idle_ms),
+            ..Default::default()
+        };
+        let state = |r: &OpencodeChildRow, job, bound| opencode_child_state(r, job, bound, now);
+        let ended = row(now - 900, now - 500);
+        assert_eq!(state(&ended, Some(false), false), ("finished", ""));
+        assert_eq!(
+            state(&ended, Some(true), true),
+            ("waiting", "background-work")
+        );
+        assert_eq!(state(&ended, None, false), ("waiting", "no-record"));
+        // Created, or resumed after an earlier turn ended.
+        assert_eq!(state(&row(now - 5, 0), Some(false), false), ("running", ""));
+        let resumed = row(now - 5, now - 500);
+        assert_eq!(state(&resumed, Some(false), false), ("running", ""));
+        // Long quiet mid-turn: a hold vouches for it, nothing else does.
+        let quiet = row(1, 0);
+        assert_eq!(state(&quiet, Some(false), true), ("running", ""));
+        assert_eq!(state(&quiet, Some(false), false), ("waiting", "no-record"));
+    }
+
+    #[test]
+    fn children_are_the_rows_naming_this_parent() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            r#"CREATE TABLE session_v2(id, parent_id, title, agent, model, time_created,
+                   time_updated, time_busy, time_idle, time_archived);
+               INSERT INTO session_v2 VALUES
+                 ('ses_b', 'ses_p', NULL, 'general', NULL, 2, 2, NULL, NULL, NULL),
+                 ('ses_a', 'ses_p', 'Alpha', 'general', '{"id":"m1","providerID":"x"}', 1, 9, 3, 8, NULL),
+                 ('ses_old', 'ses_p', 'Archived', 'general', NULL, 1, 1, 1, 1, 5),
+                 ('ses_x', 'ses_q', 'Other', 'general', NULL, 1, 1, 1, 1, NULL);"#,
+        )
+        .unwrap();
+        let rows = opencode_child_rows_in(&db, "ses_p").unwrap();
+        let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, ["ses_a", "ses_b"]);
+        assert_eq!((rows[0].busy_ms, rows[0].idle_ms), (3, 8));
+        assert_eq!(opencode_child_model_label(&rows[0].model), "m1");
+        assert_eq!(opencode_child_model_label(&rows[1].model), "");
+    }
+}
+
+fn opencode_child_rows_in(
+    conn: &rusqlite::Connection,
+    parent_id: &str,
+) -> rusqlite::Result<Vec<OpencodeChildRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, COALESCE(title, ''), COALESCE(agent, ''), COALESCE(model, ''), \
+                COALESCE(time_created, 0), COALESCE(time_updated, 0), \
+                COALESCE(time_busy, 0), COALESCE(time_idle, 0) \
+         FROM session_v2 WHERE parent_id = ?1 AND time_archived IS NULL \
+         ORDER BY time_created, id",
+    )?;
+    let rows = stmt.query_map([parent_id], |r| {
+        Ok(OpencodeChildRow {
+            id: r.get(0)?,
+            title: r.get(1)?,
+            agent: r.get(2)?,
+            model: r.get(3)?,
+            created_ms: r.get(4)?,
+            updated_ms: r.get(5)?,
+            busy_ms: r.get(6)?,
+            idle_ms: r.get(7)?,
+        })
+    })?;
+    Ok(rows
+        .flatten()
+        .filter(|row| session_id_is_safe(&row.id))
+        .collect())
+}
+
+// The model id inside the session row's JSON (`{"id": …, "providerID": …}`).
+fn opencode_child_model_label(model_json: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(model_json)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_default()
 }
 
 fn discover_opencode_sessions<R: tauri::Runtime>(
@@ -57623,13 +57757,6 @@ fn st_report_orphan_subagents<R: tauri::Runtime>(
     }
 }
 
-fn st_valid_agent_id(agent_id: &str) -> bool {
-    !agent_id.is_empty()
-        && agent_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-')
-}
-
 fn st_read_subagent_meta(subagents_dir: &Path, agent_id: &str) -> Option<serde_json::Value> {
     let path = subagents_dir.join(format!("agent-{}.meta.json", agent_id));
     std::fs::read_to_string(path)
@@ -58709,7 +58836,7 @@ fn read_subagent_turns<R: tauri::Runtime>(
     app: &AppHandle<R>,
     agent_id: &str,
 ) -> Result<Vec<u8>, String> {
-    if !st_valid_agent_id(agent_id) {
+    if !session_id_is_safe(agent_id) {
         return Err("invalid agent id".to_string());
     }
     let empty = || {
@@ -58801,6 +58928,57 @@ fn read_subagent_turns<R: tauri::Runtime>(
             "model": st_last_session_model(&export),
             "turns": turns,
             "finished": finished,
+        });
+        return serde_json::to_vec(&body).map_err(|e| e.to_string());
+    }
+    // opencode-subagent-roster: the child's export sits beside its parent's,
+    // named for the child, generated on demand through the same projection.
+    if projected_turns_provider_label(&session_path) == "opencode" {
+        let parent_id = session_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_string();
+        let Some(conn) = opencode_open_db() else {
+            return empty();
+        };
+        let Some(child) = opencode_child_rows_in(&conn, &parent_id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|c| c.id == agent_id)
+        else {
+            return empty();
+        };
+        let Some(export_dir) = session_path.parent() else {
+            return empty();
+        };
+        let export = opencode_export_session(
+            app,
+            &conn,
+            export_dir,
+            &child.id,
+            &child.title,
+            child.updated_ms,
+        );
+        let text = export
+            .as_deref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        let mut turns = st_parse_lines_to_turns(&text);
+        project_user_turns(app, &mut turns);
+        apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
+        apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
+        let own_job = opencode_child_busy(&conn, &child.id);
+        let (state, _) = opencode_child_state(&child, own_job, false, unix_now_ms());
+        let body = serde_json::json!({
+            "sid": parent_id,
+            "agentId": agent_id,
+            "agentType": child.agent,
+            "description": child.title,
+            "toolUseId": "",
+            "model": opencode_child_model_label(&child.model),
+            "turns": turns,
+            "finished": state == "finished",
         });
         return serde_json::to_vec(&body).map_err(|e| e.to_string());
     }
@@ -58921,7 +59099,7 @@ struct SubagentState {
     reason: String,
     since_ms: i64,
     // What made a finished row finished: "notice" | "sidecar" |
-    // "stop-idle" | "idle" (Codex) | "". Feeds `reason`; not pane-visible.
+    // "stop-idle" | "idle" (Codex, OpenCode) | "". Feeds `reason`; not pane-visible.
     #[serde(skip)]
     finished_via: &'static str,
 }
@@ -59208,6 +59386,38 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         agents.sort_by_key(|a| a.started_at_ms);
         return agents;
     }
+    // opencode-subagent-roster: a child is a `session_v2` row naming this
+    // parent, already in creation order.
+    if projected_turns_provider_label(session_path) == "opencode" {
+        let parent_id = session_path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        let Some(conn) = opencode_open_db() else {
+            return agents;
+        };
+        let bindings = read_delegated_bindings(app);
+        for child in opencode_child_rows_in(&conn, parent_id).unwrap_or_default() {
+            let own_job = opencode_child_busy(&conn, &child.id);
+            let bound = bindings.bindings.contains_key(&child.id);
+            let (state, wait_reason) = opencode_child_state(&child, own_job, bound, now_ms);
+            let finished = state == "finished";
+            agents.push(SubagentState {
+                model: opencode_child_model_label(&child.model),
+                agent_id: child.id,
+                agent_type: child.agent,
+                description: child.title,
+                state: state.to_string(),
+                finished,
+                wait_reason: wait_reason.to_string(),
+                started_at_ms: child.created_ms,
+                updated_at_ms: child.updated_ms,
+                finished_via: if finished { "idle" } else { "" },
+                ..Default::default()
+            });
+        }
+        return agents;
+    }
     let files = st_subagent_files(session_path);
     if files.is_empty() {
         return agents;
@@ -59296,8 +59506,8 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
 
 // The arbitration point. Every caller names itself: "watcher" (a subagent
 // or parent transcript write), "hook" (SubagentStart / SubagentStop),
-// "tick" (the clock), "fetch" (/__agents). Returns whether anything the
-// pane shows changed, in which case `subagent-state-changed` was emitted.
+// "opencode" (a plugin event), "tick" (the clock), "fetch" (/__agents).
+// Returns whether anything the pane shows changed, in which case `subagent-state-changed` was emitted.
 fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -> bool {
     let Some(state) = app.try_state::<SubagentSpineState>() else {
         return false;
@@ -59317,9 +59527,29 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
         None => Vec::new(),
     };
     let (rows, transitions) = st_spine_apply(&spine.agents, next, session_changed, source, now_ms);
+    // An open child transcript reloads on `subagents-changed`. Claude's comes
+    // from the watcher and Codex's from its poll; OpenCode's children are
+    // database rows and Antigravity's write while no watcher runs, so for
+    // those two a moved row is the signal.
+    let content_moved = !session_changed
+        && session_path.as_deref().is_some_and(|p| {
+            matches!(
+                projected_turns_provider_label(p),
+                "opencode" | "antigravity"
+            )
+        })
+        && rows.iter().any(|r| {
+            spine
+                .agents
+                .iter()
+                .any(|o| o.agent_id == r.agent_id && o.updated_at_ms != r.updated_at_ms)
+        });
     spine.session_path = session_path;
     spine.agents = rows;
     drop(spine);
+    if content_moved {
+        emit_replayable_signal(app, "subagents-changed");
+    }
     for t in &transitions {
         app.trace("subagents", t);
     }
@@ -71177,7 +71407,7 @@ fn codex_hook_toml_block(guard_link: Option<&Path>) -> Option<String> {
     Some(format!(
         "{start}\n\
          [[hooks.PreToolUse]]\n\
-         matcher = \"^(apply_patch|Bash|Write|Edit|mcp__.*)$\"\n\
+         matcher = \"^(apply_patch|Bash|Write|Edit|mcp__.*|collaborationspawn_agent|collaborationfollowup_task|collaborationsend_message)$\"\n\
          \n\
          [[hooks.PreToolUse.hooks]]\n\
          type = \"command\"\n\
@@ -71587,6 +71817,13 @@ mod codex_hook_currentness_tests {
         let link = PathBuf::from("/Users/example/.bram/bram-guard");
         let block = codex_hook_toml_block(Some(&link)).expect("block with link");
         assert!(block.contains("guard codex-worklist"), "{block}");
+        for name in [
+            "collaborationspawn_agent",
+            "collaborationfollowup_task",
+            "collaborationsend_message",
+        ] {
+            assert!(block.contains(name));
+        }
         assert!(block.contains("guard codex-permission-menu"), "{block}");
         assert!(!block.contains(".py"), "{block}");
         assert!(!block.contains("shadow"), "{block}");
@@ -74597,7 +74834,8 @@ const ANTIGRAVITY_HOOKS_GROUP: &str = "bram-worklist-guard";
 // and schedule. That list wasn't complete (it left out `call_mcp_tool`).
 // Subagents need no matcher of their own: their writes reach this hook as
 // `write_file` (docs/agent-specimens/antigravity/hooks/failure-posture/posture.md).
-const ANTIGRAVITY_GUARD_MATCHER: &str = "^(write_file|edit_file|run_command|call_mcp_tool)$";
+const ANTIGRAVITY_GUARD_MATCHER: &str =
+    "^(write_file|edit_file|run_command|call_mcp_tool|invoke_subagent|send_message)$";
 // agy 1.4.12 killed a hook at its timeout and blocked the call; since 1.5.25
 // it runs the call (measured on 1.6.1, 2026-12-19). A hung guard is therefore
 // answered by the guard's own deadline (guard_deadline.rs, 8 s), which must
@@ -75122,7 +75360,9 @@ mod antigravity_hooks_tests {
             .expect("anchored alternation")
             .split('|')
             .collect();
-        assert!(alts.contains(&"call_mcp_tool"), "{alts:?}");
+        for name in ["call_mcp_tool", "invoke_subagent", "send_message"] {
+            assert!(alts.contains(&name), "{alts:?}");
+        }
         assert!(!alts.contains(&"read_file"), "{alts:?}");
         let specimens =
             include_str!("../../docs/agent-specimens/antigravity/hooks/payloads/PreToolUse.jsonl");
@@ -82802,6 +83042,7 @@ fn write_claim_locked(
     kind: &str,
     snapshot: bool,
 ) -> Vec<String> {
+    let turn_ids = sorted_id_set(ids.iter());
     let bound = if snapshot {
         read_delegated_bindings_at(&files.bindings).union_ids()
     } else {
@@ -82839,6 +83080,7 @@ fn write_claim_locked(
         ids,
         claimed_at: unix_now_ms(),
         kind: kind.to_string(),
+        turn_ids,
     };
     if !write_inflight_claim_at(&files.claim, &claim) {
         return claim.ids;
@@ -82878,6 +83120,8 @@ struct InflightClaim {
     claimed_at: i64,
     #[serde(default)]
     kind: String,
+    #[serde(rename = "turnIds", default, skip_serializing_if = "Vec::is_empty")]
+    turn_ids: Vec<String>,
 }
 
 fn read_inflight_claim_at(path: &Path) -> Option<InflightClaim> {
@@ -83050,9 +83294,17 @@ fn retire_claim_locked(
         fx.cleared();
         return ClaimShrink::Cleared;
     }
+    let prev_turn_ids = claim.turn_ids.clone();
+    claim
+        .turn_ids
+        .retain(|id| !requested.contains(id) && keep.contains(id));
     if keep.len() == claim.ids.len() {
         // Nothing retired (every requested id was bound, or none was
-        // claimed). The pane still refetches: the caller acted.
+        // claimed). Persist cleared turn_ids so a retained claim does not
+        // look explicitly owned by the next turn.
+        if claim.turn_ids != prev_turn_ids {
+            let _ = write_inflight_claim_at(&files.claim, &claim);
+        }
         fx.signal("inflight-claim-changed");
         return ClaimShrink::Shrunk { remaining: keep };
     }
@@ -85577,6 +85829,10 @@ struct DelegatedBinding {
     session_id: String,
     #[serde(rename = "agentType", default)]
     agent_type: String,
+    // Present only on parent-owned assignments. Native child IDs never
+    // double as assignment IDs, even on a follow-up to the same child.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    dispatch: Option<DispatchKey>,
     // issue-478: the binding was checked against the subagent's description
     // and brief (delegated_narrow_pending). Absent until then.
     #[serde(
@@ -85907,11 +86163,16 @@ fn delegated_agent_id_is_safe(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
 }
 
+fn checked_bindings_at(path: &Path) -> Result<DelegatedBindings, &'static str> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| "bindings"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DelegatedBindings::default()),
+        Err(_) => Err("bindings"),
+    }
+}
+
 fn read_delegated_bindings_at(path: &Path) -> DelegatedBindings {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<DelegatedBindings>(&s).ok())
-        .unwrap_or_default()
+    checked_bindings_at(path).unwrap_or_default()
 }
 
 // Atomic write; an empty store removes the file, so "no file" is the common
@@ -86391,8 +86652,9 @@ fn release_locked(
             })
             .collect(),
     };
-    if !released.is_empty() {
-        let _ = write_delegated_bindings_at(&files.bindings, &b);
+    if !released.is_empty() && !write_delegated_bindings_at(&files.bindings, &b) {
+        fx.trace("delegated", "op=release-write-failed");
+        return 0;
     }
     for (agent, rel) in &released {
         fx.trace(
@@ -86463,7 +86725,7 @@ fn ids_no_longer_bound(before: &[String], after: &[String]) -> Vec<String> {
 // through here (delegated_release_all_and_clear): a gone session has no
 // agent to use the window, and startup clears the wait itself.
 fn release_reason_is_subagent_end(reason: &str) -> bool {
-    matches!(reason, "stop" | "task-stopped")
+    matches!(reason, "stop" | "task-stopped" | "parent-complete")
 }
 
 // authorization-outlasts-declared-wait: the last subagent bound to `freed`
@@ -86729,6 +86991,7 @@ fn delegated_release_all_and_clear<R: tauri::Runtime>(app: &AppHandle<R>, reason
         return;
     };
     let g = claim_lock();
+    assignment_permits().clear();
     release_locked(&g, &files, app, ReleaseScope::All, reason, true);
 }
 
@@ -87549,6 +87812,261 @@ fn record_subagent_start<R: tauri::Runtime>(app: &AppHandle<R>, agent: &str) {
     refresh_subagent_spine(app, "hook");
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DispatchKey {
+    provider: String,
+    call: String,
+}
+
+fn register_assignment_locked(
+    _g: &ClaimGuard,
+    files: &ClaimFiles,
+    fx: &dyn ClaimEffects,
+    session: &str,
+    key: DispatchKey,
+    label: &str,
+    followup: bool,
+    snapshot: &[(String, Vec<String>)],
+) -> Result<(), &'static str> {
+    let Some(claim) = read_inflight_claim_at(&files.claim) else {
+        return if matches!(files.claim.try_exists(), Ok(false)) {
+            Ok(())
+        } else {
+            Err("claim")
+        };
+    };
+    let id = format!("dispatch-{}", uuid::Uuid::new_v4());
+    let mut ids = delegated_inheritable_ids(&claim.ids, snapshot, &id);
+    for cid in &claim.turn_ids {
+        if claim.ids.contains(cid) && !ids.contains(cid) {
+            ids.push(cid.clone());
+        }
+    }
+    ids = sorted_id_set(ids.iter());
+    if ids.is_empty() && !followup {
+        return Ok(());
+    }
+    // Do not overwrite a temporarily unreadable store and lose siblings.
+    let mut store = checked_bindings_at(&files.bindings)?;
+    if ids.is_empty() && followup {
+        let owned_ids: Vec<String> = store
+            .bindings
+            .values()
+            .filter(|b| {
+                b.session_id == session
+                    && b.dispatch
+                        .as_ref()
+                        .is_some_and(|k| k.provider == key.provider)
+            })
+            .flat_map(|b| b.ids.iter())
+            .filter(|cid| claim.ids.contains(cid))
+            .cloned()
+            .collect();
+        ids = sorted_id_set(owned_ids.iter());
+        if ids.is_empty() {
+            return Ok(());
+        }
+    }
+    if let Some(previous) = store
+        .bindings
+        .values()
+        .find(|b| b.session_id == session && b.dispatch.as_ref() == Some(&key))
+    {
+        return if previous.ids == ids && previous.agent_type == label {
+            Ok(())
+        } else {
+            Err("call-conflict")
+        };
+    }
+    store.bind(&id, &ids, unix_now_ms(), session, label);
+    let b = store.bindings.get_mut(&id).ok_or("bind")?;
+    b.dispatch = Some(key);
+    b.narrow_checked = true;
+    if !write_delegated_bindings_at(&files.bindings, &store) {
+        return Err("write");
+    }
+    fx.trace(
+        "delegated",
+        &format!("op=dispatch agent={id} ids={}", ids_json_str(&ids)),
+    );
+    fx.signal("inflight-claim-changed");
+    fx.signal("worklist-changed");
+    Ok(())
+}
+
+// The intent file alone cannot identify its writer. The authenticated parent
+// hook attests the exact operation and nonce before the shell writes it.
+struct AssignmentPermit {
+    intent: guard_policy::AssignmentIntent,
+    session: String,
+    provider: String,
+    issued: std::time::Instant,
+}
+
+fn assignment_permits() -> std::sync::MutexGuard<'static, Vec<AssignmentPermit>> {
+    static PERMITS: OnceLock<Mutex<Vec<AssignmentPermit>>> = OnceLock::new();
+    let mut permits = PERMITS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    permits.retain(|p| p.issued.elapsed().as_secs() < 120);
+    permits
+}
+
+fn dispatch_owner_active<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider: &str,
+    session: &str,
+) -> bool {
+    let Some(p) = current_provider(app) else {
+        return false;
+    };
+    let live = match p {
+        SessionProvider::Codex => named_session(p),
+        SessionProvider::Antigravity => antigravity_live_session_cell()
+            .lock()
+            .ok()
+            .and_then(|v| v.clone()),
+        _ => return false,
+    };
+    session_provider_label(p) == provider
+        && session_id_is_safe(session)
+        && live.as_deref() == Some(session)
+}
+
+fn handle_dispatch<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> u16 {
+    let Some(mut v) = authenticated_menu_payload(body, menu_session_token()) else {
+        return 403;
+    };
+    let Some(report) = v.get_mut("report") else {
+        return 400;
+    };
+    let Ok(guard::DispatchReport {
+        provider,
+        session,
+        action,
+    }) = serde_json::from_value(report.take())
+    else {
+        return 400;
+    };
+    let g = claim_lock();
+    if !dispatch_owner_active(app, &provider, &session) {
+        return 403;
+    }
+    match action {
+        guard::DispatchAction::Bind {
+            call,
+            label,
+            followup,
+        } => {
+            if call.is_empty() || label.is_empty() {
+                return 400;
+            }
+            let Some(files) = claim_files(app) else {
+                return 503;
+            };
+            let Ok(snapshot) = turn_start_bound_cell().lock().map(|s| s.clone()) else {
+                return 503;
+            };
+            if let Err(reason) = register_assignment_locked(
+                &g,
+                &files,
+                app,
+                &session,
+                DispatchKey { provider, call },
+                &label,
+                followup,
+                &snapshot,
+            ) {
+                app.trace("delegated", &format!("op=dispatch-refused reason={reason}"));
+                return 503;
+            }
+        }
+        guard::DispatchAction::Attest(intent) => {
+            let mut permits = assignment_permits();
+            permits.retain(|p| p.intent.nonce != intent.nonce);
+            permits.push(AssignmentPermit {
+                intent,
+                session,
+                provider,
+                issued: std::time::Instant::now(),
+            });
+        }
+    }
+    200
+}
+
+fn handle_assignment_intent<R: tauri::Runtime>(app: &AppHandle<R>, raw: &str) -> (u16, Vec<u8>) {
+    let Ok(intent) = serde_json::from_str::<guard_policy::AssignmentIntent>(raw) else {
+        return (400, br#"{"error":"invalid assignment intent"}"#.to_vec());
+    };
+    let permit = {
+        let mut permits = assignment_permits();
+        permits
+            .iter()
+            .position(|p| p.intent == intent)
+            .map(|i| permits.swap_remove(i))
+    };
+    let Some(p) = permit.filter(|p| dispatch_owner_active(app, &p.provider, &p.session)) else {
+        return (
+            403,
+            br#"{"error":"use the parent terminal and literal echo command with a fresh nonce"}"#
+                .to_vec(),
+        );
+    };
+    let Some(bindings) =
+        delegated_bindings_file(app).and_then(|path| checked_bindings_at(&path).ok())
+    else {
+        return (
+            503,
+            br#"{"error":"cannot read assignment bindings"}"#.to_vec(),
+        );
+    };
+    let owned = |b: &DelegatedBinding| {
+        b.session_id == p.session
+            && b.dispatch
+                .as_ref()
+                .is_some_and(|key| key.provider == p.provider)
+    };
+    match intent.body {
+        guard_policy::AssignmentOp::List => {
+            let rows: Vec<_> = bindings
+                .bindings
+                .iter()
+                .filter(|(_, b)| owned(b))
+                .map(|(id, b)| {
+                    serde_json::json!({
+                        "id": id, "items": b.ids, "label": b.agent_type, "boundAtMs": b.bound_at_ms
+                    })
+                })
+                .collect();
+            (
+                200,
+                serde_json::json!({"assignments":rows})
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        guard_policy::AssignmentOp::Complete { id } => {
+            // IDs are unique for the lifetime of a dispatch. A late retry
+            // can never free a new assignment for the same child.
+            if !bindings.bindings.get(&id).is_some_and(owned) {
+                return (
+                    409,
+                    br#"{"error":"unknown or already released assignment"}"#.to_vec(),
+                );
+            }
+            if delegated_release(app, ReleaseScope::Agents(&[id]), "parent-complete") == 0 {
+                return (
+                    409,
+                    br#"{"error":"release failed, list assignments again"}"#.to_vec(),
+                );
+            }
+            (200, br#"{"released":true}"#.to_vec())
+        }
+    }
+}
+
 fn handle_agent_subagent<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -87747,6 +88265,211 @@ mod delegated_binding_tests {
     use super::*;
 
     #[test]
+    fn assignment_ids_are_per_call_and_do_not_follow_unrelated_work() {
+        let files = temp_files("dispatch-holds");
+        let fx = Fx::default();
+        let g = claim_lock();
+        let dispatch = |call: &str, snapshot: &[(String, Vec<String>)]| {
+            register_assignment_locked(
+                &g,
+                &files,
+                &fx,
+                "parent",
+                DispatchKey {
+                    provider: "codex".into(),
+                    call: call.into(),
+                },
+                "Beta",
+                false,
+                snapshot,
+            )
+        };
+        dispatch("chat", &[]).unwrap();
+        assert!(!files.bindings.exists());
+        seed(&files, &["a"], &[]);
+        for call in ["first", "first", "second"] {
+            dispatch(call, &[]).unwrap();
+        }
+        let first = read_delegated_bindings_at(&files.bindings);
+        assert_eq!(first.bindings.len(), 2);
+        assert!(first
+            .bindings
+            .values()
+            .all(|b| b.narrow_checked && b.ids == s(&["a"])));
+        let snapshot = turn_start_bound_of(&first);
+        write_claim_locked(&g, &files, &fx, &s(&["b"]), "approved", true);
+        assert_eq!(dispatch("first", &snapshot), Err("call-conflict"));
+        dispatch("later", &snapshot).unwrap();
+        let later = read_delegated_bindings_at(&files.bindings);
+        assert_eq!(later.bindings.len(), 3);
+        assert!(later.bindings.values().any(|b| b.ids == s(&["b"])));
+        for (id, old) in &first.bindings {
+            assert_eq!(&later.bindings[id], old);
+        }
+        std::fs::write(&files.bindings, "bad").unwrap();
+        assert_eq!(dispatch("fail", &snapshot), Err("bindings"));
+        assert_eq!(std::fs::read_to_string(&files.bindings).unwrap(), "bad");
+    }
+
+    #[test]
+    fn follow_up_and_later_turn_dispatches_keep_the_item_held() {
+        let files = temp_files("dispatch-followup");
+        let open = Fx {
+            open: true,
+            ..Fx::default()
+        };
+        let closed = Fx::default();
+        let g = claim_lock();
+        let dispatch = |call: &str, followup: bool, snapshot: &[(String, Vec<String>)]| {
+            register_assignment_locked(
+                &g,
+                &files,
+                &open,
+                "parent",
+                DispatchKey {
+                    provider: "codex".into(),
+                    call: call.into(),
+                },
+                "Beta",
+                followup,
+                snapshot,
+            )
+        };
+
+        // Turn 1: explicit claim on `a`, spawn first child.
+        write_claim_locked(&g, &files, &open, &s(&["a"]), "iterate", true);
+        dispatch("spawn-1", false, &[]).unwrap();
+        let after_turn1 = read_delegated_bindings_at(&files.bindings);
+        assert_eq!(after_turn1.bindings.len(), 1);
+        let first_id = after_turn1.bindings.keys().next().unwrap().clone();
+
+        // Turn 1 ends: `a` is retained in claim.ids, but turn_ids must clear.
+        retire_claim_locked(&g, &files, &closed, &s(&["a"]), Retire::Clear, "turn-end");
+        let retained = read_inflight_claim_at(&files.claim).unwrap();
+        assert_eq!(retained.ids, s(&["a"]));
+        assert!(retained.turn_ids.is_empty());
+
+        // Turn 2 (plain chat / wakeup with no new claim): fresh spawn inherits nothing,
+        // while a follow-up from the same owning session keeps `a` held.
+        let snap_turn2 = turn_start_bound_of(&after_turn1);
+        dispatch("chat-spawn", false, &snap_turn2).unwrap();
+        assert_eq!(
+            read_delegated_bindings_at(&files.bindings).bindings.len(),
+            1
+        );
+        dispatch("followup-1", true, &snap_turn2).unwrap();
+        let after_followup = read_delegated_bindings_at(&files.bindings);
+        assert_eq!(after_followup.bindings.len(), 2);
+        let followup_id = after_followup
+            .bindings
+            .keys()
+            .find(|id| *id != &first_id)
+            .unwrap()
+            .clone();
+        assert_eq!(after_followup.bindings[&followup_id].ids, s(&["a"]));
+
+        // Completing the original dispatch leaves `a` held by the follow-up.
+        assert_eq!(
+            release_locked(
+                &g,
+                &files,
+                &open,
+                ReleaseScope::Agents(&[first_id]),
+                "parent-complete",
+                false,
+            ),
+            1
+        );
+        assert_eq!(
+            read_delegated_bindings_at(&files.bindings).union_ids(),
+            s(&["a"])
+        );
+
+        // Turn 3 (rearmed/iterate on `a`): completing the follow-up first and then
+        // spawning a new child in the same turn still binds `a` even though
+        // snap_turn3 held `a` at turn start.
+        let snap_turn3 = turn_start_bound_of(&read_delegated_bindings_at(&files.bindings));
+        write_claim_locked(&g, &files, &open, &s(&["a"]), "approved", true);
+        assert_eq!(
+            release_locked(
+                &g,
+                &files,
+                &open,
+                ReleaseScope::Agents(&[followup_id]),
+                "parent-complete",
+                false,
+            ),
+            1
+        );
+        dispatch("spawn-2", false, &snap_turn3).unwrap();
+        let after_spawn2 = read_delegated_bindings_at(&files.bindings);
+        assert_eq!(after_spawn2.bindings.len(), 1);
+        assert_eq!(after_spawn2.union_ids(), s(&["a"]));
+
+        // Turn 4 (unrelated item `b` while `a` is held): neither spawn nor follow-up
+        // leaks `a` into `b`'s assignment.
+        let snap_turn4 = turn_start_bound_of(&after_spawn2);
+        write_claim_locked(&g, &files, &open, &s(&["b"]), "approved", true);
+        dispatch("b-followup", true, &snap_turn4).unwrap();
+        let after_b = read_delegated_bindings_at(&files.bindings);
+        assert_eq!(after_b.bindings.len(), 2);
+        let b_binding = after_b
+            .bindings
+            .values()
+            .find(|b| b.dispatch.as_ref().is_some_and(|k| k.call == "b-followup"))
+            .unwrap();
+        assert_eq!(b_binding.ids, s(&["b"]));
+    }
+
+    #[test]
+    fn assignment_permit_matches_exact_intent_and_consumes_once() {
+        let intent = guard_policy::AssignmentIntent {
+            nonce: "unit-permit-1".into(),
+            route: "worklist-assignments".into(),
+            body: guard_policy::AssignmentOp::List,
+        };
+        let other = guard_policy::AssignmentIntent {
+            nonce: "unit-permit-2".into(),
+            route: "worklist-assignments".into(),
+            body: guard_policy::AssignmentOp::List,
+        };
+        {
+            let mut permits = assignment_permits();
+            permits.retain(|p| p.intent.nonce != intent.nonce);
+            permits.push(AssignmentPermit {
+                intent: intent.clone(),
+                session: "sess-1".into(),
+                provider: "antigravity".into(),
+                issued: std::time::Instant::now(),
+            });
+        }
+        let mismatch = {
+            let mut permits = assignment_permits();
+            permits
+                .iter()
+                .position(|p| p.intent == other)
+                .map(|i| permits.swap_remove(i))
+        };
+        assert!(mismatch.is_none());
+        let first = {
+            let mut permits = assignment_permits();
+            permits
+                .iter()
+                .position(|p| p.intent == intent)
+                .map(|i| permits.swap_remove(i))
+        };
+        assert!(first.is_some());
+        let replay = {
+            let mut permits = assignment_permits();
+            permits
+                .iter()
+                .position(|p| p.intent == intent)
+                .map(|i| permits.swap_remove(i))
+        };
+        assert!(replay.is_none());
+    }
+
+    #[test]
     fn opencode_wake_keeps_the_original_batch() {
         let files = temp_files("opencode-wake");
         seed(&files, &["a"], &[]);
@@ -87910,6 +88633,7 @@ mod delegated_binding_tests {
             ids: s(ids),
             claimed_at: 1,
             kind: "approved".into(),
+            ..InflightClaim::default()
         };
         assert!(write_inflight_claim_at(&files.claim, &claim));
         let mut b = DelegatedBindings::default();
@@ -106140,10 +106864,10 @@ fn handle_worklist_resolve<R: tauri::Runtime>(
 // power the caller lacked.
 //
 // Intent shape:  {"nonce": "...", "route": "<r>", "body": { ... }}
-//   routes (11): worklist-resolve | worklist-mutate | worklist-commit |
+//   routes (12): worklist-resolve | worklist-mutate | worklist-commit |
 //                worklist-end | worklist-misaddressed | sessions-suggest |
 //                search | search-doc | worklist-will-commit |
-//                worklist-plan | worklist-wait
+//                worklist-plan | worklist-wait | worklist-assignments
 // Result shape:  {"nonce": "...", "ok": <bool>, "status": <u16>,
 //                 "result"|"error": <json>, "completedAtMs": <ms>}
 // The newest `<ms>-turn.json` in outbound-turns/, as (ms, stem).
@@ -106289,6 +107013,7 @@ enum IntentAction {
     WorklistWillCommit { ids: Vec<String> },
     WorklistPlan,
     WorklistWait,
+    Assignments,
 }
 
 fn parse_worklist_intent_action(
@@ -106349,6 +107074,7 @@ fn parse_worklist_intent_action(
             None => Ok(IntentAction::WorklistPlan),
         },
         "worklist-wait" => Ok(IntentAction::WorklistWait),
+        "worklist-assignments" => Ok(IntentAction::Assignments),
         other => Err((
             400,
             serde_json::json!({ "error": format!("unknown route: {}", other) })
@@ -106447,6 +107173,7 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
                 let (s, _m, b) = handle_worklist_plan(app, &body_bytes);
                 (s, b)
             }
+            Ok(IntentAction::Assignments) => handle_assignment_intent(app, &raw),
             Ok(IntentAction::WorklistWait) => {
                 let (s, _m, b) = handle_worklist_wait(app, &body_bytes);
                 (s, b)
@@ -106639,6 +107366,13 @@ mod worklist_intent_tests {
                 &serde_json::json!({ "ids": ["a"], "note": "building", "untilMs": 99999 })
             ),
             Ok(IntentAction::WorklistWait)
+        );
+        assert_eq!(
+            parse_worklist_intent_action(
+                "worklist-assignments",
+                &serde_json::json!({ "op": "list" })
+            ),
+            Ok(IntentAction::Assignments)
         );
         assert_eq!(
             parse_worklist_intent_action("worklist-resolve", &serde_json::json!({ "ids": ["a"] })),
@@ -124585,48 +125319,49 @@ fn opencode_child_event<R: tauri::Runtime>(
         "session.created" | "session.execution.started" => {
             // A fresh binding belongs to the spawning turn. A wake after
             // that turn has closed already has its binding.
-            if !opencode_turn_cell()
+            if opencode_turn_cell()
                 .lock()
                 .is_ok_and(|t| t.as_ref().is_some_and(|(id, _, _)| id == parent))
             {
-                return;
-            }
-            let snapshot = turn_start_bound_cell()
-                .lock()
-                .map(|g| g.clone())
-                .unwrap_or_default();
-            if let Some(files) = claim_files(app) {
-                opencode_bind_locked(&claim_lock(), &files, app, sid, parent, &snapshot);
+                let snapshot = turn_start_bound_cell()
+                    .lock()
+                    .map(|g| g.clone())
+                    .unwrap_or_default();
+                if let Some(files) = claim_files(app) {
+                    opencode_bind_locked(&claim_lock(), &files, app, sid, parent, &snapshot);
+                }
             }
         }
         "session.execution.succeeded"
         | "session.execution.failed"
         | "session.execution.interrupted" => {
             let bindings = read_delegated_bindings(app);
-            if !bindings
+            if bindings
                 .bindings
                 .get(sid)
                 .is_some_and(|b| b.session_id == parent)
             {
-                return;
-            }
-            let busy = opencode_open_db().and_then(|db| opencode_child_busy(&db, sid));
-            if busy == Some(false) {
-                delegated_release(app, ReleaseScope::Agents(&[sid.to_owned()]), "stop");
-            } else {
-                let reason = if busy.is_some() {
-                    "job-running"
+                let busy = opencode_open_db().and_then(|db| opencode_child_busy(&db, sid));
+                if busy == Some(false) {
+                    delegated_release(app, ReleaseScope::Agents(&[sid.to_owned()]), "stop");
                 } else {
-                    "job-unreadable"
-                };
-                app.trace(
-                    "delegated",
-                    &format!("op=opencode-hold agent={sid} reason={reason}"),
-                );
+                    let reason = if busy.is_some() {
+                        "job-running"
+                    } else {
+                        "job-unreadable"
+                    };
+                    app.trace(
+                        "delegated",
+                        &format!("op=opencode-hold agent={sid} reason={reason}"),
+                    );
+                }
             }
         }
         _ => {}
     }
+    // opencode-subagent-roster: child creation, turn edges and release all
+    // move a roster row; refresh now rather than waiting for the spine tick.
+    refresh_subagent_spine(app, "opencode");
 }
 
 fn handle_opencode_event<R: tauri::Runtime>(
@@ -124776,6 +125511,7 @@ fn handle_opencode_event<R: tauri::Runtime>(
         );
     }
     emit_talk_session_changed_for_provider(app, Some(SessionProvider::Opencode));
+    refresh_subagent_spine(app, "opencode");
     (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec())
 }
 
@@ -125678,6 +126414,16 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_agent_session(app, &buf)
         }
+    } else if path == "__agent/dispatch" {
+        let mut buf = Vec::new();
+        let status = if method != "POST" {
+            405
+        } else if request.as_reader().read_to_end(&mut buf).is_err() {
+            400
+        } else {
+            handle_dispatch(app, &buf)
+        };
+        (status, "application/json; charset=utf-8", b"{}".to_vec())
     } else if path == "__agent/subagent" {
         // delegated-work-action-gates: the guard's SubagentStart/Stop report.
         if method != "POST" {

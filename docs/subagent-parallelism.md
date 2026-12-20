@@ -8,9 +8,68 @@ The Worklist checks bindings separately.**
 | Provider | Child in the pane | What holds an item after the parent ends? |
 | --- | --- | --- |
 | Claude | Roster, transcript, inline peek and permission lookup | Start and stop hooks, with brief-based narrowing and background task checks |
-| Codex | Roster and transcript | No automatic hold |
-| Antigravity | Roster and transcript | No automatic hold |
-| OpenCode | Worklist hold only, no child roster or prompts | Plugin events and the child's running jobs, across the whole inherited batch |
+| Codex | Roster and transcript | Parent dispatch hook, released by the parent after verification |
+| Antigravity | Roster and transcript | Parent dispatch hook, released by the parent after verification |
+| OpenCode | Roster and transcript, no child prompts | Plugin events and the child's running jobs, across the whole inherited batch |
+
+## Why provider adapters differ (what optimal means)
+
+Bram shares one host state machine across all four providers: the binding
+store (`.bram/.delegated-bindings.json`), turn-edge inheritance, claim
+retention across parent turn-end and interruption, Commit/Drop/prune
+refusals, authorization-window extension, last-holder release, manual
+**Release**, and session-exit cleanup. Only the boundary adapter — how Bram
+learns that delegated work started and when every writer has stopped — varies
+by provider.
+
+Bram deliberately pays the cost of provider-specific adapters rather than
+flattening all four to a lowest-common-denominator protocol or replacing the
+embedded native TUIs. **Optimal experience** for subagent parallelism means
+meeting six concrete criteria, at the highest rung each provider's runtime
+can reliably support:
+
+1. **Native TUI and native subagents stay intact.** Bram embeds each
+   provider's own terminal and lets it schedule its own subagents inside the
+   working tree, rather than replacing the TUI with an ACP client or
+   requiring Bram to spawn separate worker processes in git worktrees.
+2. **Automatic hold and release whenever runtime evidence is trustworthy.**
+   Where the provider exposes child boundaries and background-job state
+   (Claude hooks + child transcript; OpenCode plugin + `job` table), Bram
+   binds and releases automatically — zero extra parent turns and no risk of
+   a forgotten hand-back.
+3. **Fail-closed safety where runtime evidence is incomplete.** Where
+   provider hooks drop interrupts/resumes or omit background-command state
+   (Codex, Antigravity), Bram binds before dispatch (failing closed on error)
+   and holds until the parent explicitly confirms every writer has exited —
+   never releasing on an idle marker, an interim message, or a timeout.
+4. **Independent item unlocking (per-item narrowing) when briefs are
+   readable.** When Bram can read a child's brief (Claude), it narrows the
+   binding to the named item ID so parallel items unlock as their own
+   children finish instead of waiting on the whole batch.
+5. **Maximum pane visibility per provider.** Surface every signal the
+   provider exposes — child roster, live transcript, inline peek, and
+   permission prompts on Claude; roster and transcript on Codex,
+   Antigravity and OpenCode. See [The chip strip](#the-chip-strip).
+6. **Human recovery without silent loss.** Manual **Release** stays available
+   when a process dies or a signal never arrives, and session teardown clears
+   stale holds.
+
+Why not standardize on one boundary adapter today?
+
+- **Lowest-common-denominator parent hand-back** on all four would sacrifice
+  automatic release on Claude and OpenCode and per-item narrowing on Claude,
+  adding extra model turns and forgotten-release risk where the runtime
+  already tells Bram the truth.
+- **One `hooks.json` adapter** does not generalize despite similar event
+  names: Codex `SubagentStop` lacks background-job state and drops on
+  interrupt/resume, Antigravity `Stop` fires per turn with `fullyIdle` and
+  repeats `PreInvocation`, and OpenCode uses a JS plugin plus its SQLite
+  `job` table.
+- **Upgrade as runtimes improve.** Each provider stays at the highest rung
+  its live evidence justifies; when a provider exposes reliable child
+  completion plus background-job state or readable briefs, Bram upgrades
+  that adapter toward automatic release and per-item narrowing rather than
+  treating manual hand-back as permanent.
 
 ## How a batch runs
 
@@ -25,7 +84,7 @@ The Worklist checks bindings separately.**
 3. **Track the work.** Authorization permits edits. A claim identifies the items
    receiving credit during a time interval. A binding connects a child to claim
    IDs in `.bram/.delegated-bindings.json`. At main turn start,
-   `delegated_note_turn_edge` snapshots existing bindings. `bind_locked` excludes
+   `delegated_note_turn_edge` snapshots existing bindings. `delegated_inheritable_ids` excludes
    IDs held by other children at that point. Siblings launched together can
    inherit the same IDs. Without a claim there is nothing to bind.
 4. **Keep unfinished items locked.** Under the claim lock, `retire_claim_locked`
@@ -34,15 +93,119 @@ The Worklist checks bindings separately.**
    An item can advance to applied. Commit, Drop and external prune refuse
    bound IDs. Line credit still follows the union of concurrent claim IDs.
 5. **Hand back the work.** `delegated_release` compares the union before and
-   after release. Only the last child frees an ID. A final stop also ends a
+   after release. Only the last holder frees an ID. Hand-back also ends a
    declared wait on that ID and starts the [authorization window](authorization.md).
    **Release** removes a hold while the process may keep writing. Verify the
    child has stopped first.
 
 For example, if two OpenCode children share A and B, both items stay locked
 after the first child finishes. With Claude, naming A and B in separate
-briefs can free A while B continues. For Codex and Antigravity, wait for
-delegated edits and review them before ending the parent's work.
+briefs can free A while B continues. Codex and Antigravity parents
+complete each assignment after reviewing the work. Both siblings hold
+the full inherited batch.
+
+## Parent dispatch and hand-back
+
+Run **Setup** and restart the CLI to install the new tool matchers.
+Review the updated hooks if Codex prompts. In a Bram terminal the
+[guard](../src-tauri/src/guard.rs) intercepts these parent PreToolUse calls.
+
+| Provider | Calls | Identity within the parent session |
+| --- | --- | --- |
+| Codex | `collaborationspawn_agent`, `collaborationfollowup_task`, `collaborationsend_message` | `tool_use_id` |
+| Antigravity | `invoke_subagent`, `send_message` | `toolCall.id` (falling back to `stepIdx`) when `conversationId` equals `rootConversationId` |
+
+Before the tool proceeds, `handle_dispatch` checks the terminal token and
+live session. Under the claim lock, `register_assignment_locked` inherits
+eligible IDs — including IDs explicitly claimed for the current turn
+(`turnIds`) and, on a follow-up with no newer turn claim, active dispatch
+bindings owned by the same session — and saves a fresh `dispatch-<uuid>`
+binding. Plain chat with no turn claim inherits nothing, and an unrelated
+item inherits only its own IDs. No eligible IDs means no hold. Repeating
+the same call while bound reuses it. A follow-up gets a new ID. The hook
+sends the tool and a short target label, never the brief. A failed
+registration denies the call.
+
+Both tested CLIs dispatched siblings as separate calls. A parent message
+can start work, so even a status inquiry can create a hold. Replies from
+children do not register new assignments. The parent must account for
+descendants as part of the original assignment. Unobserved tool forms,
+disabled hooks and providers that continue after a hook crash can leave
+work uncovered. Check the list when delegating.
+
+The [parent commands](../app/__shell/reference/worklist-mechanics.md#returning-codex-and-antigravity-assignments)
+list outstanding assignments and complete one ID at a time. The parent
+verifies completion and the exit of outstanding writers. The host checks
+ownership. A binding survives parent turn end, cancellation, lost replies
+and idle roster status. If registration succeeded but dispatch failed,
+verify that no work started before returning the ID. Use **Release** only
+after checking the writers. Session teardown clears the bindings.
+
+## The chip strip
+
+The strip is the **Transcripts:** row on the footer's session line: a **Main**
+chip, then one chip per subagent of the current session. Click a chip to read
+that agent's transcript in the Transcript tab.
+
+**A chip never locks or unlocks an item.** Chips come from the roster, holds
+from bindings. A child can show ✓ while its item stays locked, for example
+when a Codex parent hasn't handed the work back yet.
+
+### The same for every provider
+
+The pane has no provider branches. The host turns each provider's evidence
+into the same row, and everything after that is shared:
+
+1. **Gather.** `st_gather_subagent_rows` reads the provider's records into
+   `SubagentState` rows: id, type, description, model and state. This is the
+   only step that differs by provider.
+2. **Compare.** `refresh_subagent_spine` checks the new rows against the ones
+   it holds. If anything visible changed, it traces `[subagents] op=state` and
+   signals `subagent-state-changed`.
+3. **Fetch.** `Main.xmlui` refetches `/__agents` on that signal.
+   `__bramRosterForSession` drops the roster unless it belongs to the current
+   session and provider, so a new session never shows the last one's chips.
+4. **Draw.** `__bramFooterChipAgents` picks the chips, and
+   `__bramAgentChipLabel` and `__bramAgentChipTooltip` word them.
+5. **Read.** A click fetches `/__turns?agent=<id>` (`read_subagent_turns`). An
+   open child transcript reloads on `subagents-changed`.
+
+| On the strip | Meaning |
+| --- | --- |
+| ● | Running |
+| ⏸ | Waiting. The tooltip says whether it is waiting on its own background work or stopped with no completion recorded |
+| ✓, in the secondary color | Finished |
+| Solid fill | The transcript being shown. One chip is always solid |
+| ✕ | Hides the chip. The agent isn't stopped, and **N hidden** brings it back |
+| **+N more** | Agents past the newest three. A selected agent always keeps a chip |
+
+**No subagents, no strip.** The whole row, **Main** included, appears only once
+the session has a subagent, shown or hidden. If **Main** is missing too, the
+roster is empty: look at step 1, not at the pane.
+
+### What each provider supplies
+
+| | Claude | Codex | Antigravity | OpenCode |
+| --- | --- | --- | --- | --- |
+| Children found in | Files in the session's `subagents/` folder | Rollouts whose `parent_thread_id` is the parent | `conversation_summaries.db` rows naming the parent | `session_v2` rows whose `parent_id` is the parent |
+| Chip label | The task's description | The last part of the agent's path | The role in the parent's sidecar | The child session's title |
+| ✓ when | The parent records completion or a TaskStop, with fallbacks for agents that get no notice | The child's last turn ended | The parent hears from the child, or it was killed or stopped by a restart | Its turn ended and it has no running job of its own |
+| ⏸ when | It paused on its own background work, or went quiet for 2 minutes | It went quiet for 2 minutes mid-turn | It went quiet for 2 minutes | Its own background job is running, the `job` table can't be read, or it went quiet for 2 minutes mid-turn with no hold |
+| Chip updates on | File watcher, hooks, 5-second check | 5-second check | 5-second check | Plugin events, 5-second check |
+| Open transcript reloads on | File watcher | Rollout poll | 5-second check | Plugin events, 5-second check |
+
+**What ✓ is worth differs.** For Codex it means idle: a follow-up takes the
+chip back to ●. For Antigravity an interim report can set it early (see
+[Review findings](#review-findings)).
+
+**OpenCode's `idle_outcome` is not used.** It keeps the last turn's value while
+a resumed child works, so it would show ✓ on a busy child.
+`opencode_child_state` compares `time_busy` with `time_idle` instead. Quitting
+OpenCode can leave a child recorded as mid-turn, or with a running job: its
+chip then reads ⏸, because nothing records that it ended.
+
+**Not on every provider:** the inline peek under the dispatching call and a
+child's permission prompt in the pane are Claude only.
 
 ## How Bram recognizes each child
 
@@ -123,10 +286,8 @@ hooks do not deliver these child lifecycles to the host.
   payload had no job inventory. This establishes an outstanding handle at
   hand-back. It does not establish process survival after CLI exit.
 
-A safe adapter needs to identify resumed dispatch before parent retirement,
-pair interruptions with child turns and confirm outstanding writers have
-exited. The rollout can explain a missed hook after the fact. These runs
-did not establish that the host sees it in time to retain the claim.
+These gaps explain why Bram intercepts the parent's tool call before
+dispatch and leaves the decision to complete with the parent.
 
 ### Antigravity CLI 1.6.1
 
@@ -143,13 +304,25 @@ did not establish that the host sees it in time to retain the claim.
   `manage_subagents` killed the child, the row changed to `killed=1` and
   `not_fully_idle=0`. Only the parent fired a subsequent Stop.
 
-The killed row supplies cancellation evidence. The missing piece is a
-reliable link from each dispatch to its owning parent turn. The hook gives
-the root conversation and invocation number. Rebinding on every invocation
-could assign a background wake to unrelated work. Waiting for the roster
-tick could miss the parent turn entirely. Before enabling holds, test a
-delayed wake during an unrelated approval and cancellation without a final
-hook in the interactive CLI.
+A killed row provides cancellation evidence. Rebinding on every
+PreInvocation could attach a background wake to an unrelated turn.
+Registering the original parent dispatch avoids inferring ownership
+from activity.
+
+### Dispatch verification
+
+In a disposable project, each CLI denied the first test spawn via its
+PreToolUse response. Neither created the denied child. Each then sent two
+separate sibling calls and a follow-up. With the compiled Bram guard and
+a synthetic claim in a demo terminal, live Codex and Antigravity parents
+each spawned Gamma, listed the assignment through the filesystem channel,
+and received `released: true` after Gamma replied.
+
+A separate replay through the compiled guard and host exercised plain
+chat, duplicate dispatch, two siblings, child refusal, an unattested file,
+a different parent, stale completion, follow-up and return to the shell.
+The interruption and background command runs above used logging hooks.
+The host relies on parent verification for those cases.
 
 ### Shared regression checks
 
@@ -165,15 +338,20 @@ shared claim rules independently of provider event delivery.
   `a_stop_counts_only_the_subagents_own_tasks` covers this fallback. Reproduce with an unavailable transcript during Stop.
 - **A stuck OpenCode hold.** A missed final event, unreadable job table or
   absent wake-up can leave a hold until Release or session teardown. Check
-  [delegated traces](trace-vocabulary.md). The roster-based switch warning
-  cannot see OpenCode children. After Esc withdraws approval, a follow-up to
+  [delegated traces](trace-vocabulary.md). After Esc withdraws approval, a follow-up to
   a previously released child may have no claim to inherit.
 - **Premature completion in the Antigravity display rule.**
   `antigravity_parent_heard_from` accepts any matching sender in a system
   message. The recorded STARTED message satisfies it before DONE. Codex's idle marker likewise ends only one turn.
 - **Missing child identity.** OpenCode lookup failure reports `identityFault`
-  without an agent ID. Older Antigravity calls can lack `rootConversationId`.
+  without an agent ID. Older Antigravity calls can lack `rootConversationId`
+  (inside a Bram terminal, `invoke_subagent` and `send_message` fail closed
+  with `dispatch-unconfirmed` when parent identity is missing).
   Verify Codex MCP hooks carry the same ID as child edits. Without identity
   the child-specific checks can be skipped. See [guard limits](authorization.md).
+- **POSIX shell hand-back command.** The attested `echo '<json>' > .bram/.worklist-intent.json`
+  shape targets POSIX shells (`sh`/`bash`/`zsh`). Windows `cmd.exe` writes
+  literal single quotes and PowerShell `>` writes UTF-16LE, so Windows
+  Codex/Antigravity hand-back needs a Windows-safe command form in a follow-up.
 
 For operating guidance see [Delegating Worklist items](../app/__shell/reference/worklist-mechanics.md#delegating-worklist-items-to-subagents).

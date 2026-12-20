@@ -1,7 +1,7 @@
 # Subagent transcripts
 
-How Bram shows a subagent's transcript, and what OpenCode needs to get the
-same treatment. Claude's, Codex's and Antigravity's subagents appear today.
+How Bram shows a subagent's transcript, for all four providers. For the chips
+themselves, see [The chip strip](subagent-parallelism.md#the-chip-strip).
 The choice of how to find Codex, OpenCode and Antigravity children is recorded in
 [`decisions/2026-10-30-subagent-transcript-provider-discovery.md`](decisions/2026-10-30-subagent-transcript-provider-discovery.md);
 this doc covers everything around it.
@@ -18,7 +18,7 @@ child's activity is never the main session's activity.
 
 ## The provider seam
 
-| | Claude (shipped) | Codex (shipped) | Antigravity (shipped) | OpenCode (gap) |
+| | Claude (shipped) | Codex (shipped) | Antigravity (shipped) | OpenCode (shipped) |
 |---|---|---|---|---|
 | Where the child is | `<sid>/subagents/agent-<id>.jsonl`, or under `workflows/wf_*/` | its own rollout in `~/.codex/sessions/<y>/<m>/<d>/` | its own conversation under `~/.gemini/antigravity-cli/brain/<id>/`, the parent's layout | a row in `session_v2` |
 | Link to parent | the directory | `parent_thread_id` in `session_meta` | `parent_conversation_id` in `conversation_summaries.db` (`nesting_depth` 1) | `parent_id` |
@@ -26,7 +26,7 @@ child's activity is never the main session's activity.
 | Label | `.meta.json`: `agentType`, `description`, `toolUseId` | `agent_path`, `agent_nickname` | the parent's `.system_generated/subagents/<child>.json`: `subagentDescriptor.role`, `typeName` | `agent`, `title` |
 | Link to the dispatching call | `toolUseId` | the parent's `spawn_agent` call (join not worked out) | the parent's `invoke_subagent` result names the child's `conversationId`; the sidecar's `spawnStepIndex` | the `subagent` tool's `metadata.sessionID` |
 | Task | the first user turn | encrypted in `spawn_agent` | the child's step 0, a `SYSTEM_MESSAGE` with `sender=<parent>` and the brief in `content=` | the first user turn |
-| Completion | `<task-notification>` in the parent | none: `task_complete` ends a turn, so idle stands in for finished | the child's `send_message`: a `SYSTEM_MESSAGE` in the parent with `sender=<child id>` | child's `idle_outcome`, and the parent's `<subagent … state="completed">` result |
+| Completion | `<task-notification>` in the parent | none: `task_complete` ends a turn, so idle stands in for finished | the child's `send_message`: a `SYSTEM_MESSAGE` in the parent with `sender=<child id>` | `time_idle` no earlier than `time_busy`, and no running `job` row of the child's own |
 | Evidence | `st_subagent_files` | [`codex` specimens](agent-specimens/codex/README.md), rollouts `01a18d7d…` and `01a18ddf…` | [`antigravity` specimens](agent-specimens/antigravity/README.md#subagents), conversations `25f3af97…` and `56c15607…` (2026-12-15, agy 1.5.20) | [`opencode` specimens](agent-specimens/opencode/README.md) |
 
 The OpenCode column describes the 2.1.4 transcript. The [2.4.3 runs](agent-specimens/opencode/README.md)
@@ -38,11 +38,12 @@ for Worklist holds and the four providers' completion signals.
 `st_gather_subagent_rows` (the roster) and `read_subagent_turns` branch on the
 provider: Codex goes through `codex_child_rollouts`, Antigravity through
 `antigravity_child_rows` (the summaries rows naming the parent) and the
-existing export of the child's transcript, everything else through the Claude
-path below. The session list excludes Antigravity children in
-`antigravity_summary_rows_from_db`, the one reader behind every consumer, the
-way `codex_session_is_subagent` does for Codex. OpenCode still needs its own
-branch. The Claude path's assumptions:
+existing export of the child's transcript, OpenCode through
+`opencode_child_rows_in` and an export written when the child is opened,
+everything else through the Claude path below. The session list excludes
+Antigravity children in `antigravity_summary_rows_from_db`, the one reader
+behind every consumer, the way `codex_session_is_subagent` does for Codex.
+OpenCode's list reads top-level rows only. The Claude path's assumptions:
 
 - **`st_subagent_files`** finds children by walking the directory from
   `st_session_subagents_dir`, which is the sidecar layout. For a Codex or
@@ -65,8 +66,8 @@ Both routes resolve the parent through `active_session_path`, and that is
 provider-aware already. The coupling is below it.
 
 Keep the routes' response shape, so the chips, the Transcript view and
-`SubagentPeek` need no changes. OpenCode exports are Claude-shaped, so its children should fit the same
-projection pass. Whether a child gets exported at all is still open.
+`SubagentPeek` need no changes. OpenCode exports are Claude-shaped, so its
+children go through the same projection pass as a main session.
 
 ## Completion
 
@@ -89,7 +90,10 @@ projection pass. Whether a child gets exported at all is still open.
 Only explicit evidence sets `finished`. A failed read yields `waiting`, never a
 false completion. Keep that rule for the new providers:
 
-- **OpenCode** has explicit evidence on the child row (`idle_outcome`).
+- **OpenCode** has explicit evidence in its database (`opencode_child_state`):
+  the child's turn has ended (`time_idle` no earlier than `time_busy`) and the
+  `job` table shows nothing of its own running. `idle_outcome` is not evidence:
+  it keeps the last turn's value while a resumed child works.
 - **Antigravity has explicit evidence in the parent.** A child ends with
   `send_message` to its parent, and the parent's transcript gets a
   `SYSTEM_MESSAGE` whose text carries `sender=<child id>`
@@ -187,7 +191,8 @@ Only Claude records this task-level deferral. OpenCode keeps the binding
 while a child owns a running job or the job table cannot be read. Its next
 execution end checks again. A missed wake-up leaves **Release** as the manual
 recovery. OpenCode has no stalled hint or **Stop** control. Codex and
-Antigravity have no binding to defer.
+Antigravity bindings last until the parent hands the work back, so they have
+no deferral either.
 
 ## Ending the session ends its subagents
 
@@ -276,23 +281,25 @@ updated through `start_codex_session_poll_fallback`, not the watcher. That poll
 now also compares `codex_children_signature` while Codex is the running agent,
 and emits `subagents-changed` only on a change. Linux and Windows weren't checked.
 
-For OpenCode, the data is in SQLite, so the signal has to come from the plugin or
-the host. The plugin's `forwardTurns` drops child sessions from the turn
-stream, and that must stay true for turn state: a child's signal needs a
-separate path.
+For OpenCode, the data is in SQLite, so no file event reports a child. The
+plugin forwards a child's turn boundaries marked with `parentID`, and
+`opencode_child_event` refreshes the spine on each, apart from the main
+session's turn state. Between boundaries the 5-second tick finds a moved row.
+For OpenCode and Antigravity, `refresh_subagent_spine` also emits
+`subagents-changed` when a row's time moves, so an open child transcript
+reloads.
 
 ## Open
 
 - How to join a Codex child to its `spawn_agent` call, for the inline peek.
   An Antigravity child could be joined through its parent's `invoke_subagent`
   result, which names the child's `conversationId`; not done yet.
-- How OpenCode child transcripts get exported, and how the host learns they
-  changed. The plugin forwards child boundaries for holds. The roster and
-  its session-switch warning still lack an OpenCode branch.
+- An OpenCode child's permission prompt shows only in OpenCode's terminal, and
+  its inline peek isn't joined to the parent's `subagent` call.
 - Antigravity children reach the roster on the spine's tick
   (`SUBAGENT_SPINE_TICK_MS`), not on a file event: the parent's watcher runs
   only during the parent's turn, and a child works while the parent is idle.
 - Whether prompt sweeps should cover Codex and OpenCode children. Unsettled
   until the `no-key-match` cause is known.
-- Extending Commit and Drop holds to Codex and Antigravity once each has
-  reliable evidence of child start and final completion.
+- Releasing Codex and Antigravity holds without the parent's hand-back, once
+  each has reliable evidence of a child's final completion.

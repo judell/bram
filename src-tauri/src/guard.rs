@@ -93,6 +93,7 @@ pub fn run_guard_mode(args: &[String]) -> i32 {
         // `call_mcp_tool`'s `Arguments` (such as file `content`) into a
         // creatable `.agents/<token>` candidate and blocks covered MCP writes.
         "antigravity-worklist" => {
+            session_report("antigravity", &payload);
             enter_antigravity_workspace(&payload);
             antigravity_worklist_hook(&payload, stdin_error, started)
         }
@@ -313,7 +314,11 @@ fn post_json_fail_silent(port: u16, path: &str, body: &str) {
 fn post_json_outcome(port: u16, path: &str, body: &str) -> &'static str {
     use std::io::Write as _;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = std::time::Duration::from_millis(400);
+    let timeout = std::time::Duration::from_millis(if path == "/__agent/dispatch" {
+        1500
+    } else {
+        400
+    });
     let Ok(mut stream) = std::net::TcpStream::connect_timeout(&addr, timeout) else {
         return "err=connect";
     };
@@ -330,7 +335,17 @@ fn post_json_outcome(port: u16, path: &str, body: &str) -> &'static str {
         return "err=io";
     }
     let mut buf = [0u8; 256];
-    let _ = std::io::Read::read(&mut stream, &mut buf);
+    if path == "/__agent/dispatch" {
+        // Dispatch is synchronous. A connection or a refusal alone cannot
+        // establish that the host saved the hold.
+        if stream.read_exact(&mut buf[..12]).is_err()
+            || !matches!(&buf[..12], b"HTTP/1.1 200" | b"HTTP/1.0 200")
+        {
+            return "err=dispatch";
+        }
+    } else {
+        let _ = std::io::Read::read(&mut stream, &mut buf);
+    }
     "ok"
 }
 
@@ -350,10 +365,14 @@ fn session_report_body(
     token: &str,
 ) -> Option<serde_json::Value> {
     let (session, mine) = if provider == "antigravity" {
-        (
-            str_field(payload, "conversationId"),
-            !str_field(payload, "lastUserInput").is_empty(),
-        )
+        let conv = str_field(payload, "conversationId");
+        let root = str_field(payload, "rootConversationId");
+        let is_parent = if !root.is_empty() {
+            conv == root
+        } else {
+            !str_field(payload, "lastUserInput").is_empty()
+        };
+        (conv, is_parent)
     } else {
         // current-session-from-events: Claude's and Codex's subagent hooks
         // carry the parent's session_id plus an agent_id (Claude 2.1, captured
@@ -644,6 +663,15 @@ fn antigravity_policy_payload(payload: &serde_json::Value) -> serde_json::Value 
     // An older agy sends no `rootConversationId` and is judged as before.
     let conversation = str_field(payload, "conversationId");
     let root_conversation = str_field(payload, "rootConversationId");
+    if conversation == root_conversation && !conversation.is_empty() {
+        out["session_id"] = conversation.clone().into();
+        let call_id = payload
+            .get("toolCall")
+            .map(|call| str_field(call, "id"))
+            .filter(|id| !id.is_empty())
+            .or_else(|| payload["stepIdx"].as_u64().map(|n| n.to_string()));
+        out["tool_use_id"] = call_id.into();
+    }
     if !conversation.is_empty()
         && !root_conversation.is_empty()
         && root_conversation != conversation
@@ -655,7 +683,7 @@ fn antigravity_policy_payload(payload: &serde_json::Value) -> serde_json::Value 
 
 // agy-guard-fail-closed-on-drift: what's wrong with a payload that doesn't
 // have the captured shape, or None when it does. The hook's matcher admits
-// only the four captured tools, so anything else means agy's payload changed,
+// only the captured tools, so anything else means agy's payload changed,
 // and agy updates itself without a Bram release. Run on the raw payload,
 // because translating erases the difference: renaming `toolCall`, `name`,
 // `Path` or `Arguments` comes out as a tool or input the policy has nothing to
@@ -689,6 +717,8 @@ fn antigravity_payload_fault(payload: &serde_json::Value) -> Option<String> {
     let required = match name.as_str() {
         "write_file" | "edit_file" => "Path",
         "run_command" => "CommandLine",
+        "invoke_subagent" => "Role",
+        "send_message" => "Recipient",
         "" => return Some("no tool name".to_string()),
         other => return Some(format!("unexpected tool {}", other)),
     };
@@ -805,6 +835,76 @@ fn opencode_answer(decision: &str, message: &str) -> i32 {
     0
 }
 
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub(crate) struct DispatchReport {
+    pub provider: String,
+    pub session: String,
+    pub action: DispatchAction,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub(crate) enum DispatchAction {
+    Bind {
+        call: String,
+        label: String,
+        #[serde(default)]
+        followup: bool,
+    },
+    Attest(crate::guard_policy::AssignmentIntent),
+}
+
+fn dispatch_action(
+    provider: &str,
+    tool: &str,
+    payload: &serde_json::Value,
+) -> Option<DispatchAction> {
+    let input = &payload["tool_input"];
+    let (field, followup) = match (provider, tool) {
+        ("codex-rs", "collaborationspawn_agent") => ("task_name", false),
+        ("codex-rs", "collaborationfollowup_task" | "collaborationsend_message") => {
+            ("target", true)
+        }
+        ("antigravity-rs", "invoke_subagent") => ("Role", false),
+        ("antigravity-rs", "send_message") => ("Recipient", true),
+        ("codex-rs" | "antigravity-rs", "Bash") => {
+            return crate::guard_policy::assignment_intent(input["command"].as_str()?)
+                .map(DispatchAction::Attest)
+        }
+        _ => return None,
+    };
+    // Both CLIs fan out as separate tool calls. Never forward message text.
+    let target = str_field(input, field);
+    let short = truncate_chars(&target, 80);
+    let label = if short.is_empty() {
+        tool.to_string()
+    } else {
+        format!("{tool} {short}")
+    };
+    Some(DispatchAction::Bind {
+        call: str_field(payload, "tool_use_id"),
+        label,
+        followup,
+    })
+}
+
+fn report_dispatch(provider: &str, payload: &serde_json::Value, action: DispatchAction) -> bool {
+    let session = str_field(payload, "session_id");
+    if session.is_empty() || !str_field(payload, "agent_id").is_empty() {
+        return false;
+    }
+    let report = DispatchReport {
+        provider: provider.trim_end_matches("-rs").into(),
+        session,
+        action,
+    };
+    post_terminal_report("/__agent/dispatch", |token| {
+        if token.is_empty() {
+            return None;
+        }
+        Some(serde_json::json!({"bram_token":token,"report":report}))
+    }) == "ok"
+}
+
 fn authority_worklist_hook(
     provider: &str,
     payload: &serde_json::Value,
@@ -817,7 +917,7 @@ fn authority_worklist_hook(
         "opencode-rs" | "antigravity-rs" => "claude-rs",
         other => other,
     };
-    let Some(v) =
+    let Some(mut v) =
         crate::guard_policy::shadow_worklist_decision_for(policy_provider, provider, payload)
     else {
         return match provider {
@@ -826,6 +926,21 @@ fn authority_worklist_hook(
             _ => 0,
         };
     };
+    if v.decision == "allow" {
+        if let Some(action) = dispatch_action(provider, &tool, payload) {
+            // A child reporting to its parent is already covered by that
+            // assignment. Its own calls cannot attest a hand-back.
+            let child = !str_field(payload, "agent_id").is_empty();
+            let attest = matches!(action, DispatchAction::Attest(_));
+            let managed = std::env::var_os("BRAM_PORT").is_some()
+                || find_state_file_upward(&root, ".inflight-claim.json").is_some();
+            if (attest || (managed && !child)) && !report_dispatch(provider, payload, action) {
+                v.decision = "deny".into();
+                v.reason = "dispatch-unconfirmed".into();
+                v.message = "Bram could not confirm this assignment. Check the parent session and list outstanding assignments before retrying.".into();
+            }
+        }
+    }
     post_hook_trace(&root, &tool, &v.target, &v.decision, &v.reason);
     append_breadcrumb(
         &root,
@@ -1585,6 +1700,61 @@ pub fn guard_hook_command(link: &Path, hook: &str) -> String {
 #[cfg(test)]
 mod guard_mode_tests {
     use super::*;
+
+    #[test]
+    fn dispatch_reports_use_call_identity_and_omit_briefs() {
+        for tool in [
+            "collaborationspawn_agent",
+            "collaborationfollowup_task",
+            "collaborationsend_message",
+        ] {
+            let v = serde_json::json!({"tool_use_id":"call_1","tool_input":{"task_name":"alpha","target":"alpha","message":"private"}});
+            let Some(DispatchAction::Bind { call, label, .. }) =
+                dispatch_action("codex-rs", tool, &v)
+            else {
+                panic!()
+            };
+            assert_eq!(call, "call_1");
+            assert_eq!(label, format!("{tool} alpha"));
+        }
+        for tool in ["invoke_subagent", "send_message"] {
+            let mut v = serde_json::json!({"workspacePaths":["/test"],"conversationId":"p","rootConversationId":"p","stepIdx":3,"toolCall":{"name":tool,"args":{"Role":"Beta","Recipient":"Beta","Message":"private"}}});
+            assert_eq!(antigravity_payload_fault(&v), None);
+            let parent = antigravity_policy_payload(&v);
+            let Some(DispatchAction::Bind { call, label, .. }) =
+                dispatch_action("antigravity-rs", tool, &parent)
+            else {
+                panic!()
+            };
+            assert_eq!(call, "3");
+            assert_eq!(label, format!("{tool} Beta"));
+            v["conversationId"] = "child".into();
+            let child = antigravity_policy_payload(&v);
+            assert_eq!(child["agent_id"], "child");
+            assert!(child.get("session_id").is_none());
+        }
+    }
+
+    #[test]
+    fn attest_only_a_literal_parent_intent() {
+        let command = r#"echo '{"nonce":"n","route":"worklist-assignments","body":{"op":"complete","id":"dispatch-x"}}' > .bram/.worklist-intent.json"#;
+        let action = |cmd: &str| {
+            dispatch_action(
+                "codex-rs",
+                "Bash",
+                &serde_json::json!({"tool_input":{"command":cmd}}),
+            )
+        };
+        let Some(a) = action(command) else { panic!() };
+        assert!(!report_dispatch(
+            "codex-rs",
+            &serde_json::json!({"session_id":"s","agent_id":"child"}),
+            a
+        ));
+        assert!(action(&format!("cat log # {command}")).is_none());
+        assert!(action(&command.replace("complete", "drop")).is_none());
+        assert!(action(&command.replace("worklist-assignments", "worklist-mutate")).is_none());
+    }
 
     #[test]
     fn subagent_report_carries_agent_identity_and_never_blocks() {
@@ -2973,5 +3143,116 @@ mod guard_mode_tests {
         assert!(!root.join("sub/resources").exists());
         assert!(!root.join("sub/.bram").exists());
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn antigravity_policy_payload_prefers_tool_call_id_over_step_idx() {
+        let with_id = serde_json::json!({
+            "conversationId": "parent-1",
+            "rootConversationId": "parent-1",
+            "stepIdx": 7,
+            "workspacePaths": ["/tmp/ws"],
+            "toolCall": {
+                "id": "call_abc123",
+                "name": "invoke_subagent",
+                "args": { "Role": "Reviewer" }
+            }
+        });
+        let out = antigravity_policy_payload(&with_id);
+        assert_eq!(out["session_id"], "parent-1");
+        assert_eq!(out["tool_use_id"], "call_abc123");
+        assert!(out.get("agent_id").is_none());
+
+        let fallback = serde_json::json!({
+            "conversationId": "parent-1",
+            "rootConversationId": "parent-1",
+            "stepIdx": 9,
+            "workspacePaths": ["/tmp/ws"],
+            "toolCall": {
+                "name": "send_message",
+                "args": { "Recipient": "child-1" }
+            }
+        });
+        let out_fallback = antigravity_policy_payload(&fallback);
+        assert_eq!(out_fallback["tool_use_id"], "9");
+
+        let child = serde_json::json!({
+            "conversationId": "child-1",
+            "rootConversationId": "parent-1",
+            "stepIdx": 3,
+            "workspacePaths": ["/tmp/ws"],
+            "toolCall": {
+                "id": "call_child",
+                "name": "send_message",
+                "args": { "Recipient": "parent-1" }
+            }
+        });
+        let out_child = antigravity_policy_payload(&child);
+        assert_eq!(out_child["agent_id"], "child-1");
+        assert!(out_child.get("session_id").is_none());
+        assert!(out_child.get("tool_use_id").is_none());
+    }
+
+    #[test]
+    fn dispatch_action_marks_followups_and_trims_empty_targets() {
+        let spawn = serde_json::json!({
+            "tool_use_id": "call-1",
+            "tool_input": { "Role": "" }
+        });
+        match dispatch_action("antigravity-rs", "invoke_subagent", &spawn) {
+            Some(DispatchAction::Bind {
+                call,
+                label,
+                followup,
+            }) => {
+                assert_eq!(call, "call-1");
+                assert_eq!(label, "invoke_subagent");
+                assert!(!followup);
+            }
+            other => panic!("unexpected dispatch action: {other:?}"),
+        }
+
+        let followup_call = serde_json::json!({
+            "tool_use_id": "call-2",
+            "tool_input": { "target": "Beta" }
+        });
+        match dispatch_action("codex-rs", "collaborationfollowup_task", &followup_call) {
+            Some(DispatchAction::Bind {
+                call,
+                label,
+                followup,
+            }) => {
+                assert_eq!(call, "call-2");
+                assert_eq!(label, "collaborationfollowup_task Beta");
+                assert!(followup);
+            }
+            other => panic!("unexpected dispatch action: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn antigravity_session_report_uses_root_conversation_id_even_without_user_input() {
+        let parent_wakeup = serde_json::json!({
+            "conversationId": "parent-1",
+            "rootConversationId": "parent-1",
+            "lastUserInput": ""
+        });
+        let body = session_report_body("antigravity", &parent_wakeup, "tok").expect("parent");
+        assert_eq!(body["session"], "parent-1");
+
+        let child = serde_json::json!({
+            "conversationId": "child-1",
+            "rootConversationId": "parent-1",
+            "lastUserInput": "ignored"
+        });
+        assert!(session_report_body("antigravity", &child, "tok").is_none());
+
+        let legacy_parent = serde_json::json!({
+            "conversationId": "legacy-1",
+            "lastUserInput": "hello"
+        });
+        let legacy_body =
+            session_report_body("antigravity", &legacy_parent, "tok").expect("legacy");
+        assert_eq!(legacy_body["session"], "legacy-1");
     }
 }

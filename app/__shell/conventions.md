@@ -234,10 +234,11 @@ share no files where the work allows, so one **Start** can fan them out,
 whichever provider you are (§Recommending next steps, "Recommending a
 parallel start").
 Wait for delegated edits and any background commands that can still write
-before handing back the item. Claude and OpenCode can hold items across
-parent turns. Codex and Antigravity show children but have no automatic
-hold. See `.claude/bram-reference/worklist-mechanics.md` (§Delegating
-worklist items to subagents) for the differences.
+before handing back the item. Claude and OpenCode release holds
+on provider evidence. **Codex and Antigravity parents must list and
+complete assignments** after delegated work, including follow-ups, before
+advancing or committing. Read `.claude/bram-reference/worklist-mechanics.md`
+(§Returning Codex and Antigravity assignments) for the exact commands.
 
 ### Transports
 
@@ -260,7 +261,7 @@ block loopback by default; write `<state>/.worklist-intent.json` and read
 `<state>/.worklist-result.json` instead.
 
 - **Why these flags; a port that keeps refusing; repeated 5xx** → read `.claude/bram-reference/worklist-mechanics.md` (§Claude transport: flag rationale and stale ports).
-- **Intent/result schema and all 11 routes (Codex and Antigravity)** → read `.claude/bram-reference/worklist-mechanics.md` (§Codex and Antigravity transport: filesystem intent/result files).
+- **Intent/result schema and all 12 routes (Codex and Antigravity)** → read `.claude/bram-reference/worklist-mechanics.md` (§Codex and Antigravity transport: filesystem intent/result files).
 - **Antigravity, asked to commit directly: run git writes outside the sandbox the first time** (it blocks `.git`) → read `.claude/bram-reference/worklist-mechanics.md` (§Codex and Antigravity transport: filesystem intent/result files).
 
 ### Notice when feedback drifts from its item

@@ -115,7 +115,9 @@ their gaps. TTLs and the consumption distinction are explained below.
 | Paste image (`POST /__paste-image`) | The composer pastes an image to reference in a message. | No grant; the common loopback gate applies. Writes only under `~/.cache/bram/paste/` with a server-built name and an extension from a four-type allowlist; contents and size are unchecked. | `loopback_gate_refusal`, `handle_paste_image` (`lib.rs`). Affects disk space, not the project or authorization state. |
 | Release claim early / reorder (`POST /__worklist/end`, `/__worklist/reorder`) | `end`: the agent releases its claim; `reorder`: the user drags rows. | No grant; the common loopback gate applies. `end` shrinks the inflight claim for the named ids. `reorder` needs the current `version` and the exact id set, then changes order only. Neither touches a grant or an item's status. | `handle_iterate_end`, `handle_worklist_reorder` (`lib.rs`). A same-user local process can unlock a running item's claim early; it cannot approve, commit or drop. |
 | Flag misaddressed feedback / resend it as chat, or chat as feedback (`POST /__worklist/misaddressed`) | `flag`: the agent says the feedback it is answering isn't about its item; `resend` / `dismiss`: the user's click or next send. | No grant; the common loopback gate applies. `flag` requires a well-formed `<ms>-<itemId>` ref with a live draft in `feedback-drafts/` and an `iterate` turn context addressed to that item, so it can name only the message being answered. `resend` requires the pending ref. Neither touches a grant, a claim or an item's status; `resend` appends a note to the draft, never rewrites or deletes it. `flag-chat` requires the newest outbound turn, sent as chat, while a `general` turn runs, and an item on the board; with no `turnRef` the host fills in the newest send itself, so the same checks hold; `resend-as-feedback` requires the pending chat ref and only returns the turn's saved text and images. `flag-item` has `flag`'s checks (well-formed ref, live draft, `iterate` turn addressed to that ref's item) plus an `id` that is on the board and is not that item; `resend-to-item` requires the pending item ref and only returns the draft's text and a note, leaving the draft unchanged. The feedback the pane then sends goes through the ordinary feedback path, so it is addressed feedback, establishing the claim any feedback does, on the user's click. | `handle_worklist_misaddressed` (`lib.rs`), `misaddressed_feedback_tests`. Codex reaches it through the intent file, flag ops only (`misaddressed_intent_refusal` in `drain_worklist_intent`). A same-user local process could flag the current feedback or append the resend note; it cannot approve, commit or drop, and the pane only sends what the user clicks. |
-| Hold an item during delegated work | Claude Start hooks and OpenCode child creation or execution start under the running parent inherit claim IDs. | `bind_locked` and `retire_claim_locked` retain bound IDs across parent completion and interruption. Commit and Drop refuse held IDs. | [OpenCode 2.4.3 evidence](agent-specimens/opencode/README.md). A child execution end releases only after a successful check finds no running job owned by that child. Codex and Antigravity have no automatic hold. See [child lifecycle tests](subagent-parallelism.md#child-lifecycle-tests). |
+| Hold an item during delegated work | Claude Start hooks and OpenCode child creation or execution start under the running parent inherit claim IDs. | `bind_locked` and `retire_claim_locked` retain bound IDs across parent completion and interruption. Commit and Drop refuse held IDs. | [OpenCode 2.4.3 evidence](agent-specimens/opencode/README.md). A child execution end releases only after a successful check finds no running job owned by that child. Codex and Antigravity bind at parent dispatch. See [child lifecycle tests](subagent-parallelism.md#child-lifecycle-tests). |
+| Register a Codex or Antigravity assignment | The parent dispatches work under an inheritable claim. | The Setup PreToolUse guard requires HTTP 200 from `POST /__agent/dispatch` in the launching terminal. `handle_dispatch` checks the terminal token, active provider and parent session. `register_assignment_locked` saves the binding before acknowledging. | Hook denial prevents dispatch on the tested CLIs. Stale or disabled hooks and provider failures that skip hooks cannot establish holds. |
+| Complete one assignment | The parent verifies that delegated writers have stopped. | `handle_assignment_intent` requires a matching single-use parent hook confirmation, live provider and session, and an assignment belonging to that session. Only its ID is released. | `parent-complete` starts the hand-back window for the last holder. The parent attests completion. Bram cannot verify the exit of arbitrary descendants. |
 | Release a subagent's hold (`POST /__agent/subagent/release`) | The row's **Release**: the user frees an item held for a subagent whose stop never arrived. | No grant; the common loopback gate applies. Removes the named bindings (`agentIds`, `agentId` or `all`) and reconciles the claim in one transaction. | `handle_agent_subagent_release` (`lib.rs`); `[delegated] op=release reason=manual`. A same-user local process can release a hold early; the subagent's later lines then go unowned. It cannot approve, commit or drop. |
 | Choose the state-folder move (`POST /__state-dir/decision`) | The banner's **Move Bram's files** / **Not now**, or Status's **Move at next launch** (#469). | No grant; the common loopback gate applies. Writes `resources/.state-move` (`move` or `not-now`); refused with 409 once `.bram/` exists or there is no `resources/`. Nothing moves until the next startup, whose mover still checks tracked files, a live claim and the inventory. | `handle_state_move_decision` (`lib.rs`); `[state-dir] op=decision`. A same-user local process can schedule or decline the move; it cannot move tracked or foreign files, and a live claim still blocks the move. Since 0.8.7 a recorded `not-now` defers nothing: the start is held until the move is chosen. |
 | Choose the folder's mode (`POST /__mode`) | The first-wake chooser's **Work this way** on the Workflow or Freestyle card, or the Worklist tab's **Switch to workflow** (decision 2026-11-22). | No grant; the common loopback gate applies. `{"mode":"workflow"\|"freestyle"}`. Freestyle writes the record and nothing else. Workflow runs `git init` when the folder has no repository, then Setup exactly as **Run Setup** does, then writes the record; its `ran` is the `/__enhance/run` body. A folder recorded freestyle takes the workflow upgrade without `force` (that is the Switch to workflow path); a repeat of the same mode, or workflow to freestyle, answers 409 unless `force` is set. There is no route back from workflow in the pane (that is #466's uninstall path). | `handle_mode_choice`, `folder_mode`, `resolve_folder_mode` (`lib.rs`); `[mode] op=chose\|refuse\|git-init\|setup-failed`; `[auto-setup] op=skip reason=mode-undecided\|freestyle`. A same-user local process can put a folder in freestyle or run Setup on it, which seeds files and installs hooks, the same as clicking Run Setup; it cannot approve, commit or drop. |
@@ -216,7 +218,7 @@ for every requested id (`DeclaredWork`, read at the check):
   (`delegated_release` → `declared_work_ended`), the record is stamped
   `workEndedAtMs` and the TTL runs from there; a hand-back (final `SubagentStop`,
   the parent's `TaskStop` ending a deferred one, or OpenCode's final
-  child execution end) also releases a wait on
+  child execution end, or the last parent-confirmed assignment) also releases a wait on
   the id, traced `worklist-wait op=release reason=subagent-ended`.
 
 A check that passes only because of a declaration is traced
@@ -269,10 +271,10 @@ whether the user requested it.
 HTTP callers use the routes in [the API reference](apis.md#3-worklist--authorization).
 Codex and Antigravity calls use an intent file containing `{nonce, route, body}`;
 the host returns a matching-nonce result with `ok`, `status`, and
-`result` or `error`. The eleven dispatched routes are `worklist-resolve`,
+`result` or `error`. The twelve dispatched routes are `worklist-resolve`,
 `worklist-mutate`, `worklist-commit`, `worklist-end`,
 `worklist-misaddressed`, `sessions-suggest`, `search`, `search-doc`,
-`worklist-will-commit`, `worklist-plan` and `worklist-wait`. `worklist-misaddressed`
+`worklist-will-commit`, `worklist-plan`, `worklist-wait` and `worklist-assignments`. `worklist-misaddressed`
 passes only the agent's flags
 (`flag`, `flag-chat`, `flag-item`) to `handle_worklist_misaddressed`; the
 resends and `dismiss` are the user's clicks in the pane, so
@@ -346,12 +348,13 @@ routing-around the conventions forbid, whatever the content: a subagent that
 meets the denial reports it and stops. Trace: `[hook] … decision=deny
 reason=subagent-lifecycle-call`.
 
-**Child identity and hold duration.** Identifying the caller lets the guard
-restrict a tool call. Only a binding retains claim IDs after a parent turn.
-Codex can report a child stop with a command still outstanding. Antigravity
-can report an idle child that still has background work. Neither provider's
-roster drives `bind_locked` or `delegated_release`. Wait for children and
-verify outstanding writers before ending the parent turn.
+**Assignment identity.** The [parent commands](../app/__shell/reference/worklist-mechanics.md#returning-codex-and-antigravity-assignments)
+use `worklist-assignments`. A literal shell command lets the guard send the
+exact nonce and operation under the terminal token. Its confirmation
+expires after 120 seconds or session teardown. The hold itself has no
+timer. A child cannot attest a request. A bare file receives 403, a
+stale or foreign ID receives 409. The manual Release route remains a
+separate user control subject to the same-user limits above.
 
 **Who counts as a subagent.** The lifecycle rule and the Worklist-edit rule
 (`subagent_worklist_write_verdict`) both key on `agent_id`. Each

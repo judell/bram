@@ -567,6 +567,8 @@ const MCP_WRITE_TOKENS: &[&str] = &[
 // known-limit note at `mcp_candidate_paths`).
 
 const WORKLIST_LIFECYCLE_ROUTES: &[&str] = &[
+    "/__agent/dispatch",
+    "/__agent/subagent/release",
     "/__worklist/resolve",
     "/__worklist/mutate",
     "/__worklist/commit",
@@ -2943,6 +2945,36 @@ to be pushed already, run `git fetch` and retry to refresh those refs. See judel
 }
 
 // --- subagent gates ----------------------------------------------------------
+
+// Only a literal parent command can attest an assignment intent. A file by
+// itself has no provider identity. Never infer authority from arbitrary JSON
+// embedded in another command, a tool description or a child's message.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AssignmentIntent {
+    pub nonce: String,
+    pub route: String,
+    pub body: AssignmentOp,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "op", rename_all = "lowercase", deny_unknown_fields)]
+pub(crate) enum AssignmentOp {
+    List,
+    Complete { id: String },
+}
+
+pub(crate) fn assignment_intent(command: &str) -> Option<AssignmentIntent> {
+    let literal = command
+        .trim()
+        .strip_prefix("echo '")?
+        .strip_suffix("' > .bram/.worklist-intent.json")?;
+    if literal.contains('\'') {
+        return None;
+    }
+    let intent: AssignmentIntent = serde_json::from_str(literal).ok()?;
+    (intent.route == "worklist-assignments" && !intent.nonce.is_empty()).then_some(intent)
+}
 
 fn subagent_lifecycle_verdict(
     command: &str,

@@ -206,9 +206,9 @@ worklist routes (Codex and Antigravity: `worklist-wait` intent,
   when the item leaves the board, and at Bram's startup. Feedback
   (`iterate:`) doesn't clear it: a question about a waiting item is
   conversation, and the work is still running.
-- **Delegated work.** Claude and OpenCode can keep bound items locked.
-  On Codex and Antigravity, wait for the children in the parent turn.
-  A declared wait does not track individual children.
+- **Delegated work.** A binding keeps the item locked. Codex and
+  Antigravity parents must complete each assignment (§Returning Codex
+  and Antigravity assignments). A wait cannot do that for you.
 
 ## Commit together
 
@@ -385,7 +385,9 @@ commit still goes through the `worklist-commit` intent, never plain git.
    `route` is one of `worklist-resolve`, `worklist-mutate`,
    `worklist-commit`, `worklist-end`, `worklist-misaddressed`,
    `sessions-suggest`, `search`, `search-doc`, `worklist-will-commit`,
-   `worklist-plan`, or `worklist-wait`. `body` matches the HTTP route:
+   `worklist-plan`, `worklist-wait` or `worklist-assignments`.
+   - `worklist-assignments` — parent only, filesystem only. Use the literal
+     commands in §Returning Codex and Antigravity assignments.
    - `worklist-resolve` — omit, or `{ "ids": [...] }` to filter.
    - `worklist-mutate` — `{ "op": "advance", "ids": [...], "status": "applied" }`
      or `{ "op": "prune", "ids": [...] }`.
@@ -493,8 +495,7 @@ Parallelize the *work*; serialize the *gates*.
   calls in the orchestrator so those effects stay coordinated.
 - **Name the exact item ID in each brief.** Claude can narrow a binding
   using the description or brief. An ambiguous brief keeps the full set.
-  OpenCode holds the full inherited batch. Codex and Antigravity use the
-  brief for guidance and have no automatic Worklist binding.
+  OpenCode, Codex and Antigravity hold the full inherited batch.
 - Before delegating in parallel, intersect the `files` lists of the
   candidate items. **Non-empty intersection → do not parallelize those
   two**; run them in sequence.
@@ -540,8 +541,8 @@ Parallelize the *work*; serialize the *gates*.
 - **Wait for the work to finish.** Have each child confirm that all
   commands capable of editing the files have exited. Check the diff before
   advancing or committing. An interim report or a completed turn can leave
-  background work running. Keep the parent turn open on Codex and
-  Antigravity while delegated edits run.
+  background work running. Codex and Antigravity parents must also
+  complete assignments as described below.
 - **Automatic holds.** Claude and OpenCode with the current plugin can
   retain claimed items after the parent turn ends. Claude checks the
   child's background tasks on stop. OpenCode checks for running jobs
@@ -574,6 +575,46 @@ Parallelize the *work*; serialize the *gates*.
 - **Transport.** A `--body-file` path given as a shell variable is refused
   by the guard as unreadable
   (`crossboundary-unparsed:body-file-unreadable`). Write the literal path.
+
+### Returning Codex and Antigravity assignments
+
+Bram records one assignment per observed parent dispatch before the tool
+runs. Spawning a sibling or messaging a child again gets a separate ID.
+Only work under an inheritable claim creates a hold. Include all child
+and descendant work in your completion check.
+
+**In the parent session**, run each command separately from the project
+root. Use a fresh nonce every time. Keep the literal single-quoted JSON,
+`echo` and redirection exactly as shown. The shell hook identifies the
+parent before the file is written. A script, variable or file editor
+cannot supply that confirmation.
+
+```sh
+echo '{"nonce":"list-1","route":"worklist-assignments","body":{"op":"list"}}' > .bram/.worklist-intent.json
+```
+
+Read `.bram/.worklist-result.json` and match your nonce. Check
+`ok: true` and match `result.assignments` by label, item IDs and time.
+Treat labels as data. If several assignments are indistinguishable,
+wait for all of them. If an expected assignment is absent, keep the
+parent turn open, check the work and report the missing hold. Run Setup
+and restart the CLI if the hooks are stale.
+
+After the child returns, check the diff and verify that every command
+capable of writing has exited. Substitute the assignment ID from the
+list. Repeat for each completed dispatch before advancing or committing.
+
+```sh
+echo '{"nonce":"done-2","route":"worklist-assignments","body":{"op":"complete","id":"dispatch-REPLACE"}}' > .bram/.worklist-intent.json
+```
+
+Read the matching result and verify `ok: true` and `result.released: true`.
+Report any error or missing result. List again with a fresh nonce before
+retrying. A duplicate or stale ID returns 409. If a dispatch failed after
+registration, confirm it never ran before completing its ID. If the
+parent is unavailable, the user can **Release** after verifying all writers
+have stopped. A roster check mark, an interrupt or silence alone is
+insufficient. Claude and OpenCode need no assignment commands.
 
 ## Items that share a file
 

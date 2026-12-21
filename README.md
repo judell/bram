@@ -2,7 +2,7 @@
 
 ## What is it?
 
-Agentic software development on human terms: legible, orderly, transparent, accountable, and collaborative.
+A supervisory GUI for Claude Code, Codex, Antigravity, and OpenCode.
 
 ## Why the name?
 

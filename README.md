@@ -8,9 +8,6 @@ A supervisory GUI for Claude Code, Codex, Antigravity, and OpenCode.
 
 Bram runs agents mindfully.
 
-## Who is it for?
-
-Anyone who uses Claude Code, Codex, OpenCode and/or Antigravity.
 
 <a href="https://judell.github.io/bram/"><img alt="Bram demo video: a six-minute tour of Bram tackling and completing a GitHub issue. Click to watch on the Bram homepage." src="site/poster.jpg" /></a>
 

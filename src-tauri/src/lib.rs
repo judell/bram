@@ -75297,7 +75297,12 @@ mod antigravity_hooks_tests {
             r"C:\Users\Jon Udell\.bram\bram-guard.exe",
         ));
         assert!(!spaced.contains('"'), "{spaced}");
-        assert!(spaced.ends_with(" guard antigravity-worklist"), "{spaced}");
+        // c98c8fa2: the guard falls back to printing Setup's deny file.
+        assert!(
+            spaced.contains(" guard antigravity-worklist || type "),
+            "{spaced}"
+        );
+        assert!(spaced.ends_with("bram-guard-deny.json"), "{spaced}");
     }
 
     #[test]

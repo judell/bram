@@ -15117,8 +15117,7 @@ fn pty_agent_turn_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                 &format!("source=pty-turn-activity-stop{}", silence_str),
             );
         }
-        trace_emit_signal(app, "agent-turn-end");
-        let _ = app.emit("agent-turn-end", ());
+        emit_agent_turn_end(app);
         // Hard-kill only when (a) silence exceeds the sentinel-clear
         // threshold (>= 3 s = real end-of-turn) AND (b) no permission
         // menu is up. A slow menu answer trivially exceeds 3 s of
@@ -115579,6 +115578,14 @@ fn opencode_turn_interrupted<R: tauri::Runtime>(app: &AppHandle<R>, at_ms: i64) 
     }
 }
 
+// Tells the pane a turn ended (Issues, Log and Settings refetch on it). Claude's
+// and Codex's comes from their spinner falling silent; OpenCode and Antigravity
+// report the end themselves, and their spinners don't reach that check.
+fn emit_agent_turn_end<R: tauri::Runtime>(app: &AppHandle<R>) {
+    trace_emit_signal(app, "agent-turn-end");
+    let _ = app.emit("agent-turn-end", ());
+}
+
 fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
     let last_input = opencode_turn_cell()
         .lock()
@@ -115588,6 +115595,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
         .map(|(_, _, input)| input);
     opencode_set_retry(app, None);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
+    emit_agent_turn_end(app);
     token_accounting::sample_opencode_turn_end(app, sid);
     limits::opencode_turn_ended(app);
     emit_session_context_changed(app);
@@ -118190,6 +118198,7 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
 ) {
     stop_antigravity_turn_watch();
     agent_status_emit_finished(app, "antigravity", None, None, "osc7501");
+    emit_agent_turn_end(app);
     token_accounting::sample_antigravity_turn_end(app);
     limits::antigravity_turn_ended(app);
     emit_session_context_changed(app);

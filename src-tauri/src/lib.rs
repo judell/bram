@@ -108810,11 +108810,9 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             )
         }
     };
-    committed_paths = files
-        .iter()
-        .filter(|f| staged_after.contains(f))
-        .cloned()
-        .collect();
+    // The files, not the declared entries: a declared directory is never
+    // itself staged. Every one is covered by the items (checked above).
+    committed_paths = staged_after;
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,

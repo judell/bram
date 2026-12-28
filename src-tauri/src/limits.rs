@@ -212,57 +212,34 @@ fn settle(mut p: ProviderLimits, now: i64) -> ProviderLimits {
         // Multi-pool providers (Antigravity's model groups) are provider-wide
         // limited only when every pool has an exhausted live window; one
         // exhausted pool leaves the other pools usable.
-        let mut groups: Vec<&str> = Vec::new();
-        for w in &p.windows {
-            if let Some(g) = w.group.as_deref() {
-                if !groups.contains(&g) {
-                    groups.push(g);
-                }
+        let mut groups: Vec<Option<&str>> = Vec::new();
+        for w in p.windows.iter().filter(|w| w.group.is_some()) {
+            if !groups.contains(&w.group.as_deref()) {
+                groups.push(w.group.as_deref());
             }
         }
-        if groups.len() > 1 {
-            let mut per_group_exhausted: Vec<(i64, &str)> = Vec::new();
-            for g in &groups {
-                let exhausted = p
-                    .windows
+        if groups.len() < 2 {
+            // One pool: every window is in it, named or not.
+            groups = vec![None];
+        }
+        // The last reset of each pool's used-up windows, if every pool has one.
+        let used_up: Option<Vec<(i64, &str)>> = groups
+            .iter()
+            .map(|g| {
+                p.windows
                     .iter()
-                    .filter(|w| w.group.as_deref() == Some(*g) && w.used_percent >= 100.0)
-                    .filter_map(|w| {
-                        w.resets_at_ms
-                            .filter(|r| *r > now)
-                            .map(|r| (r, w.label.as_str()))
-                    })
-                    .max_by_key(|(r, _)| *r);
-                if let Some(e) = exhausted {
-                    per_group_exhausted.push(e);
-                }
-            }
-            if per_group_exhausted.len() == groups.len() {
-                if let Some((resets_at_ms, label)) =
-                    per_group_exhausted.into_iter().min_by_key(|(r, _)| *r)
-                {
-                    p.limited = Some(Limited {
-                        resets_at_ms,
-                        message: format!("{label} limit used up"),
-                        ..Default::default()
-                    });
-                }
-            }
-        } else {
-            let exhausted = p
-                .windows
-                .iter()
-                .filter(|w| w.used_percent >= 100.0)
-                .filter_map(|w| w.resets_at_ms.filter(|r| *r > now).map(|r| (r, w)))
-                .max_by_key(|(r, _)| *r);
-            if let Some((resets_at_ms, w)) = exhausted {
-                p.limited = Some(Limited {
-                    resets_at_ms,
-                    message: format!("{} limit used up", w.label),
-                    ..Default::default()
-                });
-            }
-        }
+                    .filter(|w| g.is_none() || w.group.as_deref() == *g)
+                    .filter(|w| w.used_percent >= 100.0)
+                    .filter_map(|w| Some((w.resets_at_ms.filter(|r| *r > now)?, w.label.as_str())))
+                    .max_by_key(|(r, _)| *r)
+            })
+            .collect();
+        let first = used_up.and_then(|v| v.into_iter().min_by_key(|(r, _)| *r));
+        p.limited = first.map(|(resets_at_ms, label)| Limited {
+            resets_at_ms,
+            message: format!("{label} limit used up"),
+            ..Default::default()
+        });
     }
     p
 }
@@ -1083,11 +1060,7 @@ fn antigravity_reading_for_error(
     now: i64,
 ) -> Option<ProviderLimits> {
     let limited = antigravity_quota_limit_from_error(text, now)?;
-    let mut out = stored.unwrap_or_else(|| ProviderLimits {
-        provider: "antigravity".into(),
-        ..Default::default()
-    });
-    out.provider = "antigravity".into();
+    let mut out = stored.unwrap_or_else(antigravity_placeholder);
     out.as_of_ms = Some(now);
     out.limited = Some(limited);
     out.unavailable = None;

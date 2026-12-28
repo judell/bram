@@ -107,13 +107,8 @@ pub(crate) fn removable_created_repo(root: &Path) -> Option<PathBuf> {
     if !git_dir.join(CREATED_REPO_MARKER).is_file() {
         return None;
     }
-    let o = crate::hidden_command("git")
-        .arg("-C")
-        .arg(root)
-        .args(["rev-list", "--all", "--max-count=1"])
-        .output()
-        .ok()?;
-    let no_commits = o.status.success() && o.stdout.iter().all(|b| b.is_ascii_whitespace());
+    let refs = crate::git_output_in_dir(root, &["rev-list", "--all", "--max-count=1"])?;
+    let no_commits = refs.iter().all(|b| b.is_ascii_whitespace());
     no_commits.then_some(git_dir)
 }
 
@@ -340,12 +335,7 @@ pub(crate) fn is_bram_self_ignore(text: &str) -> bool {
 }
 
 fn git_tracked(root: &Path, rel: &str) -> bool {
-    crate::hidden_command("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "--error-unmatch", "--", rel])
-        .output()
-        .is_ok_and(|o| o.status.success())
+    crate::git_output_in_dir(root, &["ls-files", "--error-unmatch", "--", rel]).is_some()
 }
 
 fn json_doc(
@@ -608,17 +598,10 @@ fn dir_bytes(dir: &Path) -> u64 {
 
 /// The user's untracked files: what stays, shown so nobody wonders.
 fn user_files(root: &Path, steps: &[Step]) -> (Vec<String>, usize) {
-    let Ok(o) = crate::hidden_command("git")
-        .arg("-C")
-        .arg(root)
-        .args(["ls-files", "-z", "--others", "--exclude-standard"])
-        .output()
-    else {
+    let args = ["ls-files", "-z", "--others", "--exclude-standard"];
+    let Some(listed) = crate::git_output_in_dir(root, &args) else {
         return (Vec::new(), 0);
     };
-    if !o.status.success() {
-        return (Vec::new(), 0);
-    }
     let gone = |rel: &str| {
         rel.starts_with(".bram")
             || steps
@@ -626,8 +609,7 @@ fn user_files(root: &Path, steps: &[Step]) -> (Vec<String>, usize) {
                 .filter(|s| s.kind == StepKind::Remove)
                 .any(|s| rel == s.path || rel.starts_with(&format!("{}/", s.path)))
     };
-    let all: Vec<String> = o
-        .stdout
+    let all: Vec<String> = listed
         .split(|b| *b == 0)
         .filter(|r| !r.is_empty())
         .map(|r| String::from_utf8_lossy(r).to_string())
@@ -915,15 +897,8 @@ mod tests {
 
     #[test]
     fn antigravity_rule_parts_are_named_and_a_lone_one_is_plain() {
-        let s =
-            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
-        let dir = s.0.join(crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL);
-        std::fs::create_dir_all(&dir).unwrap();
         let stem = crate::ANTIGRAVITY_RULE_STEM;
         let names = [format!("{stem}-1.md"), format!("{stem}-2.md")];
-        for n in &names {
-            std::fs::write(dir.join(n), "x").unwrap();
-        }
         let plain = "Bram's conventions, as an Antigravity rule";
         let labels: Vec<String> = names
             .iter()

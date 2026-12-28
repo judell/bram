@@ -60433,7 +60433,7 @@ static AGENT_BOOT_BYTES_SINCE_OPEN: std::sync::atomic::AtomicUsize =
 // bounce itself: the first ON after an OFF. No timer decides readiness
 // (development-principles.md); AGENT_BOOT_HOLD_EXPIRE_MS only bounds the
 // wait. Codex doesn't bounce and keeps the quiet window, a known exception
-// until its own readiness evidence is found. The mode state is tracked from
+// (boot_reports_idle says why its idle marker doesn't count). The mode state is tracked from
 // the launch write onward, so a delivery can also be checked at write time.
 static BOOT_MODES_TRACKING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -60665,14 +60665,21 @@ fn boot_hold_is_claude() -> bool {
     agent_boot_hold_provider() == "claude"
 }
 
+// OpenCode and Antigravity report idle over OSC 7501 once their input is up.
+// Codex does too, but its first idle comes before its boot's `working`
+// (CodexMark), so that idle doesn't say ready.
+fn boot_reports_idle(provider: &str) -> bool {
+    matches!(provider, "opencode" | "antigravity")
+}
+
 fn boot_uses_quiet_window(provider: &str) -> bool {
-    !matches!(provider, "claude" | "opencode")
+    provider != "claude" && !boot_reports_idle(provider)
 }
 
 // The same OSC 7501 readiness signal used by fresh-partner catch-up, but
 // require idle, a complete marker, and bytes new to this scan. A blocked or
 // working marker is not permission to paste a New session's first message.
-fn opencode_boot_idle_marker(buf: &[u8], carry_len: usize) -> bool {
+fn boot_idle_marker(provider: &str, buf: &[u8], carry_len: usize) -> bool {
     const OSC: &[u8] = b"\x1b]7501;state=";
     let Some(at) = buf.windows(OSC.len()).rposition(|w| w == OSC) else {
         return false;
@@ -60695,21 +60702,23 @@ fn opencode_boot_idle_marker(buf: &[u8], carry_len: usize) -> bool {
         return false;
     };
     let mut fields = body.split(':');
-    fields.next() == Some("idle") && fields.any(|field| field == "app=opencode")
+    fields.next() == Some("idle")
+        && fields.any(|field| field.strip_prefix("app=") == Some(provider))
 }
 
-fn opencode_boot_ready(
+fn boot_idle_ready(
+    provider: &str,
     evidence_open: bool,
     evidence_launch: u64,
     current_launch: u64,
     buf: &[u8],
     carry_len: usize,
 ) -> bool {
-    evidence_open && evidence_launch == current_launch && opencode_boot_idle_marker(buf, carry_len)
+    evidence_open && evidence_launch == current_launch && boot_idle_marker(provider, buf, carry_len)
 }
 
-// Claude releases on its bounce/composer, OpenCode on its fresh idle marker,
-// and Codex on the quiet-window poll.
+// Claude releases on its bounce/composer, OpenCode and Antigravity on a fresh
+// idle marker, and Codex on the quiet-window poll.
 fn release_agent_boot_hold<R: tauri::Runtime>(app: &AppHandle<R>, rule: &str) {
     AGENT_BOOT_SETTLE_DEADLINE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
     let since = AGENT_BOOT_HOLD_SINCE_MS.swap(0, std::sync::atomic::Ordering::Relaxed);
@@ -60761,7 +60770,7 @@ fn note_agent_boot_evidence<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str)
     }
     let now = unix_now_ms();
     let provider = agent_boot_hold_provider();
-    // Claude and OpenCode need readiness evidence, never elapsed quiet time.
+    // All but Codex need readiness evidence, never elapsed quiet time.
     let deadline = if boot_uses_quiet_window(&provider) {
         now + AGENT_BOOT_SETTLE_MS
     } else {
@@ -60788,8 +60797,8 @@ fn note_agent_boot_evidence<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str)
                 now.saturating_sub(since),
                 if boot_hold_is_claude() {
                     "bounce".to_string()
-                } else if provider == "opencode" {
-                    "opencode-idle".to_string()
+                } else if boot_reports_idle(&provider) {
+                    format!("{}-idle", provider)
                 } else {
                     format!("quiet-window-{}ms", AGENT_BOOT_SETTLE_MS)
                 }
@@ -60956,9 +60965,11 @@ fn agent_boot_evidence_scan<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8])
     } else {
         buf.extend_from_slice(chunk);
     }
-    if agent_boot_hold_provider() == "opencode" {
+    let provider = agent_boot_hold_provider();
+    if boot_reports_idle(&provider) {
         if agent_boot_hold_active()
-            && opencode_boot_ready(
+            && boot_idle_ready(
+                &provider,
                 AGENT_BOOT_EVIDENCE_OPEN.load(std::sync::atomic::Ordering::Relaxed),
                 AGENT_BOOT_EVIDENCE_LAUNCH_GEN.load(std::sync::atomic::Ordering::Relaxed),
                 AGENT_LAUNCH_GENERATION.load(std::sync::atomic::Ordering::SeqCst),
@@ -60966,7 +60977,7 @@ fn agent_boot_evidence_scan<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8])
                 carry_len,
             )
         {
-            release_agent_boot_hold(app, "opencode-idle");
+            release_agent_boot_hold(app, &format!("{}-idle", provider));
         } else if let Some(name) = agent_boot_evidence_match(&buf) {
             note_agent_boot_evidence(app, name);
         }
@@ -61002,13 +61013,14 @@ mod agent_boot_evidence_tests {
     use super::agent_boot_evidence_match as m;
     #[test]
     fn opencode_setup_and_quiet_time_do_not_release_the_brief() {
-        use super::{boot_uses_quiet_window, opencode_boot_ready};
+        use super::{boot_idle_ready, boot_uses_quiet_window};
         // 2026-10-28 18:48:09 setup, then 400 ms quiet; idle at 18:48:10.154.
         let setup = b"\x1b[?2031h\x1b[?1049h\x1b[?2004h";
         assert!(m(setup).is_some());
         assert!(!boot_uses_quiet_window("opencode"));
-        assert!(!opencode_boot_ready(true, 7, 7, setup, 0));
-        assert!(opencode_boot_ready(
+        assert!(!boot_idle_ready("opencode", true, 7, 7, setup, 0));
+        assert!(boot_idle_ready(
+            "opencode",
             true,
             7,
             7,
@@ -61017,11 +61029,20 @@ mod agent_boot_evidence_tests {
         ));
         assert!(boot_uses_quiet_window("codex"));
         assert!(!boot_uses_quiet_window("claude"));
+        // Antigravity's boot chunk, 2026-12-17 20:43:55.224.
+        let agy = b"\x1b[?2004h\x1b]7501;state=idle:app=antigravity\x1b\\";
+        assert!(!boot_uses_quiet_window("antigravity"));
+        assert!(boot_idle_ready("antigravity", true, 7, 7, agy, 0));
+        assert!(!boot_idle_ready("opencode", true, 7, 7, agy, 0));
+        let auth = b"\x1b]7501;state=blocked:kind=auth:app=antigravity:msg=U2ln\x1b\\";
+        assert!(!boot_idle_ready("antigravity", true, 7, 7, auth, 0));
     }
 
     #[test]
     fn opencode_boot_rejects_outgoing_and_superseded_launch_evidence() {
-        use super::opencode_boot_ready as ready;
+        let ready = |open, at, now, buf: &[u8], carry| {
+            super::boot_idle_ready("opencode", open, at, now, buf, carry)
+        };
         let idle = b"\x1b]7501;state=idle:app=opencode\x1b\\";
         assert!(!ready(false, 7, 7, idle, 0));
         assert!(!ready(true, 7, 8, idle, 0));
@@ -61037,7 +61058,7 @@ mod agent_boot_evidence_tests {
 
     #[test]
     fn opencode_boot_marker_may_split_at_any_byte() {
-        use super::opencode_boot_idle_marker as idle;
+        let idle = |buf: &[u8], carry| super::boot_idle_marker("opencode", buf, carry);
         for marker in [
             b"\x1b]7501;state=idle:app=opencode\x1b\\".as_slice(),
             b"\x1b]7501;state=idle:id=ses_new:app=opencode\x07",

@@ -67,8 +67,7 @@
        combos: an always-on explainer is furniture (the deleted 2026-08-23
        matrix's lesson).
        A message, never a block: shipping two items as one change is legitimate,
-       and the gate's job is to inform the decision rather than make it - the
-       same reasoning that keeps unclaimed-changes detection report-only.
+       and the gate's job is to inform the decision rather than make it.
        `__bramStartConsequence` returns "" when there is nothing to say, so this
        stays one call with no ternary. -->
   <!-- Centered by an HStack wrapper, matching the button row below. A bare

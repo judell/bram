@@ -562,6 +562,12 @@ test("turning off 'only my messages' returns to the row it was on", () => {
   same([to(true), to(false)], [3, 35]);
 });
 
+test("model names read right for every provider", () => {
+  const w = loadHelpers();
+  same(["claude-fable-5", "claude-haiku-4-5-20251001", "gpt-5.6-sol", "gemini-4-hydrogen-tiered-high", "deepseek-v4.1-flash-free", "opus"].map(w.__bramPrettyModel),
+    ["Fable 5", "Haiku 4.5", "GPT-5.6-sol", "Gemini 4 hydrogen tiered high", "Deepseek v4.1 flash free", "Opus"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

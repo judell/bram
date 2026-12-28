@@ -16557,7 +16557,7 @@ window.__bramAgentChipLabel = function (agent) {
 
 // "claude-fable-5" → "Fable 5", "claude-haiku-4-5-20251001" → "Haiku 4.5":
 // strip the vendor prefix and date suffix, capitalize the family, join
-// version parts with dots. Display-only; tooltips keep the raw id.
+// version numbers with dots and the words after them with spaces. Display-only; tooltips keep the raw id.
 window.__bramPrettyModel = function (model) {
   if (!model) return "";
   var raw = String(model);
@@ -16567,7 +16567,9 @@ window.__bramPrettyModel = function (model) {
   if (!parts.length) return model;
   var family = parts[0].charAt(0).toUpperCase() + parts[0].slice(1);
   var nums = parts.slice(1).filter(function (p) { return p !== ""; });
-  return nums.length ? family + " " + nums.join(".") : family;
+  return nums.reduce(function (name, p, i) {
+    return name + (i && /^\d+$/.test(p) && /^\d+$/.test(nums[i - 1]) ? "." : " ") + p;
+  }, family);
 };
 
 // Main-chip tooltip: base text plus the main session's current model

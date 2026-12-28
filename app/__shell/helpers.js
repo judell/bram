@@ -14954,6 +14954,11 @@ window.__bramIsMcpToolName = function (name) {
   return /^mcp__.+__.+$/.test(text) || /^[A-Za-z0-9_-]+\.[A-Za-z0-9_.-]+$/.test(text);
 };
 
+// "mcp__xmlui__xmlui_search" as the "xmlui.xmlui_search" a Codex row shows.
+window.__bramToolDisplayName = function (name) {
+  return String(name || "").replace(/^mcp__(.+?)__(.+)$/, "$1.$2");
+};
+
 window.__bramToolResultIsStructuredJson = function (result) {
   var raw = String(result == null ? "" : result);
   if (raw.indexOf("Script completed\n") === 0 || raw.indexOf("Script failed\n") === 0) {
@@ -15027,9 +15032,8 @@ window.__bramFormatToolResult = function (result, toolName, hint) {
   // segment, then mcp__supabase__get_logs returning the same envelope).
   // The pipeline self-declines back to generic formatting on anything
   // non-tabular/non-JSON.
-  // The name only says it's an MCP tool. OpenCode's names don't, and what
-  // Antigravity records for its `call_mcp_tool` hasn't been seen, so those
-  // two get the generic formatting.
+  // The name only says it's an MCP tool. OpenCode's names don't, so its
+  // results get the generic formatting.
   var __toolNameStr = String(toolName || "");
   var mcpText = window.__bramIsMcpToolName(__toolNameStr) ? window.__bramNormalizeStructuredToolResult(text) : "";
   if (mcpText && window.__bramMcpSqlShaped(mcpText)) {

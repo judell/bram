@@ -39937,6 +39937,15 @@ fn antigravity_translate_tool_call(
             }
             ("Read".to_string(), serde_json::Value::Object(input))
         }
+        // As the guard maps it (guard.rs, `call_mcp_tool`).
+        "call_mcp_tool" => (
+            format!(
+                "mcp__{}__{}",
+                str_opt("ServerName").unwrap_or_default(),
+                str_opt("ToolName").unwrap_or_default()
+            ),
+            args.get("Arguments").cloned().unwrap_or_default(),
+        ),
         _ => (name.to_string(), args.clone()),
     }
 }
@@ -40083,13 +40092,15 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // calls translated to Claude's names/inputs for Transcript diffs & summaries;
 // v4: the planner step's model on the assistant record, and a message from
 // another conversation (a parent's brief, a child's report) as a user turn;
-// v5: keep `sender=system` notices as notes rather than user speech.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v5";
+// v5: keep `sender=system` notices as notes rather than user speech;
+// v6: an MCP call under its server and tool, and a call's subagent.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v6";
 const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions",
     "antigravity-sessions-v2",
     "antigravity-sessions-v3",
     "antigravity-sessions-v4",
+    "antigravity-sessions-v5",
 ];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
@@ -51536,8 +51547,9 @@ fn st_codex_tool_name(payload: &serde_json::Value) -> String {
         }
     }
     if let Some(ns) = payload.get("namespace").and_then(|v| v.as_str()) {
+        // Older Codex versions wrote the server as "mcp__xmlui__".
         let stripped = ns.strip_prefix("mcp__").unwrap_or(ns);
-        format!("{}.{}", stripped, name)
+        format!("{}.{}", stripped.trim_end_matches("__"), name)
     } else {
         name.to_string()
     }
@@ -53595,6 +53607,30 @@ mod intent_search_projection_tests {
 }
 
 #[cfg(test)]
+mod mcp_sql_display_tests {
+    use super::*;
+
+    #[test]
+    fn an_mcp_sql_call_shows_its_query_for_every_provider() {
+        let args = serde_json::json!({ "query": "select 1" });
+        let want = st_tool_command_display("mcp__supabase__execute_sql", &args);
+        assert!(want.starts_with("```sql"));
+        let codex = serde_json::json!({ "type": "function_call", "name": "execute_sql",
+            "namespace": "mcp__supabase__", "arguments": args.to_string() });
+        assert_eq!(st_codex_tool_command_display(&codex), want);
+        assert_eq!(st_codex_tool_name(&codex), "supabase.execute_sql");
+        let nested = serde_json::json!({ "type": "custom_tool_call", "name": "exec",
+            "input": r#"text(await tools.mcp__supabase__execute_sql({query: "select 1"}));"# });
+        assert_eq!(st_codex_tool_command_display(&nested), want);
+        let (name, input) = antigravity_translate_tool_call(
+            "call_mcp_tool",
+            &serde_json::json!({ "ServerName": "supabase", "ToolName": "execute_sql", "Arguments": args }),
+        );
+        assert_eq!(st_tool_command_display(&name, &input), want);
+    }
+}
+
+#[cfg(test)]
 mod codex_search_projection_tests {
     use super::{
         st_codex_search_queries, st_extract_search_queries, st_parse_lines_to_turns,
@@ -53758,8 +53794,14 @@ fn st_codex_tool_command_display(payload: &serde_json::Value) -> String {
             if let Some(patch) = exec_wrapped_apply_patch(script) {
                 return st_apply_patch_to_unified_diff(&patch);
             }
-            if st_codex_exec_nested_mcp_name(script).is_some() {
-                return String::new();
+            if let Some(mcp) = st_codex_exec_nested_mcp_name(script) {
+                let input: serde_json::Map<_, _> = ["query", "sql", "statement"]
+                    .iter()
+                    .filter_map(|k| {
+                        Some((k.to_string(), st_codex_exec_string_field(script, k)?.into()))
+                    })
+                    .collect();
+                return st_tool_command_display(&mcp, &input.into());
             }
             let cmds = st_codex_exec_cmds(script);
             if !cmds.is_empty() {
@@ -53777,12 +53819,13 @@ fn st_codex_tool_command_display(payload: &serde_json::Value) -> String {
         }
     }
     if input.is_object() {
-        let display_name = if name.is_empty() {
-            st_codex_tool_name(payload)
-        } else {
-            name.to_string()
+        // Codex keeps an MCP call's server (`mcp__<server>`) in its own field.
+        return match payload.get("namespace").and_then(|v| v.as_str()) {
+            Some(ns) if ns.starts_with("mcp__") => {
+                st_tool_command_display(&format!("{}__{}", ns.trim_end_matches("__"), name), &input)
+            }
+            _ => st_tool_command_display(name, &input),
         };
-        return st_tool_command_display(&display_name, &input);
     }
     String::new()
 }

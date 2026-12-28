@@ -46,6 +46,17 @@ test("a subagent's header names the state its chip shows", () => {
   assert.strictEqual(line("", ""), "Subagent: Look");
 });
 
+test("an MCP call reads and renders the same under either spelling", () => {
+  const w = loadHelpers();
+  assert.strictEqual(w.__bramToolDisplayName("mcp__supabase__execute_sql"), "supabase.execute_sql");
+  assert.strictEqual(w.__bramToolDisplayName("supabase.execute_sql"), "supabase.execute_sql");
+  assert.strictEqual(w.__bramToolDisplayName("Bash"), "Bash");
+  const rows = '[{"id":1,"name":"a"},{"id":2,"name":"b"}]';
+  const claude = w.__bramFormatToolResult(rows, "mcp__supabase__execute_sql", "");
+  assert.ok(claude.includes("| id"), claude);
+  assert.strictEqual(w.__bramFormatToolResult(rows, "supabase.execute_sql", ""), claude);
+});
+
 test("an approval with nothing left to name approves nothing", () => {
   const w = loadHelpers();
   const items = [{ id: "started", status: "applied" }, { id: "waiting", status: "applied" }];

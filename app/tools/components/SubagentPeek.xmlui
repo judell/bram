@@ -44,7 +44,7 @@
           when="{$item.kind === 'tool'}"
           fontSize="$fontSize-xs"
           color="$textColor-secondary"
-          value="{'🔧 ' + $item.name + '  ' + $item.summary}" />
+          value="{'🔧 ' + window.__bramToolDisplayName($item.name) + '  ' + $item.summary}" />
       </VStack>
     </Items>
   </VStack>

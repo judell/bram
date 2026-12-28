@@ -611,7 +611,7 @@
               <Text
                 fontSize="$fontSize-sm"
                 fontWeight="bold"
-                value="{((expanded || []).includes($item.id) ? '▾' : '▸') + '  🔧 ' + $item.name + ($item.nameDetail ? ' (' + $item.nameDetail + ')' : '')}" />
+                value="{((expanded || []).includes($item.id) ? '▾' : '▸') + '  🔧 ' + window.__bramToolDisplayName($item.name) + ($item.nameDetail ? ' (' + $item.nameDetail + ')' : '')}" />
               <!-- native-intent-for-read-edit-rows: the chain gains the
                    preceding-narration rung (__bramRowIntent) so Read/Edit
                    rows — tools with no description param — stop rendering

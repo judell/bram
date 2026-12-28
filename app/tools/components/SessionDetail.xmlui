@@ -179,7 +179,7 @@
                   <Text
                     fontSize="$fontSize-sm"
                     fontWeight="bold"
-                    value="{((expanded || []).includes($item.id) ? '▾' : '▸') + '  🔧 ' + $item.name + ($item.nameDetail ? ' (' + $item.nameDetail + ')' : '')}" />
+                    value="{((expanded || []).includes($item.id) ? '▾' : '▸') + '  🔧 ' + window.__bramToolDisplayName($item.name) + ($item.nameDetail ? ' (' + $item.nameDetail + ')' : '')}" />
                 </Tooltip>
                 <!-- native-tool-descriptions-by-default: agent-authored
                      description renders keyless; Haiku aiDescription

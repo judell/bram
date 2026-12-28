@@ -167,13 +167,11 @@ fn is_drive_path(p: &str) -> bool {
 
 /// `/c/Users/…` (or `/c`) as `C:/Users/…`; anything else unchanged.
 fn git_bash_to_drive(p: &str) -> String {
-    let b = p.as_bytes();
-    if b.len() >= 2 && b[0] == b'/' && b[1].is_ascii_alphabetic() && (b.len() == 2 || b[2] == b'/')
-    {
-        let rest = if b.len() == 2 { "/" } else { &p[2..] };
-        format!("{}:{}", (b[1] as char).to_ascii_uppercase(), rest)
-    } else {
-        p.to_string()
+    match crate::guard_policy::msys_drive_path(p) {
+        // A bare `D:` means the current folder on that drive.
+        Some(drive) if drive.len() == 2 => drive + "/",
+        Some(path) => path,
+        None => p.to_string(),
     }
 }
 
@@ -213,10 +211,6 @@ fn fold(p: &str) -> String {
     s
 }
 
-fn within(inner: &str, outer: &str) -> bool {
-    inner == outer || inner.starts_with(&format!("{}/", outer.trim_end_matches('/')))
-}
-
 /// The repo's copy folder: `<folder>/<repo folder name>`.
 pub(crate) fn copy_path(folder: &str, root: &Path) -> String {
     if folder.is_empty() {
@@ -244,10 +238,10 @@ pub(crate) fn folder_problem(folder: &str, root: &Path) -> Option<String> {
     };
     let f = canon(folder);
     let dest = canon(&copy_path(folder, root));
-    if within(&f, &root_s) {
+    if crate::scope_rest(&f, &root_s).is_some() {
         return Some("The safekeeping folder can't be inside this repo".into());
     }
-    if within(&root_s, &dest) {
+    if crate::scope_rest(&root_s, &dest).is_some() {
         return Some(
             "That folder would put the copy on top of this repo. Choose a folder that holds copies, such as ~/OneDrive/Bram".into(),
         );
@@ -308,12 +302,7 @@ pub(crate) fn keep_files(root: &Path, state_dir: &Path) -> Vec<(PathBuf, String)
         if o.status.success() {
             for rel in o.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
                 let rel = String::from_utf8_lossy(rel).replace('\\', "/");
-                out.push((root.join(&rel), rel));
-            }
-            out.retain(|(abs, _)| abs.is_file());
-            let git_files: Vec<_> = std::mem::take(&mut out);
-            for (abs, rel) in git_files {
-                push_file(&mut out, abs, rel);
+                push_file(&mut out, root.join(&rel), rel);
             }
         }
     }
@@ -496,11 +485,12 @@ mod tests {
         assert_eq!(fold("C:\\Users\\Jon\\"), "c:/Users/Jon");
         assert_eq!(fold("/c/Users/Jon"), "c:/Users/Jon");
         assert_eq!(fold("c:/Users/Jon"), "c:/Users/Jon");
-        assert!(within(
+        assert!(crate::scope_rest(
             &fold("C:\\Users\\Jon\\repo\\keep"),
             &fold("/c/Users/Jon/repo")
-        ));
-        assert!(!within("/a/repo2", "/a/repo"));
+        )
+        .is_some());
+        assert!(crate::scope_rest("/a/repo2", "/a/repo").is_none());
     }
 
     #[test]
@@ -557,13 +547,6 @@ mod tests {
         assert!(dest.join("old.txt").is_file(), "never deletes in the copy");
         let second = copy_all(&files, &dest);
         assert_eq!(second.copied, 0, "an unchanged file is skipped");
-        assert!(!changed_since(&files, unix_ms_now() + 60_000));
-    }
-
-    fn unix_ms_now() -> i64 {
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64
+        assert!(!changed_since(&files, crate::unix_now_ms() + 60_000));
     }
 }

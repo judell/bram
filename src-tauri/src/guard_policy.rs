@@ -2003,7 +2003,7 @@ fn strip_surrounding_quotes(value: &str) -> &str {
 /// anywhere; call sites gate on Windows, where the Bash tool is a Git Bash
 /// shell and the MSYS spelling is the natural one. On POSIX `/c/...` is a
 /// legitimate real path and must not be rewritten.
-fn msys_drive_path(value: &str) -> Option<String> {
+pub(crate) fn msys_drive_path(value: &str) -> Option<String> {
     let c: Vec<char> = value.chars().collect();
     if c.len() >= 2 && c[0] == '/' && c[1].is_ascii_alphabetic() && (c.len() == 2 || c[2] == '/') {
         let rest: String = c[2..].iter().collect();

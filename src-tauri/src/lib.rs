@@ -22299,16 +22299,12 @@ mod commit_history_join_tests {
 
 fn bram_app_root_candidates(
     resource_dir: Option<PathBuf>,
-    executable_dir: Option<PathBuf>,
     current_exe: Option<PathBuf>,
 ) -> Vec<PathBuf> {
     let mut candidates = Vec::new();
 
     if let Some(resource_dir) = resource_dir {
         candidates.push(resource_dir.join("app"));
-    }
-    if let Some(executable_dir) = executable_dir {
-        candidates.push(executable_dir.join("app"));
     }
     if let Some(exe) = current_exe {
         if let Some(dir) = exe.parent() {
@@ -22322,12 +22318,13 @@ fn bram_app_root_candidates(
 
 fn resolve_app_root<R: tauri::Runtime>(app: Option<&AppHandle<R>>) -> Option<PathBuf> {
     let resource_dir = app.and_then(|app| app.path().resource_dir().ok());
-    let executable_dir = app.and_then(|app| app.path().executable_dir().ok());
     let current_exe = std::env::current_exe().ok();
 
-    bram_app_root_candidates(resource_dir, executable_dir, current_exe)
+    // Bram's own tree, not any `app` beside it: a release installed in
+    // ~/.local/bin sits among the user's other programs.
+    bram_app_root_candidates(resource_dir, current_exe)
         .into_iter()
-        .find(|path| path.exists())
+        .find(|path| path.join("__shell").is_dir())
 }
 
 // issue-332: make embedded-app/ staleness LEGIBLE rather than rebuilding on
@@ -89385,7 +89382,6 @@ mod app_root_resolution_tests {
     fn candidates_include_only_bram_owned_locations() {
         let candidates = bram_app_root_candidates(
             Some(PathBuf::from("/bundle/resources")),
-            Some(PathBuf::from("/bundle/bin")),
             Some(PathBuf::from("/bundle/bin/bram")),
         );
 
@@ -89393,7 +89389,6 @@ mod app_root_resolution_tests {
             candidates,
             vec![
                 PathBuf::from("/bundle/resources/app"),
-                PathBuf::from("/bundle/bin/app"),
                 PathBuf::from("/bundle/bin/app"),
                 PathBuf::from("/bundle/bin/../Resources/app"),
             ]

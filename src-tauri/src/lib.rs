@@ -84722,11 +84722,10 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
     // Provider-agnostic finished-cue emit on detection. Anchors the
     // row's working→finished transition on the authoritative JSONL
     // boundary, independent of inflight-claim coordination below
-    // (which only manages the spinner sentinel). For Claude, scrape
-    // the current PTY tail for the natural-end banner — if present,
-    // it supplies the finished cue's verb + duration; if absent
-    // (resize artifact, banner not yet painted, partial chunk), the
-    // row shows generic "Finished". Refs #179.
+    // (which only manages the spinner sentinel). For Claude, a fresh
+    // natural-end banner on the terminal grid supplies the finished cue's
+    // verb + duration; without one the row shows generic "Finished".
+    // Refs #179.
     let active_provider = current_provider(app);
     let active_matches = transcript_matches_active_provider(active_provider, provider);
     if active_matches {
@@ -84779,14 +84778,7 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
     if decision.detected && active_matches {
         match provider {
             JsonlCompletionProvider::Claude => {
-                // Clone the raw Vec<u8> out from under the mutex so we
-                // can both feed `strip_ansi` and snapshot the pre-strip
-                // bytes after the lock drops.
-                let raw = pty_tail_cell().lock().ok().map(|tail| tail.clone());
-                let stripped = raw.as_ref().map(|t| strip_ansi(t));
-                // xterm-grid cut-over: prefer the banner read clean from the
-                // grid (full-fidelity duration) when fresh; fall back to the
-                // strip_ansi parse (which drops a digit) otherwise.
+                // The banner as read from the terminal grid, when fresh.
                 let (verb, elapsed) = latest_grid_banner_cell()
                     .lock()
                     .ok()
@@ -84794,21 +84786,6 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                     .filter(|(_, _, ts)| (unix_now_ms() - ts) < 4000)
                     .map(|(v, e, _)| (Some(v), Some(e)))
                     .unwrap_or((None, None));
-                // banner-miss: JSONL says the turn ended, but the
-                // `<Verb> for <duration>` banner wasn't found in the
-                // stripped tail. Likely the same ConPTY whitespace-
-                // collapse class as the menu cases; capture both
-                // stripped and raw so a strip_ansi fix can be unit-
-                // tested against real Windows input.
-                if verb.is_none() {
-                    let temp = std::env::temp_dir();
-                    if let Some(s) = stripped.as_ref() {
-                        let _ = std::fs::write(temp.join("bram-pty-banner-snapshot.txt"), s);
-                    }
-                    if let Some(r) = raw.as_ref() {
-                        let _ = std::fs::write(temp.join("bram-pty-banner-snapshot-raw.txt"), r);
-                    }
-                }
                 if bram_trace_enabled() {
                     append_bram_trace_line(
                         app,

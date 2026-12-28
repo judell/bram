@@ -42320,7 +42320,7 @@ fn content_parts_text(value: Option<&serde_json::Value>) -> String {
 /// Searchable text of one Codex session record: prose PLUS tool output.
 /// This pulls the tool records that carry the terms users search for —
 /// `custom_tool_call` inputs, `custom_tool_call_output` output,
-/// `function_call` name/args, and `patch_apply_end` stdout/stderr — so the FTS
+/// `function_call` name/args, `function_call_output`, and `patch_apply_end` stdout/stderr — so the FTS
 /// index covers what the transcript renders (search-index-codex-tool-output-
 /// coverage). `reasoning` is skipped: its body is `encrypted_content`
 /// (unindexable) and its `summary` is typically empty. Tool parts are capped
@@ -42364,7 +42364,7 @@ fn codex_message_search_text(record: &serde_json::Value) -> String {
             .and_then(|v| v.as_str())
             .map(|s| cap_search_part(s, SEARCH_TOOL_PART_CAP))
             .unwrap_or_default(),
-        "custom_tool_call_output" => cap_search_part(
+        "custom_tool_call_output" | "function_call_output" => cap_search_part(
             &content_parts_text(payload.get("output")),
             SEARCH_TOOL_PART_CAP,
         ),
@@ -42417,6 +42417,14 @@ mod codex_extract_tests {
                 "input": "grep -r feedback-history src/" }
         });
         assert!(codex_message_search_text(&call).contains("feedback-history"));
+
+        // So is the output of an ordinary function call (`exec_command`).
+        let out = serde_json::json!({
+            "type": "response_item",
+            "payload": { "type": "function_call_output", "call_id": "c1",
+                "output": "error: linker not found" }
+        });
+        assert!(codex_message_search_text(&out).contains("linker not found"));
 
         // Prose still works.
         let msg = serde_json::json!({

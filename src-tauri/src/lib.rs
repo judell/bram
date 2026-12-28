@@ -14366,7 +14366,10 @@ fn codex_composer_seen_since_launch() -> bool {
     if CODEX_COMPOSER_SEEN.load(std::sync::atomic::Ordering::SeqCst) {
         return true;
     }
-    let seen = codex_composer_ready(&pty_tail_snippet(TERMINAL_ATTENTION_TAIL_CHARS));
+    // The looser matcher: Codex often writes after its shortcuts hint
+    // ("⚠ 1 warning · f2 to view"), and the strict one then never matched, so
+    // a whole session's spinner readings were dropped.
+    let seen = codex_catch_up_composer_ready(&pty_tail_snippet(TERMINAL_ATTENTION_TAIL_CHARS));
     if seen {
         CODEX_COMPOSER_SEEN.store(true, std::sync::atomic::Ordering::SeqCst);
     }
@@ -14470,6 +14473,9 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
     if !matches!(current_provider(app), Some(SessionProvider::Codex)) {
         return;
     }
+    // Looked for on every reading, before the return below: once a message is
+    // sent the idle composer may be gone from the screen.
+    let composer_seen = codex_composer_seen_since_launch();
     // codex-false-working-on-launch: no turn exists before the first message,
     // and Codex's own OSC 7501 reports cover the boot (note_codex_state_bodies).
     if matches!(source, "pty-spinner" | "pty-status-text") && codex_spinner_precedes_any_turn() {
@@ -14485,7 +14491,7 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
         }
         return;
     }
-    if matches!(source, "pty-spinner" | "pty-status-text") && !codex_composer_seen_since_launch() {
+    if matches!(source, "pty-spinner" | "pty-status-text") && !composer_seen {
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
@@ -28573,6 +28579,23 @@ mod antigravity_composer_ready_tests {
         let collapsed =
             collapse_tail(raw, 1200).replace("Gemini 3.8 Flash · high", "Gemini 3.8 Pro · low");
         assert!(antigravity_composer_ready(&collapsed));
+    }
+}
+
+#[cfg(test)]
+mod codex_composer_with_warning_tests {
+    use super::{codex_catch_up_composer_ready, codex_composer_ready, collapse_tail};
+
+    #[test]
+    fn a_warning_after_the_hint_does_not_hide_the_composer() {
+        for raw in [
+            &include_bytes!("../../docs/agent-specimens/codex/idle-composer.raw")[..],
+            &include_bytes!("../../docs/agent-specimens/codex/turn-with-shell-working.raw")[..],
+        ] {
+            let tail = collapse_tail(raw, super::TERMINAL_ATTENTION_TAIL_CHARS);
+            assert!(!codex_composer_ready(&tail));
+            assert!(codex_catch_up_composer_ready(&tail));
+        }
     }
 }
 

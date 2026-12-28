@@ -288,6 +288,24 @@ class DemoInstanceTests(unittest.TestCase):
         self.assertEqual((state / "bram-traces/bram-trace.log").read_text(), "legacy trace\n")
         self.assertTrue(json.loads((state / demo.WORKLIST).read_text())["items"])
 
+    def test_reset_keeps_every_agents_setup_files(self) -> None:
+        self.new()
+        setup = (
+            ".claude/settings.local.json",
+            ".opencode/plugins/bram.js",
+            ".opencode/opencode.json",
+            ".agents/hooks.json",
+            ".agents/rules/bram-conventions-1.md",
+            "AGENTS.md",
+            "CLAUDE.md",
+        )
+        for rel in setup:
+            path = self.repo / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("setup\n")
+        demo.reset_scenario(self.repo)
+        self.assertEqual([rel for rel in setup if not (self.repo / rel).is_file()], [])
+
     def test_legacy_layout_hydrates_resources_and_reset_repeats_it(self) -> None:
         demo.new_scenario(
             self.repo, "old", ["dependency"], layout=demo.LAYOUT_LEGACY

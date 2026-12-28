@@ -194,8 +194,9 @@ const LIFECYCLE_LEAVES_PREFIXES: &[&str] = &[
     // guard-allows-decision-candidates-list: the running list of what a
     // session settled, which agents append to as it happens (conventions.md
     // §Decision notes). It is state, not a repo change, so it needs no item.
-    "decision-candidates/",
+    DECISION_CANDIDATES_LEAF,
 ];
+const DECISION_CANDIDATES_LEAF: &str = "decision-candidates/";
 
 // --- state folder resolution (issue-469) -------------------------------------
 //
@@ -5257,6 +5258,13 @@ fn is_worklist_citation(root: &Path, rel: &str) -> bool {
         && !leaf[WORKLIST_CITATIONS_LEAF.len()..].contains('/')
 }
 
+/// guard-allows-decision-candidates-list, for the Codex branches: they name
+/// their exemptions one by one, since the Claude list (`is_lifecycle_path`) also
+/// holds the approval record.
+fn is_decision_candidates_list(root: &Path, rel: &str) -> bool {
+    state_leaf(root, rel).is_some_and(|leaf| leaf.starts_with(DECISION_CANDIDATES_LEAF))
+}
+
 fn is_coordination_file(root: &Path, rel: &str) -> bool {
     matches!(
         state_leaf(root, rel),
@@ -6170,6 +6178,7 @@ move it away. Change it in place with an `*** Update File` hunk.",
         if is_worklist_rel(cwd, &rel)
             || is_worklist_draft(cwd, &rel)
             || is_worklist_citation(cwd, &rel)
+            || is_decision_candidates_list(cwd, &rel)
         {
             continue;
         }
@@ -6451,6 +6460,7 @@ shape whose resulting content the guard can inspect.",
         if is_worklist_rel(cwd, &rel)
             || is_worklist_draft(cwd, &rel)
             || is_worklist_citation(cwd, &rel)
+            || is_decision_candidates_list(cwd, &rel)
             || is_coordination_file(cwd, &rel)
         {
             continue;
@@ -10786,15 +10796,11 @@ mod state_dir_tests {
 
     #[test]
     fn decision_candidates_list_needs_no_item() {
-        // guard-allows-decision-candidates-list: every provider's policy lets
-        // an agent keep its running list with no item and no opt-out.
-        // OpenCode and Antigravity run the claude-rs policy.
+        // guard-allows-decision-candidates-list: the running list needs no
+        // item and no opt-out. Codex sends no `Write`; its patches are tested
+        // in `every_provider_can_keep_the_decision_candidates_list`.
         let root = managed("decision-candidates", ".bram");
         let list = root.join(".bram/decision-candidates/c3e53d8b.md");
-        for provider in ["claude-rs", "codex-rs"] {
-            let v = write_payload(provider, &root, &list, "## A decision\n");
-            assert_eq!(v.decision, "allow", "{provider}: {}", v.message);
-        }
         let v = write_payload("claude-rs", &root, &list, "## A decision\n");
         assert_eq!(v.reason, "bram-lifecycle-channel");
         // The prefix is a folder inside the state folder, not a name anywhere.
@@ -11427,6 +11433,35 @@ mod guard_gap_tests {
             input_file_arg("gh api x -f t=\"the --input flag\" --input /tmp/a.json").as_deref(),
             Some("/tmp/a.json")
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn every_provider_can_keep_the_decision_candidates_list() {
+        let root = project("candidates");
+        board(&root, json!([]));
+        let rel = ".bram/decision-candidates/s1.md";
+        for provider in ["codex-rs", "opencode-rs"] {
+            let v = patch(
+                provider,
+                &root,
+                &format!("*** Add File: {rel}\n+## Settled"),
+            );
+            assert_eq!(v.decision, "allow", "{provider}: {}", v.message);
+            // Not the approval record, which the Claude list also holds.
+            let v = patch(
+                provider,
+                &root,
+                &format!("*** Update File: {AUTH_REL}\n@@\n-{{}}\n+x"),
+            );
+            assert_eq!(v.decision, "deny", "{provider}");
+        }
+        std::fs::create_dir_all(root.join(".bram/decision-candidates")).unwrap();
+        for provider in PROVIDERS {
+            let input = json!({"path": root.join(rel).to_string_lossy(), "content": "x"});
+            let v = decide(provider, &root, "mcp__fs__write_file", input);
+            assert_eq!(v.decision, "allow", "{provider}: {}", v.message);
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

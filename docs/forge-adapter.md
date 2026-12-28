@@ -53,8 +53,9 @@ close-on-commit dialog are policy, not adapter behavior).
 
 `project_forge()`: a top-level `"forge": "github" | "gitlab"` in the
 project's `.bram.json` wins (for ambiguous self-hosted remotes);
-otherwise the `origin` remote URL containing `gitlab` selects GitLab,
-default GitHub. The detected forge is exposed as `forge` on
+otherwise an `origin` on github.com is GitHub whatever the repo is
+called, any other remote URL containing `gitlab` selects GitLab, and the
+default is GitHub. The detected forge is exposed as `forge` on
 `/__app-info`.
 
 ## Surface mapping (phase 1)

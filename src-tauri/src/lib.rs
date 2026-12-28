@@ -20545,10 +20545,50 @@ fn project_forge<R: tauri::Runtime>(app: &AppHandle<R>) -> Forge {
         return f;
     }
     let url = git_run(app, &["remote", "get-url", "origin"]).unwrap_or_default();
-    if url.trim().to_ascii_lowercase().contains("gitlab") {
+    forge_from_remote(&url)
+}
+
+// A repo on github.com is GitHub's whatever its owner or name says
+// (`github.com/o/gitlab-tools`). Anywhere else, `gitlab` in the address
+// (host, user or install path) means GitLab.
+fn forge_from_remote(url: &str) -> Forge {
+    let url = url.trim().to_ascii_lowercase();
+    let rest = url.split_once("://").map_or(url.as_str(), |(_, r)| r);
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = authority.rsplit('@').next().unwrap_or("");
+    let host = host.split(':').next().unwrap_or("");
+    if !matches!(host, "github.com" | "ssh.github.com" | "www.github.com") && url.contains("gitlab")
+    {
         Forge::GitLab
     } else {
         Forge::GitHub
+    }
+}
+
+#[cfg(test)]
+mod forge_from_remote_tests {
+    use super::{forge_from_remote, Forge};
+
+    #[test]
+    fn a_github_repo_named_after_gitlab_is_still_github() {
+        for url in [
+            "https://github.com/o/gitlab-tools.git",
+            "https://user:T@github.com/gitlab-fans/r",
+            "git@github.com:o/gitlab-tools.git",
+            "ssh://git@ssh.github.com:443/o/gitlab-tools.git",
+            "https://git.example.com/o/r",
+            "",
+        ] {
+            assert!(forge_from_remote(url) == Forge::GitHub, "{url}");
+        }
+        for url in [
+            "https://gitlab.com/g/r.git",
+            "git@gitlab.example.com:g/r.git",
+            "https://code.example.com/gitlab/g/r.git",
+            "gitlab@code.example.com:g/r.git",
+        ] {
+            assert!(forge_from_remote(url) == Forge::GitLab, "{url}");
+        }
     }
 }
 

@@ -25254,9 +25254,8 @@ fn write_direct_edit_grant<R: tauri::Runtime>(
 // is authoring a new worklist item, so the footer context line can say
 // "Proposing a new item…" during the otherwise-silent stretch before any
 // claim or selection exists. 0 = not set; a non-zero value is the set-time
-// in unix ms, checked against PROPOSING_TTL_MS on every clear attempt.
+// in unix ms.
 static PROPOSING_SET_AT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
-const PROPOSING_TTL_MS: i64 = 10 * 60 * 1000;
 // The turn-finished clearer ignores end-records observed this soon after the
 // set — they are echoes of the PRIOR turn's ending, re-surfaced when the
 // proposal turn's own submission touches the JSONL (236ms in the field).
@@ -25267,9 +25266,8 @@ const PROPOSING_TURN_END_GRACE_MS: i64 = 10 * 1000;
 /// proposing flag. Same chokepoint as the other prefix/phrase detectors
 /// below — runs on the raw pre-framing text. Cleared by whichever comes
 /// first: the worklist changing on disk (clear_proposing_flag call in the
-/// watcher), the turn finishing (clear_proposing_flag call in
-/// check_jsonl_for_turn_end), or the TTL lapsing (checked lazily inside
-/// clear_proposing_flag itself — there is no ticker).
+/// watcher) or the turn finishing (clear_proposing_flag call in
+/// check_jsonl_for_turn_end). Nothing else clears it.
 fn record_proposing_intent<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
     if !turn_text.to_lowercase().contains("propose a worklist item") {
         return;
@@ -25282,18 +25280,14 @@ fn record_proposing_intent<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &st
 }
 
 /// Clear the proposing flag if it is set, tracing and emitting only on a
-/// real transition (a no-op clear — flag already unset — is silent). When
-/// the flag has outlived PROPOSING_TTL_MS by the time this runs, the trace
-/// records `cause=ttl` regardless of the caller's `cause`, since the flag
-/// is functionally expired either way.
+/// real transition (a no-op clear — flag already unset — is silent).
 fn clear_proposing_flag<R: tauri::Runtime>(app: &AppHandle<R>, cause: &str) {
     // Grace floor for the turn-finished cause (field conviction, first live
     // run: op=set → op=clear cause=turn-finished in 236ms — the detector
     // re-observed the PREVIOUS turn's genuine end record the moment the
     // proposal turn's submission touched the JSONL, so the newborn flag was
     // killed by an echo). A real proposal turn cannot finish this fast; a
-    // real nothing-to-propose ending clears at its actual turn end, and the
-    // TTL bounds everything else.
+    // real nothing-to-propose ending clears at its actual turn end.
     if cause == "turn-finished" {
         let set_at = PROPOSING_SET_AT_MS.load(std::sync::atomic::Ordering::Relaxed);
         if set_at != 0 && unix_now_ms().saturating_sub(set_at) < PROPOSING_TURN_END_GRACE_MS {
@@ -25311,17 +25305,8 @@ fn clear_proposing_flag<R: tauri::Runtime>(app: &AppHandle<R>, cause: &str) {
     if prev == 0 {
         return;
     }
-    let effective_cause = if unix_now_ms().saturating_sub(prev) > PROPOSING_TTL_MS {
-        "ttl"
-    } else {
-        cause
-    };
     if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "proposing",
-            &format!("op=clear cause={}", effective_cause),
-        );
+        append_bram_trace_line(app, "proposing", &format!("op=clear cause={}", cause));
     }
     let _ = app.emit("proposing-changed", serde_json::json!({"proposing": false}));
 }

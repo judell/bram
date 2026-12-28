@@ -77637,6 +77637,8 @@ fn prune_claim_intervals<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(root) = project_root(Some(app)) else {
         return;
     };
+    // record_claim_interval rewrites the same sidecar under this lock.
+    let _claim = claim_lock();
     let sidecar = resource_relative_path(&root, CLAIM_INTERVALS_REL);
     // Three outcomes, deliberately traced differently. NO sidecar is the honest
     // "nothing recorded yet" state: it fires on every prune in a project that
@@ -77662,18 +77664,12 @@ fn prune_claim_intervals<R: tauri::Runtime>(app: &AppHandle<R>) {
         Some(a) if !a.is_empty() => a.clone(),
         _ => return,
     };
-    let live: std::collections::HashSet<String> = worklist_file(app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| {
-            v.get("items").and_then(|i| i.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("id").and_then(|x| x.as_str()))
-                    .map(String::from)
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
+    // An unreadable board isn't an empty one: with no live item, every older
+    // boundary would be retired.
+    let Some(live) = worklist_board_ids(app) else {
+        append_bram_trace_line(app, "claim-interval", "op=prune-unreadable reason=board");
+        return;
+    };
     let (keep, retire) = claim_intervals_partition(&intervals, &live);
     if retire.is_empty() {
         // The ORDINARY steady state, not a fault: every boundary still bounds a

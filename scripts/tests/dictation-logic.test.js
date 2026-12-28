@@ -57,6 +57,7 @@ function harness(windows, repairs, opts) {
   let lastParts = [];
   loop = BramDictation.createLoop({
     requestId: "test",
+    pauseMs: opts && opts.pauseMs,
     trace,
     fetch: engine.fetchStub,
     onPartial: (p) => {
@@ -117,6 +118,26 @@ test("a dictation whose every window fails reports errors, so the recording is u
   const { result } = await h.finish();
   assert.strictEqual(result.text, "");
   assert.ok(result.errors > 0);
+});
+
+test("a pause longer than the silence kept still finalizes its window", async () => {
+  const h = harness(["One", "One."], [], { pauseMs: 4000 });
+  h.speak(2);
+  h.quiet(2.5); // past what the window keeps, short of the pause
+  await h.t.tickOnce(); // provisional, covering the whole window
+  assert.strictEqual(h.parts().length, 0);
+  h.quiet(2);
+  await h.t.tickOnce();
+  await h.t.tickOnce(); // nothing left to send
+  assert.strictEqual(JSON.stringify(h.parts().map((p) => p.text)), JSON.stringify(["One."]));
+  assert.strictEqual(h.engine.calls.live, 2);
+});
+
+test("a failed final isn't retried until there is new audio", async () => {
+  const h = harness([refused, "One."], []);
+  await h.sentence();
+  await h.t.tickOnce();
+  assert.strictEqual(h.engine.calls.live, 1);
 });
 
 test("pauses are repaired into one sentence when nothing is edited", async () => {

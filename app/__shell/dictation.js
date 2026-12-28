@@ -182,6 +182,8 @@
       win: [],
       winLen: 0,
       sentLen: 0,
+      // Whether the last request was a final one.
+      sentFinal: false,
       quietMs: 0,
       pauseMs: validPauseMs(o.pauseMs),
       pauses: [],
@@ -402,6 +404,7 @@
       const voicedS = liveVoicedS(n);
       let silencePhrase = false;
       L.sentLen = n;
+      L.sentFinal = final;
       const samples = liveFlat(n);
       const fd = engine.form(liveWav(samples), "live.wav", {
         exact: true,
@@ -486,7 +489,9 @@
         const fresh = L.winLen - L.sentLen;
         const paused = L.quietMs >= L.pauseMs && secs >= LIVE_MIN_FINAL_S;
         const capped = secs >= LIVE_MAX_WIN_S && !paused;
-        const final = capped || (paused && fresh > 0);
+        // A pause over LIVE_SILENCE_KEEP_MS can end after a provisional request
+        // covered the whole window: finalize that once, without fresh audio.
+        const final = capped || (paused && (fresh > 0 || !L.sentFinal));
         if (final || fresh >= LIVE_RATE * 0.3) {
           L.pending = liveTranscribe(final, capped ? liveQuietCut() : 0);
           await L.pending;

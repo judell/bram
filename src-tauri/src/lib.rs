@@ -96029,6 +96029,21 @@ mod worklist_history_tests {
     use serde_json::json;
 
     #[test]
+    fn history_timestamp_is_a_number_and_nothing_else() {
+        use super::history_ts_param;
+        assert_eq!(history_ts_param("ts=1796441106431"), Some(1796441106431));
+        for query in [
+            "",
+            "ts=",
+            "ts=..%2F..%2FREADME",
+            "ts=1%2F..%2Fx",
+            "ts=..%5C..%5Cx",
+        ] {
+            assert_eq!(history_ts_param(query), None, "{query}");
+        }
+    }
+
+    #[test]
     fn item_diff_shows_status_transition() {
         let before = json!({"id": "x", "status": "proposed", "files": ["a"]});
         let after = json!({"id": "x", "status": "applied", "files": ["a"]});
@@ -96374,6 +96389,12 @@ fn query_param(query: &str, key: &str) -> Option<String> {
         .split('&')
         .find_map(|p| p.strip_prefix(&format!("{key}=")))
         .map(percent_decode)
+}
+
+/// The `ts` of a Worklist history route: a snapshot's unix milliseconds. It
+/// becomes a file name, so anything but a number (`..%2F`) is no timestamp.
+fn history_ts_param(query: &str) -> Option<u64> {
+    query_param(query, "ts")?.parse().ok()
 }
 
 /// A comma-separated query value, trimmed, without its empty entries.
@@ -98720,7 +98741,9 @@ fn route_request<R: tauri::Runtime>(
 
     // /__worklist-history/changelog?ts=<unix_ms> — raw .md body
     if path == "__worklist-history/changelog" {
-        let ts = query_param(query, "ts").unwrap_or_default();
+        let Some(ts) = history_ts_param(query) else {
+            return (400, "text/plain; charset=utf-8", b"bad ts".to_vec());
+        };
         let Some(dir) = worklist_history_dir(app) else {
             return (404, "text/plain; charset=utf-8", Vec::new());
         };
@@ -98739,11 +98762,7 @@ fn route_request<R: tauri::Runtime>(
     // moment: {ts, live, items: [{id, status, begun}]} (see worklist_board_at).
     // log-shows-start-commit-push-search: a Log entry's expanded detail.
     if path == "__worklist-history/at" {
-        let ts = query
-            .split('&')
-            .find_map(|pair| pair.strip_prefix("ts="))
-            .and_then(|v| percent_decode(v).parse::<u64>().ok());
-        let Some(ts) = ts else {
+        let Some(ts) = history_ts_param(query) else {
             return (400, "text/plain; charset=utf-8", b"bad ts".to_vec());
         };
         let body = serde_json::to_vec(&worklist_board_at(app, ts)).unwrap_or_default();

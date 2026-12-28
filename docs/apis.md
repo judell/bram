@@ -273,7 +273,7 @@ worklist state at that moment; Markdown is the changelog narrative
 
 | Surface | Kind | Query / params | Response | Consumer |
 | --- | --- | --- | --- | --- |
-| `/__worklist-history/changelog` | HTTP GET | `ts=<ms>` | raw `.md` body, `text/markdown` | agent pane iframe |
+| `/__worklist-history/changelog` | HTTP GET | `ts=<ms>` (a number; anything else is 400) | raw `.md` body, `text/markdown` | agent pane iframe |
 | `/__worklist-history/at` | HTTP GET | `ts=<ms>` | `{ ts, live, items: [{ id, status, begun }] }`: the board as it stood at `ts`. Each snapshot holds the board as it was just before the change stamped in its name, so this is the earliest snapshot stamped at or after `ts` (`live:false`, its stamp in `ts`), or the live board when nothing has changed since (`live:true`, `ts:null`). One directory listing, no file reads but the one. log-shows-start-commit-push-search: a Log entry's expanded detail | agent pane iframe (the Log tab) |
 | `/__history-index` | HTTP GET | `limit=<n>` (default 200, clamped 1–2000) | `[{ id, title, date, extra }, …]` newest first, read from the search index rather than by scanning files; `extra` is the full history group, so an expander needs no refetch. Lags the live files by up to one indexer pass. | agent pane iframe (History tab) |
 

@@ -802,6 +802,92 @@ fn push_cmd(command: &str) -> bool {
 /// redirects that are actually unquoted. A `>` inside quotes is a comparison
 /// operator, JSON, or jq syntax — never a redirect.
 fn redirect_targets(command: &str) -> Vec<String> {
+    let mut out = spaced_redirect_targets(command);
+    out.extend(glued_redirect_targets(command));
+    out
+}
+
+/// Targets of the redirects with no space before them (`echo x>f`, `2>f`).
+/// Away from a space a `>` is as often something else, so this skips what the
+/// shell doesn't read as commands: heredoc bodies, comments, `((…))` and
+/// `[[…]]`. The target ends where the shell ends the word, so `2>/dev/null)`
+/// and `2>/dev/null;` name `/dev/null`.
+fn glued_redirect_targets(command: &str) -> Vec<String> {
+    let c = chars(&mask_heredoc_bodies(command));
+    let skip_past = |from: usize, close: [char; 2]| {
+        (from..c.len())
+            .find(|&k| c[k..].starts_with(&close))
+            .map(|k| k + 2)
+    };
+    let mut out = Vec::new();
+    // What encloses the text here: a quote, or a `(`. `"$(…)"` starts afresh
+    // inside its quotes.
+    let mut open: Vec<char> = Vec::new();
+    let mut i = 0usize;
+    while i < c.len() {
+        let ch = c[i];
+        let within = open.last().copied().unwrap_or('(');
+        if ch == '\\' && within != '\'' {
+            i += 2;
+            continue;
+        }
+        if within != '(' {
+            if within == '"' && c[i..].starts_with(&['$', '(', '(']) {
+                i = skip_past(i, [')', ')']).unwrap_or(i + 1);
+                continue;
+            }
+            if within == '"' && c[i..].starts_with(&['$', '(']) {
+                open.push('(');
+                i += 1;
+            } else if ch == within {
+                open.pop();
+            }
+            i += 1;
+            continue;
+        }
+        if ch == '#' && at_boundary(&c, i) {
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        let expression = if c[i..].starts_with(&['(', '(']) {
+            skip_past(i, [')', ')'])
+        } else if c[i..].starts_with(&['[', '[']) && at_boundary(&c, i) {
+            skip_past(i, [']', ']'])
+        } else {
+            None
+        };
+        if let Some(end) = expression {
+            i = end;
+            continue;
+        }
+        match ch {
+            '\'' | '"' | '(' => open.push(ch),
+            ')' => drop(open.pop()),
+            _ => {}
+        }
+        if ch != '>' || at_boundary(&c, i) || c[i - 1] == '>' {
+            i += 1;
+            continue;
+        }
+        while i < c.len() && c[i] == '>' {
+            i += 1;
+        }
+        let start = ws0(&c, i);
+        if start < c.len() && c[start] != '&' {
+            i = shell_word_end(&c, start);
+            let word: String = c[start..i].iter().collect();
+            if !word.is_empty() {
+                out.push(strip_surrounding_quotes(&word).to_string());
+            }
+        }
+    }
+    out
+}
+
+/// The redirects a space or a separator precedes, over the raw text.
+fn spaced_redirect_targets(command: &str) -> Vec<String> {
     let c = chars(command);
     let n = c.len();
     let mut out = Vec::new();
@@ -879,8 +965,10 @@ fn redirect_targets(command: &str) -> Vec<String> {
     out
 }
 
+/// Whether any redirect with a space before it is there, `/dev/null` included:
+/// what `forge_issue_only_write` refuses to call issue-only.
 fn has_redirect(command: &str) -> bool {
-    !redirect_targets(command).is_empty()
+    !spaced_redirect_targets(command).is_empty()
 }
 
 fn is_nonrepo_redirect_target(t: &str) -> bool {
@@ -11053,6 +11141,70 @@ mod guard_gap_tests {
 + {\"id\": \"i3\", \"status\": \"proposed\", \"files\": [\"c\"]}";
         assert!(patch_adds_violating_draft_only(added).is_empty());
         assert!(!patch_adds_violating_draft_only(&added.replace("reminder-x", "x")).is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_redirect_needs_no_space_before_it() {
+        for command in [
+            "echo x>src/a.js",
+            "cat a>>b.md",
+            "make 2>errors.log",
+            "echo x>'my file.md'",
+            "true && printf y>out.txt; ls",
+            r#"echo "made: $(echo x>f)""#,
+        ] {
+            assert!(bash_writes(command), "{command}");
+        }
+        for command in [
+            "make 2>&1 | tail",
+            "ls nope 2>/dev/null",
+            "x=$(ls nope 2>/dev/null); echo $x",
+            "ls nope 2>/dev/null| wc -l",
+            "ls nope 2>/dev/null; pwd",
+            "ls>/dev/null 2>&1",
+            "ls >/tmp/x; cat /tmp/x",
+            "if ((n>3)); then echo big; fi",
+            "echo $((a>b))",
+            "[[ $a>$b ]] && echo later",
+            r#"echo "$(node -p "a.map(x=>x.b)") $((a>b)) $(ls 2>/dev/null)""#,
+            "awk '$1>3' data.txt",
+            "ls # a->b, don't\nawk '$1>3' data.txt",
+            "grep -n x a.rs # fn f()->u8",
+            "cat <<'EOF'\nfn f()->u8 <b>don't</b>\nEOF",
+            "python3 - <<'EOF'\nprint(3>2)\nEOF",
+        ] {
+            assert!(!bash_writes(command), "{command}");
+        }
+        // Discarding stderr is not the redirect that turns an issue comment
+        // into a file write.
+        assert!(forge_issue_only_write(
+            "gh issue comment 5 --body-file /tmp/b.md 2>/dev/null"
+        ));
+        let root = project("glued-redirect");
+        for provider in PROVIDERS {
+            board(&root, json!([]));
+            let v = decide(
+                provider,
+                &root,
+                "Bash",
+                json!({"command": "echo x>app/a.txt"}),
+            );
+            assert_eq!(v.decision, "deny", "{provider}");
+            let payload = json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": "echo {}>.bram/worklist.json"},
+                "cwd": root.to_string_lossy(),
+                "agent_id": "agent-7",
+            });
+            let policy = if provider == "codex-rs" {
+                "codex-rs"
+            } else {
+                "claude-rs"
+            };
+            let v = shadow_worklist_decision_for(policy, provider, &payload).unwrap();
+            assert_eq!(v.reason, "subagent-worklist-write", "{provider}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

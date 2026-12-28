@@ -17258,9 +17258,10 @@ fn pty_codex_action_required_pos(tail: &[u8]) -> Option<usize> {
     while let Some(pos) = tail[..end].windows(title.len()).rposition(|w| w == title) {
         let prefix_start = pos.saturating_sub(16);
         let prefix = &tail[prefix_start..pos];
-        let suffix_end = (pos + title.len() + 32).min(tail.len());
-        let suffix = &tail[pos + title.len()..suffix_end];
-        if prefix.windows(4).any(|w| w == b"\x1b]0;") && suffix.windows(7).any(|w| w == b" | bram")
+        // The title goes on to the command or the project's name, so only the
+        // separator can be asked for.
+        if prefix.windows(4).any(|w| w == b"\x1b]0;")
+            && tail[pos + title.len()..].starts_with(b" | ")
         {
             return Some(pos);
         }
@@ -87689,6 +87690,16 @@ mod pty_menu_tests {
         assert!(!ends("Picker", "3\r", Some("A session")));
         assert!(!ends("Bash", "3", None));
         assert!(!ends("Bash", "create the file ~/Desktop/foo.bar", None));
+    }
+
+    #[test]
+    fn codex_approval_title_is_found_in_any_project() {
+        let pos = super::pty_codex_action_required_pos;
+        assert!(pos(b"\x1b]0;Action Required | bram\x07").is_some());
+        assert!(
+            pos(b"\x1b]0;Action Required | Append hello-update to README.md | repo\x07").is_some()
+        );
+        assert!(pos(b"it said Action Required | bram").is_none());
     }
 
     #[test]

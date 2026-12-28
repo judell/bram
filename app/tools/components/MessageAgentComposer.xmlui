@@ -46,6 +46,14 @@
   <ChangeListener
     listenTo="{draftHydrated.value}"
     onDidChange="() => window.__bramApplyDraftHydration(composerBox)" />
+  <!-- A gate click the host refused: its words come back (Main.xmlui shows why). -->
+  <PushSource
+    id="gateRefusal"
+    initial="{null}"
+    subscribe="{window.bramSubscribeGateRefusal()}" />
+  <ChangeListener
+    listenTo="{gateRefusal.value &amp;&amp; gateRefusal.value.at}"
+    onDidChange="() => window.__bramRestoreRefusedWords(gateRefusal.value, composerBox)" />
   <PushSource
     id="voiceArrival"
     initial="{null}"

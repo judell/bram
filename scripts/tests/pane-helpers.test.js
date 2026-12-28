@@ -90,6 +90,24 @@ test("a refused gate click tells the pane why, and sends no turn", async () => {
   same(writes, []);
 });
 
+test("a refused Start puts the message box's words back, once", async () => {
+  const { w } = withHost((cmd) =>
+    cmd === "record_worklist_action_authorization" ? Promise.reject("a.js is being changed by other.") : undefined,
+  );
+  let seen = null;
+  w.bramSubscribeGateRefusal()((v) => (seen = v));
+  w.__bramSetMessageAgentText("mind the tests");
+  w.__bramGateAct("start", [{ id: "a", status: "proposed", files: ["a.js"] }], ["a"], null);
+  same(w.__bramMessageAgentText, ""); // the click empties the box
+  await wait(5);
+  w.__bramSetMessageAgentText("typed since");
+  const put = [];
+  const box = { value: "typed since", setValue: (v) => put.push(v) };
+  w.__bramRestoreRefusedWords(seen, box);
+  w.__bramRestoreRefusedWords(seen, box);
+  same(put, ["typed since\n\nmind the tests"]);
+});
+
 test("a suggested session keeps the cause it was posted with", () => {
   const w = loadHelpers();
   let seen = null;

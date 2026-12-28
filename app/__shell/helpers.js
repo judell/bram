@@ -710,7 +710,17 @@ window.__bramToastGateRefusal = function (refusal, toastApi) {
   if (!refusal || !toastApi || typeof toastApi.error !== "function") return;
   toastApi.error("Nothing was sent to the agent. " + refusal.message);
 };
-window.recordWorklistActionAuthorization = function (payload) {
+// A gate click empties the message box before the host answers. Refused, its
+// words (`words`, image lines included) go back, after anything typed since.
+// Once each: the store replays its last refusal to a box that mounts later.
+var __bramRefusedWordsAt = 0;
+window.__bramRestoreRefusedWords = function (refusal, box) {
+  if (!refusal || !refusal.words || refusal.at === __bramRefusedWordsAt) return;
+  __bramRefusedWordsAt = refusal.at;
+  __bramPutBackInBox(refusal.words, window.__bramBoxWords(), box, "gate-refused");
+  window.__bramIframeTrace("gate-click", { op: "words-restored", chars: refusal.words.length });
+};
+window.recordWorklistActionAuthorization = function (payload, words) {
   var invoke = getTauriInvoke();
   if (!invoke || !payload) return Promise.resolve(false);
   return invoke("record_worklist_action_authorization", { payload: payload })
@@ -718,7 +728,7 @@ window.recordWorklistActionAuthorization = function (payload) {
     .catch(function (e) {
       console.error("recordWorklistActionAuthorization invoke", e);
       window.__bramIframeTrace("worklist-action-auth-failed", { error: String((e && e.message) || e) });
-      __bramGateRefusal = { message: String((e && e.message) || e), at: Date.now() };
+      __bramGateRefusal = { message: String((e && e.message) || e), words: words || "", at: Date.now() };
       __bramGateRefusalStore.notify();
       return false;
     });
@@ -745,7 +755,7 @@ window.submitAuthorizedWorklistTurn = function (result) {
     window.__bramIframeTrace("gate-click", { stage: "submit-end", via: "no-auth" });
     return;
   }
-  window.recordWorklistActionAuthorization(payload).then(function (ok) {
+  window.recordWorklistActionAuthorization(payload, result.words).then(function (ok) {
     window.__bramIframeTrace("gate-click", { stage: ok ? "auth-recorded" : "auth-failed" });
     if (ok && turnText) window.toTurn(turnText);
     window.__bramIframeTrace("gate-click", { stage: "submit-end", via: ok ? "auth" : "auth-failed" });
@@ -3759,6 +3769,7 @@ window.__bramDoRecommended = function (board, claim) {
         oneShot: false,
         closeMap: window.__bramW2CloseMap,
       });
+      r.words = body;
       window.__bramW2SetSelection(startIds);
       if (words) window.__bramClearComposer();
       window.submitAuthorizedWorklistTurn(r);
@@ -4044,6 +4055,7 @@ window.__bramGateAct = function (kind, items, sel, claim, opt) {
     }
   }
   var r = window.__bramPrepareBatchWorklistActionSubmission(opts);
+  r.words = body;
   // start-keeps-started-items-selected: after Start (and Resume, the same
   // kind) the started items stay selected, so the user's follow-up messages
   // address them as feedback by default instead of going out as chat, whose
@@ -17443,6 +17455,15 @@ window.__bramSplitDoorwaySays = function (notes) {
   return { says: says, rest: rest };
 };
 
+// Unsent text goes back after what the box holds now, and into the draft.
+function __bramPutBackInBox(text, existing, box, via) {
+  var merged = existing.trim() === "" || existing === text ? text : existing + "\n\n" + text;
+  __bramWriteMessageDraft(merged, via);
+  if (box && typeof box.setValue === "function") {
+    try { box.setValue(merged); } catch (e) {}
+  }
+}
+
 // pane-send-refuses-bare-shell: `toastApi` is XMLUI's toast()
 // (https://www.xmlui.org/docs/howto/show-toast-notifications-from-code), used
 // to say why a refused send came back (p.reason === "shell-foreground").
@@ -17498,16 +17519,7 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
       existing = String(box.value);
     }
   } catch (e) { existing = ""; }
-  var merged;
-  if (existing.trim() === "" || existing === text) {
-    merged = text;
-  } else {
-    merged = existing + "\n\n" + text;
-  }
-  __bramWriteMessageDraft(merged, "send-restore");
-  if (box && typeof box.setValue === "function") {
-    try { box.setValue(merged); } catch (e) {}
-  }
+  __bramPutBackInBox(text, existing, box, "send-restore");
   window.__bramIframeTrace("send-restore", {
     chars: text.length,
     merged: existing.trim().length > 0,

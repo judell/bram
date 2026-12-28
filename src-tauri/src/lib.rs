@@ -57180,13 +57180,14 @@ fn send_ledger_mark_landed(e: &mut SendLedgerEntry, via_queue: bool, now: i64) {
 // the way to resend it. Anything else is the user's own text, without the host
 // notes Bram put in front of it (the greeting kickoff is nothing but a note).
 fn send_ledger_user_words(text: &str, feedback_by_ref: impl Fn(&str) -> Option<String>) -> String {
-    const CLICKS: [&str; 6] = [
+    const CLICKS: [&str; 7] = [
         "approved:",
         "drop:",
         "talk:",
         "save-task:",
         "voice-setup:",
         "new-session:",
+        "decision-candidates:",
     ];
     let t = strip_host_notes(text).unwrap_or(text);
     if CLICKS.iter().any(|p| t.starts_with(p)) {
@@ -58269,6 +58270,7 @@ mod send_ledger_queued_send_tests {
         );
         assert_eq!(words(r#"approved: {"items":[{"id":"a"}]}"#), "");
         assert_eq!(words(r#"drop: {"items":[{"id":"a"}]}"#), "");
+        assert_eq!(words("decision-candidates: I'd like candidates"), "");
     }
 
     #[test]
@@ -104170,11 +104172,12 @@ fn strip_host_notes(payload: &str) -> Option<&str> {
 // is not chat: gate and lifecycle lines, and the gate bar's own sends.
 fn inline_chat_text(payload: &str) -> Option<String> {
     let t = strip_host_notes(payload)?;
-    const NOT_CHAT: [&str; 4] = [
+    const NOT_CHAT: [&str; 5] = [
         "What's my next move?",
         "save-task:",
         "voice-setup:",
         "new-session:",
+        "decision-candidates:",
     ];
     if t.is_empty() || !turn_accepts_host_notes(t) || NOT_CHAT.iter().any(|p| t.starts_with(p)) {
         return None;
@@ -104838,6 +104841,7 @@ mod misaddressed_feedback_tests {
         assert_eq!(inline_chat_text(r#"iterate: {"items":[]}"#), None);
         assert_eq!(inline_chat_text("What's my next move? (a, b)"), None);
         assert_eq!(inline_chat_text("skip-worklist: do it"), None);
+        assert_eq!(inline_chat_text("decision-candidates: I'd like"), None);
     }
 
     #[test]

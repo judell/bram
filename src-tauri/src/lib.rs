@@ -94602,9 +94602,7 @@ fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
 // issue-237: closing an issue should mean the fix reached the DEFAULT
 // branch — a commit visible only on a review branch must defer. Local
 // reachability check against origin/HEAD (fallback origin/main,
-// origin/master). None = no default ref resolvable locally; the caller
-// falls back to the forge-visibility check so repos without origin/HEAD
-// keep the old behavior.
+// origin/master).
 // issue-257: resolve the DEFAULT branch rather than guessing at it. The
 // previous version walked origin/HEAD, then origin/main, then
 // origin/master — and the last two are a guess that can be confidently
@@ -94874,13 +94872,10 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
                         record.issue, record.commit_sha, new_sha
                     ));
                     record.commit_sha = new_sha;
-                    visible = match commit_on_origin_default(app, &record.commit_sha) {
-                        Some(v) => v,
-                        None => matches!(
-                            gh_commit_visible(app, &repo_slug, &record.commit_sha),
-                            Ok(true)
-                        ),
-                    };
+                    // issue-257: an unknown default branch still defers. The
+                    // twin is on origin/<current branch>, so "on origin" says
+                    // nothing about the default.
+                    visible = commit_on_origin_default(app, &record.commit_sha).unwrap_or(false);
                 }
                 _ => {
                     // FIRST writer wins, not last (found by synth, 2026-09-22).

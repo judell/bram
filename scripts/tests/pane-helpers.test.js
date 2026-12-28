@@ -543,6 +543,13 @@ test("mounting a PushSource replays the last event to that one only", async () =
   assert.ok(b.some((s) => s.replayed && s.payload.n === 1));
 });
 
+test("find counts a repeated or overlapping term as often as it is marked", () => {
+  const w = loadHelpers();
+  same(["run running", "running run", "foo foo", "run foo", "x"].map((q) => w.__bramCountOccurrences("x running foo", q)), [1, 1, 1, 2, 0]);
+  const plan = w.__bramDiffFindPlan([{ segments: [{ text: "x running foo" }] }], "run running", 0, 1);
+  same([plan.total, plan.countMatches], [1, true]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

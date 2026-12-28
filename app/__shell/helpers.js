@@ -15744,15 +15744,10 @@ window.__bramCountOccurrences = function (text, needle) {
   var s = text == null ? "" : String(text);
   if (!s) return 0;
   var terms = Array.isArray(needle) ? needle : window.__bramSearchTerms(needle);
-  var hay = s.toLowerCase();
-  var total = 0;
-  for (var t = 0; t < terms.length; t++) {
-    var q = String(terms[t]).trim().toLowerCase();
-    if (q.length < 2) continue;
-    var i = hay.indexOf(q);
-    while (i !== -1) { total++; i = hay.indexOf(q, i + q.length); }
-  }
-  return total;
+  // One pass, as the highlighters mark it: a term given twice, or inside
+  // another ("run running"), marks a stretch of text once.
+  return window.__bramDiffWalkMatches([{ segments: [{ text: s }] }],
+    terms.map(function (t) { return String(t).trim(); }).filter(function (t) { return t.length > 1; }));
 };
 
 // findable-list-udc phase 2: the flat block OBJECTS a commit's CommitDetail
@@ -16076,6 +16071,8 @@ window.__bramHistoryMarkedText = function (row) {
 window.__bramDiffWalkMatches = function (rows, terms, visit) {
   var lower = [];
   for (var t = 0; t < terms.length; t++) lower.push(String(terms[t]).toLowerCase());
+  // Longest first, so it wins where two terms start together.
+  lower.sort(function (a, b) { return b.length - a.length; });
   var occ = 0;
   for (var r = 0; r < (rows || []).length; r++) {
     var segs = rows[r].segments || [];
@@ -16085,10 +16082,14 @@ window.__bramDiffWalkMatches = function (rows, terms, visit) {
     }
     var hay = rowText.toLowerCase();
     var pos = 0;
+    // Where each term is found next, looked up again only once passed: a term
+    // that isn't there must not rescan a long text at every match.
+    var next = lower.map(function (term) { return hay.indexOf(term); });
     while (pos < hay.length) {
       var best = -1, bestLen = 0;
       for (var q = 0; q < lower.length; q++) {
-        var idx = hay.indexOf(lower[q], pos);
+        if (next[q] !== -1 && next[q] < pos) next[q] = hay.indexOf(lower[q], pos);
+        var idx = next[q];
         if (idx !== -1 && (best === -1 || idx < best)) { best = idx; bestLen = lower[q].length; }
       }
       if (best === -1) break;

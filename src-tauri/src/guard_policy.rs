@@ -3426,41 +3426,6 @@ fn worklist_state_changes(
     (removed, status_changed)
 }
 
-fn worklist_items_with_inline_prose(content: &str) -> Vec<String> {
-    let Ok(doc) = serde_json::from_str::<Value>(content) else {
-        return Vec::new();
-    };
-    let Some(items) = doc.get("items").and_then(|v| v.as_array()) else {
-        return Vec::new();
-    };
-    let mut bad = Vec::new();
-    for it in items {
-        let Some(o) = it.as_object() else { continue };
-        if o.get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("proposed")
-            != "proposed"
-        {
-            continue;
-        }
-        let nonempty = |k: &str| {
-            o.get(k)
-                .and_then(|v| v.as_str())
-                .map(|s| !s.trim().is_empty())
-                .unwrap_or(false)
-        };
-        if nonempty("before") || nonempty("after") {
-            let label = o
-                .get("id")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("<no-id>");
-            bad.push(label.to_string());
-        }
-    }
-    bad
-}
-
 fn worklist_version_from_text(text: &str) -> (bool, i64) {
     let Ok(doc) = serde_json::from_str::<Value>(text) else {
         return (false, 0);
@@ -4953,24 +4918,15 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
         let new_items = items_map(&new);
         let (removed, status_changed) = worklist_state_changes(&old_items, &new_items);
         if removed.is_empty() && status_changed.is_empty() {
-            let inline_bad = worklist_items_with_inline_prose(&new);
-            if !inline_bad.is_empty() {
-                let mut lines = vec!["Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in .bram/worklist-drafts/<id>.md.".to_string()];
-                for label in &inline_bad {
-                    lines.push(format!(
-                        "  - item {label}: remove inline before/after; write prose to {sd}/worklist-drafts/{label}.md instead",
-                        label = label,
-                        sd = state_dir_name(&project_root)
-                    ));
-                }
-                lines.push("Draft file format: `# Before` section then `# After` section, both in Markdown. The server merge surfaces the draft prose alongside the metadata in worklist.json.".to_string());
+            let bad = worklist_items_violating_draft_only(&new).unwrap_or_default();
+            if !bad.is_empty() {
                 return deny_msg(
-                    "worklist-inline-prose",
+                    draft_only_reason(&bad),
                     rel,
                     tool_name,
                     &worklist_rel,
                     &hook_cwd,
-                    &lines.join("\n"),
+                    &worklist_validation_error(&bad, tool_name),
                 );
             }
             let without_id = worklist_items_without_id(&new);
@@ -5615,8 +5571,8 @@ fn is_reminder_id(id: &str) -> bool {
 
 type DraftViolations = Vec<(String, Vec<String>)>;
 
-/// Wider than the Claude policy's `worklist_items_with_inline_prose`: missing
-/// `id` and missing `file`/`files` are violations here too. None means the
+/// What a proposed item must have, for every provider: an `id`, the files it
+/// touches (a reminder may have none), and no inline prose. None means the
 /// content did not parse as JSON, which the callers read as no violation.
 fn worklist_items_violating_draft_only(content: &str) -> Option<DraftViolations> {
     let doc: Value = serde_json::from_str(content).ok()?;
@@ -8835,10 +8791,14 @@ mod guard_policy_tests {
             "cwd": root.to_string_lossy(),
         }));
         assert_eq!(v.reason, "worklist-inline-prose");
-        assert_eq!(
-            body_of(&v),
-            "Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in .bram/worklist-drafts/<id>.md.\n  - item a: remove inline before/after; write prose to .bram/worklist-drafts/a.md instead\n  - item <no-id>: remove inline before/after; write prose to .bram/worklist-drafts/<no-id>.md instead\nDraft file format: `# Before` section then `# After` section, both in Markdown. The server merge surfaces the draft prose alongside the metadata in worklist.json."
-        );
+        let body = body_of(&v);
+        for part in [
+            "  - item a: file (or non-empty files array), inline `before` (move to",
+            "  - item <no-id>: id, file (or non-empty files array), inline `after` (move to",
+            "Write the draft file first",
+        ] {
+            assert!(body.contains(part), "{part}: {body}");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -11196,9 +11156,21 @@ mod guard_gap_tests {
         let i2 = |files: Value| json!({"id": "i2", "status": "proposed", "files": files});
         let v = update(json!([i1, reminder, i2(json!(["app/b.txt"]))]));
         assert_eq!(v.decision, "allow", "{}", v.message);
-        // An ordinary item still has to say what it touches.
+        // An ordinary item still has to say what it touches, whoever writes it.
         let v = update(json!([i1, reminder, i2(json!([]))]));
         assert!(v.message.contains("item i2: file"), "{}", v.message);
+        for provider in ["claude-rs", "opencode-rs", "antigravity-rs"] {
+            for (files, reason) in [
+                (json!([]), "worklist-item-no-files"),
+                (json!(["app/b.txt"]), "worklist-author"),
+            ] {
+                let doc = json!({"version": 2, "items": [i1, reminder, i2(files)]});
+                let path = root.join(WORKLIST_REL).to_string_lossy().into_owned();
+                let input = json!({"file_path": path, "content": doc.to_string()});
+                let v = decide(provider, &root, "Write", input);
+                assert_eq!(v.reason, reason, "{provider}: {}", v.message);
+            }
+        }
         // The reading of a patch that can't be rebuilt agrees.
         let added = "+ {\"id\": \"reminder-x\", \"status\": \"proposed\", \"files\": []},\n\
 + {\"id\": \"i3\", \"status\": \"proposed\", \"files\": [\"c\"]}";

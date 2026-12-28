@@ -1456,8 +1456,10 @@ here for the rest.
   own path under a mutex, so a mutate never conflicts with your read. A
   file with no `version` is version 0, and the first write introducing
   `version: 1` is allowed.
-- **Prose keys.** Both guards reject inline `before` / `after` keys in
-  `worklist.json`. Hashes cover metadata plus resolved prose. A missing
+- **What a proposed item needs.** Every guard refuses a write of
+  `worklist.json` that leaves a proposed item with no `id`, no `files`
+  (a `reminder-` item may have none), or inline `before` / `after` keys.
+  Hashes cover metadata plus resolved prose. A missing
   draft yields empty `before` / `after` plus `"_draftMissing": true` and
   a placeholder in the UI; a draft you moved while the id stayed shows
   the same.

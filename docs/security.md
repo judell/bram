@@ -336,10 +336,12 @@ blocked the call, and only exit 0 with empty output let it through. Since
 print mode, `write_file`) ran the call for exit 1, exit 2, invalid JSON, a
 hang and a missing binary; only a printed deny blocks. So Bram answers every
 failure itself. The guard always prints a decision, and the self-test fails a
-guard that doesn't. For a guard that hangs, the Antigravity hook has a
-deadline inside the guard (`guard_deadline.rs`): at 8 seconds, under the hook's
-10-second `timeout`, it prints a deny and exits 0, and a guard routed to the
-project's own build passes the deadline on so only one answers. For a guard
+guard that doesn't. For a guard that hangs, the worklist hooks of Antigravity,
+Claude and Codex, which all run the call after a hook timeout, have a deadline
+inside the guard (`guard_deadline.rs`): at 8 seconds, under the 10-second
+`timeout` Setup gives agy's and Codex's, it prints that CLI's deny, and a guard
+routed to the project's own build passes the deadline on so only one answers.
+(OpenCode's plugin denies on its own when the guard takes 15 seconds.) For a guard
 that crashes, is missing, or predates this change (it answers
 `antigravity-worklist` with exit 0 and no output, measured on 0.8.1;
 `~/.bram/bram-guard` follows whichever running Bram re-pointed it last), the

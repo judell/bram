@@ -993,20 +993,23 @@ fn authority_worklist_hook(
     answer_deny(provider, &v.message)
 }
 
+pub(crate) fn codex_deny_json(message: &str) -> serde_json::Value {
+    serde_json::json!({
+        "hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": message,
+        }
+    })
+}
+
 // The deny answer in each provider's own protocol: Codex by stdout JSON
 // (permissionDecision deny, exit 0), OpenCode and Antigravity by their own
 // JSON lines, Claude by stderr message and exit 2.
 fn answer_deny(provider: &str, message: &str) -> i32 {
     match provider {
         "codex-rs" => {
-            let out = serde_json::json!({
-                "hookSpecificOutput": {
-                    "hookEventName": "PreToolUse",
-                    "permissionDecision": "deny",
-                    "permissionDecisionReason": message,
-                }
-            });
-            println!("{}", out);
+            println!("{}", codex_deny_json(message));
             0
         }
         "opencode-rs" => opencode_answer("deny", message),

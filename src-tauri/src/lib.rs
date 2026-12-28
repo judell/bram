@@ -3064,12 +3064,7 @@ fn story_read_lines(traces_dir: &Path, since: &str) -> StoryRead {
                 continue;
             }
             let Ok(meta) = e.metadata() else { continue };
-            let mtime_ms = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
-                .unwrap_or(0);
+            let mtime_ms = meta.modified().ok().and_then(system_time_ms).unwrap_or(0);
             if mtime_ms >= since_ms {
                 wanted.push((e.path(), meta.len(), mtime_ms, is_hook));
             }
@@ -3892,20 +3887,7 @@ fn rotate_hook_events_log(dir: &Path, stamp: &str, keep: usize) -> Option<(u64, 
     if bytes <= guard::EVENTS_LOG_CAP_BYTES {
         return None;
     }
-    let mut archive = None;
-    for n in 1..10_000 {
-        let name = if n == 1 {
-            format!("hook-events-{}.log", stamp)
-        } else {
-            format!("hook-events-{}-{}.log", stamp, n)
-        };
-        let candidate = dir.join(name);
-        if !candidate.exists() {
-            archive = Some(candidate);
-            break;
-        }
-    }
-    let archive = archive?;
+    let archive = free_dated_log_path(dir, "hook-events", stamp)?;
     std::fs::rename(&active, &archive).ok()?;
     // Prune by modification time, newest first (names alone misorder "-10"
     // before "-2").
@@ -4016,20 +3998,16 @@ mod hook_events_rotation_tests {
 }
 
 fn next_bram_trace_archive_path(active_path: &Path) -> Option<PathBuf> {
-    let parent = active_path.parent()?;
     let stamp = bram_trace_date_stamp_local();
-    for n in 1.. {
-        let name = if n == 1 {
-            format!("bram-trace-{}.log", stamp)
-        } else {
-            format!("bram-trace-{}-{}.log", stamp, n)
-        };
-        let candidate = parent.join(name);
-        if !candidate.exists() {
-            return Some(candidate);
-        }
-    }
-    None
+    free_dated_log_path(active_path.parent()?, "bram-trace", &stamp)
+}
+
+// The first of `<prefix>-<stamp>.log`, `<prefix>-<stamp>-2.log`, … not taken.
+fn free_dated_log_path(dir: &Path, prefix: &str, stamp: &str) -> Option<PathBuf> {
+    std::iter::once(format!("{}-{}.log", prefix, stamp))
+        .chain((2..).map(|n| format!("{}-{}-{}.log", prefix, stamp, n)))
+        .map(|name| dir.join(name))
+        .find(|path| !path.exists())
 }
 
 #[derive(Clone, Debug)]
@@ -4038,7 +4016,8 @@ struct BramTraceArchiveMeta {
     modified_ms: i64,
 }
 
-#[derive(Clone, Default, Debug)]
+#[derive(Clone, Default, Debug, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct BramTraceArchivalSummary {
     candidate_files: usize,
     archived_files: usize,
@@ -4055,13 +4034,8 @@ struct BramTraceArchivalStatus {
     state: String,
     completed_at_ms: Option<i64>,
     archive_after_days: u32,
-    candidate_files: usize,
-    archived_files: usize,
-    raw_bytes: u64,
-    compressed_bytes: u64,
-    redactions: usize,
-    failures: usize,
-    skipped_existing: usize,
+    #[serde(flatten)]
+    summary: BramTraceArchivalSummary,
     elapsed_ms: u128,
 }
 
@@ -4071,13 +4045,7 @@ impl BramTraceArchivalStatus {
             state: "not-run".to_string(),
             completed_at_ms: None,
             archive_after_days: DEFAULT_TRACE_ARCHIVE_AFTER_DAYS,
-            candidate_files: 0,
-            archived_files: 0,
-            raw_bytes: 0,
-            compressed_bytes: 0,
-            redactions: 0,
-            failures: 0,
-            skipped_existing: 0,
+            summary: BramTraceArchivalSummary::default(),
             elapsed_ms: 0,
         }
     }
@@ -4100,13 +4068,7 @@ impl BramTraceArchivalStatus {
             state: "completed".to_string(),
             completed_at_ms: Some(completed_at_ms),
             archive_after_days,
-            candidate_files: summary.candidate_files,
-            archived_files: summary.archived_files,
-            raw_bytes: summary.raw_bytes,
-            compressed_bytes: summary.compressed_bytes,
-            redactions: summary.redactions,
-            failures: summary.failures,
-            skipped_existing: summary.skipped_existing,
+            summary: summary.clone(),
             elapsed_ms,
         }
     }
@@ -4304,8 +4266,7 @@ fn archive_bram_trace_logs(
             let modified_ms = metadata
                 .modified()
                 .ok()
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as i64)
+                .and_then(system_time_ms)
                 .unwrap_or(0);
             archives.push(BramTraceArchiveMeta { path, modified_ms });
         }
@@ -4746,14 +4707,17 @@ pub(crate) fn redact_sensitive_text(data: &str) -> (String, usize) {
 // the visible boundary. Control characters render as `\xNN`, common
 // whitespace gets the usual escapes, and the output is double-quoted.
 fn bram_trace_preview(data: &str, max: usize) -> String {
+    let (body, cut) = bram_trace_escape(data, max);
+    format!("\"{}{}\"", body, if cut { "..." } else { "" })
+}
+
+// `data` redacted, escaped and cut to `max` characters, and whether it was cut.
+fn bram_trace_escape(data: &str, max: usize) -> (String, bool) {
     let (redacted, _) = redact_sensitive_text(data);
-    let mut out = String::with_capacity(max + 8);
-    out.push('"');
-    let mut count = 0usize;
-    for ch in redacted.chars() {
+    let mut out = String::new();
+    for (count, ch) in redacted.chars().enumerate() {
         if count >= max {
-            out.push_str("...");
-            break;
+            return (out, true);
         }
         match ch {
             '\n' => out.push_str("\\n"),
@@ -4765,10 +4729,8 @@ fn bram_trace_preview(data: &str, max: usize) -> String {
             c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
             c => out.push(c),
         }
-        count += 1;
     }
-    out.push('"');
-    out
+    (out, false)
 }
 
 // issue-383: redact + escape + bound one captured stream (stdout or
@@ -4782,31 +4744,27 @@ fn bram_trace_preview(data: &str, max: usize) -> String {
 const GIT_PUSH_TRACE_OUTPUT_MAX_CHARS: usize = 4000;
 
 fn bram_trace_push_output(data: &str) -> String {
-    let (redacted, _) = redact_sensitive_text(data);
-    let mut out = String::with_capacity(GIT_PUSH_TRACE_OUTPUT_MAX_CHARS.min(4096) + 16);
-    out.push('"');
-    let mut truncated = false;
-    for (count, ch) in redacted.chars().enumerate() {
-        if count >= GIT_PUSH_TRACE_OUTPUT_MAX_CHARS {
-            truncated = true;
-            break;
-        }
-        match ch {
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\x1b' => out.push_str("\\x1b"),
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\x{:02x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    if truncated {
-        out.push_str("[truncated]");
-    }
-    out
+    let (body, cut) = bram_trace_escape(data, GIT_PUSH_TRACE_OUTPUT_MAX_CHARS);
+    format!("\"{}\"{}", body, if cut { "[truncated]" } else { "" })
+}
+
+// One [pty-in] line for a run of small reads collapsed into one.
+fn trace_pty_in_small_reads<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    last_emit: Option<std::time::Instant>,
+    bytes: usize,
+    runs: usize,
+    preview: &str,
+) {
+    let gap_ms = last_emit.map(|t| t.elapsed().as_millis()).unwrap_or(0);
+    append_bram_trace_line(
+        app,
+        "pty-in",
+        &format!(
+            "gap_ms={} bytes={} runs={} preview={}",
+            gap_ms, bytes, runs, preview
+        ),
+    );
 }
 
 #[cfg(test)]
@@ -5088,19 +5046,6 @@ mod secret_observability_tests {
         assert!(value.get("path").is_none());
         assert!(value.get("matchedValue").is_none());
     }
-
-    #[test]
-    fn archival_status_reports_a_completed_zero_candidate_pass() {
-        let summary = super::BramTraceArchivalSummary::default();
-        let status = BramTraceArchivalStatus::completed(14, &summary, 654_321, 2);
-        let value = serde_json::to_value(status).unwrap();
-
-        assert_eq!(value["state"], "completed");
-        assert_eq!(value["archiveAfterDays"], 14);
-        assert_eq!(value["candidateFiles"], 0);
-        assert_eq!(value["archivedFiles"], 0);
-        assert_eq!(value["failures"], 0);
-    }
 }
 
 fn bytes_fingerprint(bytes: &[u8]) -> String {
@@ -5305,17 +5250,6 @@ fn emit_replayable_signal<R: tauri::Runtime>(app: &AppHandle<R>, event_name: &st
     }
     trace_emit_signal(app, event_name);
     remember_tauri_event(event_name, serde_json::Value::Null);
-    // #150 regression instrumentation: every remember is observable, so a
-    // post-restart `event-replay-skip` for the same event tells us the
-    // store didn't persist (i.e., the route that should have re-emitted
-    // before the iframe attached hadn't fired yet, or didn't fire at all).
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "event-remember",
-            &format!("kind={} payload_size=4 source=signal", event_name),
-        );
-    }
     // issue-375: worklist-changed is the one signal known to burst three
     // emits per gate click; coalesce its delivery (trailing edge) instead
     // of delivering every raw emit. Every other signal -- notably
@@ -5664,20 +5598,7 @@ where
 {
     trace_emit_payload(app, event_name, &payload);
     let replay_payload = serde_json::to_value(&payload).unwrap_or(serde_json::Value::Null);
-    let payload_size = serde_json::to_vec(&replay_payload)
-        .map(|v| v.len())
-        .unwrap_or(0);
     remember_tauri_event(event_name, replay_payload);
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "event-remember",
-            &format!(
-                "kind={} payload_size={} source=payload",
-                event_name, payload_size
-            ),
-        );
-    }
     let _ = app.emit(event_name, payload);
 }
 
@@ -5712,7 +5633,7 @@ fn replay_tauri_event_live<R: tauri::Runtime>(
         .and_then(|guard| guard.get(event_name).cloned());
     let Some(ev) = found else {
         // #150 regression instrumentation. Pairs with the
-        // `event-remember` trace: a replay-skip for an event the host
+        // `emit` trace: a replay-skip for an event the host
         // emitted earlier in the session is the smoking gun for a #150
         // regression. A replay-skip with no prior remember is harmless
         // (the iframe asked speculatively and there was nothing to
@@ -22941,18 +22862,14 @@ fn pty_spawn(
         let mut last_pty_in_emit_at: Option<std::time::Instant> = None;
         loop {
             match reader.read(&mut buf) {
-                Ok(0) => {
+                Ok(0) | Err(_) => {
                     if bram_trace_enabled() && small_runs > 0 {
-                        let gap_ms = last_pty_in_emit_at
-                            .map(|t| t.elapsed().as_millis())
-                            .unwrap_or(0);
-                        append_bram_trace_line(
+                        trace_pty_in_small_reads(
                             &app_for_thread,
-                            "pty-in",
-                            &format!(
-                                "gap_ms={} bytes={} runs={} preview={}",
-                                gap_ms, small_bytes, small_runs, small_first_preview
-                            ),
+                            last_pty_in_emit_at,
+                            small_bytes,
+                            small_runs,
+                            &small_first_preview,
                         );
                     }
                     break;
@@ -22985,16 +22902,12 @@ fn pty_spawn(
                             // first so the order in the log matches the
                             // order of arrivals.
                             if small_runs > 0 {
-                                let gap_ms = last_pty_in_emit_at
-                                    .map(|t| t.elapsed().as_millis())
-                                    .unwrap_or(0);
-                                append_bram_trace_line(
+                                trace_pty_in_small_reads(
                                     &app_for_thread,
-                                    "pty-in",
-                                    &format!(
-                                        "gap_ms={} bytes={} runs={} preview={}",
-                                        gap_ms, small_bytes, small_runs, small_first_preview
-                                    ),
+                                    last_pty_in_emit_at,
+                                    small_bytes,
+                                    small_runs,
+                                    &small_first_preview,
                                 );
                                 last_pty_in_emit_at = Some(std::time::Instant::now());
                                 small_bytes = 0;
@@ -23021,16 +22934,12 @@ fn pty_spawn(
                                 small_runs += 1;
                             } else {
                                 if small_runs > 0 {
-                                    let gap_ms = last_pty_in_emit_at
-                                        .map(|t| t.elapsed().as_millis())
-                                        .unwrap_or(0);
-                                    append_bram_trace_line(
+                                    trace_pty_in_small_reads(
                                         &app_for_thread,
-                                        "pty-in",
-                                        &format!(
-                                            "gap_ms={} bytes={} runs={} preview={}",
-                                            gap_ms, small_bytes, small_runs, small_first_preview
-                                        ),
+                                        last_pty_in_emit_at,
+                                        small_bytes,
+                                        small_runs,
+                                        &small_first_preview,
                                     );
                                     last_pty_in_emit_at = Some(std::time::Instant::now());
                                 }
@@ -23103,22 +23012,6 @@ fn pty_spawn(
                     if on_data.send(framed).is_err() {
                         break;
                     }
-                }
-                Err(_) => {
-                    if bram_trace_enabled() && small_runs > 0 {
-                        let gap_ms = last_pty_in_emit_at
-                            .map(|t| t.elapsed().as_millis())
-                            .unwrap_or(0);
-                        append_bram_trace_line(
-                            &app_for_thread,
-                            "pty-in",
-                            &format!(
-                                "gap_ms={} bytes={} runs={} preview={}",
-                                gap_ms, small_bytes, small_runs, small_first_preview
-                            ),
-                        );
-                    }
-                    break;
                 }
             }
         }

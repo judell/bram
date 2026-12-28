@@ -2335,12 +2335,13 @@ fn select_hook_claim_display<R: tauri::Runtime>(app: &AppHandle<R>, cause: &str)
     // arrives at pose time, making the queue ambiguous → bare.
     let tool_join: Result<&HookMenuClaim, &'static str> = match grid_view.as_ref() {
         Some((_, _, _, true, _, _)) => Err("picker"),
-        Some(_) => {
+        Some((_, _, raw, _, above, header)) => {
             let answered_id: Option<String> = pty_menu_suppressed_cell()
                 .lock()
                 .ok()
                 .and_then(|s| s.as_ref().and_then(|d| d.answered_id.clone()));
-            grid_rescue_candidate(&selectable_claims, "Bash").and_then(|c| {
+            let tool = grid_rescue_tool(raw, false, above, header);
+            grid_rescue_candidate(&selectable_claims, tool).and_then(|c| {
                 if c.tool_use_id.is_some() && c.tool_use_id == answered_id {
                     Err("answered-claim")
                 } else {
@@ -6884,6 +6885,23 @@ fn grid_menu_command_preview(grid_above: &[String], grid_header: &str) -> String
     command
 }
 
+// What a menu read from the screen alone is asking about, by its own words;
+// a shell command when they don't say.
+fn grid_rescue_tool(
+    options: &[MenuOption],
+    is_picker: bool,
+    grid_above: &[String],
+    grid_header: &str,
+) -> &'static str {
+    if is_picker {
+        "Picker"
+    } else if grid_menu_codex_mcp_question(grid_above, grid_header).is_some() {
+        "MCP"
+    } else {
+        grid_menu_edit_write_tool(options, grid_above, grid_header).unwrap_or("Bash")
+    }
+}
+
 fn grid_rescue_menu(
     options: &[MenuOption],
     is_picker: bool,
@@ -6891,13 +6909,19 @@ fn grid_rescue_menu(
     grid_header: &str,
     now: i64,
 ) -> PtyMenu {
+    let tool = grid_rescue_tool(options, is_picker, grid_above, grid_header);
+    let mcp_question = (tool == "MCP")
+        .then(|| grid_menu_codex_mcp_question(grid_above, grid_header))
+        .flatten();
     PtyMenu {
         // detect-session-resume-picker: a grid-classified picker (session
         // resume et al) is a CLI prompt, not a tool approval — label it
         // Picker and leave its content in the options instead of inventing a
         // command preview.
-        tool: if is_picker { "Picker" } else { "Bash" }.to_string(),
-        text: if is_picker {
+        tool: tool.to_string(),
+        text: if let Some(question) = &mcp_question {
+            question.clone()
+        } else if is_picker {
             String::new()
         } else {
             // Suppress the header-echo fallback (2026-08-08 field capture:
@@ -6913,7 +6937,11 @@ fn grid_rescue_menu(
                 preview
             }
         },
-        options: options.to_vec(),
+        options: if mcp_question.is_some() {
+            codex_mcp_form_answer_keys(options.to_vec())
+        } else {
+            options.to_vec()
+        },
         cache_source: Some("grid-rescue".to_string()),
         at_host_ms: Some(now),
         signature_source: Some("grid"),
@@ -87097,6 +87125,37 @@ mod pty_menu_tests {
         let picker = super::grid_rescue_menu(&options, true, &above, "Resume session", 123);
         assert_eq!(picker.tool, "Picker");
         assert!(picker.text.is_empty());
+    }
+
+    #[test]
+    fn grid_rescue_names_edits_and_mcp_tools() {
+        let opt = |key: &str, label: &str| super::MenuOption {
+            key: key.to_string(),
+            label: label.to_string(),
+            ..Default::default()
+        };
+        let edit = [
+            opt("1", "Yes"),
+            opt(
+                "2",
+                "Yes, allow all edits in Desktop/ during this session (shift+tab)",
+            ),
+            opt("3", "No"),
+        ];
+        let menu = super::grid_rescue_menu(&edit, false, &[], "", 1);
+        assert_eq!(menu.tool, "Edit");
+        assert_eq!(menu.options[2].answer_keys, None);
+
+        let form = [opt("1", "Allow"), opt("4", "Cancel")];
+        let question = "Allow the docs MCP server to run tool \"search\"?";
+        let menu = super::grid_rescue_menu(&form, false, &[], question, 1);
+        assert_eq!((menu.tool.as_str(), menu.text.as_str()), ("MCP", question));
+        let keys: Vec<_> = menu
+            .options
+            .iter()
+            .map(|o| o.answer_keys.as_deref())
+            .collect();
+        assert_eq!(keys, [Some("1"), Some("\u{1b}")]);
     }
 
     // The 2026-08-08 field capture: a mid-paint grid snapshot with no

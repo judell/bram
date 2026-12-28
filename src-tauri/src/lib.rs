@@ -99169,31 +99169,17 @@ fn route_request<R: tauri::Runtime>(
                         }
                         _ => Vec::new(),
                     };
-                    let Some(records) = item.get_mut("changedFiles").and_then(|v| v.as_array_mut())
-                    else {
+                    let Some(records) = item.get("changedFiles").and_then(|v| v.as_array()) else {
                         continue;
                     };
                     let mut wc = (0usize, 0usize);
-                    for rec in records.iter_mut() {
-                        // The gate commits whole files, so the take is the
-                        // file's whole-file count.
+                    for rec in records {
                         let (a, r) = (
                             rec.get("added").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                             rec.get("removed").and_then(|v| v.as_u64()).unwrap_or(0) as usize,
                         );
                         wc.0 += a;
                         wc.1 += r;
-                        // The per-row take, so the CHANGES column can show the
-                        // number that actually sums to the header ("still does
-                        // not add up", 2026-09-04: the header was honest but
-                        // its addends were invisible — the entangled row
-                        // showed only the file total).
-                        if wc_partition.is_some() {
-                            if let Some(obj) = rec.as_object_mut() {
-                                obj.insert("takeAdded".to_string(), serde_json::json!(a));
-                                obj.insert("takeRemoved".to_string(), serde_json::json!(r));
-                            }
-                        }
                     }
                     let refusal = last_commit_refusal_for(&id, &wc_head);
                     if let Some(obj) = item.as_object_mut() {

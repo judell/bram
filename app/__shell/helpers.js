@@ -6088,9 +6088,9 @@ window.__bramFileChangesExplain = function (rec, item, items, claim) {
   var others = ((entry && entry.owners) || []).filter(function (x) { return x !== id; });
   if (window.__bramItemLinesAllRewritten(item)) {
     lines.push("Commit " + others.join(", ") + " first.");
-  } else if (others.length && typeof rec.takeAdded === "number") {
-    lines.push("Committing this item alone commits only its own changes, **+" + rec.takeAdded + " −" + rec.takeRemoved + "**; committing it with " + others.join(", ") + " commits the whole file.");
-  } else if (!others.length) {
+  } else if (others.length) {
+    lines.push("Bram commits whole files, so commit this item together with " + others.join(", ") + ".");
+  } else {
     lines.push("Committing this item commits the whole file, **" + __bramPm(rec) + "**" + (__bramNonzero(entry && entry.unowned) ? ", including the lines outside any item." : "."));
   }
   return { title: title, body: lines.join("\n\n") };
@@ -6120,7 +6120,7 @@ window.__bramFileSharedExplain = function (rec, item, items, claim) {
   if (window.__bramItemLinesAllRewritten(item)) {
     body.push("Commit " + withLines.join(", ") + " first.");
   } else {
-    body.push("Committing this item alone commits only its own changes; committing it with " + withLines.join(", ") + " commits the whole file.");
+    body.push("Bram commits whole files, so commit this item together with " + withLines.join(", ") + ".");
   }
   return { title: title, body: body.join("\n\n") };
 };

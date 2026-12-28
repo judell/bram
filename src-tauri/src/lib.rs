@@ -84788,6 +84788,41 @@ fn marker_block_row(
     })
 }
 
+// The row for a Codex config that isn't there: a warning only where Setup
+// would write one.
+fn codex_config_missing_row(signal: &str, wanted: bool) -> serde_json::Value {
+    serde_json::json!({
+        "signal": signal,
+        "level": if wanted { "warn" } else { "none" },
+        "state": if wanted { "missing" } else { "not-installed" },
+        "detail": if wanted {
+            "Codex config.toml not present."
+        } else {
+            "Codex isn't installed, so Setup writes no config for it."
+        },
+        "seen": "",
+    })
+}
+
+#[cfg(test)]
+mod codex_config_missing_tests {
+    use super::*;
+
+    // "Run Setup" goes only on a row Setup can clear.
+    #[test]
+    fn an_absent_codex_gets_no_setup_warning() {
+        let mut rows = vec![
+            codex_config_missing_row("a", false),
+            codex_config_missing_row("b", true),
+        ];
+        set_missing_action(&mut rows, "Run Setup");
+        assert_eq!(rows[0]["level"], "none");
+        assert!(rows[0].get("action").is_none());
+        assert_eq!(rows[1]["level"], "warn");
+        assert_eq!(rows[1]["action"], "Run Setup");
+    }
+}
+
 // One row per Setup-managed file. Each row shows expected (bundle / marker
 // format) vs actual (disk state) so the Status tab can surface stale or
 // legacy state without requiring a synthetic verification dance. Mirrors the
@@ -84947,13 +84982,7 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
             Some(path) => {
                 let seen = file_modified_iso(&path);
                 if !path.exists() {
-                    rows.push(json!({
-                        "signal": signal,
-                        "level": "warn",
-                        "state": "missing",
-                        "detail": "Codex config.toml not present.",
-                        "seen": seen,
-                    }));
+                    rows.push(codex_config_missing_row(signal, codex_wanted(app)));
                 } else {
                     let disk = std::fs::read_to_string(&path).unwrap_or_default();
                     let has_new = disk.contains(ENHANCE_CODEX_TOML_MARKER_START);
@@ -84998,13 +85027,7 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
             Some(path) => {
                 let seen = file_modified_iso(&path);
                 if !path.exists() {
-                    rows.push(json!({
-                        "signal": signal,
-                        "level": "warn",
-                        "state": "missing",
-                        "detail": "Codex config.toml not present.",
-                        "seen": seen,
-                    }));
+                    rows.push(codex_config_missing_row(signal, codex_wanted(app)));
                 } else {
                     let current = codex_instr_block_current(&path);
                     rows.push(json!({
@@ -85337,13 +85360,17 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
             "detail": if claude_registered { "bram-guard worklist + menu hooks registered" } else if claude_stale_python { "A retired Python worklist guard is still registered. Re-run Setup." } else { "bram-guard hooks not registered in Claude hook settings. Run Setup." },
             "seen": claude_settings.as_ref().map(|p| file_modified_iso(p)).unwrap_or_default(),
         }),
-        serde_json::json!({
-            "signal": "Codex hooks",
-            "level": if codex_registered { "ok" } else { "warn" },
-            "state": if codex_registered { "registered" } else { "stale" },
-            "detail": if codex_registered { "config.toml hook block matches the current bram-guard commands" } else { "config.toml hook block missing or stale. Run Setup." },
-            "seen": codex_config.as_ref().map(|p| file_modified_iso(p)).unwrap_or_default(),
-        }),
+        if !codex_registered && !codex_wanted(app) {
+            codex_config_missing_row("Codex hooks", false)
+        } else {
+            serde_json::json!({
+                "signal": "Codex hooks",
+                "level": if codex_registered { "ok" } else { "warn" },
+                "state": if codex_registered { "registered" } else { "stale" },
+                "detail": if codex_registered { "config.toml hook block matches the current bram-guard commands" } else { "config.toml hook block missing or stale. Run Setup." },
+                "seen": codex_config.as_ref().map(|p| file_modified_iso(p)).unwrap_or_default(),
+            })
+        },
     ];
     set_missing_action(&mut hooks_rows, "Run Setup");
     let applied_items: Vec<&serde_json::Value> = items
@@ -100971,7 +100998,9 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
         .map(|h| h.join(ENHANCE_CODEX_CONFIG_REL))
         .map(|config| codex_hook_block_current(&config, link.as_deref()))
         .unwrap_or(false);
-    if !codex_ok {
+    // Checked where Setup would write it, as for the two below.
+    let codex_wanted = codex_wanted(app);
+    if codex_wanted && !codex_ok {
         failed.push("codex-registration".to_string());
     }
     // opencode-guard-selftest: OpenCode's registration is the project plugin
@@ -101057,7 +101086,7 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
                 "missing": missing,
                 "extra": extra,
             },
-            "codex": { "ok": codex_ok },
+            "codex": { "ok": codex_ok || !codex_wanted, "wanted": codex_wanted },
             "opencode": { "ok": opencode_ok, "wanted": opencode_wanted, "custom": opencode_custom },
             "antigravity": {
                 "ok": antigravity_ok,

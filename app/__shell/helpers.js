@@ -18790,7 +18790,9 @@ window.__bramGuardRegistrationLine = function (r) {
     if ((c.extra || []).length) bits.push("unexpected: " + c.extra.join(", "));
     parts.push("Claude: " + (bits.join("; ") || "registration not current"));
   }
-  parts.push("Codex: " + ((reg.codex || {}).ok ? "hook current" : "hook not current (run Setup)"));
+  // Only where Codex is wanted, as for the two below.
+  var x = reg.codex;
+  if (x && x.wanted) parts.push("Codex: " + (x.ok ? "hook current" : "hook not current (run Setup)"));
   // opencode-guard-selftest: only where OpenCode is wanted, the host's rule;
   // an older host sends no opencode entry. opencode-review-small-fixes: a
   // plugin without Setup's marker is the user's, which Setup keeps.

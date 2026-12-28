@@ -73433,6 +73433,30 @@ fn record_claim_interval<R: tauri::Runtime>(
         append_bram_trace_line(app, "claim-interval", "op=skip-unchanged-ids");
         return;
     }
+    // Read first, so a store that can't be read leaves no ref behind either.
+    let sidecar = resource_relative_path(&root, CLAIM_INTERVALS_REL);
+    let mut doc = match claim_intervals_to_append(&sidecar) {
+        Ok((doc, None)) => doc,
+        Ok((doc, Some(aside))) => {
+            append_bram_trace_line(
+                app,
+                "claim-interval",
+                &format!(
+                    "op=store-damaged reason=parse kept_as={}",
+                    aside.file_name().unwrap_or_default().to_string_lossy()
+                ),
+            );
+            doc
+        }
+        Err(e) => {
+            append_bram_trace_line(
+                app,
+                "claim-interval",
+                &format!("op=capture-skipped reason=store-unreadable error={}", e),
+            );
+            return;
+        }
+    };
     let scope = attribution_pathspec(&worklist_declared_files(app));
     let Some(capture) = capture_claim_tree(&root, &scope) else {
         append_bram_trace_line(app, "claim-interval", "op=capture-failed");
@@ -73463,11 +73487,6 @@ fn record_claim_interval<R: tauri::Runtime>(
         append_bram_trace_line(app, "claim-interval", "op=ref-failed");
         return;
     }
-    let sidecar = resource_relative_path(&root, CLAIM_INTERVALS_REL);
-    let mut doc = std::fs::read_to_string(&sidecar)
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({"version": 1, "intervals": []}));
     if let Some(arr) = doc.get_mut("intervals").and_then(|v| v.as_array_mut()) {
         arr.push(serde_json::json!({
             "ref": refname,
@@ -73494,6 +73513,30 @@ fn record_claim_interval<R: tauri::Runtime>(
             ids.len()
         ),
     );
+}
+
+// The interval store, for a caller about to append and write it back. A
+// missing one starts empty. One that couldn't be read just now is an error:
+// its boundaries are still good, and writing would drop them. One that read
+// but isn't a store is moved aside (its path returned) and a fresh one
+// starts, or no boundary would be recorded until someone repaired it.
+fn claim_intervals_to_append(
+    sidecar: &Path,
+) -> Result<(serde_json::Value, Option<PathBuf>), std::io::Error> {
+    let fresh = serde_json::json!({"version": 1, "intervals": []});
+    let bytes = match std::fs::read(sidecar) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((fresh, None)),
+        Err(e) => return Err(e),
+    };
+    match serde_json::from_slice::<serde_json::Value>(&bytes) {
+        Ok(doc) if doc["intervals"].is_array() => Ok((doc, None)),
+        _ => {
+            let aside = sidecar.with_extension("json.damaged");
+            std::fs::rename(sidecar, &aside)?;
+            Ok((fresh, Some(aside)))
+        }
+    }
 }
 
 // The retirement decision, pure so the adjacency rule can be tested without an
@@ -123038,7 +123081,10 @@ mod claim_interval_tests {
 
 #[cfg(test)]
 mod claim_interval_prune_tests {
-    use super::{claim_intervals_partition, prune_store_then_refs, PruneStoreOutcome};
+    use super::{
+        claim_intervals_partition, claim_intervals_to_append, prune_store_then_refs,
+        PruneStoreOutcome,
+    };
     use serde_json::json;
     use std::collections::HashSet;
 
@@ -123054,6 +123100,36 @@ mod claim_interval_prune_tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn appending_never_starts_from_empty_over_an_unread_store() {
+        let d = tmp_dir("append");
+        let sidecar = d.join(".claim-intervals.json");
+        let (doc, aside) = claim_intervals_to_append(&sidecar).unwrap();
+        assert_eq!(
+            (doc["intervals"].as_array().unwrap().len(), aside),
+            (0, None)
+        );
+        // Unreadable: an error, so the caller writes nothing. (A folder at
+        // the path fails to read on every platform.)
+        std::fs::create_dir(&sidecar).unwrap();
+        assert!(claim_intervals_to_append(&sidecar).is_err());
+        std::fs::remove_dir(&sidecar).unwrap();
+        // Good: kept.
+        std::fs::write(&sidecar, r#"{"version":1,"intervals":[{"ref":"r"}]}"#).unwrap();
+        let (doc, aside) = claim_intervals_to_append(&sidecar).unwrap();
+        assert_eq!(doc["intervals"][0]["ref"], "r");
+        assert_eq!(aside, None);
+        // Damaged: its bytes stay, beside a fresh store.
+        std::fs::write(&sidecar, "{\"intervals\": [{\"re").unwrap();
+        let (doc, aside) = claim_intervals_to_append(&sidecar).unwrap();
+        assert!(doc["intervals"].as_array().unwrap().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(aside.unwrap()).unwrap(),
+            "{\"intervals\": [{\"re"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

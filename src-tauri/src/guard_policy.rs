@@ -1831,17 +1831,19 @@ fn git_commit_message_file_arg(command: &str) -> Option<String> {
 }
 
 // deny when a publishing-shaped command carries a session URL in its command
-// text or in a readable message/body file. Returns ("deny", where) or
+// text (heredoc bodies included: a commit message is often one) or in a
+// readable message/body file. Returns ("deny", where) or
 // ("skip", ""). An unreadable named file is left to the signature check's
 // existing unreadable-body denial — this check never fails open on text it
 // DID read.
 fn session_url_verdict(command: &str, cwd: &Path) -> (&'static str, String) {
+    let raw = command;
     let masked = mask_heredoc_bodies(command); // #363
     let command = masked.as_str();
     if !is_git_commit_command(command) && !is_forge_write(command) {
         return ("skip", String::new());
     }
-    if contains_session_url(command) {
+    if contains_session_url(raw) {
         return ("deny", "command-text".to_string());
     }
     let mut paths: Vec<String> = Vec::new();
@@ -10972,6 +10974,32 @@ mod guard_gap_tests {
             // Prose for the item is still the agent's to write.
             let v = write(provider, ".bram/worklist-drafts/i1.md");
             assert_eq!(v.decision, "allow", "{provider}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_session_url_in_a_heredoc_message_is_found() {
+        let url = "https://claude.ai/code/session_x";
+        let root = project("heredoc-url");
+        for provider in PROVIDERS {
+            for command in [
+                format!("git commit -m \"$(cat <<'EOF'\nSubject\n\nSession: {url}\nEOF\n)\""),
+                format!("git commit -F - <<EOF\nSubject\n\n{url}\nEOF"),
+                format!("cat > /tmp/m <<'EOF'\nS\n\n{url}\nEOF\ngit commit -F /tmp/m"),
+            ] {
+                let v = decide(provider, &root, "Bash", json!({ "command": command }));
+                assert_eq!(v.decision, "deny", "{provider}: {command}");
+                assert!(v.message.contains("agent session URL"), "{}", v.message);
+            }
+            // A clean heredoc message, and a file that only talks about both.
+            for command in [
+                "git commit -m \"$(cat <<'EOF'\nSubject\n\nBody\nEOF\n)\"".to_string(),
+                format!("cat > /tmp/notes <<'EOF'\ngit commit leaks {url}\nEOF"),
+            ] {
+                let v = decide(provider, &root, "Bash", json!({ "command": command }));
+                assert_eq!(v.decision, "allow", "{provider}: {command}");
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }

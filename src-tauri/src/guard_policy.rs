@@ -56,35 +56,6 @@ pub struct ShadowVerdict {
     pub audit_turn_key: Option<String>,
 }
 
-// Authority-mode fallback deny text, used while a deny site's verbatim
-// message transcription is pending. The no-coverage template is transcribed
-// from the Python guard's dominant deny (live specimens 2026-08-28/29);
-// other reasons get an honest generic that names the reason rather than
-// borrowing the wrong template.
-pub fn fallback_deny_message(tool: &str, target: &str, root: &Path, reason: &str) -> String {
-    let header = format!(
-        "[worklist-guard] tool={} target={} cwd={} decision=deny reason={}",
-        tool,
-        target,
-        root.display(),
-        reason
-    );
-    if reason.starts_with("no-coverage") || reason.starts_with("bash-write-no-coverage") {
-        return format!(
-            "{}\nBlocked: writing to {} requires either a proposed/applied item in {sd}/worklist.json covering this path, or an explicit opt-out phrase in your last message.\n  - Propose the change in {sd}/worklist.json first (item with file=\"{}\", non-empty before and after, status proposed). Wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.\nresolved_project_root={} (marker: {sd}/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that {sd}/.worklist-authorization.json)",
-            header,
-            target,
-            target,
-            root.display(),
-            sd = state_dir_name(root)
-        );
-    }
-    format!(
-        "{}\nBlocked by the Bram worklist guard ({}). See .claude/bram-conventions.md for the governing convention; address the named reason and retry.",
-        header, reason
-    )
-}
-
 fn allow(reason: impl Into<String>, target: impl Into<String>) -> ShadowVerdict {
     ShadowVerdict {
         decision: "allow".into(),
@@ -4259,7 +4230,7 @@ fn opt_out_allow(reason: &str, target: impl Into<String>, matched_msg: &str) -> 
 
 // --- payload accessors --------------------------------------------------------
 
-fn str_field(payload: &Value, key: &str) -> String {
+pub(crate) fn str_field(payload: &Value, key: &str) -> String {
     payload
         .get(key)
         .and_then(|v| v.as_str())

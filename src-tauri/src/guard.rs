@@ -13,6 +13,7 @@
 // `guard_policy::has_state_dir`). Outside that, guard mode creates nothing
 // (`guard_mode_is_inert_without_a_state_dir` holds the line).
 
+use crate::guard_policy::str_field;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
@@ -989,47 +990,36 @@ fn authority_worklist_hook(
         }
         return 0;
     }
-    // Deny. Codex answers by stdout JSON (permissionDecision deny, exit 0);
-    // Claude by stderr message and exit 2 — each transcribed from its
-    // Python guard's protocol.
-    let message = if !v.message.is_empty() {
-        v.message.clone()
-    } else {
-        crate::guard_policy::fallback_deny_message(&tool, &v.target, &root, &v.reason)
-    };
-    if provider == "codex-rs" {
-        let out = serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": if message.is_empty() { "blocked".to_string() } else { message },
-            }
-        });
-        println!("{}", out);
-        return 0;
+    answer_deny(provider, &v.message)
+}
+
+// The deny answer in each provider's own protocol: Codex by stdout JSON
+// (permissionDecision deny, exit 0), OpenCode and Antigravity by their own
+// JSON lines, Claude by stderr message and exit 2.
+fn answer_deny(provider: &str, message: &str) -> i32 {
+    match provider {
+        "codex-rs" => {
+            let out = serde_json::json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": message,
+                }
+            });
+            println!("{}", out);
+            0
+        }
+        "opencode-rs" => opencode_answer("deny", message),
+        // Since agy 1.5.25 a crashed guard no longer blocks the call (any
+        // nonzero exit, a kill at the timeout or invalid JSON runs it anyway;
+        // measured on 1.6.1), so this explicit deny is what blocks it, and
+        // carries the reason to the model.
+        "antigravity-rs" => antigravity_answer("deny", message),
+        _ => {
+            eprintln!("{}", message);
+            2
+        }
     }
-    if provider == "opencode-rs" {
-        return opencode_answer(
-            "deny",
-            if message.is_empty() {
-                "blocked"
-            } else {
-                &message
-            },
-        );
-    }
-    if provider == "antigravity-rs" {
-        return antigravity_answer(
-            "deny",
-            if message.is_empty() {
-                "blocked"
-            } else {
-                &message
-            },
-        );
-    }
-    eprintln!("{}", message);
-    2
 }
 
 // --- Fail-closed on guard faults (bram-guard-authority-fail-closed) --------
@@ -1142,32 +1132,12 @@ fn authority_fail_closed(
             summary
         ),
     );
-    if provider == "codex-rs" {
-        let out = serde_json::json!({
-            "hookSpecificOutput": {
-                "hookEventName": "PreToolUse",
-                "permissionDecision": "deny",
-                "permissionDecisionReason": message,
-            }
-        });
-        println!("{}", out);
+    // The three providers answered on stdout get the message on stderr too;
+    // Claude's answer is already there.
+    if provider != "claude-rs" {
         eprintln!("{}", message);
-        return 0;
     }
-    if provider == "opencode-rs" {
-        eprintln!("{}", message);
-        return opencode_answer("deny", &message);
-    }
-    // Since agy 1.5.25 a crashed guard no longer blocks the call (any nonzero
-    // exit, a kill at the timeout or invalid JSON runs it anyway; measured on
-    // 1.6.1), so this explicit deny is what blocks it, and carries the reason
-    // to the model.
-    if provider == "antigravity-rs" {
-        eprintln!("{}", message);
-        return antigravity_answer("deny", &message);
-    }
-    eprintln!("{}", message);
-    2
+    answer_deny(provider, &message)
 }
 
 // Authority dispatch with both fault paths in front of the policy: stdin
@@ -1206,14 +1176,6 @@ fn authority_guarded_dispatch(
             started,
         ),
     }
-}
-
-fn str_field(payload: &serde_json::Value, key: &str) -> String {
-    payload
-        .get(key)
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string()
 }
 
 // Mirror of the Python adapters' root resolution. Claude: CLAUDE_PROJECT_DIR
@@ -1525,7 +1487,7 @@ pub(crate) fn append_breadcrumb(root: &Path, provider: &str, event: &str, tool: 
     }
     let line = format!(
         "{} {} {} {} {}\n",
-        utc_iso_millis(),
+        crate::format_iso_utc_ms(crate::unix_now_ms()),
         provider,
         if event.is_empty() { "?" } else { event },
         if tool.is_empty() { "?" } else { tool },
@@ -1563,7 +1525,7 @@ fn append_paused_marker_once(path: &Path, provider: &str, bytes: u64) {
     }
     let line = format!(
         "{} {} {} - reason=cap bytes={} cap={} (no host rotated the log; later breadcrumbs are dropped)\n",
-        utc_iso_millis(),
+        crate::format_iso_utc_ms(crate::unix_now_ms()),
         provider,
         BREADCRUMBS_PAUSED_MARKER,
         bytes,
@@ -1572,40 +1534,15 @@ fn append_paused_marker_once(path: &Path, provider: &str, bytes: u64) {
     let _ = f.write_all(line.as_bytes());
 }
 
-// ISO-8601 UTC with milliseconds, matching the Python breadcrumbs' shape,
-// without pulling a chrono dependency into guard mode. Civil-from-days per
-// Howard Hinnant's algorithm.
-fn utc_iso_millis() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let ms = now.as_millis() as u64;
-    let secs = ms / 1000;
-    let (days, rem) = (secs / 86_400, secs % 86_400);
-    let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
-    let z = days as i64 + 719_468;
-    let era = z / 146_097;
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if month <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        year,
-        month,
-        d,
-        h,
-        m,
-        s,
-        ms % 1000
-    )
-}
-
 // --- Stable registration path -------------------------------------------
+
+// The guard binary's file name, for the installed link and for the binary
+// beside the main one.
+pub(crate) const GUARD_BIN: &str = if cfg!(windows) {
+    "bram-guard.exe"
+} else {
+    "bram-guard"
+};
 
 // `~/.bram/bram-guard` is the path hook config references, refreshed to
 // point at the current binary so app moves and updates never orphan the
@@ -1615,11 +1552,7 @@ fn utc_iso_millis() -> String {
 pub fn install_guard_link(home: &Path, exe: &Path) -> std::io::Result<PathBuf> {
     let dir = home.join(".bram");
     std::fs::create_dir_all(&dir)?;
-    let link = dir.join(if cfg!(windows) {
-        "bram-guard.exe"
-    } else {
-        "bram-guard"
-    });
+    let link = dir.join(GUARD_BIN);
     #[cfg(unix)]
     {
         match std::fs::read_link(&link) {
@@ -1674,13 +1607,7 @@ pub fn own_guard_binary() -> Option<PathBuf> {
     // to the main binary when the artifact is absent (older build), which
     // preserves exactly the previous behavior.
     let real = exe.canonicalize().unwrap_or_else(|_| exe.clone());
-    let sibling = real.parent().map(|d| {
-        d.join(if cfg!(windows) {
-            "bram-guard.exe"
-        } else {
-            "bram-guard"
-        })
-    });
+    let sibling = real.parent().map(|d| d.join(GUARD_BIN));
     Some(match sibling {
         Some(s) if s.exists() => s,
         _ => exe,

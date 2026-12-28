@@ -68309,11 +68309,7 @@ fn record_own_guard_target<R: tauri::Runtime>(app: &AppHandle<R>) {
 }
 
 fn guard_link_if_installed() -> Option<PathBuf> {
-    let link = home_dir()?.join(".bram").join(if cfg!(windows) {
-        "bram-guard.exe"
-    } else {
-        "bram-guard"
-    });
+    let link = home_dir()?.join(".bram").join(guard::GUARD_BIN);
     link.exists().then_some(link)
 }
 

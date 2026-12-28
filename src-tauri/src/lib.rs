@@ -39801,7 +39801,9 @@ fn antigravity_refresh_export(
     source: &Path,
     export: &Path,
 ) -> Result<Option<Vec<String>>, String> {
-    std::fs::metadata(source).map_err(|e| e.to_string())?;
+    let written = std::fs::metadata(source)
+        .and_then(|m| m.modified())
+        .map_err(|e| e.to_string())?;
     if antigravity_export_is_fresh(export, source) {
         return Ok(None);
     }
@@ -39810,6 +39812,11 @@ fn antigravity_refresh_export(
     let parent = export.parent().ok_or("export path has no parent")?;
     std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     atomic_write_text(export, &text)?;
+    // The source's time from before the read, as opencode_export_session
+    // does: a record appended since then leaves the source newer.
+    if let Ok(file) = std::fs::File::options().write(true).open(export) {
+        let _ = file.set_modified(written);
+    }
     Ok(Some(unknown))
 }
 
@@ -40442,6 +40449,10 @@ mod antigravity_transcript_tests {
         // First export call writes the projected JSONL (different byte length from source).
         let first = antigravity_refresh_export("s1", &source, &export).unwrap();
         assert_eq!(first, Some(Vec::new()));
+        // A record appended between the read and the write leaves the source
+        // newer than the export, though the export was written after it.
+        set(&source, 1001);
+        assert!(!antigravity_export_is_fresh(&export, &source));
         assert_ne!(
             std::fs::metadata(&export).unwrap().len(),
             std::fs::metadata(&source).unwrap().len()

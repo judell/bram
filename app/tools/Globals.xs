@@ -326,8 +326,6 @@ function diffViewRows(apiResult, fallbackText) {
 }
 
 var worklistVoiceTarget = '';
-var worklistVoiceText = '';
-var worklistVoiceMeta = null;
 var worklistVoiceSeq = 0;
 var worklistVoiceProcessing = false;
 var worklistVoiceProcessingTarget = '';
@@ -375,103 +373,6 @@ function setFocusedFeedbackItemId(id) {
   bramFocusedFeedbackItemId = id || '';
   window.bramSetActiveFocusedFeedbackItemIdMirror(id || '');
 }
-// Reset worklistVoiceTarget to 'message-agent' whenever the feedback
-// panel is no longer mounted. Mounted condition:
-//   selected !== null AND feedbackExpanded === true.
-//
-// When the panel unmounts via any path (radio-dot click on a different
-// row, inflight-clear, item swap from the worklist, etc.), the feedback
-// ChangeListener that consumes worklistVoiceText goes with it. The
-// message-agent ChangeListener is always mounted but gates on
-// target === 'message-agent', so a stale 'feedback' target drops
-// transcripts on the floor (diagnosed 2026-06-10 06:18:12: [voice]
-// stage=voice-into-result fired, no subkind=voice-input stage=append).
-// Wired into a ChangeListener at the Workspace VStack so every
-// transition that affects panel mount-state triggers the check.
-function resetVoiceTargetIfFeedbackPanelGone(selected, feedbackExpanded) {
-  if (!selected || !feedbackExpanded) {
-    setWorklistVoiceTarget('message-agent');
-  }
-}
-
-// Voice-transcript arrival helper: appends to the TextArea AND mirrors
-// the resulting value into feedbackDraftsById so the iterate-clear path
-// (which gates on map presence) and the per-row clear ChangeListener
-// (which targets the DOM) see consistent state. Returns the new drafts
-// map so the caller can assign it back into Workspace's reactive var
-// without nested arrow bodies in the attribute. Extracted to xs scope
-// because inline multi-statement attributes with object literals were
-// silently dropping their tail statements in this codebase (verified
-// 2026-06-16 trace: voice append fired, subsequent persist did not).
-function handleFeedbackVoiceArrival(feedbackBox, itemId, currentDrafts, currentExpandedIds) {
-  window.__bramIframeTrace('voice-helper', { stage: 'enter', itemId: itemId || '' });
-  const transcript = (typeof window !== 'undefined' && window.__bramLatestVoiceTranscript) || worklistVoiceText || '';
-  const appendedValue = appendVoiceTranscript(feedbackBox, transcript);
-  const existingValue = String(((currentDrafts || {})[itemId]) || '');
-  const nextValue = appendedValue === false ? existingValue : appendedValue;
-  window.__bramIframeTrace('voice-helper', {
-    stage: 'after-append',
-    returnedLen: nextValue.length,
-    valueLen: (feedbackBox && feedbackBox.value ? String(feedbackBox.value).length : 0)
-  });
-  const next = Object.assign({}, currentDrafts || {});
-  next[itemId] = nextValue;
-  window.__bramIframeTrace('voice-helper', { stage: 'before-persist', nextLen: (next[itemId] || '').length });
-  persistWorklistUiState({ expandedItemIds: currentExpandedIds || [], feedbackDraftsById: next });
-  window.__bramIframeTrace('voice-helper', { stage: 'after-persist' });
-  return next;
-}
-
-function appendVoiceTranscript(component, transcript) {
-  window.__bramIframeTrace('voice-trace', { stage: 'appendVoice-enter', tLen: (transcript || '').length, hasComponent: !!component });
-  if (!component || !transcript) {
-    window.__bramIframeTrace('voice-trace', { stage: 'appendVoice-early-return', reason: !component ? 'no-component' : 'no-transcript' });
-    return false;
-  }
-  const meta = worklistVoiceMeta || {};
-  const current = String(component.value || '');
-  const cleaned = transcript.replace(/\r?\n/g, ' ').replace(/[ \t]+/g, ' ').trim();
-  if (!cleaned) {
-    window.__bramIframeTrace('voice-trace', { stage: 'appendVoice-cleaned-empty' });
-    return false;
-  }
-  const spacer = current && !/\s$/.test(current) ? ' ' : '';
-  const appended = spacer + cleaned;
-  const next = current + appended;
-  window.__bramIframeTrace('voice-trace', { stage: 'appendVoice-calling-setValue', currentLen: current.length, nextLen: next.length });
-  component.setValue(next);
-  window.__bramIframeTrace('voice-trace', { stage: 'appendVoice-after-setValue' });
-  const restore = () => {
-    let focused = false;
-    let cursorAtEnd = false;
-    if (typeof component.focus === 'function') {
-      component.focus();
-      focused = true;
-    }
-    if (typeof component.setSelectionRange === 'function') {
-      component.setSelectionRange(next.length, next.length);
-      cursorAtEnd = true;
-    }
-    window.__bramIframeTrace('voice-input', {
-      target: worklistVoiceTarget || 'message-agent',
-      stage: 'append',
-      requestId: meta.requestId || null,
-      stopAtMs: meta.stopAtMs || null,
-      stopToAppendMs: typeof meta.stopAtMs === 'number' ? Date.now() - meta.stopAtMs : null,
-      stopToResultMs: typeof meta.stopToResultMs === 'number' ? meta.stopToResultMs : null,
-      parentStopToDeliverMs:
-        typeof meta.parentStopToDeliverMs === 'number' ? meta.parentStopToDeliverMs : null,
-      chars: cleaned.length,
-      rawChars: transcript.length,
-      focused,
-      cursorAtEnd
-    });
-  };
-  delay(0);
-  restore();
-  return next;
-}
-
 const ESC_TOOLBAR_DEDUPE_MS = 200;
 var lastEscToolbarClickAtMs = 0;
 
@@ -527,11 +428,8 @@ function toggleVoiceForCurrentTarget(recording) {
       }
       if (window.__bramIsWorklistTextVoiceTarget(deliveryTarget)) {
         window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-text-target-branch', target: deliveryTarget });
-        worklistVoiceText = t;
-        window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-after-text-assign' });
         window.__bramSetLatestVoiceState(t, Object.assign({}, meta || {}, { target: deliveryTarget }));
         window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-after-setLatest' });
-        worklistVoiceMeta = Object.assign({}, meta || {}, { target: deliveryTarget });
         window.bumpWorklistVoiceSeq();
         window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-after-bumpSeq' });
         window.__bramIframeTrace('voice-input', {

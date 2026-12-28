@@ -11038,12 +11038,6 @@ window.bramStagingPastedImageCount = function () {
 window._voiceSession = null;
 window._voiceStartedListener = null;
 window._voiceSessionTarget = "";
-window.__bramVoiceRecorderState = window.__bramVoiceRecorderState || {
-  state: "idle",
-  requestId: null,
-  target: "",
-  at: Date.now(),
-};
 function _voiceLog(stage, payload) {
   try {
     window.logToHost(
@@ -12362,8 +12356,6 @@ window.__bramAppendVoiceToBox = function (component, transcript) {
 
 window.__bramSetLatestVoiceState = function (t, meta) {
   try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "setLatest-enter", tLen: (t || "").length }); } catch (e) {}
-  window.__bramLatestVoiceTranscript = t || "";
-  window.__bramLatestVoiceMeta = meta || null;
   try {
     window.dispatchEvent(new CustomEvent("bram:voice-arrival", {
       detail: { transcript: t || "", meta: meta || null, at: Date.now() },
@@ -12379,52 +12371,15 @@ window.addEventListener("message", function (ev) {
   if (!data || data.type !== "voice-state") return;
   var state = data.state || "idle";
   var requestId = data.requestId || null;
-  window.__bramVoiceRecorderState = {
-    state: state,
-    requestId: requestId,
-    target: data.target || "",
-    reason: data.reason || "",
-    transcriptLength:
-      typeof data.transcriptLength === "number" ? data.transcriptLength : null,
-    at: Date.now(),
-  };
   if (state === "idle" && (!requestId || requestId === window._voiceSession)) {
     window._voiceSession = null;
     window._voiceSessionTarget = "";
     _voiceRemoveStartedListener();
   }
-  try {
-    window.dispatchEvent(new CustomEvent("bram:voice-recorder-state", {
-      detail: window.__bramVoiceRecorderState,
-    }));
-  } catch (e) {
-    console.error("[bram] voice-recorder-state dispatch failed:", e);
-  }
 });
 
-window.bramSubscribeVoiceRecorderState = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var notify = function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bram] voice-recorder-state subscriber threw:", e); }
-      });
-    };
-    window.addEventListener("bram:voice-recorder-state", notify);
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramVoiceRecorderState); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
-
 // External-driven voice-arrival bridge. xs-side writes to module vars
-// (worklistVoiceSeq, worklistVoiceText) don't propagate through XMLUI's
+// (worklistVoiceSeq) don't propagate through XMLUI's
 // reactive system when triggered from arrow-body callbacks (see
 // 2026-06-17 voice debugging). This External listens to a window-side
 // CustomEvent that __bramSetLatestVoiceState dispatches, giving the

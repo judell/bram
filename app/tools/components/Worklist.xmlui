@@ -116,14 +116,6 @@
   <ChangeListener
     listenTo="{worklistChangedEvt.value &amp;&amp; worklistChangedEvt.value.tick}"
     onDidChange="window.__bramRefetchOnLiveEvent(worklistChangedEvt.value, worklist)" />
-  <!-- Parity: the old tab's last-exchange dock rides the projection
-       subscription (workspace-tail-subscription). -->
-  <!-- worklist2-feedback-input-parity: voice transcripts arrive on the
-       shared subscription; per-row listeners below route by target. -->
-  <PushSource
-    id="w2VoiceArrival"
-    initial="{null}"
-    subscribe="{window.bramSubscribeVoiceArrival()}" />
   <!-- overlap-hover-row-emphasis: focus published by the Review-overlaps
        table's rowEnter/rowLeave; rows tint below while their id is in the
        focused claimant set. -->

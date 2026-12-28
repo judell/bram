@@ -3144,7 +3144,6 @@ listen("pty-send-sent", (e) => {
     activeStopRequested = false;
     activeStopAtMs = null;
     activeStopReceivedAtMs = null;
-    postIframeVoiceState("starting");
     const serverResult = await ensureServerRunning();
     if (!serverResult.ready) {
       console.error("whisper-server did not become ready");
@@ -3370,7 +3369,6 @@ listen("pty-send-sent", (e) => {
       readySent = true;
       voiceLog("voice-ready", { requestId: incomingId, via, msFromStart: Date.now() - readyStartedAt });
       if (!(active && typeof active === "object" && active.source)) return;
-      postIframeVoiceState("recording");
       try {
         active.source.postMessage(
           {
@@ -3396,7 +3394,6 @@ listen("pty-send-sent", (e) => {
     activeStopReceivedAtMs = Date.now();
     activeStopRequested = true;
     clearActiveWatchdog();
-    postIframeVoiceState("processing");
     voiceLog("stopRecording", {
       requestId: currentRequestId(),
       source: source || "unknown",

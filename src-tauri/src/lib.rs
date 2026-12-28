@@ -35213,7 +35213,9 @@ fn git_current_branch<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<String, S
     let branch =
         git_run(app, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|s| s.trim().to_string())?;
     if branch == "HEAD" || branch.is_empty() {
-        return Err("detached HEAD is not switchable from the commits page".to_string());
+        return Err("you are not on a branch (detached HEAD). Make one with \
+             `git switch -c <name>`, then push again."
+            .to_string());
     }
     Ok(branch)
 }

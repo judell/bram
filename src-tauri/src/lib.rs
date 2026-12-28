@@ -34553,7 +34553,6 @@ fn whisper_start(
         &app,
         &format!("start requested model_path={} port=18080", model_path),
     );
-    let mut candidates: Vec<(String, std::process::Command)> = Vec::new();
     // voice-setup-check-and-log: spawn the binary where it was found, and
     // pass --convert only when ffmpeg exists. With --convert and no ffmpeg
     // the engine refuses to start, which blocked all dictation to protect
@@ -34564,7 +34563,7 @@ fn whisper_start(
     // forced --convert on and looked for a Homebrew path, so a missing ffmpeg
     // silently blocked dictation here while Unix degraded gracefully.
     let path_env = std::env::var("PATH").unwrap_or_default();
-    let (bins, convert, child_path): (Vec<String>, bool, Option<String>) = {
+    let (label, convert, child_path) = {
         let tool_dirs = whisper_tool_dirs();
         let tool_dir_refs: Vec<&str> = tool_dirs.iter().map(|s| s.as_str()).collect();
         let dirs = whisper_search_dirs(&path_env, &tool_dir_refs);
@@ -34587,121 +34586,109 @@ fn whisper_start(
         );
         // Unresolved falls back to the bare name so PATH still gets a chance
         // at spawn time; the well-known directories are already in `dirs`.
-        let bins = match &binary {
-            Some(p) => vec![p.display().to_string()],
-            None => vec!["whisper-server".to_string()],
+        let label = match &binary {
+            Some(p) => p.display().to_string(),
+            None => "whisper-server".to_string(),
         };
         (
-            bins,
+            label,
             ffmpeg.is_some(),
-            Some(whisper_child_path(&path_env, ffmpeg.as_deref())),
+            whisper_child_path(&path_env, ffmpeg.as_deref()),
         )
     };
-    for bin in bins {
-        let mut cmd = std::process::Command::new(&bin);
-        cmd.arg("-m").arg(&model);
-        if convert {
-            cmd.arg("--convert");
-        }
-        cmd.arg("--tmp-dir")
-            .arg(&tmp_dir_str)
-            .arg("--port")
-            .arg("18080");
-        if let Some(p) = &child_path {
-            cmd.env("PATH", p);
-        }
-        candidates.push((bin, cmd));
+    let mut cmd = std::process::Command::new(&label);
+    cmd.arg("-m").arg(&model);
+    if convert {
+        cmd.arg("--convert");
     }
-    let mut last_err = String::new();
-    for (label, mut cmd) in candidates {
-        whisper_trace(&app, &format!("spawn-attempt label={:?}", label));
-        match cmd
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-        {
-            Ok(mut child) => {
-                let pid = child.id();
-                whisper_trace(
-                    &app,
-                    &format!(
-                        "spawned {} pid={} --port 18080 -m {} --tmp-dir {}",
-                        label, pid, model_path, tmp_dir_str
-                    ),
-                );
-                std::thread::sleep(std::time::Duration::from_millis(500));
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        let mut stderr = String::new();
-                        if let Some(mut pipe) = child.stderr.take() {
-                            let _ = pipe.read_to_string(&mut stderr);
-                        }
-                        let stderr = bram_trace_preview(&stderr.replace('\0', ""), 1024);
-                        let code = status
-                            .code()
-                            .map(|v| v.to_string())
-                            .unwrap_or_else(|| "signal".to_string());
-                        whisper_trace(
-                            &app,
-                            &format!(
-                                "early-exit pid={} code={} elapsed_ms=500 stderr={:?}",
-                                pid, code, stderr
-                            ),
-                        );
-                        last_err =
-                            format!("{} exited early code={} stderr={}", label, code, stderr);
-                        continue;
+    cmd.arg("--tmp-dir")
+        .arg(&tmp_dir_str)
+        .arg("--port")
+        .arg("18080")
+        .env("PATH", child_path);
+    whisper_trace(&app, &format!("spawn-attempt label={:?}", label));
+    match cmd
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(mut child) => {
+            let pid = child.id();
+            whisper_trace(
+                &app,
+                &format!(
+                    "spawned {} pid={} --port 18080 -m {} --tmp-dir {}",
+                    label, pid, model_path, tmp_dir_str
+                ),
+            );
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    let mut stderr = String::new();
+                    if let Some(mut pipe) = child.stderr.take() {
+                        let _ = pipe.read_to_string(&mut stderr);
                     }
-                    Ok(None) => {}
-                    Err(e) => whisper_trace(
+                    let stderr = bram_trace_preview(&stderr.replace('\0', ""), 1024);
+                    let code = status
+                        .code()
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "signal".to_string());
+                    whisper_trace(
                         &app,
                         &format!(
-                            "early-exit-check-failed pid={} error={:?}",
-                            pid,
-                            e.to_string()
+                            "early-exit pid={} code={} elapsed_ms=500 stderr={:?}",
+                            pid, code, stderr
                         ),
-                    ),
+                    );
+                    return Err(format!(
+                        "failed to spawn whisper-server: {} exited early code={} stderr={}",
+                        label, code, stderr
+                    ));
                 }
-                // Drain stderr for the server's lifetime. It logs ~350 bytes
-                // per request, and a pipe nobody reads fills at 64 KB: the
-                // server then blocks on its next write and stops answering
-                // (0% CPU, no children). Live dictation sends ~1 request a
-                // second, so it wedged after 175 requests (2026-09-26); batch
-                // dictation would have needed ~175 dictations. Error lines
-                // still reach the trace, capped so a noisy server can't flood it.
-                if let Some(pipe) = child.stderr.take() {
-                    let app2 = app.clone();
-                    std::thread::spawn(move || {
-                        let mut traced = 0;
-                        for line in BufReader::new(pipe).lines() {
-                            let Ok(line) = line else { break };
-                            if traced < 20 && line.to_ascii_lowercase().contains("error") {
-                                traced += 1;
-                                whisper_trace(
-                                    &app2,
-                                    &format!(
-                                        "stderr pid={} {:?}",
-                                        pid,
-                                        bram_trace_preview(&line, 300)
-                                    ),
-                                );
-                            }
-                        }
-                    });
-                }
-                *guard = Some(child);
-                return Ok(pid);
-            }
-            Err(e) => {
-                whisper_trace(
+                Ok(None) => {}
+                Err(e) => whisper_trace(
                     &app,
-                    &format!("spawn-error label={:?} error={:?}", label, e.to_string()),
-                );
-                last_err = format!("{}: {}", label, e);
+                    &format!(
+                        "early-exit-check-failed pid={} error={:?}",
+                        pid,
+                        e.to_string()
+                    ),
+                ),
             }
+            // Drain stderr for the server's lifetime. It logs ~350 bytes
+            // per request, and a pipe nobody reads fills at 64 KB: the
+            // server then blocks on its next write and stops answering
+            // (0% CPU, no children). Live dictation sends ~1 request a
+            // second, so it wedged after 175 requests (2026-09-26); batch
+            // dictation would have needed ~175 dictations. Error lines
+            // still reach the trace, capped so a noisy server can't flood it.
+            if let Some(pipe) = child.stderr.take() {
+                let app2 = app.clone();
+                std::thread::spawn(move || {
+                    let mut traced = 0;
+                    for line in BufReader::new(pipe).lines() {
+                        let Ok(line) = line else { break };
+                        if traced < 20 && line.to_ascii_lowercase().contains("error") {
+                            traced += 1;
+                            whisper_trace(
+                                &app2,
+                                &format!("stderr pid={} {:?}", pid, bram_trace_preview(&line, 300)),
+                            );
+                        }
+                    }
+                });
+            }
+            *guard = Some(child);
+            Ok(pid)
+        }
+        Err(e) => {
+            whisper_trace(
+                &app,
+                &format!("spawn-error label={:?} error={:?}", label, e.to_string()),
+            );
+            Err(format!("failed to spawn whisper-server: {}: {}", label, e))
         }
     }
-    Err(format!("failed to spawn whisper-server: {}", last_err))
 }
 
 #[tauri::command]

@@ -2,9 +2,8 @@
   <!-- A frozen excerpt of a Bram Studio session, rendered with the row markup
        of Bram's transcript (app/tools/components/SessionDetail.xmlui, which
        mirrors Transcript.xmlui) minus the find bar. turns.json is the
-       session's /__turns projection, sliced to the excursion, with each
-       Edit's word-diff annotation stored alongside it. One page, one scroll:
-       the List has no firm height, so it hands its scroll to the page
+       session's /__turns projection, sliced to the excursion, which
+       has no Edit, so there is no diff view. One page, one scroll: the List has no firm height, so it hands its scroll to the page
        (https://www.xmlui.org/docs/howto/pin-a-toolbar-above-a-bounded-scroll-region). -->
   <DataSource id="turns" url="turns.json" />
   <variable name="events"
@@ -81,10 +80,6 @@
                 when="{$item.commandMarkdown}"
                 overflowMode="flow"
                 content="{$item.commandMarkdown}" interpolateBindings="false" allowHtml="false" />
-              <DiffView
-                when="{$item.diff}"
-                text="{$item.diff}"
-                annotated="{$item.diffAnnotated}" />
               <Markdown
                 when="{$item.result &amp;&amp; !$item.isError}"
                 overflowMode="{window.__bramFreeformResultMode($item)}"

@@ -246,7 +246,6 @@
 (function persistToolsRoute() {
   if (window.location.pathname.indexOf("/tools/") === -1) return;
   var key = "bram.tools.route";
-  var legacyKey = "xmlui-desktop.tools.route";
   var bootedAt = Date.now();
   var STARTUP_SUPPRESS_MS = 1500;
   function trace(subkind, fields) {
@@ -275,31 +274,11 @@
   function toolsRouteKeyFor(projectKey) {
     return projectKey ? key + ":" + projectKey : key;
   }
-  // One-shot migration: the first project to read after upgrade inherits
-  // whatever was in the old unsuffixed/legacy keys, then those keys are
-  // removed so no later project can inherit them again. No-op when
-  // there's no projectKey to suffix with.
-  function migrateToolsRouteKey(storage, suffixedKey) {
-    if (!storage || suffixedKey === key) return;
-    try {
-      if (storage.getItem(suffixedKey)) return;
-      var legacy = storage.getItem(key) || storage.getItem(legacyKey);
-      if (legacy) {
-        storage.setItem(suffixedKey, legacy);
-        storage.removeItem(key);
-        storage.removeItem(legacyKey);
-      }
-    } catch (e) {}
-  }
 
   function boot(routeKey) {
     try {
       var current = window.location.hash;
-      var saved =
-        localStorage.getItem(routeKey) ||
-        localStorage.getItem(key) ||
-        localStorage.getItem(legacyKey) ||
-        "";
+      var saved = localStorage.getItem(routeKey) || "";
       trace("tools-route-boot", {
         current: current || "",
         saved: saved,
@@ -358,10 +337,7 @@
         return r.json();
       })
       .then(function (info) {
-        var projectKey = info && typeof info.projectKey === "string" ? info.projectKey : "";
-        var routeKey = toolsRouteKeyFor(projectKey);
-        if (projectKey) migrateToolsRouteKey(localStorage, routeKey);
-        boot(routeKey);
+        boot(toolsRouteKeyFor(info && typeof info.projectKey === "string" ? info.projectKey : ""));
       })
       .catch(function () {
         boot(key);
@@ -2816,10 +2792,7 @@ window.__bramForgetStaleMarks = function (forgotAtMs) {
 //    something that isn't just the restored text (traced as skipped
 //    "untyped-empty" otherwise). Sends and clears always save.
 // The box used to be emptied at mount by the composerClear ChangeListener;
-// see __bramComposerClearOnTick. The per-project localStorage key (ddafb42)
-// is read once, as this project's migration source, then removed. Every
-// write is traced.
-var __BRAM_MESSAGE_DRAFT_BASE = "bram.worklistMessageDraft";
+// see __bramComposerClearOnTick. Every write is traced.
 var __BRAM_MESSAGE_DRAFT_SS_KEY = "bram.worklistMessageDraft";
 var __bramDraftHydrated = false;
 var __bramDraftHostText = "";
@@ -2888,13 +2861,11 @@ function __bramWriteMessageDraft(value, via) {
   __bramDraftTrace("draft-write", fields);
 }
 
-// Read the host's copy once per pane load. If the host has none, move this
-// project's per-project localStorage draft (if any) over, then drop that key.
+// Read the host's copy once per pane load.
 var __bramDraftHydrateSubscribers = new Set();
 function __bramDraftHydrateDone(text, source) {
   __bramDraftHydrated = true;
   __bramDraftHostText = text;
-  if (source === "migrated") __bramDraftSaveToHost(text);
   if (__bramDraftHeldForHost !== null) {
     var held = __bramDraftHeldForHost;
     __bramDraftHeldForHost = null;
@@ -2912,20 +2883,7 @@ try {
       return r.json();
     })
     .then(function (d) {
-      var text = String((d && d.text) || "");
-      var source = "host";
-      var key = window.__bramProjectScopedKey(__BRAM_MESSAGE_DRAFT_BASE);
-      if (key) {
-        try {
-          var legacy = localStorage.getItem(key) || "";
-          if (!text && legacy) {
-            text = legacy;
-            source = "migrated";
-          }
-          localStorage.removeItem(key);
-        } catch (e) {}
-      }
-      __bramDraftHydrateDone(text, source);
+      __bramDraftHydrateDone(String((d && d.text) || ""), "host");
     })
     .catch(function (e) {
       __bramDraftTrace("draft-hydrate", { source: "error", error: String(e) });

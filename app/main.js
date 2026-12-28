@@ -758,7 +758,6 @@ function savedToolsWidthPct() {
   }
 }
 const TOOLS_ROUTE_KEY = "bram.tools.route";
-const LEGACY_TOOLS_ROUTE_KEY = "xmlui-desktop.tools.route";
 const TOOLS_ROUTE_POLL_MS = 500;
 
 // #279: localStorage is one shared store per machine (tauri://localhost
@@ -770,25 +769,6 @@ const TOOLS_ROUTE_POLL_MS = 500;
 // projectKey; keep the two formulas in sync.
 const toolsRouteKeyFor = (projectKey) =>
   projectKey ? TOOLS_ROUTE_KEY + ":" + projectKey : TOOLS_ROUTE_KEY;
-
-// One-shot migration: the first project to read after upgrade inherits
-// whatever was in the old unsuffixed/legacy keys, then those keys are
-// removed so no later project can inherit them again. No-op when there's
-// no projectKey to suffix with (suffixedKey === TOOLS_ROUTE_KEY) — that
-// case keeps the pre-#279 plain-key behavior untouched.
-const migrateToolsRouteKey = (storage, suffixedKey) => {
-  if (!storage || suffixedKey === TOOLS_ROUTE_KEY) return;
-  try {
-    if (storage.getItem(suffixedKey)) return;
-    const legacy =
-      storage.getItem(TOOLS_ROUTE_KEY) || storage.getItem(LEGACY_TOOLS_ROUTE_KEY);
-    if (legacy) {
-      storage.setItem(suffixedKey, legacy);
-      storage.removeItem(TOOLS_ROUTE_KEY);
-      storage.removeItem(LEGACY_TOOLS_ROUTE_KEY);
-    }
-  } catch {}
-};
 
 const logShellEvent = (payload) => {
   try {
@@ -1943,8 +1923,7 @@ listen("pty-send-sent", (e) => {
   // #279: default to the unsuffixed key so a projectKey fetch failure
   // (or a project with no root, e.g. is_source_repo edge cases) falls
   // back to the pre-#279 shared-key behavior rather than breaking
-  // startup — readSavedToolsHash still falls further back to
-  // TOOLS_ROUTE_KEY/LEGACY_TOOLS_ROUTE_KEY below regardless.
+  // startup.
   let toolsRouteKey = TOOLS_ROUTE_KEY;
   try {
     const [rightSrc, toolsSrc, appInfo] = await Promise.all([
@@ -1968,7 +1947,6 @@ listen("pty-send-sent", (e) => {
     window.__bramProjectKey = projectKey;
     if (projectKey) {
       toolsRouteKey = toolsRouteKeyFor(projectKey);
-      migrateToolsRouteKey(localStorage, toolsRouteKey);
     }
   } catch (e) {
     console.error("get_*_pane_url failed", e);
@@ -1990,11 +1968,7 @@ listen("pty-send-sent", (e) => {
   };
   const readSavedToolsHash = () => {
     try {
-      const saved =
-        localStorage.getItem(toolsRouteKey) ||
-        localStorage.getItem(TOOLS_ROUTE_KEY) ||
-        localStorage.getItem(LEGACY_TOOLS_ROUTE_KEY) ||
-        "";
+      const saved = localStorage.getItem(toolsRouteKey) || "";
       const route = saved.startsWith("#/") ? saved : "";
       logShellEvent({
         kind: "tools-route-read",

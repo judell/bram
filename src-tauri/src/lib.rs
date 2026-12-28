@@ -66345,9 +66345,29 @@ fn codex_agents_block_current<R: tauri::Runtime>(
     };
     // Legacy marker presence-only counts as stale: next Refresh will
     // swap it for the new marker via replace_or_append_managed_block.
-    extract_marker_block(&disk, ENHANCE_MARKER_START, ENHANCE_MARKER_END)
-        .map(|slice| slice == expected)
-        .unwrap_or(false)
+    marker_block_is(&disk, &expected)
+}
+
+// Whether `disk` holds exactly this Bram block. Line endings don't count: a
+// Windows checkout (core.autocrlf) rewrites a tracked file with CRLF.
+fn marker_block_is(disk: &str, expected: &str) -> bool {
+    let disk = disk.replace("\r\n", "\n");
+    extract_marker_block(&disk, ENHANCE_MARKER_START, ENHANCE_MARKER_END) == Some(expected)
+}
+
+#[cfg(test)]
+mod marker_block_tests {
+    #[test]
+    fn a_crlf_checkout_holds_the_same_block() {
+        let block = "<!-- bram:start -->\n@a.md\n<!-- bram:end -->";
+        let file = format!("# Mine\n\n{block}\n\nMore\n");
+        assert!(super::marker_block_is(&file, block));
+        assert!(super::marker_block_is(&file.replace('\n', "\r\n"), block));
+        assert!(!super::marker_block_is(
+            &file.replace("a.md", "b.md"),
+            block
+        ));
+    }
 }
 
 // issue-303: what the seeded files on disk look like. Every check really runs
@@ -84946,8 +84966,7 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
                 "{}\n@{}\n{}",
                 ENHANCE_MARKER_START, ENHANCE_SIDECAR_REL, ENHANCE_MARKER_END
             );
-            extract_marker_block(disk, ENHANCE_MARKER_START, ENHANCE_MARKER_END)
-                == Some(expected.as_str())
+            marker_block_is(disk, &expected)
         },
     ));
 

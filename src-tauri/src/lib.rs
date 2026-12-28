@@ -64884,7 +64884,10 @@ fn settings_event_hook_current(
 // where it does not fire, `.*` is the measured fallback (the user-global
 // catalog hook registered under `.*` holds 70,511 records including MCP tool
 // calls, so a non-literal matcher demonstrably fires there).
-const CLAUDE_GUARD_MATCHERS: [&str; 4] = ["Write", "Edit", "Bash", "mcp__.*"];
+//
+// `NotebookEdit` is Claude's third file-editing tool and was missing the same
+// way: no matcher, and no branch in the policy.
+const CLAUDE_GUARD_MATCHERS: [&str; 5] = ["Write", "Edit", "NotebookEdit", "Bash", "mcp__.*"];
 
 // issue-415: which of CLAUDE_GUARD_MATCHERS carry the guard command,
 // and which other matchers do (legacy "Write|Edit", or none at all), so the
@@ -100828,7 +100831,7 @@ mod guard_selftest_tests {
             {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "other"}]}
         ]}});
         let (missing, extra) = guard_matcher_report(&settings, cmd);
-        assert_eq!(missing, vec!["Bash".to_string()]);
+        assert_eq!(missing, vec!["NotebookEdit", "Bash"]);
         assert_eq!(extra, vec!["Write|Edit".to_string()]);
     }
 

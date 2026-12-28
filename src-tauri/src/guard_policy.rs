@@ -4459,7 +4459,7 @@ fn claude_decision_inner(caller: &str, payload: &Value) -> ShadowVerdict {
     if tool_name.starts_with("mcp__") {
         return mcp_branch(caller, payload, &tool_name);
     }
-    if tool_name != "Write" && tool_name != "Edit" {
+    if !matches!(tool_name.as_str(), "Write" | "Edit" | "NotebookEdit") {
         return allow("no-trace:not-write-edit", "-");
     }
     write_edit_branch(caller, payload, &tool_name)
@@ -4854,7 +4854,11 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
 
 fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
     let ti = tool_input(payload);
-    let fp = ti.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+    let fp = ti
+        .get("file_path")
+        .or_else(|| ti.get("notebook_path"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
     if fp.is_empty() {
         return allow("no-trace:no-file-path", "-");
     }
@@ -11462,6 +11466,25 @@ mod guard_gap_tests {
             let v = decide(provider, &root, "mcp__fs__write_file", input);
             assert_eq!(v.decision, "allow", "{provider}: {}", v.message);
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_notebook_edit_needs_coverage_like_any_edit() {
+        let root = project("notebook");
+        let edit = |rel: &str| {
+            let input =
+                json!({"notebook_path": root.join(rel).to_string_lossy(), "new_source": "x"});
+            decide("claude-rs", &root, "NotebookEdit", input)
+        };
+        let v = edit("app/n.ipynb");
+        assert_eq!(v.decision, "deny");
+        assert!(v.message.contains("app/n.ipynb"), "{}", v.message);
+        board(
+            &root,
+            json!([{"id": "i1", "status": "proposed", "files": ["app/n.ipynb"]}]),
+        );
+        assert_eq!(edit("app/n.ipynb").decision, "allow");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

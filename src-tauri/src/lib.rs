@@ -18633,6 +18633,23 @@ fn git_log_recent<R: tauri::Runtime>(app: &AppHandle<R>, count: usize) -> Result
     serde_json::to_vec(&commits).map_err(|e| e.to_string())
 }
 
+// Keep a value the pane or a poll reads back by key (`get_extra`) beside the
+// index. Its content is empty, so it never matches a text query.
+fn put_cached_extra(conn: &rusqlite::Connection, kind: &str, key: &str, extra: &str) {
+    let row = search_index::IndexRow {
+        kind: kind.to_string(),
+        source: String::new(),
+        date: String::new(),
+        link: String::new(),
+        content: String::new(),
+        intent: String::new(),
+        file: key.to_string(),
+        tool_ids: None,
+        extra: extra.to_string(),
+    };
+    let _ = search_index::index_doc(conn, &row, 0, 0);
+}
+
 // Cache-first: serve the commit list from the search index's stored
 // `commits:list` extra blob (written by the background indexer, see
 // run_commit_index_pass), truncated to `count`. The `pushed` flag is dynamic
@@ -18653,18 +18670,7 @@ fn rebuild_commits_list_cache<R: tauri::Runtime>(app: &AppHandle<R>, conn: &rusq
             if extra.is_empty() {
                 return;
             }
-            let list_row = search_index::IndexRow {
-                kind: "commit-list".to_string(),
-                source: String::new(),
-                date: String::new(),
-                link: String::new(),
-                content: String::new(), // empty: never matches FTS text queries
-                intent: String::new(),
-                file: "commits:list".to_string(),
-                tool_ids: None,
-                extra,
-            };
-            let _ = search_index::index_doc(conn, &list_row, 0, 0);
+            put_cached_extra(conn, "commit-list", "commits:list", &extra);
         }
         // issue-242: a git_log_recent failure (its shortstat + gh-login
         // resolution can hiccup) used to silently `return`, leaving the old
@@ -19682,18 +19688,7 @@ fn cache_issues_list_row(conn: &rusqlite::Connection, list_json: &str) -> &'stat
             return "empty-contradiction";
         }
     }
-    let list_row = search_index::IndexRow {
-        kind: "issue-list".to_string(),
-        source: String::new(),
-        date: String::new(),
-        link: String::new(),
-        content: String::new(), // empty: never matches FTS text queries
-        intent: String::new(),
-        file: "issues:list".to_string(),
-        tool_ids: None,
-        extra: list_json.to_string(),
-    };
-    let _ = search_index::index_doc(conn, &list_row, 0, 0);
+    put_cached_extra(conn, "issue-list", "issues:list", list_json);
     set_issues_list_stale(conn, false);
     "cached"
 }
@@ -19703,22 +19698,12 @@ fn cache_issues_list_row(conn: &rusqlite::Connection, list_json: &str) -> &'stat
 // per-issue doc changed. Bounds #235's staleness window to one indexer cycle
 // instead of "until the next issue activity".
 fn set_issues_list_stale(conn: &rusqlite::Connection, stale: bool) {
-    let row = search_index::IndexRow {
-        kind: "issue-list-stale".to_string(),
-        source: String::new(),
-        date: String::new(),
-        link: String::new(),
-        content: String::new(),
-        intent: String::new(),
-        file: "issues:list:stale".to_string(),
-        tool_ids: None,
-        extra: if stale {
-            "1".to_string()
-        } else {
-            String::new()
-        },
-    };
-    let _ = search_index::index_doc(conn, &row, 0, 0);
+    put_cached_extra(
+        conn,
+        "issue-list-stale",
+        "issues:list:stale",
+        if stale { "1" } else { "" },
+    );
 }
 
 fn issues_list_stale(conn: &rusqlite::Connection) -> bool {
@@ -19752,18 +19737,12 @@ fn read_issue_poll_state(conn: &rusqlite::Connection) -> IssuePollState {
 }
 
 fn write_issue_poll_state(conn: &rusqlite::Connection, state: &IssuePollState) {
-    let row = search_index::IndexRow {
-        kind: "issue-poll-state".to_string(),
-        source: String::new(),
-        date: String::new(),
-        link: String::new(),
-        content: String::new(),
-        intent: String::new(),
-        file: "issues:poll".to_string(),
-        tool_ids: None,
-        extra: serde_json::to_string(state).unwrap_or_default(),
-    };
-    let _ = search_index::index_doc(conn, &row, 0, 0);
+    put_cached_extra(
+        conn,
+        "issue-poll-state",
+        "issues:poll",
+        &serde_json::to_string(state).unwrap_or_default(),
+    );
 }
 
 // Whether this pass may take the incremental path. Pure, for tests.
@@ -21857,18 +21836,12 @@ fn history_item_ids_map_cached<R: tauri::Runtime>(
     let records = read_history_records_from(dir, floor);
     let new_watermark = merge_history_item_ids(&mut map, watermark, &records);
     if new_watermark != watermark || watermark == 0 {
-        let row = search_index::IndexRow {
-            kind: "commit-history-map".to_string(),
-            source: String::new(),
-            date: String::new(),
-            link: String::new(),
-            content: String::new(), // empty: never matches FTS text queries
-            intent: String::new(),
-            file: HISTORY_ITEM_IDS_KEY.to_string(),
-            tool_ids: None,
-            extra: serde_json::json!({ "watermark": new_watermark, "map": map }).to_string(),
-        };
-        let _ = search_index::index_doc(&conn, &row, 0, 0);
+        put_cached_extra(
+            &conn,
+            "commit-history-map",
+            HISTORY_ITEM_IDS_KEY,
+            &serde_json::json!({ "watermark": new_watermark, "map": map }).to_string(),
+        );
     }
     Some(map)
 }
@@ -44010,13 +43983,41 @@ fn search_index_current_total<R: tauri::Runtime>(app: &AppHandle<R>) -> i64 {
     }
 }
 
+// What a pass reports: the footer's count and its trace line.
+trait IndexScan {
+    fn indexed(&self) -> usize;
+    fn scan_line(self, bucket: &str, ms: u128) -> String;
+}
+
+impl IndexScan for IndexPassOutcome {
+    fn indexed(&self) -> usize {
+        self.indexed
+    }
+    fn scan_line(self, bucket: &str, ms: u128) -> String {
+        format!(
+            "op=scan bucket={} files={} indexed={} skipped={} rows={} redacted={} ms={}",
+            bucket, self.seen, self.indexed, self.skipped, self.rows, self.redacted, ms
+        )
+    }
+}
+
+impl IndexScan for SessionIndexPassStats {
+    fn indexed(&self) -> usize {
+        self.indexed
+    }
+    fn scan_line(self, bucket: &str, ms: u128) -> String {
+        format_session_index_scan(bucket, self, ms)
+    }
+}
+
 // Returns the pass's `indexed` count (0 on error) and traces the scan when
 // tracing is enabled. The count feeds the footer indexing status, so the pass
 // runs regardless of `bram_trace_enabled()`.
-fn run_and_trace_index_pass<R, F>(app: &AppHandle<R>, bucket: &str, pass: F) -> usize
+fn run_and_trace_index_pass<R, O, F>(app: &AppHandle<R>, bucket: &str, pass: F) -> usize
 where
     R: tauri::Runtime,
-    F: Fn(&AppHandle<R>) -> Result<IndexPassOutcome, String>,
+    O: IndexScan,
+    F: Fn(&AppHandle<R>) -> Result<O, String>,
 {
     let started = std::time::Instant::now();
     let result = pass(app);
@@ -44027,7 +44028,7 @@ where
         search_index_set_progress(app, None);
     }
     let indexed = match &result {
-        Ok(o) => o.indexed,
+        Ok(o) => o.indexed(),
         Err(_) => 0,
     };
     if bram_trace_enabled() {
@@ -44035,53 +44036,7 @@ where
             Ok(o) => append_bram_trace_line(
                 app,
                 "search-index",
-                &format!(
-                    "op=scan bucket={} files={} indexed={} skipped={} rows={} \
-                     redacted={} ms={}",
-                    bucket,
-                    o.seen,
-                    o.indexed,
-                    o.skipped,
-                    o.rows,
-                    o.redacted,
-                    started.elapsed().as_millis()
-                ),
-            ),
-            Err(e) => append_bram_trace_line(
-                app,
-                "search-index",
-                &format!("op=scan-error bucket={} detail={}", bucket, e),
-            ),
-        }
-    }
-    indexed
-}
-
-/// Session passes expose the same aggregate scan fields as the other buckets,
-/// plus their discovery, change-gate, extraction, and SQLite phases.
-fn run_and_trace_session_index_pass<R, F>(app: &AppHandle<R>, bucket: &str, pass: F) -> usize
-where
-    R: tauri::Runtime,
-    F: Fn(&AppHandle<R>) -> Result<SessionIndexPassStats, String>,
-{
-    let started = std::time::Instant::now();
-    let result = pass(app);
-    // Safety net mirroring run_and_trace_index_pass's: a session pass that
-    // errored out mid-backfill must not leave the footer showing stale
-    // progress forever (index-rebuild-reports-its-progress).
-    if search_index_status_snapshot().progress.is_some() {
-        search_index_set_progress(app, None);
-    }
-    let indexed = match &result {
-        Ok(stats) => stats.indexed,
-        Err(_) => 0,
-    };
-    if bram_trace_enabled() {
-        match result {
-            Ok(stats) => append_bram_trace_line(
-                app,
-                "search-index",
-                &format_session_index_scan(bucket, stats, started.elapsed().as_millis()),
+                &o.scan_line(bucket, started.elapsed().as_millis()),
             ),
             Err(e) => append_bram_trace_line(
                 app,
@@ -44317,12 +44272,12 @@ fn run_session_intent_refresh<R: tauri::Runtime>(app: &AppHandle<R>) -> usize {
     }
     let claude_paths: HashSet<String> = paths.difference(&codex_paths).cloned().collect();
     if refresh.all_sessions || !claude_paths.is_empty() {
-        indexed += run_and_trace_session_index_pass(app, "claude-intent", |app| {
+        indexed += run_and_trace_index_pass(app, "claude-intent", |app| {
             run_search_index_pass_filtered(app, Some(&claude_paths), refresh.all_sessions, false)
         });
     }
     if refresh.all_sessions || !codex_paths.is_empty() {
-        indexed += run_and_trace_session_index_pass(app, "codex-intent", |app| {
+        indexed += run_and_trace_index_pass(app, "codex-intent", |app| {
             run_codex_search_index_pass_filtered(
                 app,
                 Some(&codex_paths),
@@ -44357,8 +44312,8 @@ fn run_index_buckets<R: tauri::Runtime>(
     for bucket in buckets {
         match bucket {
             IndexBucket::Sessions => {
-                let n = run_and_trace_session_index_pass(app, "claude", run_search_index_pass)
-                    + run_and_trace_session_index_pass(app, "codex", run_codex_search_index_pass);
+                let n = run_and_trace_index_pass(app, "claude", run_search_index_pass)
+                    + run_and_trace_index_pass(app, "codex", run_codex_search_index_pass);
                 // Reconcile deletions (Claude's 30-day sweep etc.) whether or not
                 // any file was (re)indexed this pass — a deletion changes no
                 // surviving file's change-token, so n won't reflect it.

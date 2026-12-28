@@ -38428,23 +38428,6 @@ fn discover_codex_sessions<R: tauri::Runtime>(
     Ok(sessions)
 }
 
-fn choose_session_provider(
-    preferred: Option<SessionProvider>,
-    claude: &[SessionRecord],
-    codex: &[SessionRecord],
-) -> SessionProvider {
-    if let Some(provider) = preferred {
-        return provider;
-    }
-    match (codex.first(), claude.first()) {
-        (Some(codex_latest), Some(claude_latest)) if codex_latest.mtime >= claude_latest.mtime => {
-            SessionProvider::Codex
-        }
-        (Some(_), None) => SessionProvider::Codex,
-        _ => SessionProvider::Claude,
-    }
-}
-
 // --- opencode-sessions-browser ----------------------------------------------
 // OpenCode keeps sessions in SQLite (session_v2, session_message), not in
 // transcript files. Each of this project's top-level sessions is exported,
@@ -41910,24 +41893,14 @@ fn sessions_for_provider<R: tauri::Runtime>(
     preferred: Option<SessionProvider>,
     limit: Option<usize>,
 ) -> Result<(SessionProvider, Vec<SessionRecord>), String> {
-    let preferred = preferred.or_else(|| current_provider(app));
-    if let Some(provider) = preferred {
-        let sessions = match provider {
-            SessionProvider::Claude => discover_claude_sessions(app, limit)?,
-            SessionProvider::Codex => discover_codex_sessions(app, limit)?,
-            SessionProvider::Opencode => discover_opencode_sessions(app, limit)?,
-            SessionProvider::Antigravity => discover_antigravity_sessions(app, limit)?,
-        };
-        return Ok((provider, sessions));
-    }
-    let claude = discover_claude_sessions(app, None)?;
-    let codex = discover_codex_sessions(app, None)?;
-    let provider = choose_session_provider(preferred, &claude, &codex);
+    let provider = preferred
+        .or_else(|| current_provider(app))
+        .unwrap_or_else(|| freshest_session_provider(app));
     let sessions = match provider {
-        SessionProvider::Claude => claude,
-        SessionProvider::Codex => codex,
-        SessionProvider::Opencode => Vec::new(),
-        SessionProvider::Antigravity => discover_antigravity_sessions(app, None)?,
+        SessionProvider::Claude => discover_claude_sessions(app, limit)?,
+        SessionProvider::Codex => discover_codex_sessions(app, limit)?,
+        SessionProvider::Opencode => discover_opencode_sessions(app, limit)?,
+        SessionProvider::Antigravity => discover_antigravity_sessions(app, limit)?,
     };
     Ok((provider, sessions))
 }
@@ -41982,14 +41955,9 @@ fn session_meta<R: tauri::Runtime>(
     app: &AppHandle<R>,
     preferred: Option<SessionProvider>,
 ) -> Result<SessionsMeta, String> {
-    let preferred = preferred.or_else(|| current_provider(app));
-    let provider = if let Some(provider) = preferred {
-        provider
-    } else {
-        let claude = discover_claude_sessions(app, Some(1))?;
-        let codex = discover_codex_sessions(app, Some(1))?;
-        choose_session_provider(None, &claude, &codex)
-    };
+    let provider = preferred
+        .or_else(|| current_provider(app))
+        .unwrap_or_else(|| freshest_session_provider(app));
     let count = match provider {
         SessionProvider::Claude => count_claude_sessions(app)?,
         SessionProvider::Codex => count_codex_sessions(app)?,
@@ -50649,28 +50617,65 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
 // the hint is sticky and lags when activity flips between providers,
 // causing routes that need live terminal-adjacent state to walk the
 // wrong (often empty) session for several refetch cycles.
-fn freshest_session_path<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> Result<Option<std::path::PathBuf>, String> {
-    let mut best: Option<(std::path::PathBuf, std::time::SystemTime)> = None;
-    for path_opt in [
-        latest_claude_session_path(app)?,
-        latest_codex_session_path(app)?,
-    ] {
-        let Some(path) = path_opt else { continue };
-        let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) else {
-            continue;
+fn freshest_session<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<(SessionProvider, PathBuf)> {
+    newest_modified(STARTUP_AGENTS.into_iter().filter_map(|provider| {
+        let path = latest_session_path_for_provider(app, provider).ok()??;
+        Some((provider, path))
+    }))
+}
+
+// OpenCode's and Antigravity's paths are Bram's exports, which carry their
+// session's own time, so the four compare fairly.
+fn newest_modified(
+    sessions: impl Iterator<Item = (SessionProvider, PathBuf)>,
+) -> Option<(SessionProvider, PathBuf)> {
+    sessions
+        .filter_map(|s| Some((std::fs::metadata(&s.1).ok()?.modified().ok()?, s)))
+        .max_by_key(|(mtime, _)| *mtime)
+        .map(|(_, s)| s)
+}
+
+// Whose sessions to show while no agent is recorded: Claude's when no agent
+// has any.
+fn freshest_session_provider<R: tauri::Runtime>(app: &AppHandle<R>) -> SessionProvider {
+    freshest_session(app).map_or(SessionProvider::Claude, |(provider, _)| provider)
+}
+
+#[cfg(test)]
+mod freshest_session_tests {
+    use super::{newest_modified, SessionProvider::*};
+
+    #[test]
+    fn any_agents_newest_session_can_win() {
+        let dir = std::env::temp_dir().join(format!("bram-freshest-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let session = |name: &str, secs: u64| {
+            let path = dir.join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+                .unwrap();
+            path
         };
-        if best.as_ref().map(|(_, t)| mtime > *t).unwrap_or(true) {
-            best = Some((path, mtime));
-        }
+        let all = [
+            (Claude, session("c", 10)),
+            (Codex, session("x", 20)),
+            (Opencode, session("o", 40)),
+            (Antigravity, session("a", 30)),
+            (Claude, dir.join("gone")),
+        ];
+        let newest = |n: &[(super::SessionProvider, std::path::PathBuf)]| {
+            newest_modified(n.iter().cloned()).map(|(p, _)| p)
+        };
+        assert_eq!(newest(&all), Some(Opencode));
+        assert_eq!(newest(&all[3..]), Some(Antigravity));
+        assert_eq!(newest(&all[4..]), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
-    Ok(best.map(|(p, _)| p))
 }
 
 // The ACTIVE agent's latest session, falling back to freshest-across-
 // providers only when no provider hint exists. Every reader of "the
-// live session" must use this rather than freshest_session_path:
+// live session" must use this rather than freshest_session:
 // after an agent switch the OTHER provider's file is often the
 // freshest, which locked the Transcript (and the send ledger's
 // landing checks) onto the wrong provider's session (2026-07-03).
@@ -50681,7 +50686,7 @@ fn active_session_path<R: tauri::Runtime>(
         // None when this agent hasn't written a session here yet: another
         // agent's file is not its session.
         Some(provider) => latest_session_path_for_provider(app, provider),
-        None => freshest_session_path(app),
+        None => Ok(freshest_session(app).map(|(_, path)| path)),
     }
 }
 

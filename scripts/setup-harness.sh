@@ -269,13 +269,8 @@ launch_refused() {
 # A refused launch starts and writes nothing: no Setup files, no startup
 # scaffold, no agent.
 assert_refused() {
-  local dir="$1" kind="$2" got p written=""
-  got="$(status_field projectFolder.kind)"
-  if [ "$got" = "$kind" ]; then
-    ok "projectFolder.kind is $kind"
-  else
-    bad "projectFolder.kind is $kind" "got: $got"
-  fi
+  local dir="$1" kind="$2" p written=""
+  assert_field projectFolder.kind "$kind"
   if grep -q "op=autostart-held reason=$kind" "$WORK_ROOT/$SCENARIO.log"; then
     ok "autostart held ($kind)"
   else
@@ -575,7 +570,6 @@ scenario_nogit_undecided() {
   # (Jon, 2026-11-22); every scenario still asserts, pictured or not.
   snap wake "A plain folder, first wake: the chooser at the top of the Transcript (the Workflow card offers to create a repo), the undecided greeting, nothing seeded."
   assert_undecided_wake "$dir"
-  shutdown_bram
 }
 
 scenario_nogit_freestyle() {
@@ -602,7 +596,6 @@ scenario_nogit_freestyle() {
   assert_field mode freestyle
   assert_trace "$dir" "\[auto-setup\] op=skip reason=freestyle" "second launch skips Setup: freestyle"
   assert_nothing_seeded "$dir"
-  shutdown_bram
 }
 
 scenario_nogit_workflow() {
@@ -644,7 +637,6 @@ scenario_nogit_workflow() {
   # -uall: without it git folds the untracked folder to `?? .claude/commands/`.
   check "a user file under .claude stays visible" test "$(git -C "$dir" status --porcelain -uall -- .claude)" = "?? .claude/commands/probe.md"
   assert_idempotent "$dir"
-  shutdown_bram
 }
 
 scenario_subfolder() {
@@ -669,7 +661,6 @@ scenario_subfolder() {
     [ -e "$repo/$p" ] && written="$written $p"
   done
   if [ -z "$written" ]; then ok "nothing written at the repo root"; else bad "nothing written at the repo root" "found:$written"; fi
-  shutdown_bram
 }
 
 scenario_pristine_git() {
@@ -704,7 +695,6 @@ scenario_pristine_git() {
   check "orientation template seeded" test -f "$dir/.claude/bram-reference/orientation-template/architecture/01-system.mmd"
   check "template copied unstamped" bash -c "! head -c 11 '$dir/.claude/bram-reference/orientation-template/arch.js' | grep -q 'bram v'"
   assert_idempotent "$dir"
-  shutdown_bram
 }
 
 scenario_already_setup() {
@@ -732,7 +722,6 @@ scenario_already_setup() {
   # without being asked.
   assert_field mode workflow "marker with no record resolves to workflow"
   assert_recorded_mode "$dir" none
-  shutdown_bram
 }
 
 # issue-469-retire-resources: the held start. When the startup move can't run
@@ -747,9 +736,10 @@ tree_sum() { (cd "$1" && find . -type f -exec shasum {} + | sort | shasum); }
 
 # A repo whose resources/ holds a live Bram board. Git ignores resources/, so
 # nothing there is tracked. With "mixed", a file that isn't Bram's sits beside
-# the board, so the move needs the user's answer.
+# the board, so the move needs the user's answer. With "foreign", another
+# tool's .bram/ (three index files, no Bram marker) sits beside resources/.
 legacy_board_project() {
-  local dir="$1" shape="$2"
+  local dir="$1" shape="$2" i
   mkdir -p "$dir/resources/worklist-drafts"
   git -C "$dir" init -q
   printf '# scratch\n' > "$dir/README.md"
@@ -757,17 +747,20 @@ legacy_board_project() {
   printf '{"description":"live","items":[{"id":"live-item","status":"proposed","files":["README.md"]},{"id":"second-item","status":"proposed","files":["README.md"]}],"version":3}\n' > "$dir/resources/worklist.json"
   printf '# Before\n\nx\n\n# After\n\ny\n' > "$dir/resources/worklist-drafts/live-item.md"
   [ "$shape" = "mixed" ] && printf 'png\n' > "$dir/resources/logo.png"
+  if [ "$shape" = "foreign" ]; then
+    mkdir "$dir/.bram"
+    printf '.bram/\n' >> "$dir/.gitignore"
+    for i in 1 2 3; do printf '{"index":%s}\n' "$i" > "$dir/.bram/index-$i.json"; done
+  fi
   git -C "$dir" add -A
   git -C "$dir" -c user.email=h@h -c user.name=harness commit -qm init
 }
 
 # What every held start must show, whatever the obstacle.
 assert_held() {
-  local dir="$1" obstacle="$2" before_res="$3" got p written=""
-  got="$(status_field projectFolder.kind)"
-  if [ "$got" = "state-held" ]; then ok "projectFolder.kind is state-held"; else bad "projectFolder.kind is state-held" "got: $got"; fi
-  got="$(status_field projectFolder.obstacle)"
-  if [ "$got" = "$obstacle" ]; then ok "obstacle is $obstacle"; else bad "obstacle is $obstacle" "got: $got"; fi
+  local dir="$1" obstacle="$2" before_res="$3" p written=""
+  assert_field projectFolder.kind state-held
+  assert_field projectFolder.obstacle "$obstacle"
   if grep -q "op=autostart-held reason=state-held obstacle=$obstacle" "$WORK_ROOT/$SCENARIO.log"; then
     ok "autostart held (state-held)"
   else
@@ -819,9 +812,7 @@ scenario_held_mixed() {
   # The pane reads the held board from resources/.
   local items; items="$(api __worklist | jq -r '[.items[].id] | join(",")')"
   if [ "$items" = "live-item,second-item" ]; then ok "the held board reads from resources/"; else bad "the held board reads from resources/" "got: $items"; fi
-  local offer; offer="$(status_field projectFolder.retry.needsChoice)"
-  if [ "$offer" = "true" ]; then ok "retry asks for the move answer"; else bad "retry asks for the move answer" "got: $offer"; fi
-  shutdown_bram
+  assert_field projectFolder.retry.needsChoice true "retry asks for the move answer"
 }
 
 scenario_plain_legacy_moves() {
@@ -833,9 +824,7 @@ scenario_plain_legacy_moves() {
   check ".bram/ carries .migrated-from" test -f "$dir/.bram/.migrated-from"
   check "board moved into .bram/" grep -q live-item "$dir/.bram/worklist.json"
   assert_trace "$dir" "\[state-migrate\] op=moved" "traces op=moved"
-  local got; got="$(status_field projectFolder.kind)"
-  if [ "$got" = "ok" ]; then ok "projectFolder.kind is ok"; else bad "projectFolder.kind is ok" "got: $got"; fi
-  shutdown_bram
+  assert_field projectFolder.kind ok
 }
 
 # judell/bram#469 (Andrew's CodeExam): a `.bram/` of another tool's index files,
@@ -844,19 +833,6 @@ scenario_plain_legacy_moves() {
 # Bram neither runs on resources/ nor writes into `.bram/`. The variant
 # "damaged" is the state 0.8.5 and 0.8.6 left behind: Bram's own files already
 # written into the unmarked folder; they are left alone, not adopted.
-foreign_dot_bram_project() {
-  local dir="$1" i
-  mkdir -p "$dir/resources/worklist-drafts" "$dir/.bram"
-  git -C "$dir" init -q
-  printf '# scratch\n' > "$dir/README.md"
-  printf 'resources/\n.bram/\n' > "$dir/.gitignore"
-  printf '{"description":"live","items":[{"id":"live-item","status":"proposed","files":["README.md"]},{"id":"second-item","status":"proposed","files":["README.md"]}],"version":3}\n' > "$dir/resources/worklist.json"
-  printf '# Before\n\nx\n\n# After\n\ny\n' > "$dir/resources/worklist-drafts/live-item.md"
-  for i in 1 2 3; do printf '{"index":%s}\n' "$i" > "$dir/.bram/index-$i.json"; done
-  git -C "$dir" add -A
-  git -C "$dir" -c user.email=h@h -c user.name=harness commit -qm init
-}
-
 assert_foreign_dot_bram() {
   local dir="$1" before="$2" before_res="$3"
   assert_held "$dir" foreign-dot-bram "$before_res"
@@ -868,18 +844,17 @@ assert_foreign_dot_bram() {
 
 scenario_foreign_dot_bram() {
   local dir="$WORK_ROOT/foreign_dot_bram"; mkdir -p "$dir"
-  foreign_dot_bram_project "$dir"
+  legacy_board_project "$dir" foreign
   local before before_res
   before="$(tree_sum "$dir/.bram")"; before_res="$(tree_sum "$dir/resources")"
   launch_refused "$dir" || return
   snap held "Another tool's .bram/ with no Bram marker: the start holds (foreign-dot-bram) and writes nothing."
   assert_foreign_dot_bram "$dir" "$before" "$before_res"
-  shutdown_bram
 }
 
 scenario_foreign_dot_bram_damaged() {
   local dir="$WORK_ROOT/foreign_dot_bram_damaged"; mkdir -p "$dir"
-  foreign_dot_bram_project "$dir"
+  legacy_board_project "$dir" foreign
   # What 0.8.5/0.8.6 wrote into the unmarked folder.
   printf '{"description":"","items":[],"version":1}\n' > "$dir/.bram/worklist.json"
   printf '{}\n' > "$dir/.bram/.worklist-authorization.json"
@@ -890,7 +865,6 @@ scenario_foreign_dot_bram_damaged() {
   launch_refused "$dir" || return
   # The damaged folder must not have gained, lost or changed a file.
   assert_foreign_dot_bram "$dir" "$before" "$before_res"
-  shutdown_bram
 }
 
 # judell/bram#522: Bram's own `.bram/` from an older version, no marker: a live
@@ -920,7 +894,6 @@ scenario_unmarked_bram() {
   u="$(api __state-dir/plan | jq -r '.unmarkedBram')"
   f="$(api __state-dir/plan | jq -r '.foreignDotBram')"
   if [ "$u" = "true" ] && [ "$f" = "false" ]; then ok "state-dir plan reports unmarkedBram, not foreignDotBram"; else bad "state-dir plan reports unmarkedBram, not foreignDotBram" "got: $u / $f"; fi
-  shutdown_bram
 }
 
 scenario_stale_instructions() {
@@ -939,13 +912,7 @@ scenario_stale_instructions() {
   assert_field claudeNeedsSetup true
   assert_field claudeDocsCurrent false
   assert_field menuHookRegistered true
-  local reasons; reasons="$(api __enhance/status | jq -c '.setupReasons')"
-  if [ "$reasons" = '["claude-instructions-stale"]' ]; then
-    ok "setupReasons names stale instructions only"
-  else
-    bad "setupReasons names stale instructions only" "got: $reasons"
-  fi
-  shutdown_bram
+  assert_field 'setupReasons|tojson' '["claude-instructions-stale"]' "stale instructions only"
 }
 
 scenario_antigravity_reasons() {
@@ -961,12 +928,7 @@ scenario_antigravity_reasons() {
   assert_field activeProvider antigravity
   assert_field antigravityNeedsSetup false
   assert_field providerNeedsSetup false
-  local reasons; reasons="$(api __enhance/status | jq -c '.setupReasons')"
-  if [ "$reasons" = '[]' ]; then
-    ok "setupReasons empty when Antigravity setup is current"
-  else
-    bad "setupReasons empty when Antigravity setup is current" "got: $reasons"
-  fi
+  assert_field 'setupReasons|tojson' '[]' "empty when Antigravity setup is current"
   jq 'del(.["bram-worklist-guard"])' "$dir/.agents/hooks.json" > "$dir/.agents/hooks.json.tmp" \
     && mv "$dir/.agents/hooks.json.tmp" "$dir/.agents/hooks.json"
   sleep 1
@@ -974,25 +936,14 @@ scenario_antigravity_reasons() {
   assert_field antigravityNeedsSetup true
   assert_field providerNeedsSetup true
   assert_field antigravityHooks missing
-  reasons="$(api __enhance/status | jq -c '.setupReasons')"
-  if [ "$reasons" = '["antigravity-hook-missing"]' ]; then
-    ok "setupReasons names missing Antigravity hook group"
-  else
-    bad "setupReasons names missing Antigravity hook group" "got: $reasons"
-  fi
+  assert_field 'setupReasons|tojson' '["antigravity-hook-missing"]' "missing Antigravity hook group"
   rm -f "$dir/.agents/rules/bram-conventions-1.md"
   sleep 1
   assert_field antigravityRulesCurrent false
-  reasons="$(api __enhance/status | jq -c '.setupReasons')"
-  if [ "$reasons" = '["antigravity-hook-missing","antigravity-rules-stale"]' ]; then
-    ok "setupReasons names missing hook group and stale rules"
-  else
-    bad "setupReasons names missing hook group and stale rules" "got: $reasons"
-  fi
+  assert_field 'setupReasons|tojson' '["antigravity-hook-missing","antigravity-rules-stale"]' "missing hook group and stale rules"
   run_setup; sleep 1
   assert_field antigravityNeedsSetup false
   assert_field providerNeedsSetup false
-  shutdown_bram
 }
 
 scenario_nested() {
@@ -1021,7 +972,6 @@ scenario_nested() {
   else
     ok "nested launch not seeded"
   fi
-  shutdown_bram
 }
 
 # ---------------------------------------------------------------------------

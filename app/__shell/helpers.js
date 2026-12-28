@@ -4707,7 +4707,7 @@ window.__bramFooterContextLine = function (claim, proposing, sel, agentStatus) {
   return parts.join(" · ");
 };
 
-// "Subagent working on a, b": items a subagent holds that aren't ticked.
+// "Held by a subagent: a, b": items a subagent holds that aren't ticked.
 // "" when there are none. /__inflight's `delegated` lists each binding.
 window.__bramFooterDelegationNote = function (claim, sel) {
   var selection = sel || [];
@@ -4721,7 +4721,7 @@ window.__bramFooterDelegationNote = function (claim, sel) {
     return (b.ids || []).some(function (id) { return away.indexOf(id) >= 0; });
   });
   var allDeferred = holders.length && holders.every(function (b) { return !!b.deferral; });
-  return (allDeferred ? "Subagent waiting on a command for " : "Subagent working on ") + away.join(", ");
+  return (allDeferred ? "Subagent waiting on a command for " : "Held by a subagent: ") + away.join(", ");
 };
 
 // Every item id a subagent is bound to, from /__inflight's `delegated`.
@@ -4828,8 +4828,10 @@ window.__bramDelegatedLabel = function (b) {
   return String(b.description || b.agentType || b.agentId || "subagent");
 };
 
-// "A subagent (<label>) is still working on <id>" for the tooltips and the
-// gate-bar line. Empty when the selection touches no binding.
+// "A subagent (<label>) has <id>; …" for the tooltips and the gate-bar line.
+// Codex and Antigravity children unlock nothing by stopping: their parent
+// hands the work back, and until then a finished child still holds the item.
+// Empty when the selection touches no binding.
 // issue-478: once bindings narrow, different selected items can be held by
 // different subagents, so each holding subagent is named with the selected
 // items it holds. One subagent keeps the original sentence.
@@ -4848,8 +4850,8 @@ window.__bramDelegatedWhy = function (claim, sel, roster) {
       ? window.__bramDelegatedDeferralLine(bs[0].deferral, label, id, window.__bramDelegatedStoppableIn(bs[0], roster))
       : "";
     if (deferral) return deferral;
-    return "A subagent (" + label + ") is still working on " + id +
-      "; it unlocks when the subagent stops.";
+    return "A subagent (" + label + ") has " + id +
+      "; it unlocks when that work is handed back.";
   }
   var stuck = bs.some(function (b) { return b.deferral && b.deferral.stalled; });
   var parts = bs.map(function (b) {
@@ -4863,8 +4865,8 @@ window.__bramDelegatedWhy = function (claim, sel, roster) {
     return held.join(", ") + " (" + label + ")";
   });
   var stoppable = bs.some(function (b) { return window.__bramDelegatedStoppableIn(b, roster); });
-  return bs.length + " subagents are still working: " + parts.join("; ") +
-    ". Each item unlocks when its subagent stops." +
+  return bs.length + " subagents have these: " + parts.join("; ") +
+    ". Each item unlocks when its work is handed back." +
     (stuck
       ? " One is waiting on a command it left running that hasn't moved in a while. " +
         (stoppable
@@ -4958,7 +4960,7 @@ window.__bramDelegatedReleaseTip = function (claim, sel, roster) {
   if (window.__bramDelegatedStopShown(claim, sel, roster)) {
     return "Unlocks the item and leaves the subagent's command running. Anything the subagent still writes won't count toward this item. Use Stop to end the command too.";
   }
-  return "Use when the subagent was cancelled or has finished but its stop never arrived. Releasing now means anything it still writes won't count toward this item.";
+  return "Use when the subagent was cancelled, or has finished but its work was never handed back. Releasing now means anything it still writes won't count toward this item.";
 };
 
 // The gate line's color: warning only when it names an action the person can
@@ -6243,7 +6245,7 @@ window.__bramWorklist2StripBase = function (item, claim, items, attribution, age
     if (delegatedTo) {
       var verb = delegatedTo.deferral
         ? (delegatedTo.deferral.stalled ? "Subagent's command looks stuck: " : "Subagent waiting on a command: ")
-        : "Subagent working: ";
+        : "Held by subagent: ";
       return withCloses(verb + window.__bramDelegatedLabel(delegatedTo), true);
     }
   }

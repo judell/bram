@@ -179,7 +179,7 @@ tick re-checks every 5 s and signals `inflight-claim-changed` when a deferral
 turns stalled, and again each time its minutes of quiet move, so the line's
 "in N minutes" keeps up. The row's status says the same thing ("Subagent
 waiting on a command", then "Subagent's command looks stuck") instead of
-"Subagent working". `BRAM_DEFERRAL_STALL_OUTPUT_MS` and
+"Held by subagent". `BRAM_DEFERRAL_STALL_OUTPUT_MS` and
 `BRAM_DEFERRAL_STALL_AGE_MS` shorten the thresholds for a demo run.
 
 Once stalled, a **Stop** button sits beside Release when the subagent's

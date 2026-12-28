@@ -725,6 +725,19 @@ test("trust prompts and Antigravity's errors say what to do", () => {
   assert.match(notice("Quota reached. Resets in 125h7m40s."), /7m40s\. Send your message again once the quota resets\.$/);
 });
 
+test("a held item says what unlocks it, and only Claude's stuck subagent gets Stop", () => {
+  const w = loadHelpers();
+  const claim = (more) => ({ delegated: [{ agentId: "a1", ids: ["x"], sessionId: "s", ...more }] });
+  const roster = { sessionId: "s" };
+  // Codex's and Antigravity's holds outlast the child: no "when it stops".
+  assert.match(w.__bramDelegatedWhy(claim({ agentId: "dispatch-1" }), ["x"], roster), /unlocks when that work is handed back/);
+  const stuck = { deferral: { stalled: true, quietMs: 1200000, basis: "age" } };
+  assert.ok(w.__bramDelegatedStopShown(claim(stuck), ["x"], roster));
+  const opencode = claim({ ...stuck, agentType: "OpenCode" });
+  assert.ok(!w.__bramDelegatedStopShown(opencode, ["x"], roster));
+  assert.match(w.__bramDelegatedWhy(opencode, ["x"], roster), /for 20 minutes now\. Release if/);
+});
+
 test("a History link finds an item past the tab's rows", () => {
   const w = loadHelpers();
   const id = (...a) => (w.__bramHistoryEntry(...a) || {}).id;

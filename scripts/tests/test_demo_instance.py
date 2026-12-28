@@ -471,6 +471,24 @@ class DemoInstanceTests(unittest.TestCase):
                 else:
                     os.environ[key] = value
 
+    def test_stop_leaves_a_process_that_reused_the_recorded_pid(self) -> None:
+        self.new("reused", ["unattributed"])
+        other = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        pid_path = demo._runtime_root(self.repo.resolve()) / "process.json"
+        try:
+            demo.write_json(pid_path, {
+                "pid": other.pid,
+                "repo": str(self.repo.resolve()),
+                "startedAtMs": int((time.time() - 86_400) * 1000),
+            })
+            self.assertIsNone(demo.status(self.repo)["pid"])
+            self.assertEqual(demo.stop_demo(self.repo), 0)
+            self.assertIsNone(other.poll(), "the unrelated process still runs")
+            self.assertFalse(pid_path.exists())
+        finally:
+            other.kill()
+            other.wait()
+
     def test_unix_launcher_smoke_delegates_to_shared_engine(self) -> None:
         if os.name == "nt":
             self.skipTest("Unix launcher")

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import calendar
 import contextlib
 import fnmatch
 import hashlib
@@ -1484,9 +1485,11 @@ def _clear_bare_folder(repo: Path) -> None:
 def _refuse_running(repo: Path) -> None:
     process_path = repo / BARE_STATE_DIR / RUNTIME_DIR / "process.json"
     if process_path.exists():
-        pid = int(read_json(process_path).get("pid", 0) or 0)
-        if pid and _process_alive(pid):
-            raise DemoError(f"stop the running demo PID {pid} before resetting the fixture")
+        record = read_json(process_path)
+        if _demo_running(record) is not False:
+            raise DemoError(
+                f"stop the running demo PID {record['pid']} before resetting the fixture"
+            )
 
 
 def _git_init_bare(repo: Path) -> None:
@@ -1630,9 +1633,11 @@ def new_scenario(
     repo = initialize_repo(repo)
     process_path = _runtime_root(repo) / "process.json"
     if process_path.exists():
-        pid = int(read_json(process_path).get("pid", 0) or 0)
-        if pid and _process_alive(pid):
-            raise DemoError(f"stop the running demo PID {pid} before creating a new scenario")
+        record = read_json(process_path)
+        if _demo_running(record) is not False:
+            raise DemoError(
+                f"stop the running demo PID {record['pid']} before creating a new scenario"
+            )
     base = run_git(repo, "rev-parse", "refs/heads/demo/base")
     run_git(repo, "reset", "--hard", "-q", base)
     # Removes any `.bram/` too, so the starters build in resources/ and the
@@ -1779,6 +1784,54 @@ def _process_alive(pid: int) -> bool:
     return True
 
 
+def _process_started_ms(pid: int) -> int | None:
+    """When `pid` started, in epoch ms; None when the system won't say."""
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = ctypes.c_void_p
+        handle = ctypes.c_void_p(kernel32.OpenProcess(0x1000, False, pid))
+        if not handle:
+            return None
+        try:
+            created, *rest = (ctypes.c_ulonglong() for _ in range(4))
+            if not kernel32.GetProcessTimes(
+                handle, ctypes.byref(created), *(ctypes.byref(t) for t in rest)
+            ):
+                return None
+            # FILETIME: 100 ns ticks since 1601.
+            return created.value // 10_000 - 11_644_473_600_000
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        out = subprocess.run(
+            ["ps", "-o", "lstart=", "-p", str(pid)],
+            env={**os.environ, "LC_ALL": "C", "TZ": "UTC"},
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).stdout
+        return calendar.timegm(time.strptime(out.strip(), "%a %b %d %H:%M:%S %Y")) * 1000
+    except (OSError, ValueError):
+        return None
+
+
+def _demo_running(record: Mapping[str, Any]) -> bool | None:
+    """Is the recorded process still the demo? Closing the window or a reboot
+    leaves the record behind, and the system reuses PIDs, so the live process
+    must also have started when the record says. None: it is alive but its
+    start time can't be read."""
+    pid = int(record.get("pid", 0) or 0)
+    if pid <= 0 or not _process_alive(pid):
+        return False
+    started = _process_started_ms(pid)
+    if started is None:
+        return None if _process_alive(pid) else False
+    # A minute of slack for clock adjustments since the launch.
+    return abs(started - int(record.get("startedAtMs", 0) or 0)) < 60_000
+
+
 def trace_in_source(op: str, **fields: Any) -> None:
     """log-records-demo-instances: one `[demo-instance]` line in the working
     Bram's trace (the checkout this script runs from), so its Log can say a
@@ -1817,9 +1870,8 @@ def launch_demo(repo: Path, binary: Path) -> dict[str, Any]:
     pid_path = runtime / "process.json"
     if pid_path.exists():
         prior = read_json(pid_path)
-        prior_pid = int(prior.get("pid", 0))
-        if prior_pid and _process_alive(prior_pid):
-            raise DemoError(f"demo Bram is already running as PID {prior_pid}")
+        if _demo_running(prior) is not False:
+            raise DemoError(f"demo Bram is already running as PID {prior['pid']}")
         pid_path.unlink()
     log_path = runtime / "bram.log"
     log = log_path.open("ab", buffering=0)
@@ -1858,6 +1910,7 @@ def launch_demo(repo: Path, binary: Path) -> dict[str, Any]:
 
 
 def stop_demo(repo: Path, timeout: float = 5.0) -> int:
+    """Stop the recorded demo and return its PID; 0 when it was already gone."""
     repo = validate_demo(repo)
     pid_path = _runtime_root(repo) / "process.json"
     if not pid_path.exists():
@@ -1868,8 +1921,14 @@ def stop_demo(repo: Path, timeout: float = 5.0) -> int:
     pid = int(record.get("pid", 0))
     if pid <= 0:
         raise DemoError("invalid recorded demo PID")
+    running = _demo_running(record)
+    if running is None:
+        raise DemoError(
+            f"can't tell whether PID {pid} is still the demo: its start time can't be read. "
+            f"Close the demo's window, then delete {pid_path}"
+        )
     proc = _LAUNCHED_PROCESSES.pop(pid, None)
-    if _process_alive(pid):
+    if running:
         try:
             os.kill(pid, signal.SIGTERM)
         except PermissionError as exc:
@@ -1892,7 +1951,7 @@ def stop_demo(repo: Path, timeout: float = 5.0) -> int:
                 proc.wait(timeout=1)
     pid_path.unlink(missing_ok=True)
     trace_in_source("stop", scenario=_active_scenario(repo), pid=pid, repo=repo.name)
-    return pid
+    return pid if running else 0
 
 
 def _bare_status(repo: Path) -> dict[str, Any]:
@@ -1900,7 +1959,6 @@ def _bare_status(repo: Path) -> dict[str, Any]:
     marker = read_json(repo / MARKER)
     process_path = runtime / "process.json"
     process = read_json(process_path) if process_path.exists() else {}
-    pid = int(process.get("pid", 0) or 0)
     return {
         "activeScenario": marker.get("name"),
         "bare": True,
@@ -1910,7 +1968,7 @@ def _bare_status(repo: Path) -> dict[str, Any]:
         "dirty": [],
         "items": 0,
         "log": str(runtime / "bram.log"),
-        "pid": pid if pid and _process_alive(pid) else None,
+        "pid": process["pid"] if _demo_running(process) is not False else None,
         "repo": str(repo),
         "scenarios": [],
         "starter": marker.get("starter"),
@@ -1937,7 +1995,6 @@ def status(repo: Path) -> dict[str, Any]:
     worklist = read_json(live_worklist) if live_worklist.exists() else {"items": []}
     process_path = runtime / "process.json"
     process = read_json(process_path) if process_path.exists() else {}
-    pid = int(process.get("pid", 0) or 0)
     return {
         "activeScenario": active.get("name"),
         "claimRefs": refs,
@@ -1946,7 +2003,7 @@ def status(repo: Path) -> dict[str, Any]:
         "dirty": run_git(repo, "status", "--short").splitlines(),
         "items": len(worklist.get("items", [])),
         "log": str(runtime / "bram.log"),
-        "pid": pid if pid and _process_alive(pid) else None,
+        "pid": process["pid"] if _demo_running(process) is not False else None,
         "repo": str(repo),
         "scenarios": branches,
     }
@@ -2122,7 +2179,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"launched PID {record['pid']}")
             print(f"log: {record['log']}")
         elif args.command == "stop":
-            print(f"stopped PID {stop_demo(args.repo, args.timeout)}")
+            pid = stop_demo(args.repo, args.timeout)
+            print(f"stopped PID {pid}" if pid else "the demo was already closed")
         elif args.command == "status":
             value = status(args.repo)
             if args.json:

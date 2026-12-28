@@ -51282,37 +51282,11 @@ fn st_codex_image_value(v: &serde_json::Value) -> Option<String> {
     None
 }
 
-fn st_collect_codex_images_from_array(
-    value: Option<&serde_json::Value>,
-    out: &mut Vec<String>,
-    allow_untyped: bool,
-) {
+fn st_collect_codex_images_from_array(value: Option<&serde_json::Value>, out: &mut Vec<String>) {
     let Some(arr) = value.and_then(|v| v.as_array()) else {
         return;
     };
-    for item in arr {
-        if let Some(image) = st_codex_content_image(item) {
-            out.push(image);
-        } else if allow_untyped {
-            if let Some(image) = st_codex_image_value(item) {
-                out.push(image);
-            }
-        }
-    }
-}
-
-fn st_collect_codex_images_from_text_elements(
-    value: Option<&serde_json::Value>,
-    out: &mut Vec<String>,
-) {
-    let Some(arr) = value.and_then(|v| v.as_array()) else {
-        return;
-    };
-    for item in arr {
-        if let Some(image) = st_codex_content_image(item) {
-            out.push(image);
-        }
-    }
+    out.extend(arr.iter().filter_map(st_codex_image_value));
 }
 
 fn st_rewrite_xmlui_doc_urls(text: &str) -> String {
@@ -55221,12 +55195,8 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                         entries.push(serde_json::json!({ "kind": "text", "text": msg }));
                     }
                 }
-                st_collect_codex_images_from_array(p.get("images"), &mut inline_images, true);
-                st_collect_codex_images_from_array(p.get("local_images"), &mut inline_images, true);
-                st_collect_codex_images_from_text_elements(
-                    p.get("text_elements"),
-                    &mut inline_images,
-                );
+                st_collect_codex_images_from_array(p.get("images"), &mut inline_images);
+                st_collect_codex_images_from_array(p.get("local_images"), &mut inline_images);
             }
         } else if typ == "response_item" {
             if let Some(p) = r.get("payload") {

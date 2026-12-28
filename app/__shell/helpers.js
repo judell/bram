@@ -695,6 +695,8 @@ window.toTurn = function (text, questionSession) {
   }
   var payload = { kind: "toTurn", data: s };
   if (questionSession) payload.questionSession = questionSession;
+  // The host sends the greeting only once the agent's composer is up.
+  if (s === window.__bramNewSessionKickoff) payload.source = "greeting";
   return invoke("queue_pty_intent", { payload: payload }).then(function () { return true; }).catch(function (e) {
     console.error("toTurn queue_pty_intent", e);
     window.__bramIframeTrace("to-turn-invoke-failed", { error: String((e && e.message) || e) });
@@ -1961,7 +1963,8 @@ window.__bramTurnSentAt = function () {
   try { return Number(window.sessionStorage.getItem(key)) || 0; } catch (e) { return 0; }
 };
 // kickoff-yields-to-queued-turn: a kickoff the send gate refused (a prompt
-// on screen: `[send-gate] op=refuse-prompt`) is tried again every five
+// on screen: `[send-gate] op=refuse-prompt`; no composer yet:
+// `op=refuse-greeting`) is tried again every five
 // seconds until one attempt isn't refused. The gate reads the prompt off
 // the PTY tail at each drain and emits nothing when the prompt goes (the
 // terminal-attention classifier needs ten seconds of quiet, and a trust

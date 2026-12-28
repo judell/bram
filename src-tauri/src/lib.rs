@@ -24458,6 +24458,8 @@ fn drain_pty_intents<R: tauri::Runtime>(
         antigravity_blocked_shape_since_launch(live_provider),
     );
     let mut prompt_restores: Vec<(String, String)> = Vec::new();
+    let mut greeting: Option<String> = None;
+    let mut greeting_restores: Vec<(String, String)> = Vec::new();
     let mut esc_held: usize = 0;
 
     for line in content.lines() {
@@ -24485,6 +24487,11 @@ fn drain_pty_intents<R: tauri::Runtime>(
             .get("promptId")
             .and_then(|v| v.as_str())
             .unwrap_or("");
+        let is_greeting =
+            intent.get("source").and_then(|v| v.as_str()) == Some(GREETING_INTENT_SOURCE);
+        if is_greeting {
+            greeting = Some(data.to_string());
+        }
         if matches!(kind, "toShell" | "toTurn") {
             if let Some(sid) = intent.get("questionSession").and_then(|s| s.as_str()) {
                 let path = active_session_path(app).ok().flatten();
@@ -24664,6 +24671,24 @@ fn drain_pty_intents<R: tauri::Runtime>(
                 launch_held += 1;
                 remaining.push(line.to_string());
                 continue;
+            } else if is_greeting
+                && live_provider.map(|p| live_composer_readiness(p).0)
+                    != Some(CatchUpReadiness::Ready)
+            {
+                // Nobody asked for the greeting, so it needs evidence that a
+                // composer is there to read it: a launch confirms while the
+                // agent is still on a first-run screen no shape names (Claude's
+                // theme picker), and the Enter answers that screen.
+                let id = intent["id"].as_str().unwrap_or("intent").to_string();
+                if bram_trace_enabled() {
+                    append_bram_trace_line(
+                        app,
+                        "send-gate",
+                        &format!("op=refuse-greeting reason=no-composer id={}", id),
+                    );
+                }
+                greeting_restores.push((id, data.to_string()));
+                continue;
             }
         }
         // The text and Enter of a typed answer belong to the input line its
@@ -24809,23 +24834,21 @@ fn drain_pty_intents<R: tauri::Runtime>(
     if expire_boot_hold {
         cancel_agent_boot_hold(app, "expired");
     }
-    // One emit for both kinds of hand-back: two rapid `send-restore` emits
+    // One emit for every kind of hand-back: two rapid `send-restore` emits
     // coalesce in the iframe and drop all but the last text (#306).
-    if !boot_restores.is_empty() || !shell_restores.is_empty() || !prompt_restores.is_empty() {
-        let all = boot_restores
-            .iter()
-            .chain(shell_restores.iter())
-            .chain(prompt_restores.iter());
+    let all = boot_restores
+        .iter()
+        .chain(shell_restores.iter())
+        .chain(prompt_restores.iter())
+        .chain(greeting_restores.iter());
+    if all.clone().next().is_some() {
         let ids = all
             .clone()
             .map(|(id, _)| id.as_str())
             .collect::<Vec<_>>()
             .join("+");
-        let text = all
-            .map(|(_, text)| text.as_str())
-            .filter(|t| !t.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let texts: Vec<&str> = all.map(|(_, text)| text.as_str()).collect();
+        let text = restored_send_text(&texts, greeting.as_deref());
         // `reason` lets the pane say why the text came back.
         let reason = if !shell_restores.is_empty() {
             serde_json::json!("shell-foreground")
@@ -27864,23 +27887,13 @@ fn switch_agent(
                 // it instead: the user answers the prompt, then clicks
                 // Catch … up.
                 if resume_reason == "fresh-for-new-session" {
-                    // issue-443: a Codex target is waited on, off the launch
-                    // thread (which still has the first command to type).
-                    // opencode-partner-handoff: OpenCode takes seconds to
-                    // show its prompt, so it is waited on like Codex.
-                    if matches!(
-                        target_provider,
-                        SessionProvider::Codex
-                            | SessionProvider::Opencode
-                            | SessionProvider::Antigravity
-                    ) {
-                        let app2 = app.clone();
-                        std::thread::spawn(move || {
-                            fresh_partner_catch_up(&app2, target_provider, members, sources)
-                        });
-                    } else {
-                        fresh_partner_catch_up(app, target_provider, members, sources);
-                    }
+                    // issue-443: the agent's composer is waited on off the
+                    // launch thread, which still has the first command to
+                    // type.
+                    let app2 = app.clone();
+                    std::thread::spawn(move || {
+                        fresh_partner_catch_up(&app2, target_provider, members, sources)
+                    });
                     return;
                 }
                 if resume_reason == "partner" {
@@ -28852,8 +28865,67 @@ fn composer_ready(provider: SessionProvider, tail: &str) -> bool {
     match provider {
         SessionProvider::Codex => codex_catch_up_composer_ready(tail),
         SessionProvider::Opencode => opencode_composer_ready(tail),
-        SessionProvider::Claude => true,
+        SessionProvider::Claude => claude_boot_composer_ready(tail),
         SessionProvider::Antigravity => antigravity_composer_ready(tail),
+    }
+}
+
+// When Claude last named its own session (handle_agent_session). Its
+// SessionStart hook fires at launch, before any message, and only once the
+// first-run screens (theme, sign-in, folder trust) are behind it, so a report
+// since the launch began means its composer is up. Codex and Antigravity send
+// theirs with the first message, too late to be evidence here.
+static CLAUDE_SESSION_REPORTED_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+// Whether text typed into the live agent now would reach its composer, and
+// the screen's end it was judged by.
+fn live_composer_readiness(provider: SessionProvider) -> (CatchUpReadiness, String) {
+    // session-groups (switch matrix 2026-10-28 04:29Z): a fresh OpenCode
+    // partner was held with tail="" for the whole wait. An idle TUI draws
+    // its screen once, and a tail drain racing that draw leaves nothing
+    // to read; fall back to what the drain stashed, as terminal attention
+    // does. Each agent's composer markers are its own, so a stashed screen
+    // from the agent being left can't read as ready.
+    let tail = pty_tail_snippet_or_drained(TERMINAL_ATTENTION_TAIL_CHARS);
+    let mut readiness = catch_up_readiness(&tail, provider);
+    // An agent's own report since this launch began counts as its composer
+    // being up. A prompt on screen still holds. Claude's matcher also needs
+    // its banner, which notices can push out of the short tail, and a project
+    // without Setup has no hook to report.
+    let up = || match provider {
+        SessionProvider::Opencode => agent_state_marker_since_launch(provider),
+        SessionProvider::Claude => {
+            CLAUDE_SESSION_REPORTED_MS.load(std::sync::atomic::Ordering::SeqCst)
+                >= AGENT_LAUNCH_BEGAN_MS
+                    .load(std::sync::atomic::Ordering::SeqCst)
+                    .max(1)
+                || claude_boot_composer_ready(&pty_tail_snippet(usize::MAX))
+        }
+        SessionProvider::Codex | SessionProvider::Antigravity => false,
+    };
+    if readiness == CatchUpReadiness::Waiting && up() {
+        readiness = CatchUpReadiness::Ready;
+    }
+    (readiness, tail)
+}
+
+// The greeting Bram sends a new session on its own (helpers.js, toTurn).
+const GREETING_INTENT_SOURCE: &str = "greeting";
+
+// What a send-restore hands back. The greeting isn't the user's text, so it
+// goes back only alone (the pane then tries it again); beside the user's own
+// words it is dropped, since they have spoken.
+fn restored_send_text(texts: &[&str], greeting: Option<&str>) -> String {
+    let own: Vec<&str> = texts
+        .iter()
+        .copied()
+        .filter(|t| !t.is_empty() && Some(*t) != greeting)
+        .collect();
+    if own.is_empty() {
+        greeting.unwrap_or("").to_string()
+    } else {
+        own.join("\n\n")
     }
 }
 
@@ -28990,23 +29062,7 @@ fn fresh_partner_catch_up<R: tauri::Runtime>(
         if superseded(unix_now_ms().saturating_sub(started)) {
             return;
         }
-        // session-groups (switch matrix 2026-10-28 04:29Z): a fresh OpenCode
-        // partner was held with tail="" for the whole wait. An idle TUI draws
-        // its screen once, and a tail drain racing that draw leaves nothing
-        // to read; fall back to what the drain stashed, as terminal attention
-        // does. Each agent's composer markers are its own, so a stashed screen
-        // from the agent being left can't read as ready.
-        let tail = pty_tail_snippet_or_drained(TERMINAL_ATTENTION_TAIL_CHARS);
-        let mut r = catch_up_readiness(&tail, target_provider);
-        // OpenCode's own state report since this launch began counts as its
-        // composer being up (this wait starts only after the launch is
-        // confirmed, ~8 s in). A prompt on screen still holds.
-        if r == CatchUpReadiness::Waiting
-            && target_provider == SessionProvider::Opencode
-            && agent_state_marker_since_launch(target_provider)
-        {
-            r = CatchUpReadiness::Ready;
-        }
+        let (r, tail) = live_composer_readiness(target_provider);
         if r != CatchUpReadiness::Waiting
             || unix_now_ms().saturating_sub(started) >= CATCH_UP_COMPOSER_WAIT_MS
         {
@@ -29125,6 +29181,49 @@ mod catch_up_readiness_tests {
     // A Claude screen whose footer also reads "? for shortcuts".
     const CLAUDE: &str = "\u{276f} \u{2500}\u{2500}\u{2500} ? for shortcuts";
 
+    // Each agent's first-run screens and its composer, as captured: the
+    // greeting and a catch-up are typed only at the composer.
+    #[test]
+    fn no_agent_is_ready_at_a_first_run_screen() {
+        macro_rules! screen {
+            ($f:literal) => {
+                super::collapse_tail(
+                    include_bytes!(concat!("../../docs/agent-specimens/", $f)),
+                    super::TERMINAL_ATTENTION_TAIL_CHARS,
+                )
+            };
+        }
+        const AGY: SessionProvider = SessionProvider::Antigravity;
+        const OPENCODE: SessionProvider = SessionProvider::Opencode;
+        for (screen, provider) in [
+            (screen!("claude/first-run.raw"), CLAUDE_P),
+            (screen!("claude/first-run-trust.raw"), CLAUDE_P),
+            (screen!("claude/logged-out.raw"), CLAUDE_P),
+            (screen!("codex/logged-out.raw"), CODEX),
+            (screen!("codex/first-run.raw"), CODEX),
+            (screen!("antigravity/logged-out.raw"), AGY),
+            (screen!("antigravity/first-run-trust.raw"), AGY),
+        ] {
+            assert_ne!(r(&screen, provider), Ready, "{provider:?}: {screen}");
+        }
+        for (screen, provider) in [
+            (screen!("claude/idle-composer.raw"), CLAUDE_P),
+            (screen!("codex/idle-composer.raw"), CODEX),
+            (screen!("opencode/first-run.raw"), OPENCODE),
+            (screen!("antigravity/idle-composer.raw"), AGY),
+        ] {
+            assert_eq!(r(&screen, provider), Ready, "{provider:?}: {screen}");
+        }
+    }
+
+    #[test]
+    fn a_refused_greeting_never_joins_the_users_words() {
+        let t = super::restored_send_text;
+        assert_eq!(t(&["hello"], Some("hello")), "hello");
+        assert_eq!(t(&["mine", "hello", ""], Some("hello")), "mine");
+        assert_eq!(t(&["one", "two"], None), "one\n\ntwo");
+    }
+
     #[test]
     fn codex_waits_for_its_composer() {
         assert_eq!(r(SHELL, CODEX), Waiting);
@@ -29174,10 +29273,10 @@ mod catch_up_readiness_tests {
     }
 
     #[test]
-    fn claude_never_waits_for_a_composer() {
-        assert_eq!(r(SHELL, CLAUDE_P), Ready);
+    fn claude_waits_for_its_composer() {
+        assert_eq!(r("bash-3.2$ claude", CLAUDE_P), Waiting);
         // A Codex-only shape doesn't hold a Claude target.
-        assert_eq!(r(UPDATE, CLAUDE_P), Ready);
+        assert_eq!(r(UPDATE, CLAUDE_P), Waiting);
     }
 
     // opencode-partner-handoff: OpenCode 2.1.4's idle screen (2026-10-23
@@ -41711,6 +41810,9 @@ fn handle_agent_session<R: tauri::Runtime>(
     };
     if current_provider(app) != Some(provider) {
         return (200, JSON, b"{\"ok\":true,\"changed\":false}".to_vec());
+    }
+    if provider == SessionProvider::Claude {
+        CLAUDE_SESSION_REPORTED_MS.store(unix_now_ms(), std::sync::atomic::Ordering::SeqCst);
     }
     let previous = if provider == SessionProvider::Antigravity {
         antigravity_live_session_cell()

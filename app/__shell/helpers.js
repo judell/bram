@@ -2774,6 +2774,15 @@ window.__bramSetMessageAgentText = function (text) {
   __bramMessageAgentTextStore.notify();
 };
 
+// The message box for a send that runs later than its Enter: a box handed over
+// by markup keeps the `value` it had then, so read the mirror instead.
+function __bramMessageBoxNow(box) {
+  return {
+    value: window.__bramMessageAgentText,
+    setValue: function (v) { if (box && typeof box.setValue === "function") box.setValue(v); },
+  };
+}
+
 // Gate actions run in a sibling component, so let the mounted composer clear
 // its own TextArea inside XMLUI context. Exporting a closure over `composerBox`
 // to a window singleton proved unreliable when the action changed Worklist
@@ -2890,7 +2899,7 @@ window.__bramComposerPlaceholderHint = function (pathname, sel) {
 // staged-image markers and the post-send transcript switch.
 window.__bramSubmitFeedbackForSelection = function (box) {
   if (window.__bramVoiceRepairWait("message-agent", function () {
-    window.__bramSubmitFeedbackForSelection(box);
+    window.__bramSubmitFeedbackForSelection(__bramMessageBoxNow(box));
   })) return true;
   var sel = (window.__bramW2Selection || []).slice();
   if (!sel.length) return false;
@@ -4080,7 +4089,7 @@ window.__bramMessageAgentBlur = function () {
 
 window.__bramSubmitMessageAgentComposer = function (box, mode) {
   if (window.__bramVoiceRepairWait("message-agent", function () {
-    window.__bramSubmitMessageAgentComposer(box, mode);
+    window.__bramSubmitMessageAgentComposer(__bramMessageBoxNow(box), mode);
   })) return true;
   var message = "";
   try { message = String((box && box.value) || "").trim(); } catch (e) {}
@@ -10832,6 +10841,7 @@ window.addEventListener("message", function (event) {
       provisional: String(d.provisional || ""),
       parts: Array.isArray(d.parts) ? d.parts : [],
       openSeq: Number(d.openSeq) || 0,
+      repairing: !!d.repairing,
       at: Date.now(),
     };
     // Outlives the partial (cleared on delivery) so finalize can still

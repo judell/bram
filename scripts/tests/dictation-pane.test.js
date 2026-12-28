@@ -257,16 +257,40 @@ test("replacing a selected phrase puts the words there once", () => {
   assert.strictEqual(out.text, "Say the slow green fox now");
 });
 
-let failed = 0;
-for (const { name, fn } of tests) {
-  try {
-    fn();
-    console.log("ok   " + name);
-  } catch (e) {
-    failed++;
-    console.log("FAIL " + name + "\n     " + String(e && e.message).split("\n").join("\n     "));
+test("Enter during a boundary repair sends the repaired text", async () => {
+  const sent = [];
+  real.__bramPrepareWorklistMessageSubmission = (o) => {
+    sent.push(o.text);
+    return { submitted: true };
+  };
+  const partial = (text, repairing) =>
+    real.dispatchEvent({
+      type: "message",
+      data: { type: "voice-into-partial", target: "message-agent", requestId: "r", parts: [], repairing },
+    }) && real.__bramSetMessageAgentText(text);
+  partial("My dictation into. Bram.", true);
+  // Markup hands over a box whose `value` stays what it was at the click.
+  const box = { value: "My dictation into. Bram.", setValue() {} };
+  real.__bramSubmitMessageAgentComposer(box, "");
+  real.__bramSubmitMessageAgentComposer(box, ""); // a second Enter
+  assert.strictEqual(sent.length, 0, "waits for the repair");
+  partial("My dictation into Bram.", false);
+  await new Promise((r) => setTimeout(r, 400));
+  assert.strictEqual(JSON.stringify(sent), JSON.stringify(["My dictation into Bram."]));
+});
+
+(async () => {
+  let failed = 0;
+  for (const { name, fn } of tests) {
+    try {
+      await fn();
+      console.log("ok   " + name);
+    } catch (e) {
+      failed++;
+      console.log("FAIL " + name + "\n     " + String(e && e.message).split("\n").join("\n     "));
+    }
   }
-}
-console.log(failed ? failed + " of " + tests.length + " failed" : "all " + tests.length + " passed");
-// helpers.js leaves timers running; don't wait on them.
-process.exit(failed ? 1 : 0);
+  console.log(failed ? failed + " of " + tests.length + " failed" : "all " + tests.length + " passed");
+  // helpers.js leaves timers running; don't wait on them.
+  process.exit(failed ? 1 : 0);
+})();

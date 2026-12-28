@@ -20414,6 +20414,12 @@ var __contextMemorySelector = null;
 window.registerContextMemorySelector = function (fn) {
   __contextMemorySelector = typeof fn === "function" ? fn : null;
 };
+// A .md link the selector doesn't know (one inside CLAUDE.md, say) opens in the
+// preview, as it does on every other tab.
+window.__bramOpenMarkdownLink = function (href) {
+  var request = window.__bramLocalLinkRequestFromHref(href);
+  if (request && !request.skip) window.__bramOpenLocalLink(request);
+};
 window.clearContextMemorySelector = function () {
   __contextMemorySelector = null;
 };
@@ -20439,7 +20445,7 @@ document.addEventListener("click", function (e) {
       var m = href.match(/([^\/?#]+\.md)(?:[?#]|$)/i);
       var basename = m ? m[1] : "";
       try {
-        __contextMemorySelector(basename);
+        __contextMemorySelector(basename, href);
       } catch (err) {
         logToHost({ kind: "memory-link-error", error: String(err && err.message || err) });
       }

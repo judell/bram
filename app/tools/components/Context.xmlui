@@ -58,7 +58,7 @@
       padding="$space-4"
       gap="$space-4"
       height="100%"
-      onInit="registerContextMemorySelector((basename) => { let memorySection = ((ctxList.value &amp;&amp; ctxList.value.sections) || []).find((s) => s.key === 'memory'); let f = ((memorySection &amp;&amp; memorySection.items) || []).find((x) => x.display === basename); if (f) { selectedPath = f.path; selectedDisplay = f.display; selectedBlock = null; } })"
+      onInit="registerContextMemorySelector((basename, href) => { let memorySection = ((ctxList.value &amp;&amp; ctxList.value.sections) || []).find((s) => s.key === 'memory'); let f = ((memorySection &amp;&amp; memorySection.items) || []).find((x) => x.display === basename); if (f) { selectedPath = f.path; selectedDisplay = f.display; selectedBlock = null; } else { window.__bramOpenMarkdownLink(href); } })"
       onCleanup="clearContextMemorySelector()">
       <!-- session-links-by-id: which session a linked view shows, with the
            pane's back control first (BackLink, back to where the link was

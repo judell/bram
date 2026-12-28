@@ -605,6 +605,17 @@ test("a target app that loads helpers.js keeps its own font size", () => {
   same([pageAt("/index.html").style.fontSize || "", pageAt("/tools/index.html").style.fontSize], ["", "16px"]);
 });
 
+test("a .md link the Context tab's memory list doesn't hold opens in the preview", () => {
+  const { w, click } = pageAt("/tools/index.html");
+  const opened = [];
+  w.__bramOpenLocalLink = (r) => opened.push(r.path);
+  const memory = [];
+  // Context.xmlui's selector.
+  w.registerContextMemorySelector((name, href) => (name === "known.md" ? memory.push(name) : w.__bramOpenMarkdownLink(href)));
+  assert.ok(click("memory/known.md") && click("docs/authorization.md"));
+  same([memory, opened], [["known.md"], ["docs/authorization.md"]]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

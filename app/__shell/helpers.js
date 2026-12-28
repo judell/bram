@@ -18826,10 +18826,13 @@ window.__bramGuardRoutingLine = function (r) {
 // issue-469-status-dry-run: the Status tab's "State folder" section
 // (GET /__state-dir/plan). Nothing moves; these only format the plan.
 // status-reports-a-completed-move: after a move, Status says what happened
-// instead of listing the new folder as "would move". Parts: show, line, left.
+// instead of listing the new folder as "would move". Parts: show, dryRun, line,
+// left, settings.
 window.__bramStateDirPlanMoved = function (p, part) {
   var m = p && p.migrated;
   if (part === "show") return !!m;
+  // Only a folder still in resources/ has a move ahead of it.
+  if (part === "dryRun") return !!p && !m && p.stateDir !== ".bram";
   if (!m) return "";
   if (part === "settings") {
     // tracked-bram-json-cleanup-offered

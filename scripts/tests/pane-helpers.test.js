@@ -253,6 +253,14 @@ test("a long prompt is priced at its tier, and a fresh call at its own", () => {
     [["$0.13", ""], ["$0.31", "repaid in 3 calls"]]);
 });
 
+test("Status shows the move's dry run only while state is still in resources/", () => {
+  const w = loadHelpers();
+  const dry = (p) => w.__bramStateDirPlanMoved(p, "dryRun");
+  same(dry({ stateDir: "resources", migrated: null }), true);
+  same(dry({ stateDir: ".bram", migrated: null }), false);
+  same(dry({ stateDir: ".bram", migrated: { from: "resources", at: "2026-11-04T00:00:00Z" } }), false);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

@@ -214,7 +214,7 @@ is enabled, compares independently derived file and database views for:
 - the current claim; and
 - the current authorization and consumed state.
 
-A mismatch emits a deduplicated `state-mirror op=divergence` trace and
+A mismatch that a second look 50 ms later still finds emits a deduplicated `state-mirror op=divergence` trace and
 increments the process health counter. It does not change the response. Tests
 deliberately write false database state to prove the tripwire can fire; merely
 observing no production divergence would not prove the detector works.

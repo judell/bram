@@ -41436,6 +41436,65 @@ fn observe_state_mirror_divergence<R: tauri::Runtime>(app: &AppHandle<R>, doc: &
     // read from the already-built response doc rather than re-reading the
     // file, so what we compare is exactly what a concurrent mirror sync
     // would have been told to write.
+    let Some(mut divergences) = state_mirror_divergences(app, &conn, doc) else {
+        return;
+    };
+    static REPORTED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    let reported = REPORTED.get_or_init(|| Mutex::new(Default::default()));
+    let key = |d: &worklist_state::Divergence| {
+        format!(
+            "{}|{}|{}",
+            d.field,
+            d.item.as_deref().unwrap_or("-"),
+            d.detail
+        )
+    };
+    if let Ok(g) = reported.lock() {
+        divergences.retain(|d| !g.contains(&key(d)));
+    }
+    if divergences.is_empty() {
+        return;
+    }
+    // A file is written a few ms before its row, and `doc` was read earlier
+    // still, so a request in that gap sees a difference that is only a race.
+    // Look once more, at the file and the db as they are now, and report what
+    // is still different.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    let Some(now) = worklist_file(app)
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .and_then(|doc| state_mirror_divergences(app, &conn, &doc))
+    else {
+        return;
+    };
+    divergences.retain(|d| now.contains(d));
+
+    for d in divergences {
+        let item_key = d.item.clone().unwrap_or_else(|| "-".to_string());
+        if let Ok(mut g) = reported.lock() {
+            if !g.insert(key(&d)) {
+                continue;
+            }
+        }
+        STATE_MIRROR_DIVERGENCE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        append_bram_trace_line(
+            app,
+            "state-mirror",
+            &format!(
+                "op=divergence field={} item={} {}",
+                d.field, item_key, d.detail
+            ),
+        );
+    }
+}
+
+/// The file view (`doc`'s items, the claim and the authorization files)
+/// against the db's rows. None when the db can't be read (traced).
+fn state_mirror_divergences<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    conn: &rusqlite::Connection,
+    doc: &serde_json::Value,
+) -> Option<Vec<worklist_state::Divergence>> {
     let rows = doc
         .get("items")
         .and_then(|v| v.as_array())
@@ -41468,40 +41527,16 @@ fn observe_state_mirror_divergence<R: tauri::Runtime>(app: &AppHandle<R>, doc: &
         auth: auth_snapshot,
     };
 
-    let divergences = match worklist_state::compare_divergence(&conn, &snapshot) {
-        Ok(d) => d,
+    match worklist_state::compare_divergence(conn, &snapshot) {
+        Ok(d) => Some(d),
         Err(e) => {
             append_bram_trace_line(
                 app,
                 "state-mirror",
                 &format!("op=error stage=divergence detail={}", e),
             );
-            return;
+            None
         }
-    };
-    if divergences.is_empty() {
-        return;
-    }
-
-    static REPORTED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
-    let reported = REPORTED.get_or_init(|| Mutex::new(Default::default()));
-    for d in divergences {
-        let item_key = d.item.clone().unwrap_or_else(|| "-".to_string());
-        let dedup_key = format!("{}|{}|{}", d.field, item_key, d.detail);
-        if let Ok(mut g) = reported.lock() {
-            if !g.insert(dedup_key) {
-                continue;
-            }
-        }
-        STATE_MIRROR_DIVERGENCE_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        append_bram_trace_line(
-            app,
-            "state-mirror",
-            &format!(
-                "op=divergence field={} item={} {}",
-                d.field, item_key, d.detail
-            ),
-        );
     }
 }
 

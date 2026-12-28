@@ -14932,12 +14932,11 @@ fn agent_status_set_claude_jsonl_working<R: tauri::Runtime>(
     // downgrade, never the working state itself. When the grid banner is
     // stale/absent (e.g. just after a send, before the first spinner frame),
     // this path still emits "working" as the fallback.
-    let fresh_grid_verb = latest_grid_banner_cell()
-        .lock()
-        .ok()
-        .and_then(|c| c.clone())
-        .filter(|(verb, _, ts)| !verb.is_empty() && (unix_now_ms() - ts) < 2000)
-        .map(|(verb, _, _)| verb);
+    // (The live verb, not latest_grid_banner_cell: that one holds the finished
+    // turn's "Brewed for 1m 22s".)
+    let fresh_grid_verb = latest_fresh_grid_status_for("claude")
+        .map(|(verb, ..)| verb)
+        .filter(|verb| !verb.is_empty());
     if let Some(gv) = fresh_grid_verb.as_ref() {
         if bram_trace_enabled() {
             append_bram_trace_line(

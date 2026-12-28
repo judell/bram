@@ -86519,7 +86519,7 @@ fn shared_files_busy_conflicts(
 fn shared_files_busy_refusal<R: tauri::Runtime>(
     app: &AppHandle<R>,
     requested: &[String],
-) -> Option<(String, serde_json::Value)> {
+) -> Option<String> {
     let bound = read_delegated_bindings(app).union_ids();
     if bound.is_empty() {
         return None;
@@ -86550,16 +86550,7 @@ fn shared_files_busy_refusal<R: tauri::Runtime>(
         busy,
         busy
     );
-    Some((
-        message.clone(),
-        serde_json::json!({
-            "error": message,
-            "op": "refuse-shared-files-busy",
-            "ids": [id],
-            "busy": [busy],
-            "files": files,
-        }),
-    ))
+    Some(message)
 }
 
 // issue-504-one-started-item-per-file: the general rule. An item that has
@@ -86673,7 +86664,7 @@ fn worklist_doc_items<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_json::
 fn shared_files_started_refusal<R: tauri::Runtime>(
     app: &AppHandle<R>,
     requested: &[String],
-) -> Option<(String, serde_json::Value)> {
+) -> Option<String> {
     if let Some(r) = shared_files_busy_refusal(app, requested) {
         return Some(r);
     }
@@ -86694,16 +86685,7 @@ fn shared_files_started_refusal<R: tauri::Runtime>(
         );
     }
     let message = shared_files_started_message(&c);
-    Some((
-        message.clone(),
-        serde_json::json!({
-            "error": message,
-            "op": "refuse-shared-files-started",
-            "ids": [c.id],
-            "busy": [c.busy],
-            "files": c.files,
-        }),
-    ))
+    Some(message)
 }
 
 // The agent exited to the shell: the session that spawned the bindings is
@@ -89300,7 +89282,6 @@ fn coordination_trace_summary(trace_text: &str) -> serde_json::Value {
     let mut stale_rejects = 0;
     let mut guard_blocks = 0;
     let mut interrupts = 0;
-    let mut last_inflight = String::new();
     let mut last_guard = String::new();
     let mut last_interrupt = String::new();
 
@@ -89312,7 +89293,6 @@ fn coordination_trace_summary(trace_text: &str) -> serde_json::Value {
             if line.contains("op=clear") || line.contains("op=stale-startup-clear") {
                 inflight_clears += 1;
             }
-            last_inflight = coordination_trace_line_iso(line);
         }
         if line.contains("rejected_stale") {
             stale_rejects += 1;
@@ -89340,7 +89320,6 @@ fn coordination_trace_summary(trace_text: &str) -> serde_json::Value {
         "staleRejects": stale_rejects,
         "guardBlocks": guard_blocks,
         "interrupts": interrupts,
-        "lastInflight": last_inflight,
         "lastGuard": last_guard,
         "lastInterrupt": last_interrupt,
     })
@@ -89418,7 +89397,6 @@ fn latest_xs_trace_export() -> Option<serde_json::Value> {
         serde_json::json!({
             "path": p.to_string_lossy().to_string(),
             "size": size,
-            "modifiedAt": modified_ms,
             "modifiedIso": format_iso_utc_ms(modified_ms),
         })
     })
@@ -89474,7 +89452,6 @@ fn startup_run_summary(
     };
 
     serde_json::json!({
-        "startedAt": format_iso_utc_ms(started_at_ms),
         "windowMs": window_ms,
         "complete": complete,
         "level": level,
@@ -89539,79 +89516,64 @@ fn git_changed_files(root: &Path) -> HashSet<String> {
         .collect()
 }
 
-fn authorization_rows<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    now: i64,
-) -> (Vec<serde_json::Value>, bool, Option<String>) {
+fn authorization_rows<R: tauri::Runtime>(app: &AppHandle<R>, now: i64) -> Vec<serde_json::Value> {
     let Some(path) = worklist_auth_file(app) else {
-        return (
-            vec![
-                serde_json::json!({
-                    "signal": "Latest record",
-                    "level": "none",
-                    "state": "none",
-                    "detail": "No authorization record path",
-                    "seen": "",
-                }),
-                serde_json::json!({
-                    "signal": "Record age",
-                    "level": "none",
-                    "state": "none",
-                    "detail": "No authorization record path",
-                    "seen": "",
-                }),
-            ],
-            false,
-            None,
-        );
+        return vec![
+            serde_json::json!({
+                "signal": "Latest record",
+                "level": "none",
+                "state": "none",
+                "detail": "No authorization record path",
+                "seen": "",
+            }),
+            serde_json::json!({
+                "signal": "Record age",
+                "level": "none",
+                "state": "none",
+                "detail": "No authorization record path",
+                "seen": "",
+            }),
+        ];
     };
     let modified = file_modified_iso(&path);
     let record: Option<WorklistAuthorizationRecord> = std::fs::read_to_string(&path)
         .ok()
         .and_then(|raw| serde_json::from_str(&raw).ok());
     let Some(record) = record else {
-        return (
-            vec![
-                serde_json::json!({
-                    "signal": "Latest record",
-                    "level": "none",
-                    "state": "none",
-                    "detail": "No readable authorization record",
-                    "seen": modified,
-                }),
-                serde_json::json!({
-                    "signal": "Record age",
-                    "level": "none",
-                    "state": "none",
-                    "detail": modified,
-                    "seen": modified,
-                }),
-            ],
-            false,
-            None,
-        );
+        return vec![
+            serde_json::json!({
+                "signal": "Latest record",
+                "level": "none",
+                "state": "none",
+                "detail": "No readable authorization record",
+                "seen": modified,
+            }),
+            serde_json::json!({
+                "signal": "Record age",
+                "level": "none",
+                "state": "none",
+                "detail": modified,
+                "seen": modified,
+            }),
+        ];
     };
     if record.kind == "none" || record.issued_at_ms <= 0 {
-        return (
-            vec![
-                serde_json::json!({
-                    "signal": "Latest record",
-                    "level": "none",
-                    "state": "none",
-                    "detail": "No active authorization",
-                    "seen": modified,
-                }),
-                serde_json::json!({
-                    "signal": "Record age",
-                    "level": "none",
-                    "state": "none",
-                    "detail": modified,
-                    "seen": modified,
-                }),
-            ],
-            false,
-            None,
-        );
+        return vec![
+            serde_json::json!({
+                "signal": "Latest record",
+                "level": "none",
+                "state": "none",
+                "detail": "No active authorization",
+                "seen": modified,
+            }),
+            serde_json::json!({
+                "signal": "Record age",
+                "level": "none",
+                "state": "none",
+                "detail": modified,
+                "seen": modified,
+            }),
+        ];
     }
     let age_ms = (now - record.issued_at_ms).max(0);
     let pending = record.consumed_at_ms.unwrap_or(0) <= 0;
@@ -89630,35 +89592,22 @@ fn authorization_rows<R: tauri::Runtime>(
         record.ids.len(),
         record.ids.join(", ").if_empty("none")
     );
-    let issue = if pending_warn {
-        Some(format!(
-            "{} record pending {} without consumer",
-            record.kind,
-            coordination_duration(age_ms)
-        ))
-    } else {
-        None
-    };
-    (
-        vec![
-            serde_json::json!({
-                "signal": "Latest record",
-                "level": if pending_warn { "none" } else { "ok" },
-                "state": state,
-                "detail": detail,
-                "seen": format_iso_utc_ms(record.issued_at_ms),
-            }),
-            serde_json::json!({
-                "signal": "Record age",
-                "level": if pending_warn { "none" } else { "ok" },
-                "state": coordination_duration(age_ms),
-                "detail": modified,
-                "seen": modified,
-            }),
-        ],
-        pending_warn,
-        issue,
-    )
+    vec![
+        serde_json::json!({
+            "signal": "Latest record",
+            "level": if pending_warn { "none" } else { "ok" },
+            "state": state,
+            "detail": detail,
+            "seen": format_iso_utc_ms(record.issued_at_ms),
+        }),
+        serde_json::json!({
+            "signal": "Record age",
+            "level": if pending_warn { "none" } else { "ok" },
+            "state": coordination_duration(age_ms),
+            "detail": modified,
+            "seen": modified,
+        }),
+    ]
 }
 
 // One row per Setup-managed file. Each row shows expected (bundle / marker
@@ -90488,7 +90437,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         },
         "seen": format_iso_utc_ms(now),
     });
-    let (authorization_rows, orphan_auth, orphan_auth_detail) = authorization_rows(app, now);
+    let mut authorization_rows = authorization_rows(app, now);
 
     // state-mirror-divergence-tripwire, dual-source conversion: open the
     // mirror once and derive "Current claim" / "Claim pairs" / the new
@@ -90699,7 +90648,6 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
             "sources": auth_sources,
         })
     };
-    let mut authorization_rows = authorization_rows;
     authorization_rows.push(auth_history_row);
 
     // "State Mirror" section: db presence/size, last apply time,
@@ -90788,26 +90736,9 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     };
     let stale_reject_warn = trace["staleRejects"].as_i64().unwrap_or(0) > 0;
     let guard_warn = trace["guardBlocks"].as_i64().unwrap_or(0) > 0;
-    let _ = (orphan_auth, orphan_auth_detail);
 
     let mut rows = serde_json::json!({
         "generatedAt": format_iso_utc_ms(now),
-        "raw": {
-            "worklist": worklist,
-            "inflight": inflight,
-            "history": history.clone(),
-            "trace": trace.clone(),
-            "traceExport": trace_export.clone(),
-            "startupRun": startup_run.clone(),
-            "turnCompletion": {
-                "source": completion_monitor.source.clone(),
-                "provider": completion_monitor.provider.clone(),
-                "reason": completion_monitor.reason.clone(),
-                "detail": completion_monitor.detail.clone(),
-                "seenAt": if completion_monitor.seen_at_ms > 0 { format_iso_utc_ms(completion_monitor.seen_at_ms) } else { String::new() },
-                "claimedAfter": completion_after_claim,
-            },
-        },
         "sections": [
             {
                 "title": "Send Ledger",
@@ -94749,9 +94680,6 @@ fn local_issue_sweep_items<R: tauri::Runtime>(
                 "detail": detail,
                 "link": "/issues",
                 "externalUrl": external_url,
-                "court": "user",
-                "blocking": fresh_issue,
-                "verified": true,
                 "activityMarker": marker,
                 // needs-you-row-timestamps: for sweep rows the marker IS a
                 // timestamp; serve it under the display name the pane renders.
@@ -94865,8 +94793,8 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
             .unwrap_or("")
             .to_string();
 
-        let (lane, blocking, asked) = match reason {
-            "mention" | "assign" | "review_requested" => (NeedsYouLane::NeedsYouNow, true, true),
+        let (lane, asked) = match reason {
+            "mention" | "assign" | "review_requested" => (NeedsYouLane::NeedsYouNow, true),
             // "author": someone acted on a thread Jon opened — the repo
             // owner's most common awaiting-reply shape, and GitHub's reason
             // for it is author, not comment. "state_change": a comment can
@@ -94875,7 +94803,7 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
             // safe to admit because the latest-comment gate below keeps only
             // threads where someone else moved last.
             "comment" | "subscribed" | "author" | "state_change" => {
-                (NeedsYouLane::YourDecision, false, false)
+                (NeedsYouLane::YourDecision, false)
             }
             _ => continue,
         };
@@ -95010,9 +94938,6 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
                 // awaiting-open-links-to-comment it carries the
                 // #issuecomment- anchor when a comment raised the row.
                 "externalUrl": external_url,
-                "court": "user",
-                "blocking": blocking,
-                "verified": verified,
                 "activityMarker": marker,
             }),
         ));
@@ -95739,9 +95664,6 @@ fn needs_you_reminder_row(
             // draft rather than restating something it does not know.
             "detail": "A decided action waiting on a condition only you can check \u{2014} the draft says which. Start it when the condition is met, or Drop it if it was mooted.",
             "link": format!("/worklist2?expand={}", id),
-            "court": "user",
-            "blocking": false,
-            "verified": true,
         }),
     ))
 }
@@ -95813,11 +95735,6 @@ fn git_status_reports_changes(porcelain: Option<&str>) -> bool {
 }
 
 fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-
     // (lane, rendered item) — bucketed AFTER owner_state_lane decides, so the
     // lane assignment is never hand-written per source.
     let mut classified: Vec<(NeedsYouLane, serde_json::Value)> = Vec::new();
@@ -95880,9 +95797,6 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
                         .and_then(|v| v.as_i64())
                         .map(format_iso_utc_ms),
                     "link": format!("/worklist2?expand={}", id),
-                    "court": "agent",
-                    "blocking": false,
-                    "verified": true,
                 }),
             ));
             continue;
@@ -95925,9 +95839,6 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
                 // inbox-open-lands-expanded: deep-link so Open lands on the
                 // target row expanded (Worklist.xmlui consumes ?expand=).
                 "link": format!("/worklist2?expand={}", id),
-                "court": "user",
-                "blocking": true,
-                "verified": true,
             }),
         ));
     }
@@ -95944,9 +95855,6 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
                 "title": format!("{} commit{} ready to push", unpushed, if unpushed == 1 { "" } else { "s" }),
                 "detail": "Push to publish them \u{2014} and to fire any queued issue closes.",
                 "link": "/commits",
-                "court": "user",
-                "blocking": false,
-                "verified": true,
             }),
         ));
     }
@@ -95966,9 +95874,6 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
                 "title": format!("{} issue close{} queued", pending.len(), if pending.len() == 1 { "" } else { "s" }),
                 "detail": format!("{} will close on your next push, once the commit reaches the default branch.", issues.join(", ")),
                 "link": "/commits",
-                "court": "user",
-                "blocking": false,
-                "verified": true,
             }),
         ));
     }
@@ -96100,7 +96005,6 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
         );
     }
     let body = serde_json::json!({
-        "verifiedAtMs": now_ms,
         "checking": checking,
         "lanes": {
             "needsYouNow": needs_now,
@@ -96142,9 +96046,6 @@ mod needs_you_tests {
         let (lane, row) =
             needs_you_reminder_row(&reminder, &claimed).expect("reminder should reach a lane");
         assert_eq!(needs_you_lane_key(lane), "looseEnds");
-        assert_eq!(row["court"], "user");
-        assert_eq!(row["blocking"], false);
-        assert_eq!(row["verified"], true);
         assert_eq!(
             row["link"],
             "/worklist2?expand=reminder-revendor-after-xmlui-release"
@@ -97458,7 +97359,7 @@ fn record_worklist_action_authorization_from<R: tauri::Runtime>(
     // is written, so the running item's approval isn't displaced.
     let start_ids = worklist_start_gate_ids(&payload);
     if !start_ids.is_empty() {
-        if let Some((message, _)) = shared_files_started_refusal(app, &start_ids) {
+        if let Some(message) = shared_files_started_refusal(app, &start_ids) {
             return Err(message);
         }
     }
@@ -108675,7 +108576,7 @@ fn worklist_plan_deliver_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, sou
             return;
         }
     }
-    if let Some((message, _)) = shared_files_started_refusal(app, &ids) {
+    if let Some(message) = shared_files_started_refusal(app, &ids) {
         hold("shared-files", &message.replace(' ', "_"));
         return;
     }

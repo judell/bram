@@ -423,7 +423,7 @@
       gap="$space-1"
       padding="$space-2"
       borderRadius="$borderRadius"
-      backgroundColor="$color-warning-50">
+      backgroundColor="$color-surface-100">
       <Items data="{sessionsMeta.value.discoveryNotes}">
         <Text fontSize="$fontSize-xs" color="$textColor-secondary" value="{$item}" />
       </Items>

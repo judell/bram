@@ -146,7 +146,8 @@ def _is_noise_normalized(line: str) -> bool:
         return True
     if body.startswith("[route] "):
         for path in _POLLING_GET_ROUTES:
-            if f"method=GET path={path}" in body:
+            # The whole path: `__worklist` must not take `__worklist/resolve`.
+            if f"method=GET path={path} " in body + " ":
                 return True
     return False
 

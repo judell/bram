@@ -43938,7 +43938,19 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
             }
             None => {
                 from_batch = false;
-                adapter.issue_view(&root, number)?
+                match adapter.issue_view(&root, number) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // As run_issue_since_pass: the issues already indexed
+                        // have a current token, so no later pass would splice
+                        // them. Hand the list to the next pass's full rebuild.
+                        set_issues_list_stale(&conn, true);
+                        if indexed > 0 {
+                            emit_replayable_signal(app, "issues-changed");
+                        }
+                        return Err(e);
+                    }
+                }
             }
         };
         // Cache the same enriched payload the /__issue route serves, so the

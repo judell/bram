@@ -18540,8 +18540,9 @@ window.subscribeRightPaneSize = function (callback) {
 };
 // Push local commits from the branch the UI last rendered and refetch
 // relevant DataSources when the push completes, so branch and pushed
-// state refresh without a manual reload.
-window.gitPush = function (commitsDs, statusDs, branch, onError) {
+// state refresh without a manual reload. onNotice gets the host's message when
+// the push landed but the user's own changes need their attention.
+window.gitPush = function (commitsDs, statusDs, branch, onError, onNotice) {
   var invoke = getTauriInvoke();
   // issue-343: evidence before the guard — the old order (guard, then
   // nothing) made a dead Push click perfectly silent, which was Andrew's
@@ -18560,7 +18561,8 @@ window.gitPush = function (commitsDs, statusDs, branch, onError) {
     return;
   }
   invoke("git_push", { branch: branch || null })
-    .then(function () {
+    .then(function (notice) {
+      if (notice && typeof onNotice === "function") onNotice(String(notice));
       if (commitsDs && typeof commitsDs.refetch === "function") {
         commitsDs.refetch();
       }

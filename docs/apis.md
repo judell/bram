@@ -365,7 +365,7 @@ The HTTP routes shell out to `git`; the IPC command shells out to
 | `/__git/init` | HTTP POST | — | `{ ok: true, branch }`. Runs `git init` in a folder with no repository (no Setup, no CLAUDE.md, no mode record); emits `git-status-changed` and `enhance-status-changed`. 409 plain text "already a git repository" when one exists (including a parent repo); 405 for non-POST. | agent pane iframe (Git tab, freestyle) |
 | `/__git/pull-rebase` | HTTP POST | — | `{ ok: true }` on success / 500 plain text on error. Runs the equivalent of `git pull --rebase --autostash`. | agent pane iframe (Commits tab Pull button) |
 | `/__diff/annotate` | HTTP POST | body `{ diff: "<unified-diff-text>" }` | `[{ kind: "context" \| "hunk" \| "fileheader" \| "add" \| "del", text, segments? }, …]`. `segments` is set on paired 1:1 (-,+) lines and carries per-segment `{ text, bg? }` runs from `similar::TextDiff::from_words` for intra-line word emphasis. `bg` is a theme-variable string (`$color-danger-200` / `$color-success-200`). Diffs over `DIFF_ANNOTATE_LINE_CAP` (1500 lines) skip word-diffing and return plain per-line rows. | agent pane iframe (`<DiffView>` consumers: Workspace TO COMMIT, Commits per-file patch) |
-| `git_push` | IPC | — | `Result<(), String>` | iframe helpers (direct) |
+| `git_push` | IPC | — | `Result<Option<String>, String>`: Ok's string is a notice (pushed, but the user's stashed changes conflicted) | iframe helpers (direct) |
 
 ## 7. Issues
 

@@ -6,6 +6,7 @@
   var.pullError="{null}"
   var.pullWarningDismissed="{false}"
   var.pushError="{null}"
+  var.pushNotice="{null}"
   var.pushingSha="{null}"
   var.pushing="{!!pushingSha &amp;&amp; (commits.value || []).some(c => c.sha === pushingSha &amp;&amp; !c.pushed)}"
   var.searchNeedle="{searchQuery.trim().toLowerCase()}"
@@ -137,7 +138,7 @@
               label="{window.__bramPushLabel(commits.value, gitStatus.value)}"
               size="xs"
               enabled="{!window.__bramPushWithheld(gitStatus.value) &amp;&amp; !pushing}"
-              onClick="pushError = null; pushingSha = commits.value &amp;&amp; commits.value[0] &amp;&amp; commits.value[0].sha; gitPush(commits, gitStatus, gitStatus.value &amp;&amp; gitStatus.value.branch, (e) => { pushingSha = null; pushError = e; })" />
+              onClick="pushError = null; pushNotice = null; pushingSha = commits.value &amp;&amp; commits.value[0] &amp;&amp; commits.value[0].sha; gitPush(commits, gitStatus, gitStatus.value &amp;&amp; gitStatus.value.branch, (e) => { pushingSha = null; pushError = e; }, (n) => { pushNotice = n; })" />
           </Tooltip>
           <Theme size-Spinner="16px">
             <Spinner when="{pushing}" />
@@ -193,6 +194,11 @@
     <HStack when="{!pullWarningDismissed &amp;&amp; pullRebaseAct.value &amp;&amp; pullRebaseAct.value.ok &amp;&amp; pullRebaseAct.value.data &amp;&amp; pullRebaseAct.value.data.autostashRetained}" backgroundColor="$color-warning-100" padding="$space-2" gap="$space-2" verticalAlignment="start">
       <Text fontSize="$fontSize-sm" color="$color-warning-800" width="*" value="{pullRebaseAct.value.data.message}" />
       <Button label="✕" variant="ghost" size="xs" tooltip="Dismiss" onClick="pullWarningDismissed = true" />
+    </HStack>
+    <!-- The same outcome of a Push that had to rebase first. -->
+    <HStack when="{pushNotice}" backgroundColor="$color-warning-100" padding="$space-2" gap="$space-2" verticalAlignment="start">
+      <Text fontSize="$fontSize-sm" color="$color-warning-800" width="*" value="{pushNotice}" />
+      <Button label="✕" variant="ghost" size="xs" tooltip="Dismiss" onClick="pushNotice = null" />
     </HStack>
     <!-- issue-383: pushError can now be genuinely multi-line (stdout+stderr,
          a pre-push hook's whole explanation ahead of git's one-line

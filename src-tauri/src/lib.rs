@@ -34688,10 +34688,10 @@ fn describe_stranded_closes<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
 // describe_stranded_closes) onto a blocking-pool thread per
 // https://tauri.app/develop/calling-rust/#async-commands; forge_action_cell
 // (above) queues a second click behind the first instead of racing two
-// `git`/forge invocations. The JS contract is unchanged: window.gitPush
-// still awaits the same Result<(), String>-shaped promise.
+// `git`/forge invocations. Ok carries a notice when the push landed but the
+// user has something to do (see auto_rebase_and_push).
 #[tauri::command]
-async fn git_push(app: AppHandle, branch: Option<String>) -> Result<(), String> {
+async fn git_push(app: AppHandle, branch: Option<String>) -> Result<Option<String>, String> {
     held_command_refusal("git_push")?;
     let app = app.clone();
     tauri::async_runtime::spawn_blocking(move || {
@@ -34811,7 +34811,7 @@ fn trace_git_push_result<R: tauri::Runtime>(
     );
 }
 
-fn git_push_inner(app: &AppHandle, branch: Option<String>) -> Result<(), String> {
+fn git_push_inner(app: &AppHandle, branch: Option<String>) -> Result<Option<String>, String> {
     // local-repo-no-origin-first-class: belt and braces behind the pane's
     // hidden Push — the friendly sentence instead of git's fatal.
     if !repo_has_origin(app) {
@@ -34834,7 +34834,7 @@ fn git_push_inner(app: &AppHandle, branch: Option<String>) -> Result<(), String>
     trace_git_push_result(app, "initial", push_args, &current, &out);
     if out.ok {
         finish_git_push(app);
-        return Ok(());
+        return Ok(None);
     }
     // issue-237: the upstream-name mismatch (branch created from
     // origin/main, e.g. `git switch -c feature origin/main`) shares the
@@ -34857,16 +34857,16 @@ fn git_push_inner(app: &AppHandle, branch: Option<String>) -> Result<(), String>
         trace_git_push_result(app, "missing-upstream", upstream_args, &current, &out2);
         if out2.ok {
             finish_git_push(app);
-            return Ok(());
+            return Ok(None);
         }
         return Err(out2.combined_for_display());
     }
     if !git_push_stderr_is_nonff(stderr) {
         return Err(out.combined_for_display());
     }
-    auto_rebase_and_push(app)
-        .map(|_| finish_git_push(app))
-        .map_err(|e| format!("non-fast-forward; {}", e))
+    let notice = auto_rebase_and_push(app).map_err(|e| format!("non-fast-forward; {}", e))?;
+    finish_git_push(app);
+    Ok(notice)
 }
 
 // issue-237 / issue-383: pure predicates over the STDERR half of a failed
@@ -36070,9 +36070,9 @@ fn rebase_with_autostash<R: tauri::Runtime>(
 // fast path when origin has nothing HEAD lacks: a plain `git push`, no stash
 // and no rebase. Only when the branch has genuinely diverged does it rebase
 // with `--autostash` (tracked changes only, filemode-insensitive), then push.
-// If reapplying the autostash conflicts, git keeps the stash and the error
-// says so.
-fn auto_rebase_and_push<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), String> {
+// If reapplying the autostash conflicts, git keeps the stash; the push still
+// landed, so that is Ok, with a notice saying what to do.
+fn auto_rebase_and_push<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Option<String>, String> {
     // no-origin-console-error-remaining-paths: the Push button is hidden in
     // a no-origin repo, but the route stays reachable (stale pane, curl) —
     // refuse cleanly instead of surfacing git's fatal.
@@ -36095,7 +36095,7 @@ fn auto_rebase_and_push<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Str
         let out = git_run_capture_both(app, push_args);
         trace_git_push_result(app, "fast-forward", push_args, &branch, &out);
         return if out.ok {
-            Ok(())
+            Ok(None)
         } else {
             Err(out.combined_for_display())
         };
@@ -36123,10 +36123,7 @@ fn auto_rebase_and_push<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<(), Str
     if !out.ok {
         return Err(out.combined_for_display());
     }
-    if autostash_retained {
-        return Err(format!("push succeeded, but {}", rebase.retained_advice()));
-    }
-    Ok(())
+    Ok(autostash_retained.then(|| format!("Pushed, but {}.", rebase.retained_advice())))
 }
 
 struct PullRebaseOutcome {

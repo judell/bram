@@ -48,6 +48,17 @@ const withHost = (reply = () => undefined) => {
 };
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
+test("a push that landed refreshes the lists and passes on the host's notice", async () => {
+  for (const reply of [null, "Pushed, but your changes are in the stash."]) {
+    const { w } = withHost(() => reply);
+    const seen = [];
+    const ds = (name) => ({ refetch: () => seen.push(name) });
+    w.gitPush(ds("commits"), ds("status"), "main", () => seen.push("error"), (n) => seen.push(n));
+    await wait(5);
+    same(seen, reply ? [reply, "commits", "status"] : ["commits", "status"]);
+  }
+});
+
 test("a typed answer follows only the digit that opened its input", async () => {
   const marked = [];
   const { w, writes } = withHost((cmd, args) => {

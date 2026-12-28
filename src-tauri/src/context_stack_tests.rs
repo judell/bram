@@ -465,6 +465,160 @@ fn codex_rollout_preserves_text_and_record_identity() {
 }
 
 #[test]
+fn codex_blocks_are_named_and_numbered_like_the_other_providers() {
+    let usage = |total: u64| {
+        format!(
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"total_tokens":{total}}},"last_token_usage":{{"input_tokens":{total},"output_tokens":1}}}}}}}}"#
+        )
+    };
+    let item = |payload: serde_json::Value| {
+        serde_json::json!({"type": "response_item", "payload": payload}).to_string()
+    };
+    let said = |role: &str, content: serde_json::Value| {
+        item(serde_json::json!({"type": "message", "role": role, "content": content}))
+    };
+    let lines = [
+        said(
+            "user",
+            serde_json::json!([
+                {"type": "input_text", "text": "# AGENTS.md instructions for /r\n\nRules"},
+                {"type": "input_text", "text": "<environment_context>\n</environment_context>"},
+            ]),
+        ),
+        said(
+            "user",
+            serde_json::json!([
+                {"type": "input_text", "text": "look"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ]),
+        ),
+        item(
+            serde_json::json!({"type": "custom_tool_call", "name": "exec", "call_id": "c1",
+            "input": "text(await tools.exec_command({cmd:\"ls docs\"}));"}),
+        ),
+        // This year's Codex puts the result before the usage record, last
+        // year's after it; either way the next call carries both.
+        item(
+            serde_json::json!({"type": "custom_tool_call_output", "call_id": "c1",
+            "output": [{"type": "input_text", "text": "a.md"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"}]}),
+        ),
+        usage(100),
+        item(
+            serde_json::json!({"type": "function_call", "name": "shell", "call_id": "c2",
+            "arguments": "{\"command\":[\"bash\",\"-lc\",\"pwd\"]}"}),
+        ),
+        usage(200),
+        item(serde_json::json!({"type": "function_call_output", "call_id": "c2", "output": "/r"})),
+        said(
+            "user",
+            serde_json::json!([{"type": "input_text", "text": "thanks"}]),
+        ),
+        usage(300),
+    ];
+    let s = build("codex", &lines.join("\n"), "s1", None);
+    let got: Vec<(BlockKind, &str, usize)> = s
+        .blocks
+        .iter()
+        .map(|b| (b.kind, b.label.as_str(), b.call))
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                BlockKind::Instructions,
+                "# AGENTS.md instructions for /r",
+                0
+            ),
+            (BlockKind::Instructions, "<environment_context>", 0),
+            (BlockKind::User, "User · look", 0),
+            (BlockKind::Image, "Pasted image", 0),
+            (BlockKind::ToolCall, "exec: ls docs", 1),
+            (BlockKind::ToolResult, "exec result", 1),
+            (BlockKind::Image, "exec result: image", 1),
+            (BlockKind::ToolCall, "shell: pwd", 2),
+            (BlockKind::ToolResult, "shell result", 2),
+            (BlockKind::User, "User · thanks", 2),
+        ]
+    );
+    assert_eq!(s.blocks[3].tokens, IMAGE_TOKENS);
+    assert_eq!((s.measured.tokens, s.measured.calls), (300, 3));
+}
+
+#[test]
+fn opencode_and_antigravity_images_and_notes_become_blocks() {
+    let row = |kind: &str, seq: i64, data: serde_json::Value| {
+        serde_json::json!({"type": kind, "id": format!("m{seq}"), "seq": seq, "data": data})
+            .to_string()
+    };
+    let lines = [
+        row(
+            "instructions",
+            0,
+            serde_json::json!({"core/skill-guidance": "skills"}),
+        ),
+        row("user", 1, serde_json::json!({"text": "look"})),
+        row(
+            "assistant",
+            2,
+            serde_json::json!({"content": [{"type": "tool", "id": "t1",
+            "name": "read", "state": {"status": "completed", "input": {"path": "/r/a.png"},
+            "content": [{"type": "text", "text": "Image read successfully"},
+                {"type": "file", "mime": "image/png", "name": "a.png", "uri": "data:x"}]}}]}),
+        ),
+        row(
+            "synthetic",
+            3,
+            serde_json::json!({"text": "Subagent done", "description": "Child"}),
+        ),
+        row("system", 4, serde_json::json!({"text": "Today is Sunday"})),
+    ];
+    let s = build("opencode", &lines.join("\n"), "s1", None);
+    let labels = |s: &Stack| -> Vec<(BlockKind, String, usize)> {
+        s.blocks
+            .iter()
+            .filter(|b| matches!(b.kind, BlockKind::Image | BlockKind::Attachment))
+            .map(|b| (b.kind, b.label.clone(), b.images))
+            .collect()
+    };
+    assert_eq!(
+        labels(&s),
+        [
+            (BlockKind::Attachment, "Skills list".to_string(), 0),
+            (BlockKind::Image, "Read result: image".to_string(), 1),
+            (BlockKind::Attachment, "Child".to_string(), 0),
+            (BlockKind::Attachment, "Today is Sunday".to_string(), 0),
+        ]
+    );
+    // A compaction replaces the notes with the conversation, not the list.
+    let compacted = row(
+        "compaction",
+        5,
+        serde_json::json!({"status": "completed", "summary": "s"}),
+    );
+    let s = build(
+        "opencode",
+        &format!("{}\n{compacted}", lines.join("\n")),
+        "s1",
+        None,
+    );
+    assert_eq!(
+        labels(&s),
+        [(BlockKind::Attachment, "Skills list".to_string(), 0)]
+    );
+
+    let agy = [
+        r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-12-15T20:34:01Z","input_tokens":5,"tool_calls":[{"name":"read_file","args":{"Path":"/r/a.png"}}]}"#,
+        r#"{"step_index":2,"type":"GENERIC","status":"DONE","created_at":"2026-12-15T20:34:02Z","content":"Read","media":[{"mime_type":"image/png","uri":"file:///r/a.png"}]}"#,
+    ];
+    let s = build("antigravity", &agy.join("\n"), "c1", None);
+    assert_eq!(
+        labels(&s),
+        [(BlockKind::Image, "Read result: image".to_string(), 1)]
+    );
+}
+
+#[test]
 fn codex_reasoning_tools_and_agent_messages_become_blocks() {
     let text = r#"{"type":"session_meta","payload":{"id":"abc"}}
 {"type":"response_item","payload":{"type":"reasoning","summary":[],"encrypted_content":"gAAAAABq0123456789","id":"rs_1"}}

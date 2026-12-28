@@ -1853,9 +1853,15 @@ and text from tool outputs. Event messages can duplicate this content and
 are skipped. Compaction replaces earlier conversation blocks with the
 recorded replacement history, or the summary text when available.
 Detail requests carry the session ID and the block’s rollout line and part.
+The AGENTS.md and environment texts, which Codex sends as the user, are
+Instructions. A tool result is named by the call it answers, and each block
+by the call that first carried it, counted from the usage records.
 
 Codex usage records supply the last reported context size. Individual
 block weights use four text bytes per estimated token. Rollouts can omit
 request instructions and tool definitions, and can include messages written
-after the last measured call. Image data, encrypted reasoning and incomplete
-JSON lines do not contribute to the displayed text.
+after the last measured call. An image counts at 1,600 tokens, an estimate.
+Image data, encrypted reasoning and incomplete JSON lines do not contribute
+to the displayed text. A rate fitted on the session's growth isn't used: on 9
+rollouts, 5 fits were outside what `fit_rates` accepts, since a rollout can't
+say whether earlier reasoning is sent again.

@@ -24624,22 +24624,14 @@ window.__bramStackSwatchFill = function (entry) {
 // growth chart says what caused its jump. The blocks come from
 // /__context-stack, the user's words from /__turns (via __bramUserTurns).
 //
-// Blocks join to calls two ways, by what the reader gives (Provider parity):
-// Claude's reader numbers each block by the main-thread call that first
-// carried it (`call`, 0-based, the chart's index; fitted at offset 0 on four
-// uncompacted sessions). Codex's reader gives every block call 0
-// (context_stack.rs, the rollout carries no request records), so its blocks
-// join by time: everything before the model's first output is call 0's
-// preamble, and a later block enters at the call after the first one whose
-// atMs is at or past its ts (Codex writes a call's token reading after its
-// output and that output's tool results, so both enter at the next call;
-// fitted within ~400 tokens a call on rollouts 01a213ca and 01a213df).
-// OpenCode and Antigravity have no stack reader,
-// so their points keep the time and the token count.
+// Every provider's reader numbers each block by the main-thread call that
+// first carried it (`call`, 0-based, the chart's index). Codex's was checked
+// on 14 December 2026 rollouts: as many points matched as with the join by
+// time it replaced.
 //
 // The guard: a call lists its blocks only when their tokens come within
-// max(500, half the jump) of the chart's change. It covers the time join
-// (Codex) and any call whose blocks don't add up to its change, as on some
+// max(500, half the jump) of the chart's change. It covers any call whose
+// blocks don't add up to its change, as on some
 // post-compaction points of 09acc54d even after becd44b0 aligned the Claude
 // reader's call numbers with the chart's index; a mismatch says so
 // ("unmatched") instead of naming the wrong blocks. Blocks from before the
@@ -24694,22 +24686,10 @@ window.__bramGrowthExplain = function (calls, stack, turns) {
   var ctx = calls.map(function (c) { return c.context; });
   var blocks = (stack && Array.isArray(stack.blocks)) ? stack.blocks : [];
   var labels = window.__bramGrowthBlockLabels(blocks);
-  var numbered = blocks.some(function (b) { return b.call > 0; });
   var per = calls.map(function () { return []; });
-  var seenOutput = false;
   blocks.forEach(function (b, j) {
-    if (b.kind === "agent" || b.kind === "tool-call" || b.kind === "thinking") seenOutput = true;
     if (b.resent === false) return;
-    var k;
-    if (numbered) k = b.call;
-    else if (!seenOutput) k = 0;
-    else {
-      var t = Date.parse(b.ts);
-      if (!isFinite(t)) return;
-      k = 0;
-      while (k < n && at[k] < t) k++;
-      k += 1;
-    }
+    var k = b.call;
     if (k >= 0 && k < n) per[k].push({ label: labels[j], kind: b.kind, tokens: b.tokens || 0 });
   });
   var compacted = !!(stack && stack.measured && stack.measured.compactions > 0);

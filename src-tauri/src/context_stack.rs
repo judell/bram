@@ -70,9 +70,8 @@ pub enum BlockKind {
     /// The user's words.
     User,
     /// A screenshot: one the user pasted, or one the agent read back.
-    /// Costed at `IMAGE_TOKENS` each. Provider parity: only the Claude
-    /// readers attach images today; Codex, OpenCode and Antigravity
-    /// readers attach none yet, so this kind is empty for them.
+    /// Costed at `IMAGE_TOKENS` each. How OpenCode records an image the
+    /// user pastes is unseen, so only the ones its agent read show here.
     Image,
     /// The agent's words.
     Agent,
@@ -315,10 +314,31 @@ pub fn build(provider: &'static str, text: &str, session_id: &str, root: Option<
     }
 }
 
-/// One Codex `response_item` as blocks. `emit` takes the kind, the label, the
-/// readable text, and how many further bytes of the block are encrypted
-/// (only their size is known).
-fn codex_item(item: &Value, mut emit: impl FnMut(BlockKind, &str, &str, u64)) {
+/// A Codex tool call's label: the tool's name and what it was asked, which is
+/// JSON arguments, or for `exec` a script naming the commands it runs.
+fn codex_call_label(name: &str, input: &str) -> String {
+    let args = serde_json::from_str::<Value>(input).ok();
+    let label = tool_call_label(name, args.as_ref().unwrap_or(&Value::Null));
+    if label != name {
+        return label;
+    }
+    let (cmds, _) = crate::token_accounting::shell_call(input);
+    match cmds.first() {
+        // No command in it: a script is still worth its first line.
+        Some(c) if args.is_none() || c != input => format!("{name}: {}", first_line(c)),
+        _ => label,
+    }
+}
+
+/// One Codex `response_item` as blocks. `calls` holds each tool call's name
+/// and number by its id, for the result that answers it. `emit` takes the
+/// kind, the label, the readable text, and how many further bytes of the
+/// block are encrypted (only their size is known).
+fn codex_item(
+    item: &Value,
+    calls: &HashMap<String, (String, usize)>,
+    mut emit: impl FnMut(BlockKind, &str, &str, u64),
+) {
     match item["type"].as_str() {
         Some("message") => {
             let (kind, role) = match item["role"].as_str() {
@@ -329,8 +349,15 @@ fn codex_item(item: &Value, mut emit: impl FnMut(BlockKind, &str, &str, u64)) {
                 _ => return,
             };
             for part in item["content"].as_array().into_iter().flatten() {
-                if let Some(text) = part["text"].as_str() {
-                    emit(kind, &format!("{role} · {}", first_line(text)), text, 0);
+                if part["type"].as_str() == Some("input_image") {
+                    emit(BlockKind::Image, "Pasted image", "", 0);
+                } else if let Some(text) = part["text"].as_str() {
+                    // Codex sends AGENTS.md and the environment as the user.
+                    if kind == BlockKind::User && crate::codex_startup_context_text(text) {
+                        emit(BlockKind::Instructions, &first_line(text), text, 0);
+                    } else {
+                        emit(kind, &format!("{role} · {}", first_line(text)), text, 0);
+                    }
                 }
             }
         }
@@ -339,9 +366,10 @@ fn codex_item(item: &Value, mut emit: impl FnMut(BlockKind, &str, &str, u64)) {
                 .as_str()
                 .or_else(|| item["input"].as_str())
             {
+                let name = item["name"].as_str().unwrap_or("Tool call");
                 emit(
                     BlockKind::ToolCall,
-                    item["name"].as_str().unwrap_or("Tool call"),
+                    &codex_call_label(name, input),
                     input,
                     0,
                 );
@@ -349,12 +377,18 @@ fn codex_item(item: &Value, mut emit: impl FnMut(BlockKind, &str, &str, u64)) {
         }
         Some("function_call_output" | "custom_tool_call_output") => {
             let output = &item["output"];
-            let label = item["call_id"].as_str().unwrap_or("Tool result");
+            let name = item["call_id"]
+                .as_str()
+                .and_then(|id| calls.get(id))
+                .map(|(name, _)| name.as_str());
+            let label = &format!("{} result", name.unwrap_or("Tool"));
             if let Some(text) = output.as_str() {
                 emit(BlockKind::ToolResult, label, text, 0);
             } else if let Some(parts) = output.as_array() {
                 for part in parts {
-                    if let Some(text) = part["text"].as_str() {
+                    if part["type"].as_str() == Some("input_image") {
+                        emit(BlockKind::Image, &image_result_label(name, 1), "", 0);
+                    } else if let Some(text) = part["text"].as_str() {
                         emit(BlockKind::ToolResult, label, text, 0);
                     }
                 }
@@ -421,22 +455,15 @@ fn codex_item(item: &Value, mut emit: impl FnMut(BlockKind, &str, &str, u64)) {
     }
 }
 
+/// Codex: every block is weighed at four bytes a token. A rate fitted on the
+/// session's growth (`growth_rates`) isn't used, because a rollout can't say
+/// whether Codex sends earlier reasoning again: on 9 rollouts, 5 fits gave a
+/// rate outside what `fit_rates` accepts, one of them below zero.
 fn codex_stack(text: &str, fallback_id: &str) -> Stack {
-    let usage = crate::token_accounting::parse_codex_text(text, fallback_id);
     let mut stack = empty("codex", true);
-    stack.session = format!(
-        "codex:{}",
-        usage.agent_id.as_ref().unwrap_or(&usage.session_id)
-    );
     stack.reader = Strategy::Records;
-    stack.model = usage
-        .calls
-        .last()
-        .map(|c| c.model.clone())
-        .unwrap_or_default();
-    stack.measured.tokens = usage.calls.last().map_or(0, |c| c.context);
-    stack.measured.floor = usage.calls.first().map_or(0, |c| c.context);
-    stack.measured.calls = usage.calls.len();
+    let mut usage = crate::token_accounting::CodexParser::new(false);
+    let mut calls: HashMap<String, (String, usize)> = HashMap::new();
     let mut base_len = 0;
     let mut turn = 0;
     for (line, raw) in text.lines().enumerate() {
@@ -445,6 +472,25 @@ fn codex_stack(text: &str, fallback_id: &str) -> Stack {
         };
         let p = &rec["payload"];
         let kind = rec["type"].as_str();
+        usage.feed_line(raw);
+        // The usage record of a call follows what the call wrote, which the
+        // next call is the first to carry, and its tools' results with it,
+        // whichever side of the usage record they land on.
+        let now = usage.calls.len();
+        let id = p["call_id"].as_str().unwrap_or("");
+        let call = match (kind, p["type"].as_str()) {
+            (Some("response_item"), Some("function_call" | "custom_tool_call")) => {
+                let name = p["name"].as_str().unwrap_or("Tool");
+                calls.insert(id.to_string(), (name.to_string(), now + 1));
+                now + 1
+            }
+            (Some("response_item"), Some("function_call_output" | "custom_tool_call_output")) => {
+                calls.get(id).map_or(now, |(_, call)| *call)
+            }
+            (Some("response_item"), Some("reasoning")) => now + 1,
+            (Some("response_item"), Some("message")) if p["role"] == "assistant" => now + 1,
+            _ => now,
+        };
         if kind == Some("compacted") {
             stack.measured.compactions += 1;
             for old in stack.blocks.drain(base_len..) {
@@ -461,10 +507,11 @@ fn codex_stack(text: &str, fallback_id: &str) -> Stack {
                 body.to_string(),
                 rec["timestamp"].as_str().map(str::to_owned),
                 turn,
-                0,
+                call,
             );
             b.bytes += opaque;
             b.opaque_bytes = opaque;
+            b.images = usize::from(kind == BlockKind::Image);
             b.record_key = Some(format!("{line}.{part}"));
             part += 1;
             stack.blocks.push(b);
@@ -477,11 +524,11 @@ fn codex_stack(text: &str, fallback_id: &str) -> Stack {
                 }
             }
             Some("turn_context") => turn += 1,
-            Some("response_item") => codex_item(p, push),
+            Some("response_item") => codex_item(p, &calls, push),
             Some("compacted") => {
                 if let Some(items) = p["replacement_history"].as_array() {
                     for item in items {
-                        codex_item(item, &mut push);
+                        codex_item(item, &calls, &mut push);
                     }
                 } else if let Some(summary) = p["message"].as_str() {
                     push(
@@ -495,7 +542,20 @@ fn codex_stack(text: &str, fallback_id: &str) -> Stack {
             _ => {}
         }
     }
-    let latest = stack.measured.tokens;
+    let usage = usage.into_parsed(fallback_id);
+    stack.session = format!(
+        "codex:{}",
+        usage.agent_id.as_ref().unwrap_or(&usage.session_id)
+    );
+    let latest = usage.calls.last().map_or(0, |c| c.context);
+    stack.model = usage
+        .calls
+        .last()
+        .map_or(String::new(), |c| c.model.clone());
+    stack.measured.tokens = latest;
+    stack.measured.floor = usage.calls.first().map_or(0, |c| c.context);
+    stack.measured.base = stack.measured.floor;
+    stack.measured.calls = usage.calls.len();
     (stack.accounted_tokens, stack.by_kind) = scale(
         &mut stack.blocks,
         FALLBACK_BYTES_PER_TOKEN,
@@ -522,12 +582,14 @@ fn growth_rates(blocks: &[Block], contexts: &[u64]) -> Result<(f64, f64), &'stat
     let n = contexts.len();
     let mut text = vec![0u64; n];
     let mut thinking = vec![0u64; n];
+    let mut images = vec![0usize; n];
     let mut start = 1;
     for b in blocks.iter().filter(|b| b.resent) {
         if b.kind == BlockKind::CompactionSummary {
             start = start.max(b.call + 1);
         }
         if b.call < n {
+            images[b.call] += b.images;
             if b.kind == BlockKind::Thinking {
                 thinking[b.call] += b.bytes;
             } else {
@@ -536,7 +598,7 @@ fn growth_rates(blocks: &[Block], contexts: &[u64]) -> Result<(f64, f64), &'stat
         }
     }
     let rows: Vec<(u64, u64, u64)> = (start..n)
-        .filter(|&k| contexts[k] > contexts[k - 1])
+        .filter(|&k| contexts[k] > contexts[k - 1] && images[k] == 0)
         .map(|k| (contexts[k] - contexts[k - 1], text[k], thinking[k]))
         .collect();
     fit_rates(&rows)
@@ -583,7 +645,7 @@ fn compact_json(v: &Value) -> String {
 
 /// One line of the text the OpenCode reader takes, as `opencode_records`
 /// writes it: a `session_message` row of OpenCode's database (`type` user,
-/// assistant, compaction or idle; `data` OpenCode's own message JSON), or first, with
+/// assistant, synthetic, system, compaction or idle; `data` OpenCode's own message JSON), or first, with
 /// `type` "instructions", the session's instruction values (`data` an object
 /// from key to value). OpenCode keeps no session file: its records live in
 /// `opencode.db`, and Bram's Claude-shaped export of a session drops the
@@ -833,22 +895,38 @@ fn opencode_stack(text: &str, session_id: &str, root: Option<&Path>) -> Stack {
                             let label = tool_call_label(&shown, &shown_input);
                             add(&mut stack, BlockKind::ToolCall, label, compact_json(input));
                             let errored = state["status"].as_str() == Some("error");
-                            let output = if errored {
-                                state
-                                    .pointer("/error/message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string()
+                            let (output, images) = if errored {
+                                let message = state.pointer("/error/message");
+                                let message = message.and_then(Value::as_str);
+                                (message.unwrap_or("").to_string(), 0)
                             } else {
-                                tool_result_text(state).0
+                                tool_result_text(state)
                             };
                             let label = format!("{shown} result");
                             let i = add(&mut stack, BlockKind::ToolResult, label, output);
                             stack.blocks[i].is_error = errored;
+                            if images > 0 {
+                                let label = image_result_label(Some(&shown), images);
+                                let i = add(&mut stack, BlockKind::Image, label, String::new());
+                                stack.blocks[i].images = images;
+                            }
                         }
                         _ => {}
                     }
                 }
+            }
+            // OpenCode's notes to the model, sent in place: a background
+            // subagent's result, a restart, instructions that changed (their
+            // earlier text stays in the context, too, under the current one).
+            "synthetic" | "system" => {
+                let t = d["text"].as_str().unwrap_or("");
+                let label = first_line(d["description"].as_str().unwrap_or(t));
+                let call = contexts.len();
+                let kind = BlockKind::Attachment;
+                let body = t.to_string();
+                push_part(
+                    &mut stack, &record, &mut part, kind, label, body, &ts, turn, call,
+                );
             }
             "compaction" if d["status"].as_str() == Some("completed") => {
                 stack.measured.compactions += 1;
@@ -890,7 +968,9 @@ fn opencode_compact(stack: &mut Stack, keep_from: Option<i64>) -> Vec<Block> {
     use BlockKind::*;
     let (base, talk): (Vec<Block>, Vec<Block>) = std::mem::take(&mut stack.blocks)
         .into_iter()
-        .partition(|b| matches!(b.kind, Harness | Instructions | Attachment));
+        // The instruction record's blocks, which precede every turn; a note
+        // from later is part of the conversation.
+        .partition(|b| b.turn == 0 && matches!(b.kind, Harness | Instructions | Attachment));
     stack.blocks = base;
     let mut kept = Vec::new();
     for mut b in talk {
@@ -1087,6 +1167,24 @@ fn antigravity_stack(text: &str, session_id: &str) -> Stack {
                         call,
                     );
                     stack.blocks[i].is_error = rec["status"].as_str() == Some("ERROR");
+                    let media = rec["media"].as_array().into_iter().flatten();
+                    let images = media.filter(|m| is_image_part(m)).count();
+                    if images > 0 {
+                        let label = image_result_label(Some(&name), images);
+                        let kind = BlockKind::Image;
+                        let i = push_part(
+                            &mut stack,
+                            &record,
+                            &mut part,
+                            kind,
+                            label,
+                            String::new(),
+                            &ts,
+                            turn,
+                            call,
+                        );
+                        stack.blocks[i].images = images;
+                    }
                 }
                 None if !content.is_empty() => {
                     let label = first_line(content);
@@ -1460,6 +1558,14 @@ fn reminder_blocks(
     out
 }
 
+/// Whether a part of OpenCode's or Antigravity's says its type is an image's.
+fn is_image_part(part: &Value) -> bool {
+    ["mime", "mime_type"]
+        .iter()
+        .find_map(|k| part[*k].as_str())
+        .is_some_and(|m| m.starts_with("image/"))
+}
+
 pub(crate) fn tool_result_text(item: &Value) -> (String, usize) {
     let mut text = String::new();
     let mut images = 0;
@@ -1474,6 +1580,8 @@ pub(crate) fn tool_result_text(item: &Value) -> (String, usize) {
                         }
                     }
                     "image" => images += 1,
+                    // OpenCode's spelling.
+                    "file" if is_image_part(p) => images += 1,
                     _ => {}
                 }
             }

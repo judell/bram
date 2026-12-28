@@ -2,8 +2,7 @@
 // Run: node scripts/tests/context-growth-explain.test.js
 // Loads the REAL app/__shell/helpers.js under the stub window of
 // helpers-window.js and checks the explanation builder on small
-// calls + blocks fixtures: Claude's numbered blocks, Codex's call-0 blocks
-// joined by time, a compaction drop, a mismatch, the user's words, escaping.
+// calls + blocks fixtures: Claude's numbered blocks, a compaction drop, a mismatch, the user's words, escaping.
 const assert = require("node:assert");
 const real = require("./helpers-window.js")();
 
@@ -45,24 +44,16 @@ const call = (k, context) => ({ provider: "claude", session: "s", thread: "main"
   assert.ok(!tip.includes("<it>"));
 }
 
-// 2. Codex: every block is call 0; join by time. Codex writes a call's token
-// reading after its output and that output's tool results (live rollouts
-// 01a213ca, 01a213df: result at 17:39:30.448, reading at 17:39:30.448), so
-// both enter at the next call.
+// 2. Codex's blocks are numbered too, and a result is named by its call.
 {
   const c = (k, context) => Object.assign(call(k, context), { provider: "codex" });
-  const calls = [c(0, 500), c(1, 1700), c(2, 1800)];
   const stack = { supported: true, session: "codex:s", provider: "codex", measured: { compactions: 0 }, blocks: [
-    { kind: "harness", label: "Base instructions", tokens: 450, call: 0, ts: iso(T0 - 5000) },
-    { kind: "user", label: "hi", tokens: 50, call: 0, ts: iso(T0 - 4000) },
-    { kind: "tool-call", label: "exec_command: ls", tokens: 30, call: 0, ts: iso(T0 - 100) },
-    { kind: "tool-result", label: "exec_command result", tokens: 1170, call: 0, ts: iso(T0 - 1) },
-    { kind: "agent", label: "Here.", tokens: 100, call: 0, ts: iso(T0 + 9900) },
+    { kind: "harness", label: "Base instructions", tokens: 500, call: 0 },
+    { kind: "tool-call", label: "exec: ls docs", tokens: 30, call: 1 },
+    { kind: "tool-result", label: "exec result", tokens: 1170, call: 1 },
   ] };
-  const e = explain(calls.map((x) => Object.assign({}, x)), stack, []);
-  eq(e[0].blocks.map((b) => b.tokens), [450, 50]);
-  eq(e[1].blocks.map((b) => b.tokens), [1170, 30]);
-  eq(e[2].blocks.map((b) => b.tokens), [100]);
+  const e = explain([c(0, 500), c(1, 1700)], stack, []);
+  eq(e[1].blocks.map((b) => b.label), ["exec: ls docs → result", "exec: ls docs"]);
   assert.strictEqual(e[1].message, null, "no turns, no message line");
 }
 

@@ -67122,6 +67122,7 @@ struct SetupReasonInputs {
     claude_hook_registered: bool,
     claude_menu_hook_registered: bool,
     claude_docs_current: bool,
+    codex_wanted: bool,
     codex_hook_block_current: bool,
     codex_instr_current: bool,
     codex_docs_current: bool,
@@ -67167,10 +67168,10 @@ fn setup_reasons(active: Option<SessionProvider>, i: SetupReasonInputs) -> Vec<&
         }
     }
     if codex {
-        if !i.codex_hook_block_current {
+        if i.codex_wanted && !i.codex_hook_block_current {
             out.push("codex-hook-missing");
         }
-        if !i.codex_instr_current {
+        if i.codex_wanted && !i.codex_instr_current {
             out.push("codex-developer-instructions-missing");
         }
         if !i.is_source_repo && !i.codex_docs_current {
@@ -67348,14 +67349,8 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // setup-skips-absent-provider-cli: with Codex absent Setup no longer
     // writes its home config, so that config can't count as missing, or
     // Setup would re-run (and the banner show) on every launch.
-    let codex_home_ok = !codex_home_wanted(
-        agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
-        current_provider(app),
-        codex_config_path
-            .as_ref()
-            .map(|p| p.exists())
-            .unwrap_or(false),
-    ) || (codex_hook_block_current && codex_instr_current);
+    let codex_wanted = codex_wanted(app);
+    let codex_home_ok = !codex_wanted || (codex_hook_block_current && codex_instr_current);
     let codex_needs_setup =
         !shared_ok || !codex_home_ok || (!is_source_repo && !codex_docs_current);
     // opencode-worklist-guard: OpenCode's install is the project plugin plus
@@ -67409,6 +67404,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
             claude_hook_registered: hook_registered,
             claude_menu_hook_registered: menu_hook_registered,
             claude_docs_current,
+            codex_wanted,
             codex_hook_block_current,
             codex_instr_current,
             codex_docs_current,
@@ -69053,17 +69049,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // Codex user-global hook install. Runs unconditionally (incl. source repo)
     // because the install is keyed to $HOME, not the project.
     // setup-skips-absent-provider-cli: only where Codex is installed (#513).
-    let codex_config_exists = home_dir()
-        .map(|h| h.join(ENHANCE_CODEX_CONFIG_REL).exists())
-        .unwrap_or(false);
-    if codex_home_gate(
-        codex_home_wanted(
-            agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
-            current_provider(app),
-            codex_config_exists,
-        ),
-        &mut skipped,
-    ) {
+    if codex_home_gate(codex_wanted(app), &mut skipped) {
         let home = home_dir().ok_or("no HOME or USERPROFILE")?;
         install_codex_config(
             &home.join(ENHANCE_CODEX_CONFIG_REL),
@@ -69587,6 +69573,14 @@ fn codex_home_wanted(
     config_exists: bool,
 ) -> bool {
     codex_present || active == Some(SessionProvider::Codex) || config_exists
+}
+
+fn codex_wanted<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
+    codex_home_wanted(
+        agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
+        current_provider(app),
+        home_dir().map_or(false, |h| h.join(ENHANCE_CODEX_CONFIG_REL).exists()),
+    )
 }
 
 // The gate step: true to proceed with the write, false after recording the
@@ -125825,6 +125819,7 @@ mod setup_reason_tests {
             claude_hook_registered: true,
             claude_menu_hook_registered: true,
             claude_docs_current: true,
+            codex_wanted: true,
             codex_hook_block_current: true,
             codex_instr_current: true,
             codex_docs_current: true,
@@ -125842,6 +125837,25 @@ mod setup_reason_tests {
     #[test]
     fn healthy_project_has_no_reasons() {
         assert!(setup_reasons(None, healthy()).is_empty());
+    }
+
+    // Setup writes nothing to an absent Codex's home config, so running it
+    // couldn't clear a reason that names it.
+    #[test]
+    fn an_absent_codex_is_not_a_reason() {
+        let absent = SetupReasonInputs {
+            claude_docs_current: false,
+            codex_wanted: false,
+            codex_hook_block_current: false,
+            codex_instr_current: false,
+            ..healthy()
+        };
+        assert_eq!(setup_reasons(None, absent), ["claude-instructions-stale"]);
+        let installed = SetupReasonInputs {
+            codex_wanted: true,
+            ..absent
+        };
+        assert_eq!(setup_reasons(None, installed).len(), 3);
     }
 
     // reference-staleness-every-provider

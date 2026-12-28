@@ -5404,11 +5404,7 @@ static TALK_SESSION_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 
 fn next_talk_session_correlation_id() -> String {
     let seq = TALK_SESSION_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    format!("tsc-{}-{}", now_ms, seq)
+    format!("tsc-{}-{}", unix_now_ms(), seq)
 }
 
 // session-rotation-self-diagnose: last sid emitted per provider label, so a
@@ -34834,10 +34830,7 @@ fn log_from_right_pane_impl<R: tauri::Runtime>(app: &AppHandle<R>, payload: serd
 // platforms emit nothing until equivalent calls are added.
 fn maybe_emit_memory_receipt<R: tauri::Runtime>(app: &AppHandle<R>, drift_ms: u64) {
     static LAST_EMIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
+    let now_ms = unix_now_ms() as u64;
     let last = LAST_EMIT_MS.load(std::sync::atomic::Ordering::Relaxed);
     if now_ms.saturating_sub(last) < 5000 {
         return;
@@ -36736,10 +36729,7 @@ fn handle_paste_image(query: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
             format!("create staging dir: {}", e).into_bytes(),
         );
     }
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
+    let ts = unix_now_ms() as u128;
     let rand: u32 = {
         let mut s = std::collections::hash_map::DefaultHasher::new();
         std::hash::Hasher::write(&mut s, body);

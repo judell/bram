@@ -19876,7 +19876,6 @@ fn build_issues_list<R: tauri::Runtime>(
     limit: usize,
 ) -> Result<Vec<u8>, String> {
     let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let repo_slug = repo_owner_name(app);
     // issues-list-error-envelope-poisons-cache: adapter failure propagates
     // as Err. The old `Ok("[]")` envelope here made one transient gh
     // failure indistinguishable from an issueless repo — the cache writers
@@ -19893,7 +19892,7 @@ fn build_issues_list<R: tauri::Runtime>(
         }
     };
     for issue in &mut issues {
-        enrich_issue_activity(app, issue, repo_slug.as_deref());
+        enrich_issue_activity(issue);
     }
     serde_json::to_vec(&issues).map_err(|e| e.to_string())
 }
@@ -19988,8 +19987,7 @@ fn refresh_issue_now<R: tauri::Runtime>(app: &AppHandle<R>, number: u64) -> Resu
     // rebuild (which would re-fetch the whole list from the forge — the very
     // call this exists to avoid waiting on).
     let mut list_row = issue.clone();
-    let repo_slug = repo_owner_name(app);
-    enrich_issue_activity(app, &mut list_row, repo_slug.as_deref());
+    enrich_issue_activity(&mut list_row);
     if let Some(cached) = search_index::get_extra(&conn, "issues:list").ok().flatten() {
         if let Some(updated) = issues_list_upsert_row(&cached, &list_row) {
             cache_issues_list_row(&conn, &updated);
@@ -20310,18 +20308,13 @@ fn issue_index_row(
 // 19.75 s on judell/bram (2026-10-30), and it ran after every change; this is
 // the same splice issue-index-immediate-refresh (#254) already uses for one
 // issue. False when there is no usable cache, so the caller rebuilds.
-fn splice_issue_list_rows<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    conn: &rusqlite::Connection,
-    issues: &[serde_json::Value],
-) -> bool {
+fn splice_issue_list_rows(conn: &rusqlite::Connection, issues: &[serde_json::Value]) -> bool {
     let Some(mut list) = search_index::get_extra(conn, "issues:list").ok().flatten() else {
         return false;
     };
-    let repo_slug = repo_owner_name(app);
     for issue in issues {
         let mut row = issue.clone();
-        enrich_issue_activity(app, &mut row, repo_slug.as_deref());
+        enrich_issue_activity(&mut row);
         match issues_list_upsert_row(&list, &row) {
             Some(updated) => list = updated,
             None => return false,
@@ -20514,7 +20507,7 @@ fn run_issue_since_pass<R: tauri::Runtime>(
     // Whatever was indexed must reach the list, or a later pass (its token now
     // current) would never splice it. If the splice can't happen, hand the
     // list to the next pass's full rebuild.
-    if !fetched.is_empty() && !splice_issue_list_rows(app, conn, &fetched) {
+    if !fetched.is_empty() && !splice_issue_list_rows(conn, &fetched) {
         set_issues_list_stale(conn, true);
     }
     if let Some(e) = failure {
@@ -20656,7 +20649,7 @@ fn build_enriched_issue<R: tauri::Runtime>(
             return Ok(b"{}".to_vec());
         }
     };
-    build_enriched_issue_from(app, number, issue)
+    build_enriched_issue_from(issue)
 }
 
 // index-rebuild-reports-its-progress: split out of build_enriched_issue so a
@@ -20668,32 +20661,8 @@ fn build_enriched_issue<R: tauri::Runtime>(
 // path, batched or not. `issue` must carry the same fields `issue_view`
 // returns (title/body/state/author/comments/etc.); a batched-list item and a
 // plain `issue_view` result both match that shape by construction.
-fn build_enriched_issue_from<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    number: u64,
-    mut issue: serde_json::Value,
-) -> Result<Vec<u8>, String> {
-    let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let adapter = forge_adapter(app);
-    enrich_issue_activity(app, &mut issue, None);
-    let cross_refs = adapter.cross_references(&root, number);
-    let is_closed = issue.get("state").and_then(|v| v.as_str()) == Some("CLOSED");
-    let closed_event = if is_closed {
-        // GitHub-only enrichment: repo_owner_name is None off GitHub.
-        repo_owner_name(app).and_then(|slug| gh_issue_closed_event_actor(app, &slug, number))
-    } else {
-        None
-    };
-    if let Some(obj) = issue.as_object_mut() {
-        obj.insert(
-            "crossReferences".to_string(),
-            serde_json::Value::Array(cross_refs),
-        );
-        if let Some((by, by_at)) = closed_event {
-            obj.insert("closedBy".to_string(), serde_json::Value::String(by));
-            obj.insert("closedByAt".to_string(), serde_json::Value::String(by_at));
-        }
-    }
+fn build_enriched_issue_from(mut issue: serde_json::Value) -> Result<Vec<u8>, String> {
+    enrich_issue_activity(&mut issue);
     serde_json::to_vec(&issue).map_err(|e| e.to_string())
 }
 
@@ -20714,12 +20683,6 @@ fn gh_issue_view<R: tauri::Runtime>(app: &AppHandle<R>, number: u64) -> Result<V
     }
     build_enriched_issue(app, number)
 }
-
-// Fetch issues that cross-reference the given issue, via the GitHub timeline
-// API. Returns [{number, title, state}, ...] sorted by issue number. State is
-// normalized to uppercase to match the rest of the issue payload. Empty on any
-// failure — the cross-reference list is an enhancement, not a hard
-// requirement, so quiet degradation is the right behavior.
 
 // Post a comment to a GitHub issue via `gh issue comment <n> --body "..."`.
 // Returns `{"ok":true}` on success; on failure returns the gh stderr as the
@@ -21199,10 +21162,6 @@ trait ForgeAdapter: Sync {
     }
     fn issue_comment(&self, root: &Path, number: u64, body: &str) -> Result<(), String>;
     fn issue_close(&self, root: &Path, number: u64, comment: &str) -> Result<(), String>;
-    fn cross_references(&self, root: &Path, number: u64) -> Vec<serde_json::Value> {
-        let _ = (root, number);
-        Vec::new()
-    }
     fn commit_url(&self, html_base: &str, full_sha: &str) -> String {
         format!("{}/commit/{}", html_base, full_sha)
     }
@@ -21533,27 +21492,6 @@ impl ForgeAdapter for GitHubForge {
             args.push(comment);
         }
         gh_json_out(root, &args, "gh issue close").map(|_| ())
-    }
-
-    fn cross_references(&self, root: &Path, number: u64) -> Vec<serde_json::Value> {
-        let n = number.to_string();
-        let endpoint = format!("repos/:owner/:repo/issues/{}/timeline", n);
-        match gh_json_out(
-            root,
-            &[
-                "api",
-                &endpoint,
-                "--jq",
-                r#"[.[] | select(.event == "cross-referenced" and .source.issue) | {number: .source.issue.number, title: .source.issue.title, state: (.source.issue.state | ascii_upcase)}]"#,
-            ],
-            "gh api issue timeline",
-        ) {
-            Ok(stdout) => serde_json::from_slice(&stdout).unwrap_or_default(),
-            Err(e) => {
-                eprintln!("{}", e);
-                vec![]
-            }
-        }
     }
 
     fn commit_visible(&self, root: &Path, repo_slug: &str, full_sha: &str) -> Result<bool, String> {
@@ -21989,50 +21927,7 @@ mod shell_window_title_tests {
     }
 }
 
-fn gh_issue_closed_event_actor<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    repo_slug: &str,
-    number: u64,
-) -> Option<(String, String)> {
-    let root = project_root(Some(app))?;
-    let path = format!("repos/{}/issues/{}/events", repo_slug, number);
-    let out = hidden_command("gh")
-        .current_dir(&root)
-        .args(["api", &path])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        eprintln!(
-            "[gh issue events {}] non-zero exit: {}",
-            number,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        return None;
-    }
-    let events: Vec<serde_json::Value> = serde_json::from_slice(&out.stdout).ok()?;
-    let mut latest: Option<(String, String)> = None;
-    for event in events {
-        if event.get("event").and_then(|v| v.as_str()) != Some("closed") {
-            continue;
-        }
-        let actor = event.get("actor").and_then(issue_actor_label)?;
-        let created_at = event.get("created_at").and_then(|v| v.as_str())?;
-        let should_replace = latest
-            .as_ref()
-            .map(|(_, current_at)| created_at > current_at.as_str())
-            .unwrap_or(true);
-        if should_replace {
-            latest = Some((actor, created_at.to_string()));
-        }
-    }
-    latest
-}
-
-fn enrich_issue_activity<R: tauri::Runtime>(
-    _app: &AppHandle<R>,
-    issue: &mut serde_json::Value,
-    repo_slug: Option<&str>,
-) {
+fn enrich_issue_activity(issue: &mut serde_json::Value) {
     let Some(obj) = issue.as_object_mut() else {
         return;
     };
@@ -22109,7 +22004,6 @@ fn enrich_issue_activity<R: tauri::Runtime>(
             );
         }
     }
-    let _ = repo_slug;
 }
 
 // Resolve the GitHub web URL of the configured origin remote. Used by the
@@ -44933,32 +44827,14 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
         // a second time (build_enriched_issue_from split out of
         // build_enriched_issue for exactly this).
         //
-        // ...but NOT on the cold path. Enrichment is two more network calls per
-        // issue -- `cross_references` (the timeline API) and, for a closed
-        // issue, `gh_issue_closed_event_actor` (the events API) -- and neither
-        // contributes a byte to `content`. They populate `crossReferences` and
-        // `closedBy`, which only the Issues tab's detail view reads. Measured
-        // on the 2026-09-22 rebuild: 387 issues, ~2 calls each at ~0.5s, 6m45s
-        // of a 15m30s rebuild spent on display metadata while `/__search` sat
-        // refusing -- because search readiness gates on the whole cycle.
-        //
-        // Storing an empty `extra` is safe rather than lossy: `gh_issue_view`
-        // has always treated an empty blob as a cache miss and fallen through
-        // to a live `build_enriched_issue`, so the first view of each issue
-        // pays its own ~1s enrichment and shows identical content. The cost
-        // moves from "every issue, before anyone can search" to "one issue,
-        // when someone actually opens it".
-        //
-        // The incremental path keeps enriching: a handful of changed issues per
-        // poll is cheap, nothing is waiting on it, and it keeps the cache warm
-        // for the issues most likely to be opened next.
+        // ...but NOT on the cold path. Storing an empty `extra` is safe:
+        // `gh_issue_view` treats an empty blob as a cache miss and falls
+        // through to a live `build_enriched_issue` on the first view.
         let extra = if from_batch {
             String::new()
         } else {
-            String::from_utf8(
-                build_enriched_issue_from(app, number, issue.clone()).unwrap_or_default(),
-            )
-            .unwrap_or_default()
+            String::from_utf8(build_enriched_issue_from(issue.clone()).unwrap_or_default())
+                .unwrap_or_default()
         };
         let row = search_index::IndexRow {
             kind: "issue".to_string(),
@@ -45046,7 +44922,7 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
             .map_or(false, |list| {
                 cached_issue_list_covered_by(&list, &probe_numbers)
             })
-        && splice_issue_list_rows(app, &conn, &splice_candidates);
+        && splice_issue_list_rows(&conn, &splice_candidates);
     if spliced && bram_trace_enabled() {
         append_bram_trace_line(
             app,

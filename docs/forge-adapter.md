@@ -18,7 +18,6 @@ trait ForgeAdapter: Sync {
     fn issue_view(&self, root, number) -> Result<Value, String>;
     fn issue_comment(&self, root, number, body) -> Result<(), String>;
     fn issue_close(&self, root, number, comment) -> Result<(), String>;
-    fn cross_references(&self, root, number) -> Vec<Value>;   // default: empty
     fn commit_url(&self, html_base, sha) -> String;           // default: /commit/
     fn commit_visible(&self, root, slug, sha) -> Result<bool, String>; // default: git-level
 }
@@ -39,7 +38,7 @@ close-on-commit dialog are policy, not adapter behavior).
    `tea`), with a `_to_gh_shape` mapper into the internal issue schema
    (gh's `--json` shape is the canonical internal form). The trait
    defaults mean a minimal impl is genuinely minimal: git-level
-   visibility, empty cross-references, `/commit/` URLs all come free.
+   visibility and `/commit/` URLs come free.
 3. A column in the surface-mapping table below.
 
 ## Why a CLI adapter, not API crates
@@ -72,7 +71,6 @@ default GitHub. The detected forge is exposed as `forge` on
 | Close with comment | `gh issue close -c` | `glab issue note -m` then `glab issue close` (glab close has no comment flag; a failed note still closes) |
 | Commit visible on origin | `gh api repos/<slug>/commits/<sha>` | `git branch -r --contains <sha>` (git-level; the Push updates remote-tracking refs) |
 | Close-on-push commit URL | `<base>/commit/<sha>` | `<base>/-/commit/<sha>` |
-| Cross-referenced issues | GitHub timeline API | none (quiet empty — enhancement, not contract) |
 | Commit author → forge login | `gh api /user` | skipped (email local-part fallback applies) |
 
 Missing `glab` degrades exactly like missing `gh`: empty envelopes plus

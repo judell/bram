@@ -18198,10 +18198,6 @@ fn pty_menu_clear<R: tauri::Runtime>(app: &AppHandle<R>, input: &str) {
             // to the composer within seconds, not the 120 s grace.
             schedule_send_ledger_escape_sweep(app, now);
         }
-    } else {
-        // No grid menu to dismiss: the answer may target a hook-displayed
-        // menu the grid never corroborated (transcript-render-menu-answers).
-        record_hook_menu_answer(app, input);
     }
 }
 
@@ -66156,127 +66152,6 @@ fn bind_pending_menu_answer<R: tauri::Runtime>(
         }
         record_menu_answer(app, tool_use_id, &pending.label, "hook-clear");
     }
-}
-
-// transcript-render-menu-answers gap (2026-07-24, first live test): an
-// unjoined hook-displayed menu (AskUserQuestion, a permission prompt
-// answered before grid corroboration) never occupies the grid cell, so
-// pty_menu_clear found `dismissed=None` and the pane answer went
-// unrecorded (op=resolved detail=jsonl-resolved, no op=answer). Match
-// the input against the DISPLAYED claim's own options instead; hook
-// payloads carry the exact tool_use_id. Display/dismissal mechanics
-// stay untouched — the claim still clears via hook-clear/jsonl-resolved.
-fn record_hook_menu_answer<R: tauri::Runtime>(app: &AppHandle<R>, input: &str) {
-    let key_input = input.trim_matches(|c| c == '\r' || c == '\n');
-    if key_input.is_empty() || key_input.len() > 3 {
-        return;
-    }
-    let displayed_key = menu_hook_displayed_cell()
-        .lock()
-        .ok()
-        .and_then(|d| d.as_ref().map(|displayed| displayed.id_key.clone()));
-    let Some(displayed_key) = displayed_key else {
-        return;
-    };
-    // First live miss (2026-07-24 round two): the displayed claim was the
-    // sig-keyed PermissionRequest re-post (tool_use_id:null, id-resolution
-    // `none`) while the PreToolUse claim carrying the real id sat queued
-    // under a different id_key — same prompt, two claims. So: match the
-    // key against the displayed claim's options, then take the id from ANY
-    // queued claim with identical option labels before falling back to the
-    // pending-call lookup. Every early-out traces an answer-miss reason so
-    // the next gap names itself.
-    let hit: Option<(Option<String>, String, Vec<String>, String, Option<String>)> =
-        menu_hook_claims_cell().lock().ok().and_then(|q| {
-            let c = q.iter().find(|c| c.id_key == displayed_key)?;
-            let labels: Vec<String> = c.menu.options.iter().map(|o| o.label.clone()).collect();
-            let opt = c
-                .menu
-                .options
-                .iter()
-                .find(|o| !o.key.is_empty() && key_input == o.key)
-                .map(|o| {
-                    (
-                        c.tool_use_id.clone(),
-                        o.label.trim().to_string(),
-                        labels,
-                        c.menu.tool.clone(),
-                        c.signature.clone(),
-                    )
-                });
-            if opt.is_none() {
-                return Some((None, String::new(), Vec::new(), String::new(), None));
-            }
-            opt
-        });
-    let Some((id_opt, label, labels, _claim_tool, _claim_sig)) = hit else {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "prompt-lifecycle",
-                &format!("op=answer-miss reason=no-displayed-claim key={}", key_input),
-            );
-        }
-        return;
-    };
-    if label.is_empty() {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "prompt-lifecycle",
-                &format!("op=answer-miss reason=no-key-match key={}", key_input),
-            );
-        }
-        return;
-    }
-    let id = id_opt
-        .or_else(|| {
-            // Same-prompt sibling claim that did carry the id.
-            menu_hook_claims_cell().lock().ok().and_then(|q| {
-                q.iter()
-                    .find(|c| {
-                        c.tool_use_id.is_some()
-                            && c.menu
-                                .options
-                                .iter()
-                                .map(|o| o.label.clone())
-                                .collect::<Vec<_>>()
-                                == labels
-                    })
-                    .and_then(|c| c.tool_use_id.clone())
-            })
-        })
-        .or_else(|| lookup_pending_tool_call(app).tool_use_id);
-    let Some(id) = id else {
-        // This is a real displayed claim, so keep the deferred answer on that
-        // exact identity. The singleton stash is reserved for claimless grid
-        // and pending menus; using it here lets parallel clicks overwrite one
-        // another before their keyed clears arrive.
-        let (marked, depth, selectable_depth) = menu_hook_claims_cell()
-            .lock()
-            .map(|mut claims| {
-                let marked =
-                    mark_hook_claim_answered(&mut claims, &displayed_key, Some(label.as_str()));
-                let selectable_depth = claims.iter().filter(|claim| !claim.answered).count();
-                (marked, claims.len(), selectable_depth)
-            })
-            .unwrap_or((false, 0, 0));
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "hook-menu",
-                &format!(
-                    "op=claim-queue-answer marked={} depth={} selectable_depth={}",
-                    marked, depth, selectable_depth
-                ),
-            );
-        }
-        return;
-    };
-    if let Ok(mut claims) = menu_hook_claims_cell().lock() {
-        mark_hook_claim_answered(&mut claims, &displayed_key, None);
-    }
-    record_menu_answer(app, &id, &label, "click");
 }
 
 fn menu_answer_overlay_snapshot() -> std::collections::HashMap<String, String> {

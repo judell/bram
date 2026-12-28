@@ -178,6 +178,14 @@ test("Globals.xs declares nothing the xs engine drops", () => {
   same(src.match(/^(const|let)\b.*$/gm), null);
 });
 
+test("a ticked file that leaves the Git list loses its tick", () => {
+  const w = loadHelpers();
+  const wt = { entries: [{ path: "a.txt", state: "untracked" }] };
+  same(w.__bramGitListedOnly(wt, ["a.txt", "gone.txt"]), ["a.txt"]);
+  same(w.__bramGitListedOnly({ entries: [] }, ["gone.txt"]), []);
+  same(w.__bramGitListedOnly({ error: "not-a-git-repo" }, ["a.txt"]), ["a.txt"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

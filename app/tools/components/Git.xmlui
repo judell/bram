@@ -19,6 +19,9 @@
   <ChangeListener
     listenTo="{gitWorktreeEvt.value &amp;&amp; gitWorktreeEvt.value.tick}"
     onDidChange="worktree.refetch()" />
+  <ChangeListener
+    listenTo="{window.__bramGitAllPaths(worktree.value).join('|')}"
+    onDidChange="selected = window.__bramGitListedOnly(worktree.value, selected)" />
 
   <PushSource
     id="gitCommitAct"

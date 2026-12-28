@@ -17713,6 +17713,14 @@ window.__bramGitSelectAll = function (wt, selected) {
   window.__bramIframeTrace("git-tab-selection", { op: "select-all", count: next.length, of: paths.length });
   return next;
 };
+// The ticked paths still in the list. A deleted new file leaves it, and one
+// missing path makes `git add` refuse the whole commit. A list that didn't
+// load says nothing, so the ticks stay.
+window.__bramGitListedOnly = function (wt, selected) {
+  if (!wt || !Array.isArray(wt.entries)) return selected || [];
+  var paths = window.__bramGitAllPaths(wt);
+  return (selected || []).filter(function (p) { return paths.indexOf(p) >= 0; });
+};
 // Whether path is an untracked entry (it has no git diff).
 window.__bramGitIsUntracked = function (wt, path) {
   return ((wt && wt.entries) || []).some(function (e) { return e.path === path && e.state === "untracked"; });

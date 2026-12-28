@@ -30629,13 +30629,21 @@ fn apply_pending_session_title<R: tauri::Runtime>(
         // agy-session-rename: agy's birth evidence is its conversation file.
         // None yet means a conversation too new to have one, while a
         // `/resume`d old one has an old file and can't take the name.
-        let created_ms = if matches!(provider, SessionProvider::Antigravity) {
-            antigravity_conversation_created_ms(new_sid).or_else(|| Some(unix_now_ms()))
-        } else {
-            session_path_for_id(app, provider, new_sid)
-                .and_then(|p| std::fs::metadata(p).ok())
-                .and_then(|m| m.created().ok())
-                .and_then(system_time_ms)
+        // OpenCode's is the time in its database: the file Bram reads is its
+        // own export, written anew each time, so always just born.
+        let created_ms = match provider {
+            SessionProvider::Antigravity => {
+                antigravity_conversation_created_ms(new_sid).or_else(|| Some(unix_now_ms()))
+            }
+            SessionProvider::Opencode => {
+                opencode_open_db().and_then(|db| opencode_session_created_ms_in(&db, new_sid))
+            }
+            SessionProvider::Claude | SessionProvider::Codex => {
+                session_path_for_id(app, provider, new_sid)
+                    .and_then(|p| std::fs::metadata(p).ok())
+                    .and_then(|m| m.created().ok())
+                    .and_then(system_time_ms)
+            }
         };
         let old_target = rec.session_id.clone();
         if !claim_pending_session_title(&mut rec, new_sid, allow_claim, created_ms) {
@@ -38914,6 +38922,8 @@ mod opencode_child_roster_tests {
                  ('ses_x', 'ses_q', 'Other', 'general', NULL, 1, 1, 1, 1, NULL);"#,
         )
         .unwrap();
+        assert_eq!(opencode_session_created_ms_in(&db, "ses_b"), Some(2));
+        assert_eq!(opencode_session_created_ms_in(&db, "ses_none"), None);
         let rows = opencode_child_rows_in(&db, "ses_p").unwrap();
         let ids: Vec<&str> = rows.iter().map(|r| r.id.as_str()).collect();
         assert_eq!(ids, ["ses_a", "ses_b"]);
@@ -38937,6 +38947,11 @@ fn rows_or_db_error<T>(
         }
     }
     Ok(out)
+}
+
+fn opencode_session_created_ms_in(conn: &rusqlite::Connection, id: &str) -> Option<i64> {
+    let sql = "SELECT time_created FROM session_v2 WHERE id = ?1";
+    conn.query_row(sql, [id], |r| r.get(0)).ok()
 }
 
 fn opencode_child_rows_in(

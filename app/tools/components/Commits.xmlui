@@ -191,8 +191,8 @@
          conflict markers. Stays until dismissed, not a transient toast.
          Reads the response from the pane action's published data
          (pane-buttons-acknowledge-clicks). -->
-    <HStack when="{!pullWarningDismissed &amp;&amp; pullRebaseAct.value &amp;&amp; pullRebaseAct.value.ok &amp;&amp; pullRebaseAct.value.data &amp;&amp; pullRebaseAct.value.data.autostashRetained}" backgroundColor="$color-warning-100" padding="$space-2" gap="$space-2" verticalAlignment="start">
-      <Text fontSize="$fontSize-sm" color="$color-warning-800" width="*" value="{pullRebaseAct.value.data.message}" />
+    <HStack when="{!pullWarningDismissed &amp;&amp; pullRebaseAct.value &amp;&amp; pullRebaseAct.value.ok &amp;&amp; pullRebaseAct.value.data &amp;&amp; pullRebaseAct.value.data.autostashRetained}" backgroundColor="$color-warn-100" padding="$space-2" gap="$space-2" verticalAlignment="start">
+      <Text fontSize="$fontSize-sm" color="$color-warn-800" width="*" value="{pullRebaseAct.value.data.message}" />
       <Button label="✕" variant="ghost" size="xs" tooltip="Dismiss" onClick="pullWarningDismissed = true" />
     </HStack>
     <!-- The same outcome of a Push that had to rebase first. -->

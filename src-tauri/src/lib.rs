@@ -25090,22 +25090,27 @@ fn record_turn_context<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
     emit_turn_context(app, &[], "general");
 }
 
-// Mirrors cleanup_stale_inflight_claim: a context surviving a crash or kill
-// would otherwise pin the gate's withhold and skew the guard soak.
-fn cleanup_stale_turn_context<R: tauri::Runtime>(app: &AppHandle<R>) {
-    if let Some(root) = project_root(Some(app)) {
-        let path = resource_relative_path(&root, TURN_CONTEXT_REL);
+// A turn context or a declared wait that survives a crash or relaunch belongs
+// to a session that is gone: a context would pin the gate's withhold and skew
+// the guard soak.
+fn cleanup_stale_turn_sidecars<R: tauri::Runtime>(app: &AppHandle<R>) {
+    let Some(root) = project_root(Some(app)) else {
+        return;
+    };
+    for (rel, category) in [
+        (TURN_CONTEXT_REL, "turn-context"),
+        (WORKLIST_WAIT_REL, "worklist-wait"),
+    ] {
+        let path = resource_relative_path(&root, rel);
         if path.exists() {
             let _ = std::fs::remove_file(&path);
-            if bram_trace_enabled() {
-                append_bram_trace_line(app, "turn-context", "op=clear reason=startup-stale");
-            }
+            append_bram_trace_line(app, category, "op=clear reason=startup-stale");
         }
-        let _ = std::fs::remove_file(crate::guard_policy::state_path(
-            &root,
-            crate::guard_policy::WITHDRAWN_APPROVAL_LEAF,
-        ));
     }
+    let _ = std::fs::remove_file(crate::guard_policy::state_path(
+        &root,
+        crate::guard_policy::WITHDRAWN_APPROVAL_LEAF,
+    ));
 }
 
 // --- item-waiting-on-background-work -----------------------------------------
@@ -25276,18 +25281,11 @@ fn prune_worklist_wait_to_board<R: tauri::Runtime>(app: &AppHandle<R>) {
     if wait.ids.is_empty() {
         return;
     }
-    let live: HashSet<String> = worklist_file(app)
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|v| {
-            v.get("items").and_then(|i| i.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("id").and_then(|x| x.as_str()))
-                    .map(String::from)
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
+    let live: HashSet<String> = worklist_doc_items(app)
+        .iter()
+        .filter_map(|it| it.get("id").and_then(|x| x.as_str()))
+        .map(String::from)
+        .collect();
     let gone: Vec<String> = wait
         .ids
         .iter()
@@ -25306,14 +25304,7 @@ fn handle_worklist_wait<R: tauri::Runtime>(
     const JSON: &str = "application/json; charset=utf-8";
     let req: WorklistWaitRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
-        Err(e) => {
-            return (
-                400,
-                JSON,
-                serde_json::to_vec(&serde_json::json!({ "error": format!("bad body: {}", e) }))
-                    .unwrap_or_default(),
-            )
-        }
+        Err(e) => return json_error(400, format!("bad body: {}", e)),
     };
     let requested_until = req.until_ms;
     match worklist_wait_from_request(req, unix_now_ms()) {
@@ -25331,25 +25322,7 @@ fn handle_worklist_wait<R: tauri::Runtime>(
                 .unwrap_or_default(),
             )
         }
-        Err(msg) => (
-            400,
-            JSON,
-            serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default(),
-        ),
-    }
-}
-
-// Like cleanup_stale_turn_context: a wait declared before a crash or relaunch
-// belongs to a session that is gone.
-fn cleanup_stale_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>) {
-    if let Some(root) = project_root(Some(app)) {
-        let path = resource_relative_path(&root, WORKLIST_WAIT_REL);
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-            if bram_trace_enabled() {
-                append_bram_trace_line(app, "worklist-wait", "op=clear reason=startup-stale");
-            }
-        }
+        Err(msg) => json_error(400, msg),
     }
 }
 
@@ -33147,15 +33120,13 @@ pub(crate) fn hidden_command(program: impl AsRef<std::ffi::OsStr>) -> std::proce
 // documented safe to call in that case.
 #[cfg(windows)]
 fn taskkill_tree(pid: u32, force: bool) {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new("taskkill");
+    let mut cmd = hidden_command("taskkill");
     cmd.arg("/T");
     if force {
         cmd.arg("/F");
     }
     let _ = cmd
         .args(["/PID", &pid.to_string()])
-        .creation_flags(CREATE_NO_WINDOW)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -33184,21 +33155,17 @@ fn running_command_line(pid: u32) -> String {
         .args(["-p", &pid.to_string(), "-o", "command="])
         .output();
     #[cfg(windows)]
-    let out = {
-        use std::os::windows::process::CommandExt;
-        std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                &format!(
-                    "(Get-CimInstance Win32_Process -Filter \"ProcessId={}\").CommandLine",
-                    pid
-                ),
-            ])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-    };
+    let out = hidden_command("powershell")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            &format!(
+                "(Get-CimInstance Win32_Process -Filter \"ProcessId={}\").CommandLine",
+                pid
+            ),
+        ])
+        .output();
     out.ok()
         .filter(|o| o.status.success())
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
@@ -35077,17 +35044,7 @@ fn repo_has_origin<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
 // unconfigured (brand-new local branch or detached HEAD). Empty without origin
 // (`local-repo-no-origin-first-class`).
 fn git_unpushed_shas_in_dir(root: &std::path::Path) -> std::collections::HashSet<String> {
-    let run = |args: &[&str]| -> Option<String> {
-        let t0 = std::time::Instant::now();
-        let out = hidden_command("git").current_dir(root).args(args).output();
-        git_acct_add(t0.elapsed().as_millis());
-        let out = out.ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
-    if run(&["remote", "get-url", "origin"]).is_none() {
+    if git_stdout_in_dir(root, &["remote", "get-url", "origin"]).is_none() {
         return std::collections::HashSet::new();
     }
     let parse_shas = |text: String| -> std::collections::HashSet<String> {
@@ -35096,10 +35053,10 @@ fn git_unpushed_shas_in_dir(root: &std::path::Path) -> std::collections::HashSet
             .filter(|s| !s.is_empty())
             .collect()
     };
-    if let Some(upstream_out) = run(&["rev-list", "@{u}..HEAD"]) {
+    if let Some(upstream_out) = git_stdout_in_dir(root, &["rev-list", "@{u}..HEAD"]) {
         return parse_shas(upstream_out);
     }
-    run(&["rev-list", "HEAD", "--not", "--remotes=origin"])
+    git_stdout_in_dir(root, &["rev-list", "HEAD", "--not", "--remotes=origin"])
         .map(parse_shas)
         .unwrap_or_default()
 }
@@ -45241,14 +45198,7 @@ fn load_repo_authored_greeting<R: tauri::Runtime>(app: &AppHandle<R>, root: &Pat
         return;
     }
     let (capped, truncated) = cap_greeting_text(&text);
-    let name = cfg
-        .name
-        .as_deref()
-        .map(str::trim)
-        .filter(|n| !n.is_empty())
-        .map(str::to_string)
-        .or_else(|| root.file_name().map(|n| n.to_string_lossy().to_string()))
-        .unwrap_or_else(|| "this project".to_string());
+    let name = doorway_app_name(root);
     set_repo_authored_greeting(Some(compose_repo_authored_greeting(&name, &capped)));
     report_startup_greeting(
         app,
@@ -121139,8 +121089,7 @@ pub fn run() {
             let state_writable = project_writable();
             if state_writable {
                 cleanup_stale_inflight_claim(app.handle());
-                cleanup_stale_turn_context(app.handle());
-                cleanup_stale_worklist_wait(app.handle());
+                cleanup_stale_turn_sidecars(app.handle());
                 // Remove any stale Codex lifecycle intent/result files from a
                 // prior session. Refs #130.
                 cleanup_stale_worklist_intent(app.handle());

@@ -4973,24 +4973,10 @@ window.__bramIsWorklistTextVoiceTarget = function (target) {
     || t.indexOf("issue-comment:") === 0;
 };
 
-// Inflight + submitted-message helpers (audit step 6). All pure data
-// transforms; xs delegators in Globals.xs preserve bare-name calls.
-// The `approved` KIND is wire format and does not change; only the word the
-// user reads does. The gate button is Start, so the verb is Starting.
-window.__bramInflightActionLabel = function (kind) {
-  if (kind === "approved") return "Starting";
-  if (kind === "iterate") return "Refining";
-  if (kind === "drop") return "Dropping";
-  return "";
-};
-
-// Full header inflight-banner label: "<Action> <ids> (TO APPLY|TO COMMIT)".
-// statusLabel is supplied by the /__inflight route from worklist.json.
 // header-inflight-verbs: one verb, derived from host facts (claim kind +
 // the claimed item's gate), replacing the kind-label + "(TO APPLY)"
 // parenthetical — approving an applied item's commit is Committing, in
-// the user's vocabulary, and the status badge language retires from the
-// banner.
+// the user's vocabulary.
 window.__bramClaimVerb = function (kind, statusLabel) {
   if (kind === "drop") return "Dropping";
   if (kind === "iterate") return "Refining";
@@ -5002,12 +4988,6 @@ window.__bramClaimVerb = function (kind, statusLabel) {
     return statusLabel === "TO COMMIT" ? "Committing" : "Starting";
   }
   return kind ? kind.charAt(0).toUpperCase() + kind.slice(1) : "";
-};
-
-window.__bramInflightBannerLabel = function (claim) {
-  if (!claim || !claim.ids || !claim.ids.length) return "";
-  var ids = (claim.ids || []).join(", ");
-  return window.__bramClaimVerb(claim.kind, claim.statusLabel) + " " + ids;
 };
 
 // switch-to-transcript-on-action: ONE footer context line instead of three
@@ -5234,32 +5214,15 @@ window.__bramW2Unselect = function (id) {
   if (typeof window.__bramW2SetSelection === "function") window.__bramW2SetSelection(next);
 };
 
-// issue-265: the per-item indicator's kind, resolved from ONE source with a
-// bounded local echo. Host state wins whenever the claim covers the item;
-// the echo only fills the gap between the click and the host's sentinel
-// write, and Workspace expires it so a completion callback that never fires
-// cannot leave an indicator running against a clean sentinel. Returns ''
+// issue-265: the per-item indicator's kind, from the host's claim. Returns ''
 // when nothing is in flight for this item.
-// The echo is bounded by the caller's tick rather than by a separate timer or
-// piece of state: Workspace's existing 2 s Timer advances actionProgressTick
-// while a submission is outstanding, so ECHO_MAX_TICKS is simply how long we
-// will believe a click the host never confirmed. Expiry is therefore derived,
-// not stored — there is no way for it to get stuck out of sync.
-var BRAM_ECHO_MAX_TICKS = 15; // ~30 s at the 2 s tick
-
-window.__bramItemInflightKind = function (claim, itemId, echoItemId, echoKind, echoTick) {
+window.__bramItemInflightKind = function (claim, itemId) {
   if (!itemId) return "";
   var ids = (claim && claim.ids) || [];
   // delegated-work-action-gates: a delegation-only claim is not an agent
   // working on the item in the main turn; the strip names the subagent.
   if (ids.indexOf(itemId) !== -1 && !(claim && claim.heldByDelegation)) return claim.kind || "";
-  if (!echoItemId || echoItemId !== itemId || !echoKind) return "";
-  if ((echoTick || 0) >= BRAM_ECHO_MAX_TICKS) {
-    // Host never claimed this item. Stop asserting it is in flight; the row
-    // falls back to its authorization state (or to nothing).
-    return "";
-  }
-  return echoKind;
+  return "";
 };
 
 // serialize-decisions-while-inflight: the single reason buttons ever
@@ -5901,7 +5864,7 @@ window.__bramItemNeedsStart = function (item, claim) {
   // Found driving the synth: "I have to talk to the agent; there is no UI to
   // resume." Start is that UI. A live CLAIM still hides it, because then
   // something really is running.
-  return !window.__bramItemInflightKind(claim, item.id, "", "", 0);
+  return !window.__bramItemInflightKind(claim, item.id);
 };
 
 window.__bramSelectionAllNeedStart = function (items, sel, claim) {
@@ -6910,7 +6873,7 @@ window.__bramWorklist2StripBase = function (item, claim, items, attribution, age
     if (!base || !closesList) return base;
     return base + " · " + (asClaim ? "closes " : "for ") + closesList;
   };
-  var kind = window.__bramItemInflightKind(claim, item.id, "", "", 0);
+  var kind = window.__bramItemInflightKind(claim, item.id);
   // delegated-work-action-gates: a live subagent binding names who is working
   // and replaces "Start again, or Drop" / any "stopped" reading.
   if (!kind) {
@@ -7430,14 +7393,6 @@ window.__bramSelectionOwnedPaths = function (items, sel, claim) {
   }
   return out;
 };
-// worklist2-checkbox-during-action: the row checkbox stays ticked and
-// disabled while a live claim covers the item — the tick is part of the
-// sentence ("Start 1" = this row), so it freezes until the action
-// resolves. Thin wrapper so the Checkbox bindings stay single calls.
-window.__bramWorklist2RowClaimed = function (claim, itemId) {
-  return !!window.__bramItemInflightKind(claim, itemId, "", "", 0);
-};
-
 // Can this row's checkbox be toggled right now?
 //
 // The board already serializes decisions while a claim is in flight -- every
@@ -7482,7 +7437,7 @@ window.__bramWorklist2Begun = function (item, claim) {
   // approval is still an approval, and ageing the gate would reintroduce a
   // time-based proxy for a fact the record already states outright.
   if (item.activeAuthorization === "approved") return true;
-  return !!window.__bramItemInflightKind(claim, item.id, "", "", 0);
+  return !!window.__bramItemInflightKind(claim, item.id);
 };
 
 // ---------------------------------------------------------------------------
@@ -7741,7 +7696,7 @@ window.__bramItemPaused = function (item, claim) {
   if (!item) return false;
   if ((item.status || "proposed") === "applied") return false;
   if (item.activeAuthorization !== "approved") return false;
-  return !window.__bramItemInflightKind(claim, item.id, "", "", 0);
+  return !window.__bramItemInflightKind(claim, item.id);
 };
 
 window.__bramStartVerb = function (items, sel, claim) {
@@ -7760,7 +7715,7 @@ window.__bramStartVerb = function (items, sel, claim) {
   var resuming = picked.every(function (i) {
     return (
       (i.activeAuthorization === "approved" || !!i.begunAtMs) &&
-      !window.__bramItemInflightKind(claim, i.id, "", "", 0)
+      !window.__bramItemInflightKind(claim, i.id)
     );
   });
   return resuming ? "Resume" : "Start";
@@ -8527,47 +8482,6 @@ window.__bramInlineCloseComment = function (map, itemId, issueNumber, text, clos
   updated[issueNumber] = Object.assign({}, prev, { comment: text || "" });
   next[itemId] = updated;
   return next;
-};
-
-// issue-265: per-item indicator text. Animated dots come from a tick the
-// caller advances; the verb comes from __bramItemInflightKind so the row and
-// the header banner cannot disagree about what is happening.
-window.__bramItemInflightText = function (claim, itemId, echoItemId, echoKind, tick) {
-  var kind = window.__bramItemInflightKind(claim, itemId, echoItemId, echoKind, tick);
-  if (!kind) return "";
-  var label = window.__bramInflightActionLabel(kind);
-  if (!label) return "";
-  return label + ".".repeat(1 + (((tick || 0) % 3) + 3) % 3);
-};
-
-// issue-265: the ONE per-item indicator. Previously three surfaces reported
-// overlapping facts and could contradict each other — a local-only spinner, an
-// "Approving..." line with a local fallback, and the authorization badge.
-// Precedence: an in-flight transition wins; otherwise an unconsumed
-// authorization shows. Empty string means the row has nothing to say.
-window.__bramItemStatusText = function (claim, item, echoItemId, echoKind, tick) {
-  var id = item && item.id;
-  var inflight = window.__bramItemInflightText(claim, id, echoItemId, echoKind, tick);
-  if (inflight) return inflight;
-  var auth = item && item.activeAuthorization;
-  if (auth) return (auth === "drop" ? "DROP" : "GREEN-LIT") + " · awaiting agent";
-  return "";
-};
-
-window.__bramItemStatusIsInflight = function (claim, item, echoItemId, echoKind, tick) {
-  return window.__bramItemInflightKind(claim, item && item.id, echoItemId, echoKind, tick) !== "";
-};
-
-window.__bramItemStatusTooltip = function (claim, item, echoItemId, echoKind, tick) {
-  if (window.__bramItemStatusIsInflight(claim, item, echoItemId, echoKind, tick)) {
-    return "A Worklist lifecycle transition is in flight for this item.";
-  }
-  var auth = item && item.activeAuthorization;
-  if (!auth) return "";
-  var mins = Math.round(((item && item.authorizationAgeMs) || 0) / 60000);
-  return "An unconsumed " + auth + " authorization from " + mins +
-    " min ago covers this item. The agent has not advanced it yet; " +
-    "re-clicking the button refreshes the authorization.";
 };
 
 // project-identity-chip: deterministic hue for the project chip and the
@@ -20743,7 +20657,7 @@ window.__bramAgentWorking = function (agentStatus) {
 
 window.__bramItemWorkingKind = function (claim, itemId, agentStatus) {
   if (!window.__bramAgentWorking(agentStatus)) return "";
-  return window.__bramItemInflightKind(claim, itemId, "", "", 0);
+  return window.__bramItemInflightKind(claim, itemId);
 };
 
 window.__bramStartSelfUpdate = function () {

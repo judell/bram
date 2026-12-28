@@ -217,11 +217,6 @@ The helper returns the first claimed id rather than a boolean, deliberately:
 > when parallel agent work later brings multi-claim host state, the evolution
 > happens here and call sites stay put.
 
-Between the click and the host's sentinel write there is a gap, filled by a
-bounded local echo in `__bramItemInflightKind` — host state wins whenever the
-claim covers the item, and the echo expires after ~30 s so a completion callback
-that never fires cannot leave an indicator running against a clean sentinel.
-
 ---
 
 ## Open case 1 — independent parallel begin

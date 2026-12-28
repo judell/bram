@@ -68650,11 +68650,6 @@ const ENHANCE_MARKER_END: &str = "<!-- bram:end -->";
 const ENHANCE_LEGACY_MARKER_START: &str = "<!-- xmlui-desktop:start -->";
 const ENHANCE_LEGACY_MARKER_END: &str = "<!-- xmlui-desktop:end -->";
 const ENHANCE_SIDECAR_REL: &str = ".claude/bram-conventions.md";
-// Pre-bram rename. Setup migrates legacy path to ENHANCE_SIDECAR_REL on
-// next run; status / shellrc / profile / codex guard all accept either
-// filename so projects that haven't re-run Setup still register as
-// Bram-managed during the transition.
-const ENHANCE_SIDECAR_LEGACY_REL: &str = ".claude/xmlui-desktop-conventions.md";
 // agents-md-block-agent-neutral: the `AGENTS.md` block and its template keep
 // their Codex names, but every AGENTS.md reader loads the block: Codex,
 // OpenCode, and Antigravity (an always-on rule). So the template addresses
@@ -68680,7 +68675,6 @@ const OPENCODE_PLUGIN_MARKER: &str = "bram-managed";
 // developer_instructions instead).
 const ENHANCE_OPENCODE_CONFIG_REL: &str = ".opencode/opencode.json";
 const ENHANCE_CODEX_CONFIG_REL: &str = ".codex/config.toml";
-const ENHANCE_CODEX_TRUST_ACK_LEGACY_REL: &str = ".bram/codex-trust-ack";
 // TOML-comment markers delimit the Bram block inside codex's
 // config.toml so re-runs can replace it without disturbing surrounding entries.
 const ENHANCE_CODEX_TOML_MARKER_START: &str = "# bram:start";
@@ -68698,7 +68692,6 @@ const ENHANCE_CODEX_INSTR_MARKER_START: &str = "# bram-instructions:start";
 const ENHANCE_CODEX_INSTR_MARKER_END: &str = "# bram-instructions:end";
 const ENHANCE_CODEX_LEGACY_INSTR_MARKER_START: &str = "# xmlui-desktop-instructions:start";
 const ENHANCE_CODEX_LEGACY_INSTR_MARKER_END: &str = "# xmlui-desktop-instructions:end";
-const ENHANCE_CODEX_TYPO_INSTR_MARKER_END: &str = "# brraminstructions:end";
 const CLAUDE_CURL_ALLOW_PATTERNS: &[&str] = &[
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__worklist*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__worklist*)",
@@ -69019,55 +69012,6 @@ fn settings_has_permission_menu_hook(
         && event_has_menu_hook("UserPromptSubmit")
         && event_has_menu_hook("SubagentStart")
         && event_has_menu_hook("SubagentStop")
-}
-
-// Remove any PreToolUse hook entries whose `command` contains
-// `proposal-guard.py` (the pre-rename script name, see bc3ee31). Hooks
-// arrays emptied by the prune are dropped; entries with no remaining
-// hooks are removed. Returns Ok(true) if anything was changed, Ok(false)
-// if there was nothing to prune (or the file/JSON shape made it a no-op).
-fn prune_proposal_guard_from_settings(settings_path: &Path) -> Result<bool, String> {
-    let existing = match std::fs::read_to_string(settings_path) {
-        Ok(s) => s,
-        Err(_) => return Ok(false),
-    };
-    if existing.trim().is_empty() {
-        return Ok(false);
-    }
-    let mut value: serde_json::Value = serde_json::from_str(&existing)
-        .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?;
-    let Some(pre_arr) = value
-        .get_mut("hooks")
-        .and_then(|h| h.get_mut("PreToolUse"))
-        .and_then(|p| p.as_array_mut())
-    else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    pre_arr.retain_mut(|entry| {
-        let Some(hooks_arr) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
-            return true;
-        };
-        let before = hooks_arr.len();
-        hooks_arr.retain(|h| {
-            !h.get("command")
-                .and_then(|c| c.as_str())
-                .map(|s| s.contains("proposal-guard.py"))
-                .unwrap_or(false)
-        });
-        if hooks_arr.len() != before {
-            changed = true;
-        }
-        !hooks_arr.is_empty()
-    });
-    if !changed {
-        return Ok(false);
-    }
-    let serialized = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("serialize settings.json: {}", e))?;
-    std::fs::write(settings_path, format!("{}\n", serialized))
-        .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
-    Ok(true)
 }
 
 fn prune_claude_hook_commands_from_settings(settings_path: &Path) -> Result<bool, String> {
@@ -70963,7 +70907,6 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
 ) -> SeedCurrencyChecks {
     let claude_md = proj.join("CLAUDE.md");
     let sidecar = proj.join(ENHANCE_SIDECAR_REL);
-    let sidecar_legacy = proj.join(ENHANCE_SIDECAR_LEGACY_REL);
     let codex_agents = proj.join(ENHANCE_CODEX_AGENTS_REL);
     // CLAUDE.md: the source repo's own CLAUDE.md legitimately differs in
     // shape from a seeded project's -- it carries a live
@@ -70985,7 +70928,7 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     // "absent" / "not current" -- a real, checked fact, not a suppressed
     // one. A stray sidecar that somehow appears (or drifts) is now
     // genuinely detected instead of hidden behind an unconditional `true`.
-    let sidecar_exists = sidecar.exists() || sidecar_legacy.exists();
+    let sidecar_exists = sidecar.exists();
     // Claude's own seeded file only. The reference files every provider
     // reads are checked once, provider-neutrally, in the needs-setup verdict
     // (reference-staleness-every-provider).
@@ -73330,7 +73273,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // disk == bundle at every managed path. Surfaced in the response so the
     // agent-tools-drawer can warn the user.
     let mut skipped: Vec<String> = Vec::new();
-    remove_legacy_codex_trust_ack();
 
     // Provider-neutral worklist authorization cache. Bram records the
     // latest structured `approved:` / `drop:` payload here so the desktop-side
@@ -73390,11 +73332,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         // Setup-managed bundle with no user-edit story, and conventions.md
         // changes ship every release. Issue #173.
         write_template_if_changed(&sidecar_path, &conventions, &mut wrote)?;
-        // Migration: remove the legacy sidecar so the project doesn't end
-        // up with two convention files. NotFound is fine (legacy install
-        // wasn't there, or already migrated).
-        let legacy_sidecar = proj.join(ENHANCE_SIDECAR_LEGACY_REL);
-        let _ = std::fs::remove_file(&legacy_sidecar);
         // The core's when-to-read pointers resolve here.
         seed_reference_docs(app, &proj, &mut wrote)?;
     }
@@ -73487,10 +73424,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // retire-python-hooks-rust-only: Setup no longer installs any Python
     // hook script — the Rust bram-guard is the only implementation.
 
-    // Pre-rename leftover script (bc3ee31). Idempotent: NotFound is fine.
-    let old_hook_path = proj.join(".claude/hooks/proposal-guard.py");
-    let _ = std::fs::remove_file(&old_hook_path);
-
     // Register hooks in ignored project-local settings on every platform.
     // Hook registration is installed state even when the command is
     // portable; tracked settings remain shared configuration only (#249).
@@ -73498,8 +73431,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // names, before merging the current commands into the local file.
     let settings_path = proj.join(ENHANCE_SETTINGS_REL);
     let hook_settings_path = claude_hook_settings_path(&proj);
-    prune_proposal_guard_from_settings(&settings_path)?;
-    prune_proposal_guard_from_settings(&hook_settings_path)?;
     prune_claude_hook_commands_from_settings(&settings_path)?;
     merge_claude_curl_allowlist_into_settings(&settings_path)?;
     // The deciding registrations. Registration strings dropped the
@@ -75397,17 +75328,6 @@ mod antigravity_rules_tests {
     }
 }
 
-fn remove_legacy_codex_trust_ack() {
-    let Some(path) = home_dir().map(|h| h.join(ENHANCE_CODEX_TRUST_ACK_LEGACY_REL)) else {
-        return;
-    };
-    match std::fs::remove_file(&path) {
-        Ok(()) => eprintln!("[enhance] removed legacy {}", path.display()),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => eprintln!("[enhance] remove legacy {}: {}", path.display(), e),
-    }
-}
-
 fn install_codex_worklist_guard(
     wrote: &mut Vec<String>,
     skipped: &mut Vec<String>,
@@ -75510,23 +75430,9 @@ fn install_codex_developer_instructions() -> Result<(), String> {
     // instead of creating duplicate top-level `developer_instructions` keys.
     let cleaned = strip_marker_block(
         &existing,
-        "# xmlui-desktop-test-instr:start",
-        "# xmlui-desktop-test-instr:end",
-    );
-    let cleaned = strip_marker_block(
-        &cleaned,
         ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
         ENHANCE_CODEX_LEGACY_INSTR_MARKER_END,
     );
-    let cleaned = if cleaned.contains(ENHANCE_CODEX_TYPO_INSTR_MARKER_END) {
-        strip_marker_block(
-            &cleaned,
-            ENHANCE_CODEX_INSTR_MARKER_START,
-            ENHANCE_CODEX_TYPO_INSTR_MARKER_END,
-        )
-    } else {
-        cleaned
-    };
 
     let block = format!(
         "{start}\ndeveloper_instructions = {body}\n{end}",

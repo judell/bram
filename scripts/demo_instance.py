@@ -1529,11 +1529,21 @@ def _claude_session_count(repo: Path) -> int | None:
     return len(list(folder.glob("*.jsonl"))) if folder.is_dir() else None
 
 
+def _user_state_dir() -> Path:
+    """The host's `user_state_dir`: where the per-folder mode record is."""
+    return Path(os.environ.get("BRAM_USER_STATE_DIR") or Path.home() / ".bram")
+
+
+def _folder_mode_key(path: str) -> str:
+    """The host's `folder_mode_key`: a resolved path with `\\` as `/`."""
+    return path.replace("\\", "/")
+
+
 def _recorded_mode(repo: Path) -> str | None:
-    """The mode Bram's per-folder record (under ~/.bram) holds for this folder."""
+    """The mode Bram's per-folder record holds for this folder."""
     try:
-        record = json.loads((Path.home() / ".bram" / "folders.json").read_text())
-        entry = record["folders"].get(str(repo.resolve()))
+        record = json.loads((_user_state_dir() / "folders.json").read_text(encoding="utf-8"))
+        entry = record["folders"].get(_folder_mode_key(str(repo.resolve())))
         return str(entry.get("mode")) if entry else None
     except (OSError, ValueError, KeyError, AttributeError):
         return None
@@ -1987,6 +1997,7 @@ def _bare_status(repo: Path) -> dict[str, Any]:
         "layout": None,
         "stateDir": BARE_STATE_DIR,
         "dirty": [],
+        "git": bool(marker.get("git")),
         "items": 0,
         "log": str(runtime / "bram.log"),
         "pid": process["pid"] if _demo_running(process) is not False else None,
@@ -2214,10 +2225,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"dirty paths: {len(value['dirty'])}  pid: {value['pid'] or '-'}")
                 print(f"log: {value['log']}")
                 if value.get("bare"):
-                    print(f"bare fixture: {value['starter']} (no .git)")
+                    kind = "git fixture" if value["git"] else "bare fixture"
+                    print(f"{kind}: {value['starter']}{'' if value['git'] else ' (no .git)'}")
                     print(f".bram/ carries Bram's marker: {'yes' if value['bramMarker'] else 'no'}")
                     mode = value["recordedMode"]
-                    print(f"mode recorded for this folder (~/.bram): {mode or 'none'}")
+                    print(f"mode recorded for this folder ({_user_state_dir()}): {mode or 'none'}")
                     print(f"Claude sessions for this path: {value['claudeSessions']}")
         elif args.command == "prune":
             removed, skipped = prune_scenarios(

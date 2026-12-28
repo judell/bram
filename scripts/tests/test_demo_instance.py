@@ -580,6 +580,27 @@ class BareReplaceTests(unittest.TestCase):
         ):
             self.assertEqual(demo._claude_project_name(path), name)
 
+    def test_status_reads_the_record_bram_was_told_to_write(self) -> None:
+        demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0], git=True)
+        scratch = self.repo.parent / "scratch"
+        scratch.mkdir()
+        (scratch / "folders.json").write_text(
+            json.dumps({"folders": {demo._folder_mode_key(str(self.repo)): {"mode": "freestyle"}}})
+        )
+        self.assertIsNone(demo.status(self.repo)["recordedMode"])
+        old = os.environ.get("BRAM_USER_STATE_DIR")
+        os.environ["BRAM_USER_STATE_DIR"] = str(scratch)
+        try:
+            value = demo.status(self.repo)
+        finally:
+            if old is None:
+                del os.environ["BRAM_USER_STATE_DIR"]
+            else:
+                os.environ["BRAM_USER_STATE_DIR"] = old
+        self.assertEqual(value["recordedMode"], "freestyle")
+        self.assertTrue(value["git"])
+        self.assertEqual(demo._folder_mode_key("C:\\Users\\a\\x"), "C:/Users/a/x")
+
     def test_a_bare_fixture_is_replaced(self) -> None:
         demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0])
         stray = self.repo / demo.BARE_STATE_DIR / "stray"

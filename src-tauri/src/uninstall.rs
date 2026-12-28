@@ -1106,6 +1106,19 @@ mod tests {
             ".opencode/opencode.json",
             &json!({"$schema": "x", "instructions": [crate::ENHANCE_SIDECAR_REL]}).to_string(),
         );
+        write(
+            &root,
+            crate::ENHANCE_OPENCODE_PLUGIN_REL,
+            &format!("// {}\n", crate::OPENCODE_PLUGIN_MARKER),
+        );
+        let hooks = json!({crate::ANTIGRAVITY_HOOKS_GROUP: {"PreToolUse": []}, "mine": {}});
+        write(
+            &root,
+            crate::ENHANCE_ANTIGRAVITY_HOOKS_REL,
+            &hooks.to_string(),
+        );
+        let rule = crate::antigravity_rule_header(1, 1) + "c";
+        write(&root, ".agents/rules/bram-conventions-1.md", &rule);
         write(&root, "notes.md", "mine");
 
         let plan = run(&root, &state, &outside, None, false);
@@ -1138,6 +1151,10 @@ mod tests {
         assert!(!root.join(".claude/.gitignore").exists());
         assert!(!root.join("AGENTS.md").exists());
         assert!(!root.join(".opencode").exists());
+        assert!(!root.join(".agents/rules").exists());
+        let hooks = std::fs::read_to_string(root.join(crate::ENHANCE_ANTIGRAVITY_HOOKS_REL));
+        let hooks: Value = serde_json::from_str(&hooks.unwrap()).unwrap();
+        assert_eq!(hooks, json!({"mine": {}}));
         assert!(root.join(".claude/skills/mine/SKILL.md").exists());
         assert_eq!(
             std::fs::read_to_string(root.join("CLAUDE.md")).unwrap(),

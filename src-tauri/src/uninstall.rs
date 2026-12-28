@@ -346,11 +346,31 @@ pub(crate) fn strip_blocks(text: &str, pairs: &[(&str, &str)]) -> Result<Option<
     Ok(changed.then_some(out))
 }
 
-/// A `.gitignore` Setup wrote in a shared folder (`self_ignore_bytes`): it
-/// ignores itself first, and every line is a rooted path.
-pub(crate) fn is_bram_self_ignore(text: &str) -> bool {
+#[derive(Debug, PartialEq)]
+enum SelfIgnore {
+    /// Every line is one Setup writes.
+    Brams,
+    /// Setup's lines and others: git can't bring this file back, since it
+    /// ignores itself, so it stays.
+    Mixed,
+    NotBrams,
+}
+
+/// Whose `folder`'s `.gitignore` is, against the lines Setup writes there
+/// (`self_ignore_bytes`). `skills` are the skill folders carrying Bram's
+/// marker. The file's own line proves nothing: a user's may have it too.
+fn self_ignore_owner(text: &str, folder: &str, skills: &[String]) -> SelfIgnore {
+    let setups = crate::self_ignore_bytes(folder, skills);
+    let setups = String::from_utf8_lossy(&setups);
+    let is_setups = |l: &str| setups.lines().any(|s| s == l);
     let lines: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
-    lines.first() == Some(&"/.gitignore") && lines.iter().all(|l| l.starts_with('/'))
+    if lines.first() != Some(&"/.gitignore") || !lines[1..].iter().any(|l| is_setups(l)) {
+        SelfIgnore::NotBrams
+    } else if lines.iter().all(|l| is_setups(l)) {
+        SelfIgnore::Brams
+    } else {
+        SelfIgnore::Mixed
+    }
 }
 
 fn git_tracked(root: &Path, rel: &str) -> bool {
@@ -423,6 +443,7 @@ fn plan_repo_files(ctx: &mut Ctx) {
         ctx.remove(rel, "left by an older Bram");
     }
     // Skills: only those carrying Bram's marker.
+    let mut skills: Vec<String> = Vec::new();
     if let Ok(entries) = std::fs::read_dir(root.join(".claude/skills")) {
         let mut names: Vec<String> = entries
             .flatten()
@@ -435,6 +456,7 @@ fn plan_repo_files(ctx: &mut Ctx) {
                 .is_some_and(|t| t.contains(crate::BRAM_SKILL_MARKER))
             {
                 ctx.remove(&rel, "a skill Bram added");
+                skills.push(name);
             }
         }
     }
@@ -515,8 +537,17 @@ fn plan_repo_files(ctx: &mut Ctx) {
     // Each shared folder's self-ignore file, when it's Bram's.
     for folder in [".claude", ".opencode", ".agents"] {
         let rel = format!("{folder}/.gitignore");
-        if read(root, &rel).is_some_and(|t| is_bram_self_ignore(&t)) {
-            ctx.remove(&rel, "Bram's ignore list for its own files here");
+        let Some(text) = read_or_keep(ctx, &rel) else {
+            continue;
+        };
+        match self_ignore_owner(&text, folder, &skills) {
+            SelfIgnore::Brams => ctx.remove(&rel, "Bram's ignore list for its own files here"),
+            SelfIgnore::Mixed => ctx.step(
+                &rel,
+                StepKind::Keep,
+                "has lines that may be yours, so it's left as it is: delete it by hand if you don't need it",
+            ),
+            SelfIgnore::NotBrams => {}
         }
     }
     // Instruction files: the text between Bram's markers.
@@ -922,11 +953,13 @@ mod tests {
 
     #[test]
     fn self_ignore_is_recognized_and_a_users_is_not() {
-        assert!(is_bram_self_ignore(
-            "/.gitignore\n/bram-conventions.md\n/bram-reference/\n"
-        ));
-        assert!(!is_bram_self_ignore("node_modules\n"));
-        assert!(!is_bram_self_ignore("/.gitignore\nsecrets.txt\n"));
+        let owner = |t: &str| self_ignore_owner(t, ".claude", &[]);
+        assert_eq!(
+            owner("/.gitignore\n/bram-conventions.md\n/bram-reference/\n"),
+            SelfIgnore::Brams
+        );
+        assert_eq!(owner("node_modules\n"), SelfIgnore::NotBrams);
+        assert_eq!(owner("/.gitignore\nsecrets.txt\n"), SelfIgnore::NotBrams);
     }
 
     #[test]
@@ -1180,6 +1213,33 @@ mod tests {
         assert_eq!(refused(run(&root, &state, &[], None, false)), 1);
     }
 
+    #[test]
+    fn a_self_ignore_with_the_users_lines_is_kept_and_reported() {
+        let (_s, root) = scratch_repo();
+        let state = root.join(".bram");
+        let rel = ".claude/.gitignore";
+        write(
+            &root,
+            ".claude/skills/loose-ends/SKILL.md",
+            "<!-- bram-managed: skill -->\n",
+        );
+        let brams = String::from_utf8(crate::self_ignore_bytes(
+            ".claude",
+            &["loose-ends".to_string()],
+        ))
+        .unwrap();
+        write(&root, rel, &brams);
+        let plan = run(&root, &state, &[], None, false);
+        assert_eq!(step_kind(&plan, rel), Some(StepKind::Remove));
+        for mine in ["/my-notes.md", "/skills/mine/", "notes"] {
+            write(&root, rel, &format!("{brams}{mine}\n"));
+            let plan = run(&root, &state, &[], None, false);
+            assert_eq!(step_kind(&plan, rel), Some(StepKind::Keep), "{mine}");
+        }
+        write(&root, rel, "/.gitignore\n/my-notes.md\n");
+        let plan = run(&root, &state, &[], None, false);
+        assert_eq!(step_kind(&plan, rel), None, "nothing of Bram's in it");
+    }
     #[test]
     fn a_file_that_cannot_be_read_is_reported_and_kept() {
         let (_s, root) = scratch_repo();

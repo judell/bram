@@ -757,44 +757,22 @@
     const rawParts = url.pathname.split('/').filter(Boolean);
     const parts = rawParts.map(safeDecodeSegment);
 
-    let owner = '';
-    let repo = '';
-    let ref = '';
-    let pathParts = [];
-
-    if (isGitHubHost) {
-      if (parts.length < 5 || (parts[2] !== 'blob' && parts[2] !== 'raw')) {
-        return {
-          error: 'Expected a GitHub file URL of the form github.com/<owner>/<repo>/blob/<ref>/<path>.',
-          githubUrl: fallbackGithubUrl
-        };
-      }
-      owner = parts[0];
-      repo = parts[1];
-      if ((parts[3] === 'refs') && (parts[4] === 'heads' || parts[4] === 'tags') && parts.length >= 7) {
-        ref = parts[5];
-        pathParts = parts.slice(6);
-      } else {
-        ref = parts[3];
-        pathParts = parts.slice(4);
-      }
-    } else {
-      if (parts.length < 4) {
-        return {
-          error: 'Expected a raw GitHub URL of the form raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>.',
-          githubUrl: fallbackGithubUrl
-        };
-      }
-      owner = parts[0];
-      repo = parts[1];
-      if ((parts[2] === 'refs') && (parts[3] === 'heads' || parts[3] === 'tags') && parts.length >= 6) {
-        ref = parts[4];
-        pathParts = parts.slice(5);
-      } else {
-        ref = parts[2];
-        pathParts = parts.slice(3);
-      }
+    // github.com puts blob/ or raw/ before the ref; raw.githubusercontent.com doesn't.
+    const at = isGitHubHost ? 3 : 2;
+    if (parts.length < at + 2 || (isGitHubHost && parts[2] !== 'blob' && parts[2] !== 'raw')) {
+      return {
+        error: isGitHubHost
+          ? 'Expected a GitHub file URL of the form github.com/<owner>/<repo>/blob/<ref>/<path>.'
+          : 'Expected a raw GitHub URL of the form raw.githubusercontent.com/<owner>/<repo>/<ref>/<path>.',
+        githubUrl: fallbackGithubUrl
+      };
     }
+    const [owner, repo] = parts;
+    const hasRefPrefix =
+      parts[at] === 'refs' && (parts[at + 1] === 'heads' || parts[at + 1] === 'tags') && parts.length >= at + 4;
+    const refAt = hasRefPrefix ? at + 2 : at;
+    const ref = parts[refAt];
+    const pathParts = parts.slice(refAt + 1);
 
     const ownerOk = /^[A-Za-z0-9](?:[A-Za-z0-9._-]{0,98}[A-Za-z0-9])?$/.test(owner);
     const repoOk = /^[A-Za-z0-9._-]{1,100}$/.test(repo) && repo !== '.' && repo !== '..';

@@ -99,9 +99,6 @@
     listenTo="{appInfo.value ? (appInfo.value.has_update + '|' + appInfo.value.latest) : ''}"
     onDidChange="() => { if (window.__bramUpdateLandingAway(appInfo.value, updateBannerDismissedVersion, $pathname)) navigate('/worklist2') }" />
   <DataSource id="rpInfo" url="/__right-pane-info" />
-  <!-- issue-221-skill-launcher: project skills from .claude/skills/*/SKILL.md.
-       Refetched on open and when enhance-status-changed fires. -->
-  <DataSource id="skillsList" url="/__context/skills" />
   <DataSource id="appInfo" url="/__app-info" />
   <!-- clickable-update-from-banner: self-update progress for the banner.
        Pushed, never polled: the host emits self-update-changed on every
@@ -272,62 +269,6 @@
     onClose="window.__bramVoiceSetupClosed()">
     <VoiceSetupDialog notice="{$param}" />
   </ModalDialog>
-
-  <!-- issue-221-skill-launcher: pick a project skill, add an optional argument,
-       and submit it as a /skill turn. Claude-only (the launch button is gated
-       on activeProvider). 85% of the available width so the table has room. -->
-  <Theme maxWidth-ModalDialog="85vw">
-  <ModalDialog id="skillsDialog" title="Run a skill">
-    <VStack gap="$space-3" padding="$space-2">
-      <Text
-        when="{!(skillsList.value &amp;&amp; skillsList.value.skills &amp;&amp; skillsList.value.skills.length > 0)}"
-        color="$textColor-secondary">
-        No project skills found in .claude/skills/.
-      </Text>
-      <VStack
-        gap="$space-2"
-        when="{skillsList.value &amp;&amp; skillsList.value.skills &amp;&amp; skillsList.value.skills.length > 0}">
-        <TextArea
-          id="skillArgsBox"
-          placeholder="optional — freeform text passed to the skill (a path, a name, an instruction…)"
-          autoComplete="off"
-          autoCorrect="{false}"
-          spellCheck="{false}"
-          autoCapitalize="off"
-          minRows="1"
-          maxRows="4"
-          width="100%" />
-        <!-- Table with a custom Link cell for the clickable skill name; the
-             description column wraps on its own. Pattern:
-             https://docs.xmlui.org/howto/render-a-custom-cell-with-components -->
-        <Table data="{skillsList.value.skills}">
-          <!-- Star sizing: skill 1 share (1/4), description 3 shares (3/4).
-               https://docs.xmlui.org/components/Column#width -->
-          <Column header="Skill" width="*">
-            <Link
-              onClick="window.__bramRunSkill($item.name, skillArgsBox &amp;&amp; skillArgsBox.value); skillsDialog.close(); window.__bramSetVisibleRange(null); navigate('/transcript')"
-              noIndicator="true">
-              <Text
-                value="{$item.name}"
-                fontFamily="$fontFamily-monospace"
-                fontWeight="$fontWeight-bold"
-                whiteSpace="nowrap" />
-            </Link>
-          </Column>
-          <!-- Text cell wraps; a bare bindTo column truncates with an ellipsis.
-               https://docs.xmlui.org/howto/modify-a-value-reported-in-a-column -->
-          <Column header="Description" width="3*">
-            <Text
-              value="{$item.description}"
-              fontSize="$fontSize-sm"
-              overflowMode="flow"
-              breakMode="word" />
-          </Column>
-        </Table>
-      </VStack>
-    </VStack>
-  </ModalDialog>
-  </Theme>
 
   <ModalDialog id="urlInfoDialog" title="Target app info">
     <VStack gap="$space-3">
@@ -754,8 +695,7 @@
        https://www.xmlui.org/docs/reference/components/ModalDialog#open).
        The freestyle subtitle reads "for a new project" alone when the host
        says the folder is empty (folderEmpty). -->
-  <!-- 60% of the width for these brief popups (Jon, 2026-11-22); the
-       skills dialog's Theme override pattern. -->
+  <!-- 60% of the width for these brief popups (Jon, 2026-11-22). -->
   <Theme maxWidth-ModalDialog="60vw">
     <ModalDialog id="modeInfoDialog" title="{$param &amp;&amp; $param.title}">
       <Markdown content="{($param &amp;&amp; $param.body) || ''}" />
@@ -1669,16 +1609,13 @@
             onClick="window.__bramPairOfferDismiss(pairOffer.value)" />
         </HStack>
       </VStack>
-      <!-- The hot TextArea is isolated from this App-scope footer. Props flow
-           down only when provider state changes; the low-frequency Skills
-           request flows up as a component event. -->
+      <!-- The hot TextArea is isolated from this App-scope footer. -->
       <!-- switch-to-transcript-on-action: the addressee signal lives in the
            composer's own placeholder (no extra line); route rides in as a
            prop because $pathname is Main-scope. -->
       <MessageAgentComposer
         route="{$pathname}"
-        activeProvider="{enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider}"
-        onSkillsRequested="window.__bramOpenSkillsLauncher(skillsList, skillsDialog)" />
+        activeProvider="{enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider}" />
       <!-- Subagent chips strip (surface-subagent-activity-in-pane):
            shown only when the active session has subagents. Clicking a
            chip swaps the Transcript viewport to that agent's stream;

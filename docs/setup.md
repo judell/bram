@@ -16,10 +16,9 @@ Setup also seeds `{project}/.claude/skills/<name>/SKILL.md` from the
 raises the banner — the install/refresh is best-effort at Setup time.
 Refresh only touches files carrying the `<!-- bram-managed -->` marker;
 a same-named user-owned skill is preserved and reported as skipped.
-To verify: run Setup in a managed project, confirm
-`.claude/skills/loose-ends/SKILL.md` appears and the Skills launcher
-lists it; place a marker-less skill of the same name and confirm a
-second Setup leaves it untouched.
+To verify, run Setup in a managed project and confirm that
+`.claude/skills/loose-ends/SKILL.md` appears. Replace it with a skill
+without the marker and confirm a second Setup leaves it untouched.
 
 Use harmless content edits for this test. A save that does not change bytes is
 not enough.

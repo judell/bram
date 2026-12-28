@@ -642,16 +642,6 @@ window.sendIterateWithFeedbackDraft = function (items, selectedId, text) {
   });
 };
 
-// issue-221-skill-launcher: build and submit a `/skill args` turn from the
-// Skills launcher — straight to the agent via toTurn. One trace line per launch.
-window.__bramRunSkill = function (name, argsRaw) {
-  if (!name) return;
-  var args = String(argsRaw || "").trim();
-  var cmd = args ? "/" + name + " " + args : "/" + name;
-  window.__bramIframeTrace("skill-invoke", { name: name, args_len: args.length });
-  window.toTurn(cmd);
-};
-
 window.toShell = function (text) {
   var s = String(text);
   // Trace the entry so #86's "click swallowed" diagnostic flow can
@@ -4068,11 +4058,6 @@ window.__bramSubmitMessageAgentComposer = function (box, mode) {
   try { if (box && typeof box.setValue === "function") box.setValue(""); } catch (e) {}
   window.__bramClearWorklistDraft();
   return true;
-};
-
-window.__bramOpenSkillsLauncher = function (skillsList, skillsDialog) {
-  try { if (skillsList && typeof skillsList.refetch === "function") skillsList.refetch(); } catch (e) {}
-  try { if (skillsDialog && typeof skillsDialog.open === "function") skillsDialog.open(); } catch (e) {}
 };
 
 // issue-271-storage-classification-rule: DECISION, correctly in localStorage —
@@ -23417,9 +23402,8 @@ window.__bramLimitsModelSwitchTip = function (data, session, nowTick) {
     + ", so your next message goes to " + name + " while " + cap.model
     + " is at its limit. An item the agent is working on may need its button clicked again.";
 };
-// The click: the `/model <name>` line goes as a turn, the path the Skills
-// launcher uses for slash commands. The host marks the send so the picker's
-// close doesn't void a live grant.
+// Send `/model <name>` as a turn. The host marks the send so closing the picker
+// doesn't void a live grant.
 window.__bramSwitchModel = function (model) {
   if (!model) return;
   window.__bramIframeTrace("limits-client", { op: "model-switch", model: model });

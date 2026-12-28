@@ -36,7 +36,6 @@ import itertools
 import os
 import re
 import subprocess
-import sys
 import tempfile
 import time
 
@@ -89,7 +88,6 @@ def item_name(kw, rest):
 
 def scan(text):
     """Return (items top-level list, nlines). Items partition the file."""
-    nl = [i for i, c in enumerate(text) if c == "\n"] if False else None
     starts = [0]
     for m in re.finditer("\n", text):
         starts.append(m.end())
@@ -116,12 +114,9 @@ def scan(text):
         depth_at[i] = d
         d += delta[i]
     top = []
-    stack = []  # open containers: (item)
     pending_attr_start = None
     pending_test = False
     cur_top = None
-    i = 0
-    items_flat = []
     for i in range(nlines):
         line = lines[i] if i < len(lines) else ""
         if dead[i]:
@@ -168,11 +163,9 @@ def scan(text):
             it.start_line_hdr = i
             top.append(it)
             cur_top = it if kind in ("mod", "impl", "trait") else None
-            items_flat.append(it)
         else:
             it = Item(name, kind, start, cur_top.test or test, cur_top, 4)
             cur_top.children.append(it)
-            items_flat.append(it)
     # ends: contiguous partition
     for a, b in zip(top, top[1:] + [None]):
         a.end = (b.start - 1) if b else nlines - 1
@@ -222,7 +215,6 @@ class Spans:
 # ---------------------------------------------------------------- families
 # (regex on the item's bare name, family). Ordered; first match wins.
 # Test items are classified via classify_test().
-FAMILY_RULES = []  # filled by build_rules() below
 
 
 def build_rules():
@@ -258,7 +250,6 @@ def build_rules():
 
 
 FAMILY_RULES = build_rules()
-HUB_NAMES = {"run", "main", "use", "AppState", "handle_request", "route", "dispatch"}
 
 
 def classify_name(name):
@@ -294,13 +285,7 @@ def family_of(item):
     """item: Item. Returns family string."""
     if item.kind == "use" or item.name == "use":
         return "(ignored:use)"
-    if item.kind == "mod" and not item.children and not item.test and item.name != "":
-        # `mod x;` declarations (module registration) are ignorable
-        pass
     if item.test:
-        top = item
-        while top.parent:
-            top = top.parent
         if item.parent is not None:
             f = classify_test(item.parent.name, item.name)
         else:
@@ -311,7 +296,7 @@ def family_of(item):
 
 
 # ---------------------------------------------------------------- git
-def git(*args, check=True):
+def git(*args):
     r = subprocess.run(["git", "-C", REPO, *args], capture_output=True, text=True, errors="replace")
     return r.stdout
 
@@ -340,13 +325,11 @@ def parse_log(since, path, attrs):
             a, b, c, d2, ctx = m.groups()
             cur["hunks"].append({"os": int(a), "ol": 1 if b is None else int(b),
                                  "ns": int(c), "nl": 1 if d2 is None else int(d2),
-                                 "ctx": ctx, "add": [], "rem": 0})
+                                 "ctx": ctx, "add": []})
         elif cur["hunks"]:
             h = cur["hunks"][-1]
             if ln.startswith("+") and not ln.startswith("+++"):
                 h["add"].append(ln[1:])
-            elif ln.startswith("-") and not ln.startswith("---"):
-                h["rem"] += 1
     return commits
 
 
@@ -362,7 +345,6 @@ def hunk_items(sp, h):
             it = sp.at(l)
             if it is not None:
                 cnt[it] += 1
-        # items fully inside added-definition set
         if not cnt:
             it = sp.at(lo)
             if it:
@@ -404,8 +386,7 @@ def hunk_items(sp, h):
 
 # ---------------------------------------------------------------- analysis
 def analyse(commits, path):
-    """Returns per-commit dict: {item_full: (family, is_test, lines)} ."""
-    by_commit = []
+    """Sets each commit's items: {item_full: (family, is_test, lines)} ."""
     # order: git log is newest-first; parents are fetched individually.
     for c in commits:
         txt = git("show", f"{c['hash']}^:{path}")
@@ -419,22 +400,18 @@ def analyse(commits, path):
                 rec[1] = it.test
                 rec[2] += w
         c["items"] = {k: tuple(v) for k, v in items.items()}
-        by_commit.append(c)
-    return by_commit
 
 
 def head_sizes(path):
     txt = open(os.path.join(REPO, path), encoding="utf-8", errors="replace").read()
     sp = Spans(txt)
     fam = collections.defaultdict(lambda: [0, 0])  # code, test
-    items = {}
     for s, e, it, t in sp.leaves:
         f = family_of(it)
         base = f.replace("+test", "")
         n = e - s + 1
         fam[base][1 if it.test else 0] += n
-        items[it.full] = (f, n)
-    return fam, items, sp.n
+    return fam, sp.n
 
 
 IGNORE_FAMILIES = {"(ignored:use)"}
@@ -450,8 +427,6 @@ def report(commits, window_name, hsz, out):
     fam_commits = collections.defaultdict(set)
     fam_lines = collections.Counter()
     fam_testlines = collections.Counter()
-    item_commits = collections.defaultdict(set)
-    item_fam = {}
     all_item_commits = collections.defaultdict(set)
     all_item_fam = {}
     total_lines = test_lines = 0.0
@@ -475,8 +450,6 @@ def report(commits, window_name, hsz, out):
             fam_lines[b] += w
             if ist:
                 fam_testlines[b] += w
-            item_commits[name].add(c["hash"])
-            item_fam[name] = b
         per_commit_fams[c["hash"]] = fams
     n = len(commits)
     P = out.append
@@ -552,7 +525,6 @@ def report(commits, window_name, hsz, out):
         sm = min(len(fam_commits[a]), len(fam_commits[b]))
         P(f"| {a} + {b} | {k} | {100*k/sm:.0f}% |")
     P("")
-    return item_commits
 
 
 def file_commit_count(path, since):
@@ -585,7 +557,7 @@ def main():
             c["items"] = {k: (family_of_raw(v[0]), v[1], v[2]) for k, v in c["items"].items()}
     finally:
         os.unlink(tmp.name)
-    hsz, hitems, hn = head_sizes(a.file)
+    hsz, hn = head_sizes(a.file)
     if a.dump_prefixes:
         c = collections.Counter()
         for cm in commits:

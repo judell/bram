@@ -1684,9 +1684,8 @@ fn schedule_hook_claim_optimism<R: tauri::Runtime>(app: &AppHandle<R>, id_key: S
 // formalization of the state machine the detectors already implement.
 // One prompt is open at a time (matching the terminal); a shown for a
 // different prompt supersedes the open one; resolved fires exactly once
-// per shown. No new detection — only unification, recorded to a bounded
-// history (served on /__prompt-lifecycle) and the [prompt-lifecycle]
-// trace category. If Claude Code ever ships real lifecycle events, the
+// per shown. No new detection — only unification, recorded in the
+// [prompt-lifecycle] trace category. If Claude Code ever ships real lifecycle events, the
 // producer swaps and consumers keep their shape.
 struct OpenPrompt {
     prompt_id: String,
@@ -1700,23 +1699,7 @@ static PROMPT_OPEN: OnceLock<Mutex<Option<OpenPrompt>>> = OnceLock::new();
 fn prompt_open_cell() -> &'static Mutex<Option<OpenPrompt>> {
     PROMPT_OPEN.get_or_init(|| Mutex::new(None))
 }
-static PROMPT_HISTORY: OnceLock<Mutex<Vec<serde_json::Value>>> = OnceLock::new();
-fn prompt_history_cell() -> &'static Mutex<Vec<serde_json::Value>> {
-    PROMPT_HISTORY.get_or_init(|| Mutex::new(Vec::new()))
-}
 static PROMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-const PROMPT_HISTORY_CAP: usize = 200;
-
-fn prompt_history_push(rec: serde_json::Value) {
-    if let Ok(mut h) = prompt_history_cell().lock() {
-        h.push(rec);
-        if h.len() > PROMPT_HISTORY_CAP {
-            let drop_n = h.len() - PROMPT_HISTORY_CAP;
-            h.drain(0..drop_n);
-        }
-    }
-}
-
 // instrument-menu-answer-latency (observe-only): timestamp of the most
 // recent superseded resolution, so op=answer-at-click can report how long
 // ago the grid→grid→hook churn last replaced a surface. A small
@@ -1744,7 +1727,6 @@ struct PromptShownEvent {
     tool_use_id: Option<String>,
     labels: Vec<String>,
     source: &'static str,
-    at_ms: i64,
 }
 
 struct PromptResolvedEvent {
@@ -1803,7 +1785,6 @@ fn prompt_shown_in(
         tool_use_id: tool_use_id.map(|s| s.to_string()),
         labels: labels.clone(),
         source,
-        at_ms: now,
     };
     *open = Some(OpenPrompt {
         prompt_id,
@@ -1817,16 +1798,6 @@ fn prompt_shown_in(
 }
 
 fn record_prompt_shown<R: tauri::Runtime>(app: &AppHandle<R>, ev: PromptShownEvent) {
-    let rec = serde_json::json!({
-        "event": "prompt-shown",
-        "promptId": ev.prompt_id,
-        "tool": ev.tool,
-        "toolUseId": ev.tool_use_id,
-        "labels": ev.labels,
-        "source": ev.source,
-        "atMs": ev.at_ms,
-    });
-    prompt_history_push(rec);
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -1860,19 +1831,6 @@ fn record_prompt_resolved<R: tauri::Runtime>(
             labels: labels_preview(&o.labels),
         });
     }
-    let rec = serde_json::json!({
-        "event": "prompt-resolved",
-        "promptId": o.prompt_id,
-        "tool": o.tool,
-        "toolUseId": o.tool_use_id,
-        "source": o.source,
-        "outcome": ev.outcome,
-        "detail": ev.detail,
-        "shownAtMs": o.shown_at_ms,
-        "atMs": ev.at_ms,
-        "openMs": ev.at_ms - o.shown_at_ms,
-    });
-    prompt_history_push(rec);
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -100914,40 +100872,6 @@ fn route_request<R: tauri::Runtime>(
     // [{role, text, entries[], images[]}] shape Transcript renders against.
     // Send-ledger snapshot (esc/resend redesign phase 3): drives the
     // passive banner. Pure read; no state transitions happen here.
-    // upstream-prompt-lifecycle-events: the shown/resolved ledger, for the
-    // Status tab and forensics. `open` is the currently-displayed prompt
-    // (null when none); `history` is the bounded event stream.
-    if path == "__prompt-lifecycle" {
-        let open = prompt_open_cell()
-            .lock()
-            .ok()
-            .and_then(|o| {
-                o.as_ref().map(|p| {
-                    serde_json::json!({
-                        "promptId": p.prompt_id,
-                        "tool": p.tool,
-                        "toolUseId": p.tool_use_id,
-                        "labels": p.labels,
-                        "source": p.source,
-                        "shownAtMs": p.shown_at_ms,
-                    })
-                })
-            })
-            .unwrap_or(serde_json::Value::Null);
-        let history: Vec<serde_json::Value> = prompt_history_cell()
-            .lock()
-            .map(|h| h.clone())
-            .unwrap_or_default();
-        let body = serde_json::json!({
-            "open": open,
-            "history": history,
-            "nowMs": unix_now_ms(),
-        });
-        return match serde_json::to_vec(&body) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
-        };
-    }
     if path == "__send-ledger" {
         let entries: Vec<serde_json::Value> = send_ledger_cell()
             .lock()

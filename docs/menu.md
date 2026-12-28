@@ -77,8 +77,8 @@ told in [`xterm-grid-screen-reading.md`](xterm-grid-screen-reading.md).
 
 While any menu is open, a **send-gate** holds pane sends so a typed message
 can't land in the menu as an answer (`:37152`). The current menu is
-`pendingMenu` on `/__turn-state` (`:64071`); `/__prompt-lifecycle`
-(`:64590`) keeps the ledger of prompts shown and answered.
+`pendingMenu` on `/__turn-state` (`:64071`); the `[prompt-lifecycle]`
+trace lines record each prompt shown and answered.
 
 ### OpenCode: the plugin poses, the terminal corroborates
 

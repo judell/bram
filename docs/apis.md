@@ -88,7 +88,7 @@ the source of truth; this is the announcement surface.
 | 10 | [Static & hot-reload](#10-static--hot-reload) | Files served from disk or embedded; iframe reload coupling | both iframes |
 | 11 | [Inflight sentinel](#11-inflight-sentinel) | Host-managed claim file driving the Worklist tab's spinner state | agent pane iframe, agent (curl) |
 | 12 | [Agent message queue](#12-agent-message-queue) | Durable, manually sent messages parked while an agent works | agent pane iframe |
-| 13 | [Prompt lifecycle](#13-prompt-lifecycle) | Locally implemented prompt shown/resolved ledger; hook and plugin callbacks | agent pane iframe |
+| 13 | [Prompt lifecycle](#13-prompt-lifecycle) | Hook and plugin callbacks | agent pane iframe |
 | 14 | [Search index](#14-search-index) | Full-text search over sessions, commits, issues, worklist history | agent pane iframe, agent (curl) |
 | 15 | [Needs You inbox](#15-needs-you-inbox) | The Inbox tab's lanes and dismissals | agent pane iframe |
 
@@ -692,18 +692,6 @@ composer with Worklist items selected.
   Explicit remote launches retain their requested transport; an unhandled
   Codex permission block can instead reveal the terminal. Never copy tokens
   into project files, command arguments, traces, or issue reports.
-
-- **`GET /__prompt-lifecycle`** — Bram's locally-implemented
-  PromptShown/PromptResolved ledger (upstream-prompt-lifecycle-events;
-  rationale in `docs/upstream-asks.md` #3). Returns
-  `{ open, history, nowMs }`: `open` is the currently-displayed prompt
-  (`promptId`, `tool`, `toolUseId`, `labels`, `source: hook|grid`,
-  `shownAtMs`) or null; `history` is the bounded (200) event stream of
-  `prompt-shown` / `prompt-resolved` records, the latter carrying
-  `outcome: answered|resolved|interrupted|superseded|session-ended`,
-  `detail`, and `openMs`. Read-only; producers are the existing menu
-  transition points in `lib.rs`. Trace mirror: the `[prompt-lifecycle]`
-  category.
 
 - **`POST /__hook-trace`** — `{ script, event, tool, target, cwd,
   decision, reason }` from the hook scripts; the host writes one `[hook]`

@@ -12416,7 +12416,8 @@ fn permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu> {
     // all edits during this session" toggle and is its OWN numbered row (also
     // reachable via shift+tab); for other tools setMode folds into the shift+tab
     // affordance and is not a row. Non-setMode suggestions fold into a single
-    // combined "allow all" option (validated: Family-A menus stay <=3 — one
+    // combined "allow all" option, which the setMode row also joins when both
+    // come (validated: Family-A menus stay <=3 — one
     // option per suggestion over-counted and misaligned keystrokes). Filtering
     // setMode unconditionally under-counted Edit/Write by one (the
     // Edit/.gitignore miss: hook built 2, terminal showed 3).
@@ -12432,27 +12433,28 @@ fn permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu> {
     let has_set_mode = suggestions
         .iter()
         .any(|s| s.get("type").and_then(|t| t.as_str()) == Some("setMode"));
-    if is_file_edit && has_set_mode {
-        // setMode renders as its own numbered row for file-edit tools.
-        options.push(MenuOption {
-            key: (options.len() + 1).to_string(),
-            label: "Yes, allow all edits during this session".to_string(),
-            answer_keys: None,
-            description: None,
-        });
-    }
     let allow_suggestions: Vec<&serde_json::Value> = suggestions
         .iter()
         .copied()
         .filter(|s| s.get("type").and_then(|t| t.as_str()) != Some("setMode"))
         .collect();
-    if !allow_suggestions.is_empty() {
+    let all_edits = is_file_edit && has_set_mode;
+    if all_edits || !allow_suggestions.is_empty() {
         let fragments: Vec<String> = allow_suggestions
             .iter()
             .map(|s| permission_suggestion_fragment(s))
             .filter(|f| !f.is_empty())
             .collect();
-        let label = if fragments.is_empty() {
+        let label = if all_edits && fragments.is_empty() {
+            "Yes, allow all edits during this session".to_string()
+        } else if all_edits {
+            // One row for both: Claude draws "Yes, allow all edits in
+            // Desktop/ during this session", then No as row 3.
+            format!(
+                "Yes, allow all edits during this session, and {}",
+                fragments.join(" and ")
+            )
+        } else if fragments.is_empty() {
             "Yes, and allow this in future".to_string()
         } else {
             format!("Yes, and allow {}", fragments.join(" and "))
@@ -87700,6 +87702,25 @@ mod pty_menu_tests {
             pos(b"\x1b]0;Action Required | Append hello-update to README.md | repo\x07").is_some()
         );
         assert!(pos(b"it said Action Required | bram").is_none());
+    }
+
+    // docs/pty-menu-hook-catalog.md, "File edit (default mode)": 3 rows.
+    #[test]
+    fn an_edit_outside_the_project_has_three_rows() {
+        let menu = super::permission_request_to_menu(&serde_json::json!({
+            "tool_name": "Edit",
+            "tool_input": {"file_path": "/u/Desktop/a.txt"},
+            "permission_suggestions": [
+                {"type": "setMode", "mode": "acceptEdits", "destination": "session"},
+                {"type": "addDirectories", "directories": ["/u/Desktop"], "destination": "session"}
+            ]
+        }))
+        .unwrap();
+        assert_eq!(menu.options.len(), 3);
+        assert_eq!(
+            (menu.options[2].key.as_str(), menu.options[2].label.as_str()),
+            ("3", "No")
+        );
     }
 
     #[test]

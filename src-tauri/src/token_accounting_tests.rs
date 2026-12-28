@@ -104,15 +104,29 @@ fn codex_pair_with_a_repeat_counts_two_calls_and_reads_context_as_input() {
 
 #[test]
 fn codex_subagent_fork_skips_the_copied_history_and_reports_its_parent() {
+    let shell_records = |ordinal: u64, name: &str| {
+        format!(
+            r#"{{"timestamp":"2026-11-09T14:00:01.000Z","ordinal":{ordinal},"type":"response_item","payload":{{"type":"function_call","name":"exec_command","call_id":"{name}","arguments":"{{\"cmd\":\"cat src/{name}.rs\"}}"}}}}
+{{"timestamp":"2026-11-09T14:00:01.000Z","ordinal":{},"type":"response_item","payload":{{"type":"function_call_output","call_id":"{name}","output":"text"}}}}"#,
+            ordinal + 1
+        )
+    };
     let meta = r#"{"timestamp":"2026-11-09T15:00:00.000Z","ordinal":0,"type":"session_meta","payload":{"id":"child-1","parent_thread_id":"parent-1","thread_source":"subagent","agent_nickname":"Parfit","subagent_history_start_ordinal":10,"cwd":"/r"}}"#;
     let text = [
         meta.to_string(),
         // copied from the parent: before the start ordinal
         codex_count("2026-11-09T14:00:00.000Z", 5, 9000, 8000, 7000, 50),
+        shell_records(6, "copied"),
+        r#"{"timestamp":"2026-11-09T14:00:02.000Z","ordinal":8,"type":"compacted","payload":{}}"#
+            .to_string(),
+        shell_records(10, "own"),
         codex_count("2026-11-09T15:00:05.000Z", 12, 500, 400, 0, 20),
     ]
     .join("\n");
     let pf = parse_codex_text(&text, "x");
+    let read: Vec<&str> = pf.reads.iter().map(|r| r.path.as_str()).collect();
+    assert_eq!(read, ["src/own.rs"], "only the child's own read");
+    assert_eq!(pf.compactions, 0);
     assert_eq!(pf.calls.len(), 1, "only the child's own call");
     assert_eq!(pf.calls[0].context, 400);
     assert_eq!(pf.thread, Some(Thread::Subagent));

@@ -2110,6 +2110,9 @@ impl CodexParser {
             .and_then(crate::parse_iso_to_epoch_ms)
             .unwrap_or(0);
         let ordinal = rec.ordinal.unwrap_or(line_index);
+        // A forked subagent rollout starts with a copy of its parent's
+        // records; only those at or after the start ordinal are its own.
+        let copied = self.start_ordinal.is_some_and(|s| ordinal < s);
         let Some(p) = rec.payload else {
             return;
         };
@@ -2135,11 +2138,9 @@ impl CodexParser {
                 }
             }
             "event_msg" => match p.kind.as_deref() {
-                Some("token_count") => self.token_count(p, at_ms, ordinal),
+                Some("token_count") => self.token_count(p, at_ms, ordinal, copied),
                 Some("task_started") => {
                     self.turn_start = (self.calls.len(), at_ms);
-                    // A forked subagent's copied history is the parent's.
-                    let copied = self.start_ordinal.is_some_and(|s| ordinal < s);
                     if self.collect_reads && !copied {
                         self.turns.push(TurnEvent {
                             key: format!("t{ordinal}"),
@@ -2149,7 +2150,7 @@ impl CodexParser {
                 }
                 _ => {}
             },
-            "compacted" => {
+            "compacted" if !copied => {
                 self.compactions += 1;
                 if let Some(c) = self.calls.last() {
                     self.compaction_points.push(CompactionPoint {
@@ -2160,7 +2161,7 @@ impl CodexParser {
                 }
             }
             "response_item" => {
-                if self.collect_reads {
+                if self.collect_reads && !copied {
                     self.response_item(p, at_ms);
                 }
             }
@@ -2168,7 +2169,7 @@ impl CodexParser {
         }
     }
 
-    fn token_count(&mut self, p: CodexPayload, at_ms: i64, ordinal: u64) {
+    fn token_count(&mut self, p: CodexPayload, at_ms: i64, ordinal: u64, copied: bool) {
         let account = |r: &CodexRateLimits| r.limit_id.as_deref().is_none_or(|id| id == "codex");
         if let Some(r) = p.rate_limits.filter(account) {
             let w = |w: CodexRateWindow| QuotaWindow {
@@ -2181,12 +2182,8 @@ impl CodexParser {
                 secondary: r.secondary.map(w),
             });
         }
-        // A forked subagent rollout starts with a copy of its parent's
-        // records; only those at or after the start ordinal are its own.
-        if let Some(start) = self.start_ordinal {
-            if ordinal < start {
-                return;
-            }
+        if copied {
+            return;
         }
         let Some(info) = p.info else {
             return;

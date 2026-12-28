@@ -70537,7 +70537,7 @@ mod absent_provider_gate_tests {
     #[test]
     fn absent_codex_skips_the_home_config_and_names_it() {
         let mut skipped = Vec::new();
-        let wanted = codex_home_wanted(false, None, false);
+        let wanted = codex_home_wanted(false, None, None);
         assert!(!codex_home_gate(wanted, &mut skipped));
         assert_eq!(skipped, vec!["codex: not installed".to_string()]);
     }
@@ -70546,24 +70546,27 @@ mod absent_provider_gate_tests {
     fn present_codex_writes_as_before() {
         let mut skipped = Vec::new();
         assert!(codex_home_gate(
-            codex_home_wanted(true, None, false),
+            codex_home_wanted(true, None, None),
             &mut skipped
         ));
         assert!(skipped.is_empty());
     }
 
     #[test]
-    fn an_existing_config_or_the_active_agent_keeps_it_wanted() {
-        assert!(codex_home_wanted(false, None, true));
-        assert!(codex_home_wanted(
+    fn brams_part_of_the_config_or_the_active_agent_keeps_it_wanted() {
+        // A config left by a Codex that was uninstalled is the user's alone.
+        assert!(!codex_home_wanted(
             false,
-            Some(SessionProvider::Codex),
-            false
+            None,
+            Some("model = \"gpt-6-luna\"\n")
         ));
+        let block = super::codex_hook_toml_block(Some(std::path::Path::new("/x/bram-guard")));
+        assert!(codex_home_wanted(false, None, block.as_deref()));
+        assert!(codex_home_wanted(false, Some(SessionProvider::Codex), None));
         assert!(!codex_home_wanted(
             false,
             Some(SessionProvider::Claude),
-            false
+            None
         ));
     }
 }
@@ -70783,21 +70786,35 @@ mod self_ignore_tests {
 
 // setup-skips-absent-provider-cli: Codex's home config (~/.codex/config.toml)
 // is written only where Codex can run: its CLI is present, it is the active
-// agent (the host PATH can be poorer than the PTY's), or Bram's config is
-// already there and so kept current. Same shape as opencode_plugin_wanted.
+// agent (the host PATH can be poorer than the PTY's), or Bram's part is
+// already in it and so kept current. Same shape as opencode_plugin_wanted. A
+// config of the user's alone doesn't count: Codex keeps it when uninstalled.
 fn codex_home_wanted(
     codex_present: bool,
     active: Option<SessionProvider>,
-    config_exists: bool,
+    config: Option<&str>,
 ) -> bool {
-    codex_present || active == Some(SessionProvider::Codex) || config_exists
+    codex_present
+        || active == Some(SessionProvider::Codex)
+        || config.is_some_and(|text| {
+            [
+                ENHANCE_CODEX_TOML_MARKER_START,
+                ENHANCE_CODEX_INSTR_MARKER_START,
+                ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
+                ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
+            ]
+            .iter()
+            .any(|marker| text.contains(marker))
+        })
 }
 
 fn codex_wanted<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
     codex_home_wanted(
         agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
         current_provider(app),
-        home_dir().map_or(false, |h| h.join(ENHANCE_CODEX_CONFIG_REL).exists()),
+        home_dir()
+            .and_then(|h| std::fs::read_to_string(h.join(ENHANCE_CODEX_CONFIG_REL)).ok())
+            .as_deref(),
     )
 }
 
@@ -86126,8 +86143,8 @@ fn marker_block_row(
     })
 }
 
-// The row for a Codex config that isn't there: a warning only where Setup
-// would write one.
+// The row for a Codex config without Bram's part: a warning only where Setup
+// would write it.
 fn codex_config_missing_row(signal: &str, wanted: bool) -> serde_json::Value {
     serde_json::json!({
         "signal": signal,
@@ -86318,8 +86335,9 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
             })),
             Some(path) => {
                 let seen = file_modified_iso(&path);
-                if !path.exists() {
-                    rows.push(codex_config_missing_row(signal, codex_wanted(app)));
+                let wanted = codex_wanted(app);
+                if !path.exists() || !wanted {
+                    rows.push(codex_config_missing_row(signal, wanted));
                 } else {
                     let disk = std::fs::read_to_string(&path).unwrap_or_default();
                     let has_new = disk.contains(ENHANCE_CODEX_TOML_MARKER_START);
@@ -86363,8 +86381,9 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
             })),
             Some(path) => {
                 let seen = file_modified_iso(&path);
-                if !path.exists() {
-                    rows.push(codex_config_missing_row(signal, codex_wanted(app)));
+                let wanted = codex_wanted(app);
+                if !path.exists() || !wanted {
+                    rows.push(codex_config_missing_row(signal, wanted));
                 } else {
                     let current = codex_instr_block_current(&path);
                     rows.push(json!({

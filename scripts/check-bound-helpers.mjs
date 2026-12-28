@@ -79,7 +79,7 @@ const HELPER_OK = {
   __bramPickTip: { reads: ["__bramTipSkips", "@storage", "lastValue", "@clock"], why: "footerTipTick is bumped by Next and dismiss" },
   __bramTipLink: { reads: ["__bramTipSkips", "@storage", "lastValue", "@clock"], why: "as __bramPickTip" },
   __bramTipDismissTooltip: { reads: ["@storage"], why: "cosmetic: the dismiss-interval setting, refreshed on the footer's next render" },
-  __bramYouNavState: { reads: ["__bramYouRef", "__bramYouNavCache", "__bramYouNavPublishPending", "__bramYouNavSubscribers"], why: "youTick/youStepSeq passed; the stepper publishes through bramSubscribeYouNav" },
+  __bramYouNavState: { reads: ["__bramYouRef", "__bramYouNavCache", "__bramYouNavPublishPending"], why: "youTick/youStepSeq passed; the stepper publishes through bramSubscribeYouNav" },
   __bramMountFollow: { reads: ["__bramScrollJumpWatch", "__bramSendFollowup", "@clock", "@dom"], why: "var initializer: mount-time state, read once on purpose" },
   __bramStoryMountKey: { reads: ["__bramStoryMounts"], why: "var initializer, once per mount" },
   __bramStorySince: { reads: ["__bramStorySinceCache", "@clock"], why: "memo keyed by mountKey.storyTick" },

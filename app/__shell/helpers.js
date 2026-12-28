@@ -1090,29 +1090,47 @@ window.__bramLinkedSessionRow = function (rows, linked) {
 window.__bramAgentSwitcherLabel = function (provider) {
   return window.__bramProviderLabel(provider);
 };
+// One value behind a PushSource. notify() pushes read() to every subscriber;
+// subscribe() returns the factory for `subscribe="{...}"`, the same function
+// every time, because a fresh one makes XMLUI resubscribe on every render.
+function __bramPushStore(label, read) {
+  var subscribers = new Set();
+  var factory = function (emit) {
+    var fire = function () { emit(read()); };
+    subscribers.add(fire);
+    fire();
+    return function () { subscribers.delete(fire); };
+  };
+  return {
+    notify: function () {
+      subscribers.forEach(function (fn) {
+        try { fn(); } catch (e) { console.error(label + " subscriber threw:", e); }
+      });
+    },
+    subscribe: function () { return factory; },
+  };
+}
+// A push store fed by an event source: attach(publish) runs once, at the
+// first subscribe call, and hooks the source up.
+function __bramPushSource(label, initial, attach) {
+  var last = initial;
+  var attached = false;
+  var store = __bramPushStore(label, function () { return last; });
+  return function () {
+    if (!attached) {
+      attach(function (value) { last = value; store.notify(); });
+      attached = true;
+    }
+    return store.subscribe();
+  };
+}
 var __bramAgentSwitcherBusy = false;
-var __bramAgentSwitcherBusySubscribers = new Set();
+var __bramAgentSwitcherBusyStore = __bramPushStore("[bramSubscribeAgentSwitcherBusy]", function () { return __bramAgentSwitcherBusy; });
+window.bramSubscribeAgentSwitcherBusy = __bramAgentSwitcherBusyStore.subscribe;
 function __bramPublishAgentSwitcherBusy(value) {
   __bramAgentSwitcherBusy = !!value;
-  __bramAgentSwitcherBusySubscribers.forEach(function (fn) {
-    try { fn(__bramAgentSwitcherBusy); } catch (e) {
-      console.error("[bramSubscribeAgentSwitcherBusy] subscriber threw:", e);
-    }
-  });
+  __bramAgentSwitcherBusyStore.notify();
 }
-window.bramSubscribeAgentSwitcherBusy = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function (value) { emit(value == null ? __bramAgentSwitcherBusy : !!value); };
-      __bramAgentSwitcherBusySubscribers.add(fire);
-      fire();
-      return function () { __bramAgentSwitcherBusySubscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
 window.__bramWithAgentCommandTimeout = function (promise, label) {
   var timeoutMs = 8000;
   var timeout = new Promise(function (_, reject) {
@@ -1251,52 +1269,79 @@ function __bramSwitchAgentNow(provider) {
     throw e;
   });
 };
+// A notice above the message box, driven by a replayable host event. derive
+// turns the event's payload into the notice (null: nothing to show). Dismiss
+// is focus, not decision (docs/developing-bram.md §Client storage):
+// sessionStorage, keyed by the notice's time, so a reload doesn't bring back
+// one already dismissed and a later one still shows.
+//   event, storageKey, label (console), derive(payload)
+//   reason(payload)        the trace's reason for a host update
+//   subkind, fields(notice, payload)  the shown/cleared trace line
+//   after(payload)         optional, once the update is published
+// Returns { subscribe, dismiss(notice, reason) }.
+function __bramNoticeBridge(spec) {
+  var latest = null;
+  var lastValue = null;
+  var dismissedAt = 0;
+  try { dismissedAt = Number(window.sessionStorage.getItem(spec.storageKey)) || 0; } catch (e) {}
+  var store = __bramPushStore("[bram] " + spec.label, function () { return lastValue; });
+  var notify = function (reason) {
+    var seen = !latest || (Number(latest.atMs) && Number(latest.atMs) <= dismissedAt);
+    var next = seen ? null : spec.derive(latest);
+    var was = !!lastValue;
+    lastValue = next;
+    if (was !== !!next) {
+      window.__bramIframeTrace(spec.subkind, Object.assign(
+        { op: next ? "shown" : "cleared", reason: reason }, spec.fields && spec.fields(next, latest)));
+    }
+    store.notify();
+  };
+  var hooked = false;
+  return {
+    subscribe: function () {
+      if (!hooked) {
+        hooked = true;
+        window.bramSubscribeTauriEvent(spec.event)(function (snapshot) {
+          latest = (snapshot && snapshot.payload) || null;
+          notify(spec.reason(latest));
+          if (spec.after) spec.after(latest);
+        });
+      }
+      return store.subscribe();
+    },
+    dismiss: function (value, reason) {
+      if (!value) return;
+      dismissedAt = Number(value.atMs) || Date.now();
+      try { window.sessionStorage.setItem(spec.storageKey, String(dismissedAt)); } catch (e) {}
+      notify(reason);
+    },
+  };
+}
 // agent-launch-failure-in-pane: the host's `launch-outcome` (from the shared
 // launch routine, replayable so a provider switch's pane reload doesn't lose
 // it) becomes a notice above the message box when a launch failed: the agent
 // exited right after launch, or the terminal never came back to a prompt.
 // The notice is the LATEST outcome only, so the next confirmed launch clears
-// it. Dismiss is focus, not decision (docs/developing-bram.md §Client
-// storage): sessionStorage, keyed by the outcome's time, so a reload doesn't
-// bring back a notice already dismissed.
+// it.
 (function () {
-  var DISMISS_KEY = "bram.launchFailureDismissedAt";
-  var subscribers = new Set();
-  var latest = null;
-  var dismissedAt = 0;
-  var lastValue = null;
-  var hooked = false;
-  try { dismissedAt = Number(window.sessionStorage.getItem(DISMISS_KEY)) || 0; } catch (e) {}
-
   var providerName = function (p) { return window.__bramProviderLabel(p); };
-  var derive = function () {
-    var p = latest;
-    if (!p || (p.outcome !== "exited" && p.outcome !== "timeout")) return null;
-    if (Number(p.atMs) && Number(p.atMs) <= dismissedAt) return null;
+  var derive = function (p) {
+    if (p.outcome !== "exited" && p.outcome !== "timeout") return null;
     var name = providerName(p.provider);
-    if (p.outcome === "exited" && p.notFound) {
-      // windows-pty-path-from-registry: the host recognized the shell's
-      // "command not found" for the launched command; say that, not the shell.
-      return {
-        kind: "exited",
-        provider: p.provider,
-        atMs: p.atMs,
-        message: name + " didn't start: \"" + p.notFound + "\" isn't on this terminal's PATH. " +
-          "Install " + name + "'s CLI, or if you just installed it, relaunch Bram so its terminal picks up the new PATH.",
-        tail: "",
-        actionLabel: "Start " + name + " fresh",
-        actionTooltip: "Starts " + p.provider + " as a new session, without resuming and without extra arguments.",
-      };
-    }
     if (p.outcome === "exited") {
       var hasStatus = p.status !== null && p.status !== undefined;
       return {
         kind: "exited",
         provider: p.provider,
         atMs: p.atMs,
-        message: name + " exited right after launch" + (hasStatus ? " (status " + p.status + ")" : "") +
-          (p.tail ? ". The terminal said:" : "."),
-        tail: p.tail || "",
+        // windows-pty-path-from-registry: the host recognized the shell's
+        // "command not found" for the launched command; say that, not the shell.
+        message: p.notFound
+          ? name + " didn't start: \"" + p.notFound + "\" isn't on this terminal's PATH. " +
+            "Install " + name + "'s CLI, or if you just installed it, relaunch Bram so its terminal picks up the new PATH."
+          : name + " exited right after launch" + (hasStatus ? " (status " + p.status + ")" : "") +
+            (p.tail ? ". The terminal said:" : "."),
+        tail: p.notFound ? "" : p.tail || "",
         actionLabel: "Start " + name + " fresh",
         actionTooltip: "Starts " + p.provider + " as a new session, without resuming and without extra arguments.",
       };
@@ -1311,58 +1356,22 @@ function __bramSwitchAgentNow(provider) {
       actionTooltip: "Switches to " + name + " again.",
     };
   };
-  var notify = function (reason) {
-    var next = derive();
-    var was = !!lastValue;
-    lastValue = next;
-    if (was !== !!next) {
-      try {
-        window.__bramIframeTrace("launch-failure", {
-          op: next ? "shown" : "cleared",
-          reason: reason,
-          provider: (next || latest || {}).provider || "",
-          // Not `kind`: __bramIframeTrace copies fields over its payload,
-          // and `kind` is the envelope the host routes on.
-          failure: next ? next.kind : "",
-        });
-      } catch (e) {}
-    }
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bram] launch-failure subscriber threw:", e); }
-    });
-  };
-  var ensureHooked = function () {
-    if (hooked) return;
-    hooked = true;
-    var source = window.bramSubscribeTauriEvent("launch-outcome");
-    source(function (snapshot) {
-      latest = (snapshot && snapshot.payload) || null;
-      notify((latest && latest.outcome) || "outcome");
-      window.__bramKickoffAfterFreshAutostart(latest);
-    });
-  };
-
-  window.bramSubscribeLaunchFailure = (function () {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureHooked();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        subscribers.add(fire);
-        fire();
-        return function () { subscribers.delete(fire); };
-      };
-      return factory;
-    };
-  })();
-
-  var dismiss = function (value, reason) {
-    if (!value) return;
-    dismissedAt = Number(value.atMs) || Date.now();
-    try { window.sessionStorage.setItem(DISMISS_KEY, String(dismissedAt)); } catch (e) {}
-    notify(reason);
-  };
+  var bridge = __bramNoticeBridge({
+    event: "launch-outcome",
+    storageKey: "bram.launchFailureDismissedAt",
+    label: "launch-failure",
+    subkind: "launch-failure",
+    derive: derive,
+    reason: function (p) { return (p && p.outcome) || "outcome"; },
+    // Not `kind`: __bramIframeTrace copies fields over its payload, and
+    // `kind` is the envelope the host routes on.
+    fields: function (next, latest) {
+      return { provider: (next || latest || {}).provider || "", failure: next ? next.kind : "" };
+    },
+    after: function (p) { window.__bramKickoffAfterFreshAutostart(p); },
+  });
+  var dismiss = bridge.dismiss;
+  window.bramSubscribeLaunchFailure = bridge.subscribe;
   window.__bramLaunchFailureDismiss = function (value) { dismiss(value, "dismiss-click"); };
   window.__bramLaunchFailureAction = function (value, toastApi) {
     if (!value) return;
@@ -1389,18 +1398,8 @@ function __bramSwitchAgentNow(provider) {
 // agent, and a header switch or Start fresh clears the card. Dismiss is
 // focus (sessionStorage, keyed by the ask's time) and starts nothing.
 (function () {
-  var DISMISS_KEY = "bram.startupAgentChoiceDismissedAt";
-  var subscribers = new Set();
-  var latest = null;
-  var dismissedAt = 0;
-  var lastValue = null;
-  var hooked = false;
-  try { dismissedAt = Number(window.sessionStorage.getItem(DISMISS_KEY)) || 0; } catch (e) {}
-
-  var derive = function () {
-    var p = latest;
-    if (!p || !p.pending) return null;
-    if (Number(p.atMs) && Number(p.atMs) <= dismissedAt) return null;
+  var derive = function (p) {
+    if (!p.pending) return null;
     // The host names the agents installed on this machine, so the card offers
     // every one of them — now including Antigravity. An
     // older host sends no list; the two-agent pair is then the honest answer.
@@ -1409,49 +1408,16 @@ function __bramSwitchAgentNow(provider) {
       : ["claude", "codex"];
     return { atMs: p.atMs, installed: installed };
   };
-  var notify = function (reason) {
-    var next = derive();
-    var was = !!lastValue;
-    lastValue = next;
-    if (was !== !!next) {
-      try {
-        window.__bramIframeTrace("startup-agent-choice", { op: next ? "shown" : "cleared", reason: reason });
-      } catch (e) {}
-    }
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bram] startup-agent-choice subscriber threw:", e); }
-    });
-  };
-  var ensureHooked = function () {
-    if (hooked) return;
-    hooked = true;
-    var source = window.bramSubscribeTauriEvent("startup-agent-choice");
-    source(function (snapshot) {
-      latest = (snapshot && snapshot.payload) || null;
-      notify(latest && latest.pending ? "ask" : "answered");
-    });
-  };
-
-  window.bramSubscribeStartupAgentChoice = (function () {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureHooked();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        subscribers.add(fire);
-        fire();
-        return function () { subscribers.delete(fire); };
-      };
-      return factory;
-    };
-  })();
-  window.__bramStartupAgentChoiceDismiss = function (value) {
-    if (!value) return;
-    dismissedAt = Number(value.atMs) || Date.now();
-    try { window.sessionStorage.setItem(DISMISS_KEY, String(dismissedAt)); } catch (e) {}
-    notify("dismiss-click");
-  };
+  var bridge = __bramNoticeBridge({
+    event: "startup-agent-choice",
+    storageKey: "bram.startupAgentChoiceDismissedAt",
+    label: "startup-agent-choice",
+    subkind: "startup-agent-choice",
+    derive: derive,
+    reason: function (p) { return p && p.pending ? "ask" : "answered"; },
+  });
+  window.bramSubscribeStartupAgentChoice = bridge.subscribe;
+  window.__bramStartupAgentChoiceDismiss = function (value) { bridge.dismiss(value, "dismiss-click"); };
   window.__bramChooseStartupAgent = function (provider, toastApi) {
     var invoke = getTauriInvoke();
     if (!invoke) return;
@@ -1473,24 +1439,15 @@ function __bramSwitchAgentNow(provider) {
 // Create, which pairs the new session with it (__bramTakePairOfferForCreate);
 // Cancel drops it (__bramClearPairOfferForCreate).
 (function () {
-  var DISMISS_KEY = "bram.pairOfferDismissedAt";
   var CREATE_TTL_MS = 10 * 60 * 1000;
-  var subscribers = new Set();
-  var latest = null;
-  var lastValue = null;
-  var dismissedAt = 0;
-  var hooked = false;
   var forCreate = null;
-  try { dismissedAt = Number(window.sessionStorage.getItem(DISMISS_KEY)) || 0; } catch (e) {}
 
   var name = function (p) { return window.__bramProviderLabel(p); };
   // A session with no title is named by its short id, which the Sessions
   // tab can find, never "(untitled)".
   var quoted = function (t, id) { return t ? "'" + t + "'" : String(id || "").slice(0, 8); };
-  var derive = function () {
-    var p = latest;
-    if (!p || !p.active) return null;
-    if (Number(p.atMs) && Number(p.atMs) <= dismissedAt) return null;
+  var derive = function (p) {
+    if (!p.active) return null;
     // session-groups (Jon, 2026-10-28): a switch never lands in another
     // group's session, so the offer only ever joins two loose sessions; from
     // inside a group the switch goes to the group's member or a new one.
@@ -1519,51 +1476,17 @@ function __bramSwitchAgentNow(provider) {
         quoted(p.fromTitle, p.fromSessionId) + ".",
     };
   };
-  var notify = function (reason) {
-    var next = derive();
-    var was = !!lastValue;
-    lastValue = next;
-    if (was !== !!next) {
-      try {
-        window.__bramIframeTrace("pair-offer", {
-          op: next ? "shown" : "cleared",
-          reason: reason,
-          to: next ? next.toProvider : "",
-        });
-      } catch (e) {}
-    }
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bram] pair-offer subscriber threw:", e); }
-    });
-  };
-  var ensureHooked = function () {
-    if (hooked) return;
-    hooked = true;
-    window.bramSubscribeTauriEvent("pair-offer")(function (snapshot) {
-      latest = (snapshot && snapshot.payload) || null;
-      notify(latest && latest.active ? "offer" : "host-clear");
-    });
-  };
-  window.bramSubscribePairOffer = (function () {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureHooked();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        subscribers.add(fire);
-        fire();
-        return function () { subscribers.delete(fire); };
-      };
-      return factory;
-    };
-  })();
-  var dismiss = function (value, reason) {
-    if (!value) return;
-    dismissedAt = Number(value.atMs) || Date.now();
-    try { window.sessionStorage.setItem(DISMISS_KEY, String(dismissedAt)); } catch (e) {}
-    notify(reason);
-  };
+  var bridge = __bramNoticeBridge({
+    event: "pair-offer",
+    storageKey: "bram.pairOfferDismissedAt",
+    label: "pair-offer",
+    subkind: "pair-offer",
+    derive: derive,
+    reason: function (p) { return p && p.active ? "offer" : "host-clear"; },
+    fields: function (next) { return { to: next ? next.toProvider : "" }; },
+  });
+  var dismiss = bridge.dismiss;
+  window.bramSubscribePairOffer = bridge.subscribe;
   window.__bramPairOfferDismiss = function (value) { dismiss(value, "dismiss-click"); };
   // opencode-partner-handoff, antigravity-partner-handoff: the two sides as
   // `<provider>=<id>`, any two of the session providers.
@@ -1772,21 +1695,11 @@ window.__bramUnpairSession = function (provider, id, toastApi) {
 // partner missed to a digest file and emits `catch-up-offer`. The pane offers
 // one turn telling the now-running agent to read it. A button, not an
 // automatic turn: a turn on every switch costs tokens and arrives unasked.
-// Same shape as the pair-offer bridge above; dismiss is focus (sessionStorage).
 (function () {
-  var DISMISS_KEY = "bram.catchUpDismissedAt";
-  var subscribers = new Set();
-  var latest = null;
-  var lastValue = null;
-  var dismissedAt = 0;
-  var hooked = false;
-  try { dismissedAt = Number(window.sessionStorage.getItem(DISMISS_KEY)) || 0; } catch (e) {}
   var name = function (p) { return window.__bramProviderLabel(p); };
   var label = function (title, id) { return title ? "'" + title + "'" : String(id || "").slice(0, 8); };
-  var derive = function () {
-    var p = latest;
-    if (!p || !p.active || !p.path) return null;
-    if (Number(p.atMs) && Number(p.atMs) <= dismissedAt) return null;
+  var derive = function (p) {
+    if (!p.active || !p.path) return null;
     // session-groups: one source per group member with new turns.
     var sources = (p.sources && p.sources.length) ? p.sources : [{
       provider: p.fromProvider, id: p.fromSessionId, title: p.fromTitle, path: p.path, turns: p.turns,
@@ -1810,47 +1723,17 @@ window.__bramUnpairSession = function (provider, id, toastApi) {
       turn: p.turnText || "",
     };
   };
-  var notify = function (reason) {
-    var next = derive();
-    var was = !!lastValue;
-    lastValue = next;
-    if (was !== !!next) {
-      try {
-        window.__bramIframeTrace("catch-up-offer", { op: next ? "shown" : "cleared", reason: reason, to: next ? next.toProvider : "" });
-      } catch (e) {}
-    }
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bram] catch-up subscriber threw:", e); }
-    });
-  };
-  var ensureHooked = function () {
-    if (hooked) return;
-    hooked = true;
-    window.bramSubscribeTauriEvent("catch-up-offer")(function (snapshot) {
-      latest = (snapshot && snapshot.payload) || null;
-      notify(latest && latest.active ? "offer" : "host-clear");
-    });
-  };
-  window.bramSubscribeCatchUpOffer = (function () {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureHooked();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        subscribers.add(fire);
-        fire();
-        return function () { subscribers.delete(fire); };
-      };
-      return factory;
-    };
-  })();
-  var dismiss = function (value, reason) {
-    if (!value) return;
-    dismissedAt = Number(value.atMs) || Date.now();
-    try { window.sessionStorage.setItem(DISMISS_KEY, String(dismissedAt)); } catch (e) {}
-    notify(reason);
-  };
+  var bridge = __bramNoticeBridge({
+    event: "catch-up-offer",
+    storageKey: "bram.catchUpDismissedAt",
+    label: "catch-up",
+    subkind: "catch-up-offer",
+    derive: derive,
+    reason: function (p) { return p && p.active ? "offer" : "host-clear"; },
+    fields: function (next) { return { to: next ? next.toProvider : "" }; },
+  });
+  var dismiss = bridge.dismiss;
+  window.bramSubscribeCatchUpOffer = bridge.subscribe;
   window.__bramCatchUpDismiss = function (value) { dismiss(value, "dismiss-click"); };
   window.__bramCatchUpSend = function (value) {
     if (!value || !value.turn) return;
@@ -3032,32 +2915,19 @@ window.__bramFlushMessageAgentPerf = function (reason) {
 // The Footer composer and WorklistGateBar are isolated sibling components.
 // A plain window mirror lets the gate read the text at click time, but it does
 // not give XMLUI a reactive dependency for the Refine button's enabled state.
-// Publish the mirror through the same External/PushSource factory shape as the
-// Worklist selection bridge below, so each keystroke invalidates only the gate
-// bar rather than widening the composer's hot render boundary.
+// Publish the mirror through a PushSource, so each keystroke invalidates only
+// the gate bar rather than widening the composer's hot render boundary.
 window.__bramMessageAgentText = String(window.__bramMessageAgentText || "");
-window.bramSubscribeMessageAgentText = (function () {
-  var factory;
-  var subscribers = new Set();
-  window.__bramSetMessageAgentText = function (text) {
-    var next = typeof text === "string" ? text : "";
-    if (next === window.__bramMessageAgentText) return;
-    window.__bramMessageAgentText = next;
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bramSubscribeMessageAgentText] subscriber threw:", e); }
-    });
-  };
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(String(window.__bramMessageAgentText || "")); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+var __bramMessageAgentTextStore = __bramPushStore("[bramSubscribeMessageAgentText]", function () {
+  return String(window.__bramMessageAgentText || "");
+});
+window.bramSubscribeMessageAgentText = __bramMessageAgentTextStore.subscribe;
+window.__bramSetMessageAgentText = function (text) {
+  var next = typeof text === "string" ? text : "";
+  if (next === window.__bramMessageAgentText) return;
+  window.__bramMessageAgentText = next;
+  __bramMessageAgentTextStore.notify();
+};
 
 // Gate actions run in a sibling component, so let the mounted composer clear
 // its own TextArea inside XMLUI context. Exporting a closure over `composerBox`
@@ -7949,31 +7819,18 @@ window.__bramOverlapAny = function (items, claim) {
 // under the Settings tab follows the switch without a reload. Hides a review
 // aid only: the commit gate's entanglement checks and the row strips don't
 // read it.
-var __bramReviewOverlapsSubscribers = new Set();
 window.__bramReviewOverlapsEnabled = function () {
   return __bramReadLS('bram.worklistReviewOverlaps', '0') === '1';
 };
+var __bramReviewOverlapsStore = __bramPushStore("[bramSubscribeReviewOverlaps]", function () {
+  return window.__bramReviewOverlapsEnabled();
+});
+window.bramSubscribeReviewOverlaps = __bramReviewOverlapsStore.subscribe;
 window.__bramSetReviewOverlapsEnabled = function (on) {
   __bramWriteLS('bram.worklistReviewOverlaps', on ? '1' : '0');
-  var v = !!on;
-  __bramReviewOverlapsSubscribers.forEach(function (fn) {
-    try { fn(v); } catch (e) { console.error("[bramSubscribeReviewOverlaps] subscriber threw:", e); }
-  });
-  return v;
+  __bramReviewOverlapsStore.notify();
+  return !!on;
 };
-window.bramSubscribeReviewOverlaps = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramReviewOverlapsEnabled()); };
-      __bramReviewOverlapsSubscribers.add(fire);
-      fire();
-      return function () { __bramReviewOverlapsSubscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
 // The header's Review-overlaps button and disclosure gate: the pushed
 // preference (reviewOverlapsPref.value) AND an overlap existing.
 window.__bramOverlapReviewShown = function (enabled, items, claim) {
@@ -7999,28 +7856,13 @@ window.__bramOverlapRowCount = function (entry, items) {
 // engine's Table rowEnter/rowLeave pair (vendored 869cc89): enter fires
 // once per row (not per cell), leave is the documented clearing pair.
 window.__bramOverlapFocus = { itemIds: [], pinnedKey: null };
-var __bramOverlapFocusSubscribers = new Set();
+var __bramOverlapFocusStore = __bramPushStore("[bramSubscribeOverlapFocus]", function () { return window.__bramOverlapFocus; });
+window.bramSubscribeOverlapFocus = __bramOverlapFocusStore.subscribe;
 
 function __bramPublishOverlapFocus(next) {
   window.__bramOverlapFocus = next;
-  __bramOverlapFocusSubscribers.forEach(function (fn) {
-    try { fn(next); } catch (e) { console.error("[bramSubscribeOverlapFocus] subscriber threw:", e); }
-  });
+  __bramOverlapFocusStore.notify();
 }
-
-window.bramSubscribeOverlapFocus = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function (value) { emit(value || window.__bramOverlapFocus); };
-      __bramOverlapFocusSubscribers.add(fire);
-      fire();
-      return function () { __bramOverlapFocusSubscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
 
 window.__bramSetOverlapFocus = function (claimantIds) {
   if (window.__bramOverlapFocus && window.__bramOverlapFocus.pinnedKey) return; // pin wins over hover
@@ -10534,16 +10376,6 @@ window.voiceStop = function (callback) {
 // iframes consume them through this bridge. It is the change-signal tick
 // that drives the projected-turns refetch on provider session-file writes.
 var __talkSessionSubscribers = [];
-var __talkSessionMainUnsub = null;
-window.onTalkSessionChange = function (fn) {
-  if (typeof __talkSessionMainUnsub === "function") {
-    try { __talkSessionMainUnsub(); } catch (e) {}
-    __talkSessionMainUnsub = null;
-  }
-  if (typeof fn !== "function") return function () {};
-  __talkSessionMainUnsub = window.subscribeTalkSessionChange("__bramMainTalkSessionUnsub", fn);
-  return __talkSessionMainUnsub;
-};
 window.subscribeTalkSessionChange = function (key, fn) {
   if (typeof window[key] === "function") {
     try { window[key](); } catch (e) {}
@@ -10840,9 +10672,10 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
 //    tick, for the single isolated component that shows the running timer
 //    (FooterAgentStatus). See decouple-elapsed-from-agent-status-broadcast.
 (function () {
-  var rawSubs = new Set();
-  var dedupSubs = new Set();
   var lastValue = null;
+  var read = function () { return lastValue; };
+  var rawStore = __bramPushStore("[bramSubscribeAgentStatus]", read);
+  var dedupStore = __bramPushStore("[bramSubscribeAgentStatus]", read);
   var lastSig = null;
   var sigOf = function (v) {
     if (!v) return "";
@@ -10850,11 +10683,6 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
     // as agentError {text, atMs}; a new one must reach the deduped consumers.
     var err = v.agentError && v.agentError.atMs ? String(v.agentError.atMs) : "";
     return [v.state, v.verb, v.provider, v.substate, v.source, err].join("|");
-  };
-  var notify = function (set) {
-    set.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bramSubscribeAgentStatus] subscriber threw:", e); }
-    });
   };
   var subscribed = false;
   var ensureSubscribed = function () {
@@ -10875,30 +10703,16 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
             elapsed: (lastValue && lastValue.elapsedText) || ""
           });
         }
-        notify(rawSubs);
+        rawStore.notify();
         var sig = sigOf(lastValue);
         if (sig !== lastSig) {
           lastSig = sig;
-          notify(dedupSubs);
+          dedupStore.notify();
         }
       });
   };
-  var makeFactory = function (set) {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureSubscribed();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        set.add(fire);
-        fire();
-        return function () { set.delete(fire); };
-      };
-      return factory;
-    };
-  };
-  window.bramSubscribeAgentStatus = makeFactory(dedupSubs);
-  window.bramSubscribeAgentStatusRaw = makeFactory(rawSubs);
+  window.bramSubscribeAgentStatus = function () { ensureSubscribed(); return dedupStore.subscribe(); };
+  window.bramSubscribeAgentStatusRaw = function () { ensureSubscribed(); return rawStore.subscribe(); };
   // gate-click-queues-behind-running-turn: a turn is still in flight while
   // the agent waits at a permission menu, so the gate queue counts both.
   window.__bramAgentTurnInFlight = function () {
@@ -10920,12 +10734,12 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
 // owns the adaptive PTY/turn predicate; main.js owns terminal visibility.
 // This isolated bridge exposes only the derived warning state to the footer.
 (function () {
-  var subscribers = new Set();
   var hostValue = null;
   var terminalHidden = null;
   var lastTerminalHidden = null;
   var suppressedEpisode = "";
   var lastValue = { active: false, terminalHidden: null };
+  var store = __bramPushStore("[bram] suspicious-silence", function () { return lastValue; });
   var lastSignature = "";
   var hostSubscribed = false;
 
@@ -10963,9 +10777,7 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
         test_mode: !!next.testMode,
       });
     }
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bram] suspicious-silence subscriber threw:", e); }
-    });
+    store.notify();
   };
 
   window.addEventListener("message", function (event) {
@@ -11021,20 +10833,7 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
     );
   };
 
-  window.bramSubscribeTerminalSuspiciousSilence = (function () {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureHostSubscribed();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        subscribers.add(fire);
-        fire();
-        return function () { subscribers.delete(fire); };
-      };
-      return factory;
-    };
-  })();
+  window.bramSubscribeTerminalSuspiciousSilence = function () { ensureHostSubscribed(); return store.subscribe(); };
 
   window.__bramOpenTerminalForSuspiciousSilence = function () {
     if (hostValue && hostValue.active) {
@@ -11091,11 +10890,11 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
 // Returns { subscribe, dismiss }. `subscribe` is the memoized
 // factory-of-factories the XMLUI PushSources expect.
 window.__bramMakeTerminalVisibilityBridge = function (spec) {
-  var subscribers = new Set();
   var hostValue = null;
   var terminalHidden = null;
   var suppressedEpisode = "";
   var lastValue = spec.initial || { active: false, terminalHidden: null };
+  var store = __bramPushStore("[bram] " + spec.subkind, function () { return lastValue; });
   var lastSignature = "";
   var hostSubscribed = false;
 
@@ -11130,11 +10929,7 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
       if (spec.traceFields) Object.assign(fields, spec.traceFields(next));
       window.__bramIframeTrace(spec.subkind, fields);
     }
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) {
-        console.error("[bram] " + spec.subkind + " subscriber threw:", e);
-      }
-    });
+    store.notify();
   };
 
   window.addEventListener("message", function (event) {
@@ -11161,25 +10956,10 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     });
   };
 
-  var subscribe = (function () {
-    var factory;
-    return function () {
-      if (factory) return factory;
-      ensureHostSubscribed();
-      factory = function (emit) {
-        var fire = function () { emit(lastValue); };
-        subscribers.add(fire);
-        fire();
-        return function () { subscribers.delete(fire); };
-      };
-      return factory;
-    };
-  })();
-
   window.parent.postMessage({ type: "bram-terminal-visibility-request" }, "*");
 
   return {
-    subscribe: subscribe,
+    subscribe: function () { ensureHostSubscribed(); return store.subscribe(); },
     dismiss: function () {
       if (hostValue && hostValue.active) {
         suppressedEpisode = episodeOf(hostValue);
@@ -11334,59 +11114,23 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
 // External-driven PTY-throughput bridge (transcript-nav-activity-sparkline).
 // The host emits `pty-throughput` a few times/sec with a 0..1 intensity
 // derived from the byte rate flowing through the PTY reader loop. Subscribers
-// (the Transcript nav activity row) map it to a dot count + pulse. Mirrors
-// bramSubscribeAgentStatus above.
-window.bramSubscribePtyThroughput = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastValue = 0;
-    var notify = function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bramSubscribePtyThroughput] subscriber threw:", e); }
-      });
-    };
-    window.subscribeTauriEvent("__bramPtyThroughputExternalUnsub",
-      "pty-throughput", function (e) {
-        lastValue = (e && typeof e.payload === "number") ? e.payload : 0;
-        notify();
-      });
-    factory = function (emit) {
-      var fire = function () { emit(lastValue); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+// (the Transcript nav activity row) map it to a dot count + pulse.
+window.bramSubscribePtyThroughput = __bramPushSource("[bramSubscribePtyThroughput]", 0, function (publish) {
+  window.subscribeTauriEvent("__bramPtyThroughputExternalUnsub", "pty-throughput", function (e) {
+    publish((e && typeof e.payload === "number") ? e.payload : 0);
+  });
+});
 
 // External-driven enhance-status tick. Emits an incrementing tick on
 // each enhance-status-changed event so a downstream ChangeListener can
 // trigger DataSource.refetch() (a markup-only operation).
-window.bramSubscribeEnhanceStatusTick = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var tick = 0;
-    window.subscribeTauriEvent("__bramEnhanceStatusExternalUnsub",
-      "enhance-status-changed", function () {
-        tick += 1;
-        subscribers.forEach(function (fn) {
-          try { fn(); } catch (e) { console.error("[bramSubscribeEnhanceStatusTick] subscriber threw:", e); }
-        });
-      });
-    factory = function (emit) {
-      var fire = function () { emit(tick); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+window.bramSubscribeEnhanceStatusTick = __bramPushSource("[bramSubscribeEnhanceStatusTick]", 0, function (publish) {
+  var tick = 0;
+  window.subscribeTauriEvent("__bramEnhanceStatusExternalUnsub", "enhance-status-changed", function () {
+    tick += 1;
+    publish(tick);
+  });
+});
 
 // Voice transcript scratch setter — invoked from xs arrow bodies that
 // can't write `window.foo = x` as an LValue (XMLUI's expression engine
@@ -11703,25 +11447,9 @@ window.addEventListener("message", function (event) {
   }
   window.dispatchEvent(new CustomEvent("bram:voice-partial"));
 });
-window.bramSubscribeVoicePartial = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    window.addEventListener("bram:voice-partial", function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bram] voice-partial subscriber threw:", e); }
-      });
-    });
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramVoicePartial); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+var __bramVoicePartialStore = __bramPushStore("[bram] voice-partial", function () { return window.__bramVoicePartial; });
+window.addEventListener("bram:voice-partial", __bramVoicePartialStore.notify);
+window.bramSubscribeVoicePartial = __bramVoicePartialStore.subscribe;
 // The live text goes INTO the editor (Jon: "why not put the text into the
 // message box instead of below it"). The field logic — the box's text from
 // before the dictation, partials written over it, edit adoption ("your
@@ -11982,30 +11710,9 @@ window.addEventListener("message", function (event) {
   }
 });
 
-window.bramSubscribeWhisperUnavailable = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastEvent = null;
-    var notify = function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bram] whisper-unavailable subscriber threw:", e); }
-      });
-    };
-    window.addEventListener("bram:whisper-unavailable", function (evt) {
-      lastEvent = (evt && evt.detail) || null;
-      notify();
-    });
-    factory = function (emit) {
-      var fire = function () { emit(lastEvent); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+window.bramSubscribeWhisperUnavailable = __bramPushSource("[bram] whisper-unavailable", null, function (publish) {
+  window.addEventListener("bram:whisper-unavailable", function (evt) { publish((evt && evt.detail) || null); });
+});
 
 window.__bramToastWhisperNotice = function (notice, toastApi) {
   if (!notice || !toastApi || typeof toastApi.error !== "function") return;
@@ -12067,27 +11774,9 @@ window.addEventListener("message", function (event) {
   }
 });
 
-window.bramSubscribeVoiceSetup = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastEvent = null;
-    window.addEventListener("bram:voice-setup", function (evt) {
-      lastEvent = (evt && evt.detail) || null;
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bram] voice-setup subscriber threw:", e); }
-      });
-    });
-    factory = function (emit) {
-      var fire = function () { emit(lastEvent); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+window.bramSubscribeVoiceSetup = __bramPushSource("[bram] voice-setup", null, function (publish) {
+  window.addEventListener("bram:voice-setup", function (evt) { publish((evt && evt.detail) || null); });
+});
 
 function __bramVoiceSetupTrace(stage, info) {
   try {
@@ -12262,79 +11951,20 @@ window.__bramVoiceSetupClosed = function () {
   __bramVoiceSetupTrace("dialog-closed", { missing: n.missing || [] });
 };
 
-window.bramSubscribeVoiceBusy = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastEvent = null;
-    var notify = function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bram] voice-busy subscriber threw:", e); }
-      });
-    };
-    window.addEventListener("bram:voice-busy", function (evt) {
-      lastEvent = (evt && evt.detail) || null;
-      notify();
-    });
-    factory = function (emit) {
-      var fire = function () { emit(lastEvent); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+window.bramSubscribeVoiceBusy = __bramPushSource("[bram] voice-busy", null, function (publish) {
+  window.addEventListener("bram:voice-busy", function (evt) { publish((evt && evt.detail) || null); });
+});
 
-// External-driven right-pane-size bridge. Same shape as the Tauri /
-// agent-status / agent-menu factories, but the underlying source is
-// the custom subscribeRightPaneSize API (window resize observer).
-window.bramSubscribeRightPaneSize = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastSize = null;
-    var notify = function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bramSubscribeRightPaneSize] subscriber threw:", e); }
-      });
-    };
-    window.subscribeRightPaneSize(function (s) {
-      lastSize = s || null;
-      notify();
-    });
-    factory = function (emit) {
-      var fire = function () { emit(lastSize); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+// External-driven right-pane-size bridge, fed by the subscribeRightPaneSize
+// API (window resize observer).
+window.bramSubscribeRightPaneSize = __bramPushSource("[bramSubscribeRightPaneSize]", null, function (publish) {
+  window.subscribeRightPaneSize(function (s) { publish(s || null); });
+});
 
 window.__bramLocalLinkPreview = null;
-window.__bramLocalLinkPreviewSubscribers = new Set();
-window.__bramNotifyLocalLinkPreview = function () {
-  window.__bramLocalLinkPreviewSubscribers.forEach(function (fn) {
-    try { fn(); } catch (e) { console.error("[bramLocalLinkPreview] subscriber threw:", e); }
-  });
-};
-window.bramSubscribeLocalLinkPreview = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramLocalLinkPreview); };
-      window.__bramLocalLinkPreviewSubscribers.add(fire);
-      fire();
-      return function () { window.__bramLocalLinkPreviewSubscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+var __bramLocalLinkPreviewStore = __bramPushStore("[bramLocalLinkPreview]", function () { return window.__bramLocalLinkPreview; });
+window.__bramNotifyLocalLinkPreview = __bramLocalLinkPreviewStore.notify;
+window.bramSubscribeLocalLinkPreview = __bramLocalLinkPreviewStore.subscribe;
 window.__bramCloseLocalLinkPreview = function () {
   window.__bramLocalLinkPreview = null;
   window.__bramNotifyLocalLinkPreview();
@@ -12748,37 +12378,11 @@ window.__bramOpenLocalLinkPreview = function (request) {
 // External-driven talk-session-change bridge. Emits an event with
 // the correlation id and host timestamp on each talk-session
 // rotation.
-window.bramSubscribeTalkSessionChange = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastEvent = null;
-    var notify = function () {
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bramSubscribeTalkSessionChange] subscriber threw:", e); }
-      });
-    };
-    window.subscribeTalkSessionChange(
-      "__bramTalkSessionExternalUnsub",
-      function (correlationId, atHostMs) {
-        lastEvent = {
-          correlationId: correlationId || "",
-          atHostMs: atHostMs || 0,
-          at: Date.now(),
-        };
-        notify();
-      }
-    );
-    factory = function (emit) {
-      var fire = function () { emit(lastEvent); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+window.bramSubscribeTalkSessionChange = __bramPushSource("[bramSubscribeTalkSessionChange]", null, function (publish) {
+  window.subscribeTalkSessionChange("__bramTalkSessionExternalUnsub", function (correlationId, atHostMs) {
+    publish({ correlationId: correlationId || "", atHostMs: atHostMs || 0, at: Date.now() });
+  });
+});
 
 // Generic External-driven Tauri event factory. Memoizes per event
 // name. Emits { tick, payload } on each fire — tick strictly
@@ -14371,10 +13975,10 @@ function __bramW2NoteSelectionChange(next, prev) {
   }
 }
 window.bramSubscribeW2Selection = (function () {
-  var factory;
+  var store;
   return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
+    if (store) return store.subscribe();
+    store = __bramPushStore("[bramSubscribeW2Selection]", function () { return (window.__bramW2Selection || []).slice(); });
     window.__bramW2SetSelection = function __bramW2SetSelectionImpl(ids) {
       var next = (ids || []).slice();
       var prev = window.__bramW2Selection || [];
@@ -14422,17 +14026,9 @@ window.bramSubscribeW2Selection = (function () {
       window.__bramW2Selection = next;
       __bramW2PersistSelection(next);
       __bramW2ReportRestoreDrops(next);
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bramSubscribeW2Selection] subscriber threw:", e); }
-      });
+      store.notify();
     };
-    factory = function (emit) {
-      var fire = function () { emit((window.__bramW2Selection || []).slice()); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
+    return store.subscribe();
   };
 })();
 
@@ -14443,14 +14039,9 @@ window.bramSubscribeW2Selection = (function () {
 // with a project-scoped sessionStorage marker only so that a pane reload
 // can say the queued click was dropped rather than losing it silently.
 (function () {
-  var subscribers = new Set();
-  var factory = null;
   var watching = false;
-  var notify = function () {
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bramSubscribeGateQueue] subscriber threw:", e); }
-    });
-  };
+  var store = __bramPushStore("[bramSubscribeGateQueue]", function () { return window.__bramW2GateQueue || null; });
+  var notify = store.notify;
   var markerKey = function () {
     return window.__bramProjectScopedKey ? window.__bramProjectScopedKey("bram.gateQueueMarker") : null;
   };
@@ -14542,16 +14133,7 @@ window.bramSubscribeW2Selection = (function () {
   window.__bramGateQueueCancel = function () {
     window.__bramGateQueueClear("cancelled");
   };
-  window.bramSubscribeGateQueue = function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramW2GateQueue || null); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
+  window.bramSubscribeGateQueue = store.subscribe;
   // A marker left by a previous load means a queued click was lost to a
   // reload: say so, then forget it. Deferred so the project key is set.
   setTimeout(function () {
@@ -14578,20 +14160,14 @@ window.bramSubscribeW2Selection = (function () {
 // drive the clear), with a 30-minute staleness floor so a missed clear cannot
 // pin a row indefinitely.
 (function () {
-  var subscribers = new Set();
-  var factory = null;
-  var notify = function () {
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bramSubscribeTurnContext] subscriber threw:", e); }
-    });
-  };
+  var store = __bramPushStore("[bramSubscribeTurnContext]", function () { return window.__bramTurnContext || null; });
   window.__bramTurnContext = { addressedIds: [], atMs: 0 };
   window.__bramSetTurnContextFromEvent = function (payload) {
     window.__bramTurnContext = {
       addressedIds: (payload && payload.addressedIds) || [],
       atMs: (payload && payload.atMs) || 0,
     };
-    notify();
+    store.notify();
   };
   var liveIds = function (ctx) {
     var c = ctx || window.__bramTurnContext || {};
@@ -14647,16 +14223,7 @@ window.bramSubscribeW2Selection = (function () {
     return "The agent is waiting on " + whit.join(", ") + what + by +
       "; Commit opens when the wait ends.";
   };
-  window.bramSubscribeTurnContext = function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramTurnContext || null); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
+  window.bramSubscribeTurnContext = store.subscribe;
 })();
 window.subscribeTauriEvent("__bramNativeTurnContextUnsub", "turn-context-changed", function (e) {
   window.__bramSetTurnContextFromEvent((e && e.payload) || null);
@@ -14666,27 +14233,13 @@ window.subscribeTauriEvent("__bramNativeTurnContextUnsub", "turn-context-changed
 // untilMs), pushed by the host on worklist-wait-changed. The gate bar passes
 // it to __bramAddressedBlockMessage / __bramSelectionAddressedBlocked beside
 // the turn context.
-(function () {
-  var subscribers = new Set();
-  var factory = null;
-  window.__bramWorklistWait = { ids: [] };
-  window.__bramSetWorklistWaitFromEvent = function (payload) {
-    window.__bramWorklistWait = payload || { ids: [] };
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bramSubscribeWorklistWait] subscriber threw:", e); }
-    });
-  };
-  window.bramSubscribeWorklistWait = function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramWorklistWait || null); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
+window.__bramWorklistWait = { ids: [] };
+var __bramWorklistWaitStore = __bramPushStore("[bramSubscribeWorklistWait]", function () { return window.__bramWorklistWait || null; });
+window.bramSubscribeWorklistWait = __bramWorklistWaitStore.subscribe;
+window.__bramSetWorklistWaitFromEvent = function (payload) {
+  window.__bramWorklistWait = payload || { ids: [] };
+  __bramWorklistWaitStore.notify();
+};
 window.subscribeTauriEvent("__bramNativeWorklistWaitUnsub", "worklist-wait-changed", function (e) {
   window.__bramSetWorklistWaitFromEvent((e && e.payload) || null);
 });
@@ -14722,16 +14275,10 @@ window.__bramClockTime = function (ms, nowMs) {
 // the recruited count — how often the chip earned the click.
 window.__bramUnseenCount = 0;
 window.bramSubscribeTranscriptUnseen = (function () {
-  var factory;
   var base = -1;
   var lastTotal = 0;
-  var subscribers = new Set();
+  var store = __bramPushStore("[bramSubscribeTranscriptUnseen]", function () { return window.__bramUnseenCount; });
   function totalOf(v) { return (v && v.turns && v.turns.length) || 0; }
-  function notify() {
-    subscribers.forEach(function (fn) {
-      try { fn(); } catch (e) { console.error("[bramSubscribeTranscriptUnseen] subscriber threw:", e); }
-    });
-  }
   var lastSid = null;
   function recompute(v) {
     // unseen-counter-seed-fix: pre-load null projections must not seed the
@@ -14761,7 +14308,7 @@ window.bramSubscribeTranscriptUnseen = (function () {
     var next = Math.max(0, lastTotal - base);
     if (next !== window.__bramUnseenCount) {
       window.__bramUnseenCount = next;
-      notify();
+      store.notify();
     }
   }
   window.__bramUnseenMarkSeen = function (cause) {
@@ -14778,21 +14325,12 @@ window.bramSubscribeTranscriptUnseen = (function () {
         op: "unseen-clear", count: had, cause: cause || "", route: route,
       });
       window.__bramUnseenCount = 0;
-      notify();
+      store.notify();
     }
   };
   window.onProjectedTurnsChange(function (v) { recompute(v); });
   recompute(window.getProjectedTurns());
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(window.__bramUnseenCount); };
-      subscribers.add(fire);
-      fire();
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
+  return store.subscribe;
 })();
 window.__bramUnseenValue = function () { return window.__bramUnseenCount || 0; };
 // Transcript find clearing crosses from the app footer into the Transcript
@@ -16552,27 +16090,17 @@ window.__bramYouNavState = function (shown /*, tick */) {
 // youNav binding computes the state, a changed key publishes it here. The
 // publish is deferred a tick so the composer's state update never lands
 // inside the Transcript's render.
-var __bramYouNavSubscribers = new Set();
+var __bramYouNavStore = __bramPushStore("[bramSubscribeYouNav]", function () { return __bramYouNavCache.val; });
+window.bramSubscribeYouNav = __bramYouNavStore.subscribe;
 var __bramYouNavPublishPending = false;
 function __bramYouNavPublishSoon() {
   if (__bramYouNavPublishPending) return;
   __bramYouNavPublishPending = true;
   setTimeout(function () {
     __bramYouNavPublishPending = false;
-    var val = __bramYouNavCache.val;
-    __bramYouNavSubscribers.forEach(function (fn) {
-      try { fn(val); } catch (e) { console.error("[bramSubscribeYouNav] subscriber threw:", e); }
-    });
+    __bramYouNavStore.notify();
   }, 0);
 }
-window.bramSubscribeYouNav = (function () {
-  var factory = function (emit) {
-    __bramYouNavSubscribers.add(emit);
-    emit(__bramYouNavCache.val);
-    return function () { __bramYouNavSubscribers.delete(emit); };
-  };
-  return function () { return factory; };
-})();
 // The composer's ▲/▼: ride the closure the mounted Transcript registered
 // (__bramTranscriptOnMount), like the top/bottom arrows do.
 window.__bramTranscriptYouStep = function (dir) {
@@ -21459,27 +20987,13 @@ window.__bramPendingIssueCloseList = function () {
 // the box. Module state, so it survives the tab remounting; 120 s expiry, as
 // close has.
 var __bramPendingIssueComments = {};
-var __bramPendingCommentSubs = new Set();
 var __bramPendingCommentTick = 0;
+var __bramPendingCommentStore = __bramPushStore("[bramSubscribeIssueComments]", function () { return __bramPendingCommentTick; });
+window.bramSubscribeIssueComments = __bramPendingCommentStore.subscribe;
 function __bramPendingCommentsChanged() {
   __bramPendingCommentTick += 1;
-  __bramPendingCommentSubs.forEach(function (fn) {
-    try { fn(); } catch (e) { console.error("[bramSubscribeIssueComments] subscriber threw:", e); }
-  });
+  __bramPendingCommentStore.notify();
 }
-window.bramSubscribeIssueComments = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function () { emit(__bramPendingCommentTick); };
-      __bramPendingCommentSubs.add(fire);
-      fire();
-      return function () { __bramPendingCommentSubs.delete(fire); };
-    };
-    return factory;
-  };
-})();
 window.__bramCommentIssue = function (number, box, toastApi) {
   if (!number || !box || typeof box.getValue !== "function") return;
   // A user-defined component's <method>s (IsolatedDraftEditor's getValue /

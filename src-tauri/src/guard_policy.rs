@@ -5436,6 +5436,11 @@ fn item_has_file(o: &serde_json::Map<String, Value>) -> bool {
     false
 }
 
+/// A reminder may have no files yet (worklist-mechanics.md, Reminder items).
+fn is_reminder_id(id: &str) -> bool {
+    id.starts_with("reminder-")
+}
+
 type DraftViolations = Vec<(String, Vec<String>)>;
 
 /// Wider than the Claude policy's `worklist_items_with_inline_prose`: missing
@@ -5461,7 +5466,7 @@ fn worklist_items_violating_draft_only(content: &str) -> Option<DraftViolations>
         if item_id.trim().is_empty() {
             violations.push("id".to_string());
         }
-        if !item_has_file(o) {
+        if !item_has_file(o) && !is_reminder_id(item_id) {
             violations.push("file (or non-empty files array)".to_string());
         }
         let nonempty = |k: &str| {
@@ -5501,6 +5506,7 @@ fn patch_adds_violating_draft_only(patch: &str) -> DraftViolations {
         .filter(|v| !v.trim().is_empty())
         .count();
     let files = file_hits + files_array_opener_count(&added);
+    let reminders = ids.iter().filter(|id| is_reminder_id(id)).count();
     let befores = json_key_string_values(&added, "before", false)
         .into_iter()
         .filter(|v| !v.trim().is_empty())
@@ -5515,7 +5521,7 @@ fn patch_adds_violating_draft_only(patch: &str) -> DraftViolations {
         if ids.len() < item_count {
             violations.push(format!("id (saw {} of {})", ids.len(), item_count));
         }
-        if files < item_count {
+        if files + reminders < item_count {
             violations.push(format!("file or files (saw {} of {})", files, item_count));
         }
     }
@@ -5619,7 +5625,7 @@ fn worklist_validation_error(bad: &DraftViolations, tool_name: &str) -> String {
     format!(
         "{tool} blocked: proposed worklist item(s) violate draft-only rule.\n{detail}\n\
 Required for every proposed item: \"id\" (kebab-case identifier) and \"file\" \
-(or \"files\" array for multi-file items). Prose must live in \
+(or \"files\" array for multi-file items; a `reminder-` item may have none). Prose must live in \
 .bram/worklist-drafts/<id>.md (Markdown with `# Before` and `# After` \
 sections); inline \"before\"/\"after\" keys in worklist.json are rejected. \
 Write the draft file first, then add the metadata-only item to worklist.json.",
@@ -11001,6 +11007,35 @@ mod guard_gap_tests {
                 assert_eq!(v.decision, "allow", "{provider}: {command}");
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_reminder_without_files_does_not_block_board_patches() {
+        let root = project("reminder");
+        let reminder = json!({"id": "reminder-after-release", "status": "proposed", "files": []});
+        let i1 = json!({"id": "i1", "status": "proposed", "files": ["app/a.txt"]});
+        board(&root, json!([i1, reminder]));
+        let old = std::fs::read_to_string(root.join(WORKLIST_REL)).unwrap();
+        let update = |items: Value| {
+            let new = json!({"version": 2, "items": items});
+            let body = format!(
+                "*** Update File: {WORKLIST_REL}\n@@\n-{}\n+{new}",
+                old.trim_end()
+            );
+            patch("codex-rs", &root, &body)
+        };
+        let i2 = |files: Value| json!({"id": "i2", "status": "proposed", "files": files});
+        let v = update(json!([i1, reminder, i2(json!(["app/b.txt"]))]));
+        assert_eq!(v.decision, "allow", "{}", v.message);
+        // An ordinary item still has to say what it touches.
+        let v = update(json!([i1, reminder, i2(json!([]))]));
+        assert!(v.message.contains("item i2: file"), "{}", v.message);
+        // The reading of a patch that can't be rebuilt agrees.
+        let added = "+ {\"id\": \"reminder-x\", \"status\": \"proposed\", \"files\": []},\n\
++ {\"id\": \"i3\", \"status\": \"proposed\", \"files\": [\"c\"]}";
+        assert!(patch_adds_violating_draft_only(added).is_empty());
+        assert!(!patch_adds_violating_draft_only(&added.replace("reminder-x", "x")).is_empty());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

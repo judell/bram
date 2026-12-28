@@ -49765,12 +49765,12 @@ fn freshest_session_path<R: tauri::Runtime>(
 fn active_session_path<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> Result<Option<std::path::PathBuf>, String> {
-    if let Some(provider) = current_provider(app) {
-        if let Some(path) = latest_session_path_for_provider(app, provider)? {
-            return Ok(Some(path));
-        }
+    match current_provider(app) {
+        // None when this agent hasn't written a session here yet: another
+        // agent's file is not its session.
+        Some(provider) => latest_session_path_for_provider(app, provider),
+        None => freshest_session_path(app),
     }
-    freshest_session_path(app)
 }
 
 #[cfg(test)]

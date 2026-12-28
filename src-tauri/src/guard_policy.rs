@@ -3342,14 +3342,6 @@ fn coverage_verdict<'a>(covered: &HashSet<String>, rel: &'a str) -> (bool, Optio
     (is_covered, worktree)
 }
 
-fn with_worktree_marker(mut verdict: ShadowVerdict, worktree: Option<&str>) -> ShadowVerdict {
-    if let Some(name) = worktree {
-        verdict.reason.push_str(":worktree=");
-        verdict.reason.push_str(name);
-    }
-    verdict
-}
-
 fn is_lifecycle_path(root: &Path, rel: &str) -> bool {
     let Some(leaf) = state_leaf(root, rel) else {
         return false;
@@ -5133,35 +5125,17 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 //   PreToolUse.child-edit.json), and OpenCode's `patch` arrives here with the
 //   plugin's. `codex_subagent_verdict` applies #287 and the lifecycle rule to a
 //   child before any branch allows.
-// - **Most reasons are cut from the message:** its first line, 120 chars, where
-//   the Claude policy names short codes.
 
 const WORKLIST_CITATIONS_LEAF: &str = "worklist-citations/";
 const WORKLIST_INTENT_LEAF: &str = ".worklist-intent.json";
 const WORKLIST_RESULT_LEAF: &str = ".worklist-result.json";
 const INTENT_STALE_SECONDS: f64 = 120.0;
 
-/// The traced reason: the message's first line, 120 chars.
-fn codex_deny_reason(message: &str) -> String {
-    if message.is_empty() {
-        return "blocked".to_string();
-    }
-    // Our messages only ever carry `\n`; the other terminators are cheap to
-    // honour.
-    let first = message
-        .split(|c| {
-            matches!(
-                c,
-                '\n' | '\r' | '\u{b}' | '\u{c}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-            )
-        })
-        .next()
-        .unwrap_or("");
-    first.chars().take(120).collect()
-}
-
-fn codex_deny(message: &str, target: &str) -> ShadowVerdict {
-    let mut v = deny(codex_deny_reason(message), target);
+/// A Codex deny: the reason code its trace line carries (the same codes the
+/// Claude policy uses, so one search finds a refusal on every provider) and the
+/// text the agent reads.
+fn codex_deny(reason: impl Into<String>, message: &str, target: &str) -> ShadowVerdict {
+    let mut v = deny(reason, target);
     v.message = message.to_string();
     v
 }
@@ -5814,7 +5788,7 @@ fn worklist_new_content_from_tool_input(cwd: &Path, tool_input: &Value) -> Optio
     None
 }
 
-// --- codex deny messages (verbatim; the reason is cut from line 1) ------------
+// --- codex deny messages -----------------------------------------------------
 
 fn coverage_root_line(cwd: &Path) -> String {
     format!(
@@ -5822,6 +5796,21 @@ fn coverage_root_line(cwd: &Path) -> String {
         abspath_of(cwd).display(),
         state_rel(cwd, AUTH_LEAF)
     )
+}
+
+/// The reason code for those violations, as the Claude policy names them.
+fn draft_only_reason(bad: &DraftViolations) -> &'static str {
+    let has = |what: &str| {
+        bad.iter()
+            .any(|(_, v)| v.iter().any(|x| x.starts_with(what)))
+    };
+    if has("inline") {
+        "worklist-inline-prose"
+    } else if has("id") {
+        "worklist-item-no-id"
+    } else {
+        "worklist-item-no-files"
+    }
 }
 
 fn worklist_validation_error(bad: &DraftViolations, tool_name: &str) -> String {
@@ -5925,13 +5914,11 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
     // freestyle-mode-host: before the marker check, because the record is
     // outside every project and a freestyle folder has no marker.
     if let Some(hit) = codex_writes_user_mode_record(&tool_name, &ti) {
-        return codex_deny(USER_MODE_RECORD_BODY, &hit);
+        return codex_deny("host-owned-mode-record", USER_MODE_RECORD_BODY, &hit);
     }
     if tool_name == "Bash" {
         if let Some((reason, body)) = forge_refusal(&str_field(&ti, "command"), &cwd) {
-            let mut v = deny(reason, "-");
-            v.message = body;
-            return v;
+            return codex_deny(reason, &body, "-");
         }
     }
     // PreToolUse path: the managed-repo marker is required, and unlike the
@@ -5981,9 +5968,7 @@ fn codex_writes_user_mode_record(tool_name: &str, tool_input: &Value) -> Option<
 }
 
 /// codex-patch-subagent-rules: the two subagent rules for a call that carries
-/// an `agent_id`. Reasons are the Claude side's stable codes, not the message's
-/// first line, so they grep the same on every provider. `None` leaves the call
-/// to its branch.
+/// an `agent_id`. `None` leaves the call to its branch.
 fn codex_subagent_verdict(
     cwd: &Path,
     tool_name: &str,
@@ -5991,9 +5976,7 @@ fn codex_subagent_verdict(
     agent_id: &str,
 ) -> Option<ShadowVerdict> {
     let refuse = |reason: &str, body: &str, target: &str| {
-        let mut v = deny(reason, codex_target(target));
-        v.message = body.to_string();
-        Some(v)
+        Some(codex_deny(reason, body, &codex_target(target)))
     };
     let worklist_write = |rel: &str| subagent_worklist_write_denied(cwd, Some(rel), agent_id);
     if tool_name == "apply_patch" {
@@ -6070,6 +6053,7 @@ fn codex_apply_patch_branch(
 
     if raw_targets.is_empty() {
         return codex_deny(
+            "patch-targets-unparsed",
             &"apply_patch blocked: could not parse target file(s) from the patch \
 payload. Propose the change in .bram/worklist.json first so the guard can \
 verify coverage."
@@ -6085,6 +6069,7 @@ verify coverage."
         let patch_body = patch_text(tool_input);
         if patch_moves_worklist(cwd, &patch_body) {
             return codex_deny(
+                "worklist-moved-by-patch",
                 "apply_patch blocked: a patch can't move a file onto .bram/worklist.json, or \
 move it away. Change it in place with an `*** Update File` hunk.",
                 &trace_target,
@@ -6095,7 +6080,8 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
                     if !bad.is_empty() {
                         return codex_deny(
-                            &String::from(worklist_validation_error(&bad, "apply_patch")),
+                            draft_only_reason(&bad),
+                            &worklist_validation_error(&bad, "apply_patch"),
                             &trace_target,
                         );
                     }
@@ -6107,11 +6093,8 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 );
                 if !removed.is_empty() || !status_changed.is_empty() {
                     return codex_deny(
-                        &String::from(mechanical_worklist_change_error(
-                            &removed,
-                            &status_changed,
-                            "apply_patch",
-                        )),
+                        "mechanical-worklist-change",
+                        &mechanical_worklist_change_error(&removed, &status_changed, "apply_patch"),
                         &trace_target,
                     );
                 }
@@ -6119,12 +6102,13 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 let (new_has, new_version) = worklist_version_from_text(&new_content);
                 if old_has && (!new_has || new_version != old_version + 1) {
                     return codex_deny(
-                        &String::from(stale_worklist_version_error(
+                        "stale-worklist-version",
+                        &stale_worklist_version_error(
                             old_version,
                             new_version,
                             new_has,
                             "apply_patch",
-                        )),
+                        ),
                         &trace_target,
                     );
                 }
@@ -6133,18 +6117,16 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 let removed = patch_removes_worklist_items(cwd, &patch_body);
                 if !removed.is_empty() {
                     return codex_deny(
-                        &String::from(mechanical_worklist_change_error(
-                            &removed,
-                            &[],
-                            "apply_patch",
-                        )),
+                        "mechanical-worklist-change",
+                        &mechanical_worklist_change_error(&removed, &[], "apply_patch"),
                         &trace_target,
                     );
                 }
                 let bad = patch_adds_violating_draft_only(&patch_body);
                 if !bad.is_empty() {
                     return codex_deny(
-                        &String::from(worklist_validation_error(&bad, "apply_patch")),
+                        draft_only_reason(&bad),
+                        &worklist_validation_error(&bad, "apply_patch"),
                         &trace_target,
                     );
                 }
@@ -6153,7 +6135,6 @@ move it away. Change it in place with an `*** Update File` hunk.",
     }
 
     let mut violations: Vec<String> = Vec::new();
-    let mut denied_worktree: Option<String> = None;
     for t in &raw_targets {
         let Some(rel) = codex_normalize_target(cwd, t) else {
             continue; // outside the project tree
@@ -6172,26 +6153,26 @@ move it away. Change it in place with an `*** Update File` hunk.",
             let (verdict, detail) = intent_write_verdict(cwd);
             if verdict == "deny" {
                 return codex_deny(
-                    &String::from(intent_pending_message("apply_patch", &detail)),
+                    "intent-pending",
+                    &intent_pending_message("apply_patch", &detail),
                     &trace_target,
                 );
             }
             continue;
         }
         if let Some(w) = active_withdrawn_approval(cwd) {
-            let mut v = deny("withdrawn-approval", &trace_target);
-            v.message = withdrawn_approval_body(&w);
-            return v;
+            return codex_deny(
+                "withdrawn-approval",
+                &withdrawn_approval_body(&w),
+                &trace_target,
+            );
         }
-        let (is_covered, worktree) = coverage_verdict(covered, &rel);
+        let (is_covered, _) = coverage_verdict(covered, &rel);
         if is_covered || fresh_bypass(cwd, &rel) {
             if is_covered {
                 trace_would_deny_unaddressed(cwd, "codex-rs", "apply_patch", &rel);
             }
             continue;
-        }
-        if denied_worktree.is_none() {
-            denied_worktree = worktree.map(str::to_string);
         }
         violations.push(rel);
     }
@@ -6206,10 +6187,8 @@ user's approved: payload, then retry.{}",
             state_rel(cwd, WORKLIST_LEAF),
             coverage_root_line(cwd)
         );
-        return with_worktree_marker(
-            codex_deny(&message, &trace_target),
-            denied_worktree.as_deref(),
-        );
+        let (reason, _) = deny_coverage_parts(&violations[0], Some(cwd), None, None);
+        return codex_deny(reason, &message, &trace_target);
     }
     codex_allow("passed-checks", &trace_target)
 }
@@ -6240,7 +6219,11 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
     if command.contains(".worklist-intent.json") {
         let (verdict, detail) = intent_write_verdict(cwd);
         if verdict == "deny" {
-            return codex_deny(&String::from(intent_pending_message("Bash", &detail)), "-");
+            return codex_deny(
+                "intent-pending",
+                &intent_pending_message("Bash", &detail),
+                "-",
+            );
         }
         if detail == IntentDetail::StaleOverwrite {
             return codex_allow("intent-stale-overwrite", "-");
@@ -6248,9 +6231,7 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         return codex_allow("passed-checks", "-");
     }
     if let Some(w) = active_withdrawn_approval(cwd) {
-        let mut v = deny("withdrawn-approval", "-");
-        v.message = withdrawn_approval_body(&w);
-        return v;
+        return codex_deny("withdrawn-approval", &withdrawn_approval_body(&w), "-");
     }
     if !covered.is_empty() || fresh_bypass(cwd, "*") {
         // issue-387: same coarse-allow refinement as the Claude Bash branch.
@@ -6277,7 +6258,14 @@ tab; an agent push is allowed only in the 10-minute window after a gate commit \
 (see judell/bram#283).",
         );
     }
-    codex_deny(&message, "-")
+    let token =
+        write_patterns_token(&command, SkipPattern::GhIssueWrite).unwrap_or_else(|| "?".into());
+    let reason = format!(
+        "bash-write-no-coverage:token={}:root={}",
+        token,
+        cwd.display()
+    );
+    codex_deny(reason, &message, "-")
 }
 
 fn codex_mcp_branch(
@@ -6305,6 +6293,7 @@ fn codex_mcp_branch(
     if touches_worklist && tool_input.is_object() {
         let Some(new_content) = worklist_new_content_from_tool_input(cwd, tool_input) else {
             return codex_deny(
+                "mcp-worklist-write",
                 &format!(
                     "{} blocked: worklist edits that advance status or prune items must \
 use `/__worklist/mutate`. For direct authoring/refinement edits, use a write/edit \
@@ -6317,7 +6306,8 @@ shape whose resulting content the guard can inspect.",
         if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
             if !bad.is_empty() {
                 return codex_deny(
-                    &String::from(worklist_validation_error(&bad, tool_name)),
+                    draft_only_reason(&bad),
+                    &worklist_validation_error(&bad, tool_name),
                     "-",
                 );
             }
@@ -6329,11 +6319,8 @@ shape whose resulting content the guard can inspect.",
         );
         if !removed.is_empty() || !status_changed.is_empty() {
             return codex_deny(
-                &String::from(mechanical_worklist_change_error(
-                    &removed,
-                    &status_changed,
-                    tool_name,
-                )),
+                "mechanical-worklist-change",
+                &mechanical_worklist_change_error(&removed, &status_changed, tool_name),
                 "-",
             );
         }
@@ -6341,18 +6328,13 @@ shape whose resulting content the guard can inspect.",
         let (new_has, new_version) = worklist_version_from_text(&new_content);
         if old_has && (!new_has || new_version != old_version + 1) {
             return codex_deny(
-                &String::from(stale_worklist_version_error(
-                    old_version,
-                    new_version,
-                    new_has,
-                    tool_name,
-                )),
+                "stale-worklist-version",
+                &stale_worklist_version_error(old_version, new_version, new_has, tool_name),
                 "-",
             );
         }
     }
     let mut violations: Vec<String> = Vec::new();
-    let mut denied_worktree: Option<String> = None;
     for rel in candidates.iter().cloned() {
         if is_worklist_rel(cwd, &rel)
             || is_worklist_draft(cwd, &rel)
@@ -6363,19 +6345,18 @@ shape whose resulting content the guard can inspect.",
             continue;
         }
         if let Some(w) = active_withdrawn_approval(cwd) {
-            let mut v = deny("withdrawn-approval", codex_target(&rel));
-            v.message = withdrawn_approval_body(&w);
-            return v;
+            return codex_deny(
+                "withdrawn-approval",
+                &withdrawn_approval_body(&w),
+                &codex_target(&rel),
+            );
         }
-        let (is_covered, worktree) = coverage_verdict(covered, &rel);
+        let (is_covered, _) = coverage_verdict(covered, &rel);
         if is_covered || fresh_bypass(cwd, &rel) {
             if is_covered {
                 trace_would_deny_unaddressed(cwd, "codex-rs", tool_name, &rel);
             }
             continue;
-        }
-        if denied_worktree.is_none() {
-            denied_worktree = worktree.map(str::to_string);
         }
         violations.push(rel);
     }
@@ -6390,7 +6371,8 @@ payload, then retry.{}",
             state_rel(cwd, WORKLIST_LEAF),
             coverage_root_line(cwd)
         );
-        return with_worktree_marker(codex_deny(&message, "-"), denied_worktree.as_deref());
+        let (reason, _) = deny_coverage_parts(&violations[0], Some(cwd), None, None);
+        return codex_deny(reason, &message, "-");
     }
     codex_allow("passed-checks", "-")
 }
@@ -9541,39 +9523,6 @@ mod codex_guard_policy_tests {
         serde_json::to_string_pretty(v).unwrap() + "\n"
     }
 
-    // --- deny-reason derivation ----------------------------------------------
-
-    #[test]
-    fn deny_reason_is_first_line_truncated_to_120() {
-        assert_eq!(codex_deny_reason("one line"), "one line");
-        assert_eq!(codex_deny_reason("first\nsecond\nthird"), "first");
-        let long = "x".repeat(200);
-        assert_eq!(codex_deny_reason(&long).chars().count(), 120);
-        assert_eq!(codex_deny_reason(""), "blocked");
-        // The four canonical first lines, pinned.
-        assert_eq!(
-            codex_deny_reason(&worklist_validation_error(
-                &vec![("i1".to_string(), vec!["id".to_string()])],
-                "apply_patch"
-            )),
-            "apply_patch blocked: proposed worklist item(s) violate draft-only rule."
-        );
-        assert!(codex_deny_reason(&mechanical_worklist_change_error(
-            &[("i1".to_string(), "proposed".to_string())],
-            &[],
-            "apply_patch"
-        ))
-        .starts_with("apply_patch blocked: mechanical worklist state changes must go through"));
-        assert!(
-            codex_deny_reason(&stale_worklist_version_error(1, 1, true, "apply_patch"))
-                .starts_with(
-                    "apply_patch blocked: stale base on .bram/worklist.json. You set version=1,"
-                )
-        );
-        // coverage_root_line opens with a newline, so it never reaches a reason.
-        assert!(coverage_root_line(Path::new("/tmp")).starts_with('\n'));
-    }
-
     // --- bash write / read corpus --------------------------------------------
 
     #[test]
@@ -9831,15 +9780,10 @@ mod codex_guard_policy_tests {
             }
             other => panic!("expected Pending, got {:?}", other),
         }
-        let reason = codex_deny_reason(&intent_pending_message("Bash", &detail));
-        assert!(
-            reason.starts_with(
-                "Bash blocked: .bram/.worklist-intent.json already holds a pending \
+        assert!(intent_pending_message("Bash", &detail).starts_with(
+            "Bash blocked: .bram/.worklist-intent.json already holds a pending \
 request (route=None, nonce=None, age=0s)"
-            ),
-            "reason: {reason}"
-        );
-        assert_eq!(reason.chars().count(), 120);
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -9982,14 +9926,11 @@ request (route=None, nonce=None, age=0s)"
         );
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason.starts_with(
-                "Bash blocked: this command writes to the filesystem, and \
-.bram/worklist.json has no proposed"
-            ),
-            "reason: {}",
+            v.reason
+                .starts_with("bash-write-no-coverage:token=rm:root="),
+            "{}",
             v.reason
         );
-        assert_eq!(v.reason.chars().count(), 120);
 
         // Any coverage at all opens the Bash gate.
         std::fs::write(
@@ -10040,12 +9981,7 @@ request (route=None, nonce=None, age=0s)"
             serde_json::json!({"command": "echo '{}' > .bram/.worklist-intent.json"}),
         );
         assert_eq!(v.decision, "deny");
-        assert!(
-            v.reason
-                .starts_with("Bash blocked: .bram/.worklist-intent.json already holds a pending"),
-            "reason: {}",
-            v.reason
-        );
+        assert!(v.reason.starts_with("intent-pending"), "{}", v.reason);
         std::fs::remove_file(root.join(WORKLIST_INTENT_REL)).unwrap();
 
         // gh --body @ still denies, ahead of everything else.
@@ -10097,9 +10033,8 @@ request (route=None, nonce=None, age=0s)"
         );
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason
-                .starts_with("apply_patch blocked: could not parse target file(s)"),
-            "reason: {}",
+            v.reason.starts_with("patch-targets-unparsed"),
+            "{}",
             v.reason
         );
 
@@ -10109,9 +10044,8 @@ request (route=None, nonce=None, age=0s)"
         assert_eq!(v.decision, "deny");
         assert_eq!(v.target, "app/x.txt");
         assert!(
-            v.reason
-                .starts_with("apply_patch blocked: app/x.txt is not covered by any proposed or applied item in .bram/worklist.json"),
-            "reason: {}",
+            v.reason.starts_with("no-coverage-no-opt-out:root="),
+            "{}",
             v.reason
         );
 
@@ -10161,9 +10095,8 @@ request (route=None, nonce=None, age=0s)"
         let v = decide(&root, "apply_patch", serde_json::json!({"input": prune}));
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason
-                .starts_with("apply_patch blocked: mechanical worklist state changes"),
-            "reason: {}",
+            v.reason.starts_with("mechanical-worklist-change"),
+            "{}",
             v.reason
         );
 
@@ -10183,9 +10116,8 @@ request (route=None, nonce=None, age=0s)"
         let v = decide(&root, "apply_patch", serde_json::json!({"input": stale}));
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason
-                .starts_with("apply_patch blocked: stale base on .bram/worklist.json."),
-            "reason: {}",
+            v.reason.starts_with("stale-worklist-version"),
+            "{}",
             v.reason
         );
 
@@ -10221,10 +10153,7 @@ request (route=None, nonce=None, age=0s)"
         let v = decide(&root, "apply_patch", serde_json::json!({"input": prose}));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
-            (
-                "deny",
-                "apply_patch blocked: proposed worklist item(s) violate draft-only rule."
-            )
+            ("deny", "worklist-inline-prose")
         );
 
         let _ = std::fs::remove_dir_all(&root);
@@ -10291,7 +10220,7 @@ request (route=None, nonce=None, age=0s)"
         );
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason.ends_with(":worktree=agent-a"),
+            v.reason.contains(":worktree=agent-a"),
             "reason: {}",
             v.reason
         );
@@ -10344,9 +10273,8 @@ request (route=None, nonce=None, age=0s)"
         );
         assert_eq!(v.decision, "deny");
         assert!(
-            v.reason
-                .starts_with("mcp__filesystem__write_file blocked: app/y.txt is not covered"),
-            "reason: {}",
+            v.reason.starts_with("no-coverage-no-opt-out:root="),
+            "{}",
             v.reason
         );
 
@@ -10375,13 +10303,7 @@ request (route=None, nonce=None, age=0s)"
             serde_json::json!({"path": root.join(WORKLIST_REL).to_string_lossy()}),
         );
         assert_eq!(v.decision, "deny");
-        assert!(
-            v.reason.starts_with(
-                "mcp__filesystem__write_file blocked: worklist edits that advance status"
-            ),
-            "reason: {}",
-            v.reason
-        );
+        assert!(v.reason.starts_with("mcp-worklist-write"), "{}", v.reason);
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -11144,6 +11066,28 @@ mod guard_gap_tests {
                 let v = decide(provider, &root, "Bash", json!({ "command": command }));
                 assert_eq!(v.decision, "allow", "{provider}: {command}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The trace's `reason=`: one search finds a refusal on every provider.
+    #[test]
+    fn a_refusal_has_the_same_reason_code_on_every_provider() {
+        let root = project("reason-codes");
+        board(&root, json!([]));
+        for provider in PROVIDERS {
+            let v = decide(provider, &root, "Bash", json!({"command": "rm app/a.txt"}));
+            let code = v.reason.split(':').next().unwrap();
+            assert_eq!(code, "bash-write-no-coverage", "{provider}");
+            let v = if provider == "codex-rs" {
+                patch(provider, &root, "*** Update File: app/a.txt\n@@\n-a\n+b")
+            } else {
+                let path = root.join("app/a.txt");
+                let input = json!({"file_path": path.to_string_lossy(), "content": "b"});
+                decide(provider, &root, "Write", input)
+            };
+            let code = v.reason.split(':').next().unwrap();
+            assert_eq!(code, "no-coverage-no-opt-out", "{provider}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

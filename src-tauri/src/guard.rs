@@ -1463,8 +1463,8 @@ fn authority_menu_hook(
 // state folder under <root> (Bram's `.bram/`), no write anywhere;
 // the existing log over the cap stops
 // growing rather than rotating. `reason=` fields are deliberately LAST and
-// run to end-of-line: Codex reasons are prose with spaces, so every
-// fixed-width field must precede them for lines to stay
+// run to end-of-line: a reason's detail (a path, a fault) can hold spaces, so
+// every fixed-width field must precede it for lines to stay
 // whitespace-splittable.
 pub(crate) fn append_breadcrumb(root: &Path, provider: &str, event: &str, tool: &str, tail: &str) {
     if !crate::guard_policy::has_state_dir(root) {

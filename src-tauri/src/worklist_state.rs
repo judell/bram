@@ -853,7 +853,8 @@ pub struct ItemsSyncCounts {
 
 /// Full-file re-sync of the `items` table from a parsed worklist.json
 /// snapshot. Upserts every item present in `items` (clearing
-/// `pruned_at_ms` if it had been tombstoned and reappeared); soft-
+/// `pruned_at_ms` if it had been tombstoned and reappeared, and dating
+/// `first_seen_ms` from the return, since the id now names a new item); soft-
 /// tombstones (never `DELETE`s, so the transitions ledger keeps its
 /// referent) any previously-live row whose id is absent from the
 /// snapshot.
@@ -942,7 +943,10 @@ pub fn mirror_items_sync(
                 if content_changed {
                     tx.execute(
                         "UPDATE items SET status = ?2, begun_at_ms = ?3, files = ?4, \
-                           closes_issues = ?5, last_synced_ms = ?6, pruned_at_ms = NULL \
+                           closes_issues = ?5, last_synced_ms = ?6, \
+                           first_seen_ms = CASE WHEN pruned_at_ms IS NULL \
+                             THEN first_seen_ms ELSE ?6 END, \
+                           pruned_at_ms = NULL \
                          WHERE id = ?1",
                         params![
                             item.id,
@@ -2278,5 +2282,16 @@ mod tests {
             let _ = std::fs::remove_file(format!("{p}{ext}"));
         }
         assert_eq!(got.unwrap(), 1);
+    }
+
+    #[test]
+    fn a_reused_id_is_first_seen_when_it_reappears() {
+        let conn = open_in_memory().unwrap();
+        let items = [snap("item-a", "proposed", None, "[]", "[]")];
+        mirror_items_sync(&conn, 1000, &items, "watcher").unwrap();
+        mirror_items_sync(&conn, 2000, &[], "watcher").unwrap();
+        mirror_items_sync(&conn, 3000, &items, "watcher").unwrap();
+        mirror_items_sync(&conn, 4000, &items, "watcher").unwrap();
+        assert_eq!(item_first_seen_ms(&conn, "item-a").unwrap(), Some(3000));
     }
 }

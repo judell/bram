@@ -15027,13 +15027,17 @@ window.__bramFormatToolResult = function (result, toolName, hint) {
   // segment, then mcp__supabase__get_logs returning the same envelope).
   // The pipeline self-declines back to generic formatting on anything
   // non-tabular/non-JSON.
+  // The name only says it's an MCP tool. OpenCode's names don't, and what
+  // Antigravity records for its `call_mcp_tool` hasn't been seen, so those
+  // two get the generic formatting.
   var __toolNameStr = String(toolName || "");
-  if (__toolNameStr.indexOf("mcp__") === 0 && window.__bramMcpSqlShaped(text)) {
-    var sqlTable = window.__bramSupabaseSqlTable(text);
+  var mcpText = window.__bramIsMcpToolName(__toolNameStr) ? window.__bramNormalizeStructuredToolResult(text) : "";
+  if (mcpText && window.__bramMcpSqlShaped(mcpText)) {
+    var sqlTable = window.__bramSupabaseSqlTable(mcpText);
     if (sqlTable) return sqlTable;
     // execute-sql-json-result-fenced: JSON-but-not-tabular results (lone
     // object, single row wrapping a nested object) render as pretty JSON.
-    var sqlJson = window.__bramSupabaseSqlJson(text);
+    var sqlJson = window.__bramSupabaseSqlJson(mcpText);
     if (sqlJson) return sqlJson;
   }
   // AskUserQuestion: question/answer prose instead of a code fence

@@ -342,6 +342,15 @@ test("a long prompt is priced at its tier, and a fresh call at its own", () => {
     [["$0.10", ""], ["$0.40", "repaid in 4 calls"]]);
 });
 
+test("a Codex MCP tool's rows are a table, like Claude's", () => {
+  const w = loadHelpers();
+  const rows = JSON.stringify([{ id: 1, name: "a" }, { id: 2, name: "b" }]);
+  const table = w.__bramFormatToolResult(rows, "mcp__db__query");
+  same(/\| *id *\|/.test(table), true);
+  same(w.__bramFormatToolResult("Script completed\nWall time 1 seconds\nOutput:\n" + rows, "db.query"), table);
+  same(w.__bramFormatToolResult(rows, "exec") === table, false);
+});
+
 test("Status shows the move's dry run only while state is still in resources/", () => {
   const w = loadHelpers();
   const dry = (p) => w.__bramStateDirPlanMoved(p, "dryRun");

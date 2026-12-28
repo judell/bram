@@ -2321,7 +2321,13 @@ impl CodexParser {
             Some("function_call_output") | Some("custom_tool_call_output") => {
                 if let Some(pend) = self.pending.remove(&id) {
                     let text = p.output.as_ref().map(|c| c.text()).unwrap_or_default();
-                    let mut c = credit_result(&pend, &text, at_ms, self.cwd.as_deref(), false);
+                    // The record has no error flag; a patch that didn't apply
+                    // says so on a line of its own. A command that exits
+                    // non-zero may still have written its file.
+                    let failed = text
+                        .lines()
+                        .any(|l| l.starts_with("apply_patch verification failed"));
+                    let mut c = credit_result(&pend, &text, at_ms, self.cwd.as_deref(), failed);
                     key_credited(&mut c, &id);
                     self.reads.extend(c.reads);
                     self.writes.extend(c.writes);
@@ -8597,10 +8603,19 @@ pub fn session_sources(provider: &str, path: &Path) -> Vec<Source> {
             Ok(Some((id, _))) => id,
             _ => stem,
         };
-        return vec![Source::Codex {
-            id,
+        // Its subagents' rollouts sit under the same `sessions` folder.
+        let children = path
+            .ancestors()
+            .find(|p| p.ends_with("sessions"))
+            .map(|sessions| crate::codex_child_rollouts_in(sessions, &id))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(id, path, _)| Source::Codex { id, path });
+        let own = Source::Codex {
+            id: id.clone(),
             path: path.to_path_buf(),
-        }];
+        };
+        return std::iter::once(own).chain(children).collect();
     }
     let mut out = Vec::new();
     // A workflow keeps its agents one level down, a folder per run:

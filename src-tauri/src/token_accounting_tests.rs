@@ -1446,6 +1446,39 @@ fn session_sources_names_a_claude_transcript_with_its_subagents_and_a_codex_roll
     let got = session_sources("codex", &rollout);
     assert_eq!(got.len(), 1);
     assert!(matches!(&got[0], Source::Codex { id, .. } if id == "cx9"));
+    // In Codex's own folder, a rollout comes with its subagents', which can
+    // be under another day.
+    let sessions = dir.join("sessions").join("2026").join("11");
+    for (day, id, more) in [
+        ("09", "p1", ""),
+        (
+            "10",
+            "k1",
+            r#","thread_source":"subagent","parent_thread_id":"p1""#,
+        ),
+        (
+            "10",
+            "k2",
+            r#","thread_source":"subagent","parent_thread_id":"other""#,
+        ),
+    ] {
+        std::fs::create_dir_all(sessions.join(day)).unwrap();
+        append(
+            &sessions.join(day).join(format!("rollout-{id}.jsonl")),
+            &[format!(
+                r#"{{"type":"session_meta","payload":{{"id":"{id}","cwd":"/r"{more}}}}}"#
+            )],
+        );
+    }
+    let got = session_sources("codex", &sessions.join("09").join("rollout-p1.jsonl"));
+    let ids: Vec<&str> = got
+        .iter()
+        .map(|s| match s {
+            Source::Codex { id, .. } => id.as_str(),
+            _ => "",
+        })
+        .collect();
+    assert_eq!(ids, vec!["p1", "k1"]);
     let bare = dir.join("rollout-q.jsonl");
     append(&bare, &["{}".to_string()]);
     let got = session_sources("codex", &bare);
@@ -3149,6 +3182,8 @@ fn codex_patches_quoted_in_exec_and_as_their_own_tool_are_writes_and_task_starts
         r#"{"type":"response_item","timestamp":"2026-11-09T15:00:04.000Z","payload":{"type":"function_call_output","call_id":"c2","output":"Success."}}"#.to_string(),
         r#"{"type":"response_item","timestamp":"2026-11-09T15:00:05.000Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"c3","input":"text(await tools.exec_command({cmd:\"curl -4 -sS 'http://127.0.0.1:1/__search?q=x'\"}));"}}"#.to_string(),
         r#"{"type":"response_item","timestamp":"2026-11-09T15:00:06.000Z","payload":{"type":"custom_tool_call_output","call_id":"c3","output":"[]"}}"#.to_string(),
+        r#"{"type":"response_item","timestamp":"2026-11-09T15:00:07.000Z","payload":{"type":"custom_tool_call","name":"exec","call_id":"c4","input":"text(await tools.apply_patch(\"*** Begin Patch\\n*** Update File: /r/unchanged.rs\\n*** End Patch\"));"}}"#.to_string(),
+        r#"{"type":"response_item","timestamp":"2026-11-09T15:00:08.000Z","payload":{"type":"custom_tool_call_output","call_id":"c4","output":"Script failed\nWall time 0.1 seconds\nOutput:\n\nScript error:\napply_patch verification failed: Failed to find expected lines in /r/unchanged.rs"}}"#.to_string(),
         r#"{"type":"event_msg","timestamp":"2026-11-09T15:00:10.000Z","payload":{"type":"task_started"}}"#.to_string(),
     ]
     .join("\n");

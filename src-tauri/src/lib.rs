@@ -104236,8 +104236,9 @@ fn misaddressed_cell() -> &'static Mutex<Option<MisaddressedFeedback>> {
 
 // A feedbackRef is "<unix_ms>-<itemId>". Returns the item id, or None for
 // anything else, including path-shaped input.
-fn misaddressed_ref_item(fref: &str) -> Option<String> {
-    misaddressed_ref_items(fref).and_then(|ids| ids.into_iter().next())
+// Every item a ref names, as one label: a message can go to several.
+fn misaddressed_ref_label(fref: &str) -> String {
+    misaddressed_ref_items(fref).unwrap_or_default().join("+")
 }
 
 // multi-item-feedback-addressing: every item the ref names ("<ms>-<a>+<b>"
@@ -104326,7 +104327,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             } else if p.kind == "item" {
                 serde_json::json!({
                     "kind": "item", "feedbackRef": p.fref, "itemId": p.item_id,
-                    "fromId": misaddressed_ref_item(&p.fref).unwrap_or_default(),
+                    "fromId": misaddressed_ref_label(&p.fref),
                     "atMs": p.at_ms,
                 })
             } else {
@@ -104718,7 +104719,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     serde_json::json!({ "error": "that ref is not the pending flag" }),
                 );
             };
-            let from_id = misaddressed_ref_item(&p.fref).unwrap_or_default();
+            let from_id = misaddressed_ref_label(&p.fref);
             let text = feedback_drafts_dir(app)
                 .and_then(|d| std::fs::read_to_string(d.join(format!("{}.md", p.fref))).ok());
             let Some(text) = text else {
@@ -104770,7 +104771,7 @@ mod misaddressed_feedback_tests {
     use super::{
         feedback_draft_belongs_to_item, feedback_ref_item_ids, misaddressed_chat_note,
         misaddressed_flag_item_verdict, misaddressed_item_note, misaddressed_note,
-        misaddressed_ref_item, misaddressed_ref_items, misaddressed_turn_ref_ok,
+        misaddressed_ref_items, misaddressed_ref_label, misaddressed_turn_ref_ok,
     };
 
     #[test]
@@ -105080,15 +105081,14 @@ mod misaddressed_feedback_tests {
     #[test]
     fn ref_item_parses_only_well_formed_refs() {
         assert_eq!(
-            misaddressed_ref_item("1793976481800-transcript-worklist-open-keeps-reading")
-                .as_deref(),
-            Some("transcript-worklist-open-keeps-reading")
+            misaddressed_ref_label("1793976481800-transcript-worklist-open-keeps-reading"),
+            "transcript-worklist-open-keeps-reading"
         );
-        assert_eq!(misaddressed_ref_item("abc-item"), None);
-        assert_eq!(misaddressed_ref_item("123-"), None);
-        assert_eq!(misaddressed_ref_item("123-../../etc"), None);
-        assert_eq!(misaddressed_ref_item("123-a/b"), None);
-        assert_eq!(misaddressed_ref_item("nodash"), None);
+        assert_eq!(misaddressed_ref_items("abc-item"), None);
+        assert_eq!(misaddressed_ref_items("123-"), None);
+        assert_eq!(misaddressed_ref_items("123-../../etc"), None);
+        assert_eq!(misaddressed_ref_items("123-a/b"), None);
+        assert_eq!(misaddressed_ref_items("nodash"), None);
     }
 
     // multi-item-feedback-addressing: one message to several ticked items
@@ -105126,7 +105126,7 @@ mod misaddressed_feedback_tests {
         ));
         assert!(!feedback_draft_belongs_to_item("1-item-a+item-b.md", "b"));
         assert_eq!(misaddressed_ref_items("5-x+y"), Some(ids(&["x", "y"])));
-        assert_eq!(misaddressed_ref_item("5-x+y").as_deref(), Some("x"));
+        assert_eq!(misaddressed_ref_label("5-x+y"), "x+y");
         assert_eq!(misaddressed_ref_items("5-../x"), None);
     }
 

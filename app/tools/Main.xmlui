@@ -39,6 +39,14 @@
   <ChangeListener
     listenTo="{whisperNotice.value &amp;&amp; whisperNotice.value.at}"
     onDidChange="() => window.__bramToastWhisperNotice(whisperNotice.value, toast)" />
+  <!-- A gate click the host refused, with its reason. -->
+  <PushSource
+    id="gateRefusal"
+    initial="{null}"
+    subscribe="{window.bramSubscribeGateRefusal()}" />
+  <ChangeListener
+    listenTo="{gateRefusal.value &amp;&amp; gateRefusal.value.at}"
+    onDidChange="() => window.__bramToastGateRefusal(gateRefusal.value, toast)" />
   <!-- agy-session-rename: a group member that couldn't take the group's name. -->
   <PushSource
     id="groupNameFailed"

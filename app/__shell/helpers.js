@@ -701,6 +701,15 @@ window.toTurn = function (text, questionSession) {
   });
 };
 
+// The host's reason for refusing a gate click, in the user's words ("a.js is
+// being changed by x. Commit or Drop that item first…"); Main.xmlui toasts it.
+var __bramGateRefusal = null;
+var __bramGateRefusalStore = __bramPushStore("[bramSubscribeGateRefusal]", function () { return __bramGateRefusal; });
+window.bramSubscribeGateRefusal = __bramGateRefusalStore.subscribe;
+window.__bramToastGateRefusal = function (refusal, toastApi) {
+  if (!refusal || !toastApi || typeof toastApi.error !== "function") return;
+  toastApi.error("Nothing was sent to the agent. " + refusal.message);
+};
 window.recordWorklistActionAuthorization = function (payload) {
   var invoke = getTauriInvoke();
   if (!invoke || !payload) return Promise.resolve(false);
@@ -709,6 +718,8 @@ window.recordWorklistActionAuthorization = function (payload) {
     .catch(function (e) {
       console.error("recordWorklistActionAuthorization invoke", e);
       window.__bramIframeTrace("worklist-action-auth-failed", { error: String((e && e.message) || e) });
+      __bramGateRefusal = { message: String((e && e.message) || e), at: Date.now() };
+      __bramGateRefusalStore.notify();
       return false;
     });
 };

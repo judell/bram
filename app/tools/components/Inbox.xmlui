@@ -106,7 +106,7 @@
             <HStack gap="$space-1">
               <Button when="{!$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="navigate($item.link)" />
               <Button when="{$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="openExternal($item.externalUrl)" />
-              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker)" />
+              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker, toast)" />
             </HStack>
           </VStack>
         </Card>
@@ -129,7 +129,7 @@
             <HStack gap="$space-1">
               <Button when="{!$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="navigate($item.link)" />
               <Button when="{$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="openExternal($item.externalUrl)" />
-              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker)" />
+              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker, toast)" />
             </HStack>
           </VStack>
         </Card>
@@ -152,7 +152,7 @@
             <HStack gap="$space-1">
               <Button when="{!$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="navigate($item.link)" />
               <Button when="{$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="openExternal($item.externalUrl)" />
-              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker)" />
+              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker, toast)" />
             </HStack>
           </VStack>
         </Card>
@@ -175,7 +175,7 @@
             <HStack gap="$space-1">
               <Button when="{!$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="navigate($item.link)" />
               <Button when="{$item.externalUrl}" variant="ghost" size="sm" label="Open" onClick="openExternal($item.externalUrl)" />
-              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker)" />
+              <Button when="{$item.source === 'forge' &amp;&amp; $item.activityMarker}" variant="ghost" size="sm" label="Dismiss" tooltip="Hide until this thread has new activity" onClick="window.__bramDismissForgeItem(inbox, $item.id, $item.activityMarker, toast)" />
             </HStack>
           </VStack>
         </Card>

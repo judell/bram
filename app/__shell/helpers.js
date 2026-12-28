@@ -3151,7 +3151,7 @@ window.__bramGateCloseToggle = function (itemId, issueNumber, checked, closesIss
 // (686a106): trace first with an op field so a dead click names itself,
 // and breadcrumb the no-fetch path via logToHost (its own fetch-independent
 // fallback) before returning.
-window.__bramDismissForgeItem = function (ds, id, marker) {
+window.__bramDismissForgeItem = function (ds, id, marker, toastApi) {
   var hasFetch = typeof window.fetch === "function";
   window.__bramIframeTrace("inbox-dismiss-click", { id: id, op: hasFetch ? "act" : "no-fetch" });
   if (!hasFetch) {
@@ -3164,10 +3164,16 @@ window.__bramDismissForgeItem = function (ds, id, marker) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ id: id, activityMarker: marker }),
     })
-    .then(function () {
+    .then(function (r) {
+      if (!r.ok) throw new Error("status " + r.status);
       if (ds && typeof ds.refetch === "function") ds.refetch();
     })
-    .catch(function () {});
+    .catch(function (e) {
+      window.__bramIframeTrace("inbox-dismiss-failed", { id: id, error: String((e && e.message) || e) });
+      if (toastApi && typeof toastApi.error === "function") {
+        toastApi.error("That alert wasn't dismissed. Click Dismiss again.");
+      }
+    });
 };
 
 // misaddressed-feedback-resends-as-chat: when the agent flags the feedback

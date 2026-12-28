@@ -23,6 +23,18 @@ test("every approval records the gate its turn line shows", () => {
   same(gates(["new"], true), ["apply-and-commit"]);
 });
 
+test("a dismissal the host couldn't save is said, not shown as done", async () => {
+  const dismiss = async (ok) => {
+    const seen = [];
+    const w = loadHelpers({ globals: { fetch: async () => ({ ok, status: ok ? 200 : 500 }) } });
+    w.__bramDismissForgeItem({ refetch: () => seen.push("refetch") }, "a", "m", { error: () => seen.push("toast") });
+    await new Promise((r) => setTimeout(r, 20));
+    return seen;
+  };
+  same(await dismiss(true), ["refetch"]);
+  same(await dismiss(false), ["toast"]);
+});
+
 // The pane with a host that records what it was asked to write to the terminal.
 const withHost = (reply = () => undefined) => {
   const writes = [];

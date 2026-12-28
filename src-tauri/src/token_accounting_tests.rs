@@ -1417,8 +1417,21 @@ fn session_sources_names_a_claude_transcript_with_its_subagents_and_a_codex_roll
     std::fs::create_dir_all(&subs).unwrap();
     append(&subs.join("agent-7.jsonl"), &[]);
     append(&subs.join("notes.jsonl"), &[]);
-    let got = session_sources("claude", &main);
-    assert_eq!(got.len(), 2, "one subagent file and the main file");
+    let run = subs.join("workflows").join("wf_2d687261-983");
+    std::fs::create_dir_all(&run).unwrap();
+    append(&run.join("agent-8.jsonl"), &[]);
+    append(&run.join("journal.jsonl"), &[]);
+    let mut got = session_sources("claude", &main);
+    assert_eq!(
+        got.len(),
+        3,
+        "a subagent, a workflow's agent, the main file"
+    );
+    let workflow = got.remove(1);
+    assert!(matches!(
+        workflow,
+        Source::ClaudeSubagent { id, agent, .. } if id == "abc" && agent == "8"
+    ));
     assert!(matches!(
         &got[0],
         Source::ClaudeSubagent { id, agent, .. } if id == "abc" && agent == "7"

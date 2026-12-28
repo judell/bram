@@ -3434,7 +3434,7 @@ impl Source {
     }
 }
 
-/// Claude transcripts (main and `<id>/subagents/agent-*.jsonl`) and Codex
+/// Claude transcripts (main and its subagents', see `session_sources`) and Codex
 /// rollouts (main and subagent) for a project root.
 pub fn discover(root: &Path) -> Vec<Source> {
     let mut out = Vec::new();
@@ -8165,7 +8165,7 @@ fn sample_live(path: &Path, provider: &str) -> Vec<Sample> {
 }
 
 /// Subagent calls recorded since the turn began, for a Claude session at
-/// `path` (`<id>.jsonl`; subagents in `<id>/subagents/agent-*.jsonl`).
+/// `path` (`<id>.jsonl`; `session_sources` finds its subagents).
 fn claude_subagent_sample(path: &Path, session: &str, since_ms: i64) -> Option<Sample> {
     let mut agents = 0;
     let (mut n, mut out_tokens, mut cache_read, mut last_ctx, mut last_at) =
@@ -8325,7 +8325,14 @@ pub fn session_sources(provider: &str, path: &Path) -> Vec<Source> {
         }];
     }
     let mut out = Vec::new();
-    if let Ok(subs) = std::fs::read_dir(path.with_extension("").join("subagents")) {
+    // A workflow keeps its agents one level down, a folder per run:
+    // `subagents/workflows/<run>/agent-*.jsonl`.
+    let subagents = path.with_extension("").join("subagents");
+    let mut dirs = vec![subagents.clone()];
+    if let Ok(runs) = std::fs::read_dir(subagents.join("workflows")) {
+        dirs.extend(runs.flatten().map(|run| run.path()));
+    }
+    for subs in dirs.iter().filter_map(|d| std::fs::read_dir(d).ok()) {
         for sub in subs.flatten() {
             let sp = sub.path();
             let name = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("");

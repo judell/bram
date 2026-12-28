@@ -32,8 +32,8 @@ Things to know:
   are de-duplicated before anything is counted (one earlier count was wrong for
   exactly that reason), and a truncated .gz yields whatever decompressed.
 * Window ownership: the work between capture A and the next capture belongs to
-  the holder of A (the ids on the next inflight-sentinel write after A; a
-  `cleared` capture means nobody). The committer is the holder of the last
+  the holder of A (the ids on the next inflight-sentinel write after A, or the
+  remaining ones when A is a partial release; a `cleared` capture means nobody). The committer is the holder of the last
   claim capture before the commit.
 * The `lines` rule is the one in `membership_line_credit` (src-tauri/src/lib.rs),
   including the restart of a path's history at any step whose new blob equals
@@ -73,12 +73,17 @@ PREFILTER = (
     "[claim-interval] op=capture ",
     "[claim-interval] op=gate-membership",
     "[inflight-sentinel] op=write",
+    "[inflight-sentinel] op=clear-shrink",
     "[worklist-commit] op=",
 )
 CAPTURE_RE = re.compile(r"op=capture ref=(\S+) tree=(\w+) kind=(\w+) ids=(\d+)")
-SENTINEL_RE = re.compile(r"op=write kind=\w+ ids=\[(.*?)\]")
+# Whom a capture's window belongs to: the claim just written, or whoever a
+# partial release left in flight.
+SENTINEL_RE = re.compile(
+    r"op=(?:write kind=\w+ ids|clear-shrink resolved=\[.*?\] remaining)=\[(.*?)\]"
+)
 GATE_RE = re.compile(
-    r"op=gate-membership ids=(\d+) paths=(\d+) ms=(\d+) fresh=(\w+) agrees=(\w+)"
+    r"op=gate-membership ids=(\d+) paths=(\d+) ms=(\d+) fresh=(\w+)(?: agrees=(\w+))?"
 )
 UNAVAIL_RE = re.compile(r"op=gate-membership-unavailable ids=(\d+)(?: ms=(\d+))?")
 DIVERGE_RE = re.compile(
@@ -237,7 +242,9 @@ class Trace:
                             "paths": int(m.group(2)),
                             "ms": int(m.group(3)),
                             "fresh": m.group(4) == "true",
-                            "agrees": m.group(5) == "true",
+                            # Only lines from before 2026-10-12, when the
+                            # replay the gate was compared with was retired.
+                            "agrees": m.group(5) == "true" if m.group(5) else None,
                         }
                     )
                     continue
@@ -389,6 +396,7 @@ def cmd_gate(trace: Trace, args: argparse.Namespace) -> dict[str, Any]:
             {
                 "ts": ts,
                 "ids": sorted(requested),
+                "paths": gate["paths"],
                 "ms": gate["ms"],
                 "agrees": gate["agrees"],
                 "outcome": gate_outcome(trace, ts, next_ts),
@@ -403,7 +411,9 @@ def cmd_gate(trace: Trace, args: argparse.Namespace) -> dict[str, Any]:
         for d in row["divergences"]:
             class_counts.update(d["classes"])
     agree = collections.Counter(
-        "unavailable" if r["agrees"] is None else "agreed" if r["agrees"] else "disagreed"
+        "unavailable" if r["paths"] is None
+        else "not compared" if r["agrees"] is None
+        else "agreed" if r["agrees"] else "disagreed"
         for r in rows
     )
     return {

@@ -107,6 +107,16 @@ class GateParsingTests(unittest.TestCase):
             summary["outcomes"], {"committed": 1, "refused": 1, "unknown": 1}
         )
 
+    def test_gates_without_a_comparison_are_counted(self) -> None:
+        # The host's line since 2026-10-12: no agrees=.
+        (self.dir / "bram-trace.log").write_text(
+            f"[{ts(1)}] [claim-interval] op=gate-membership ids=1 paths=2 ms=9 fresh=true\n"
+            f"[{ts(2)}] [claim-interval] op=gate-membership-unavailable ids=1 ms=3\n"
+        )
+        summary = run_cli("gate", "--trace-dir", str(self.dir))["summary"]
+        self.assertEqual(summary["attempts"], 2)
+        self.assertEqual(summary["agreement"], {"not compared": 1, "unavailable": 1})
+
     def test_since_and_until_filter_rows_not_history(self) -> None:
         lines = [
             f"[{ts(0)}] [claim-interval] op=capture ref=r tree=aaaaaaaaaaaa kind=approved ids=1",
@@ -226,6 +236,16 @@ class LineRuleTests(unittest.TestCase):
         self.assertEqual(result["summary"]["added"]["own"], 1)
         one = self.cli("lines", "--sha", self.sha)
         self.assertEqual(one["rows"], result["rows"])
+
+    def test_a_partial_release_keeps_the_remaining_items_window(self) -> None:
+        before = self.cli("lines")["rows"], self.cli("windows", self.sha)["paths"]
+        trace = self.trace_dir / "bram-trace.log"
+        text = trace.read_text()
+        text = text.replace(f"tree={self.trees[3]} kind=iterate", f"tree={self.trees[3]} kind=shrunk")
+        text = text.replace('op=write kind=iterate ids=["X"]', 'op=clear-shrink resolved=["Y"] remaining=["X"]')
+        trace.write_text(text)
+        after = self.cli("lines")["rows"], self.cli("windows", self.sha)["paths"]
+        self.assertEqual(after, before)
 
     def test_lines_skips_commits_with_missing_trees(self) -> None:
         text = (self.trace_dir / "bram-trace.log").read_text()

@@ -20640,8 +20640,8 @@ try {
 
 // Adjustable root font-size for the XMLUI surface (mirrors the terminal-side
 // pattern in app/main.js). Buttons in AppHeader call setAppFontSize /
-// getAppFontSize. The right pane and the agent tools drawer share origin
-// and localStorage; a BroadcastChannel keeps their runtime sizes in lockstep.
+// getAppFontSize. A BroadcastChannel keeps every frame of this origin at the
+// same size.
 (function () {
   var APP_FONT_KEY = "bram.app.fontSize";
   var LEGACY_APP_FONT_KEY = "xmlui-desktop.app.fontSize";
@@ -20701,7 +20701,8 @@ try {
     return window.setAppFontSize(APP_FONT_DEFAULT);
   };
 
-  applyFontSize(window.getAppFontSize());
+  // The agent pane only: a target app that loads helpers.js sets its own.
+  if (window.location.pathname.indexOf("/tools/") !== -1) applyFontSize(window.getAppFontSize());
 })();
 
 // Surface JS errors and lifecycle events to the host log channel.

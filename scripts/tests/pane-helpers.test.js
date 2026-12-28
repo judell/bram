@@ -601,6 +601,10 @@ test("a target app that loads helpers.js keeps its own links", () => {
   same(hrefs.map(pageAt("/tools/index.html").click), [true, true, true]);
 });
 
+test("a target app that loads helpers.js keeps its own font size", () => {
+  same([pageAt("/index.html").style.fontSize || "", pageAt("/tools/index.html").style.fontSize], ["", "16px"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

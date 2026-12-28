@@ -71855,9 +71855,6 @@ fn checkout_cargo_toml_for_app_root(root: &std::path::Path) -> Option<PathBuf> {
 fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
     use serde_json::json;
     let proj = project_root(Some(app)).ok_or("no project root")?;
-    let claude_md = proj.join("CLAUDE.md");
-    let codex_agents = proj.join(ENHANCE_CODEX_AGENTS_REL);
-    let sidecar = proj.join(ENHANCE_SIDECAR_REL);
     let settings = claude_hook_settings_path(&proj);
     let worklist_auth = resource_relative_path(&proj, WORKLIST_AUTH_REL);
     let active_provider = current_provider(app);
@@ -71869,7 +71866,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     let sidecar_exists = seed_checks.sidecar_exists;
     // Whole-file currency check, parallel to `codex_agents_current` on the
     // Codex side. Without this, a stale sidecar (bundle bumped after Setup
-    // last ran) leaves `claude_installed` true and the Setup banner hidden,
+    // last ran) leaves `claude_needs_setup` false and the Setup banner hidden,
     // even though Agent Coordination correctly flags the row as stale.
     let claude_sidecar_current = seed_checks.claude_sidecar_current;
     // retire-python-hooks-rust-only: registration currency is the whole
@@ -71915,9 +71912,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // kept separate from hook registration, which IS actionable there.
     let claude_docs_current = claude_md_has_marker && sidecar_exists && claude_sidecar_current;
     let codex_docs_current = codex_agents_has_marker && codex_agents_current;
-    let claude_installed = claude_docs_current && hook_registered && menu_hook_registered;
-    let codex_installed =
-        core_installed && codex_docs_current && codex_hook_block_current && codex_instr_current;
     let codex_install_stale_only = core_installed
         && codex_agents_has_marker
         && (!codex_hook_block_current || !codex_agents_current || !codex_instr_current);
@@ -72111,49 +72105,22 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         // issue-448: whether the launch folder is a project folder (a git
         // repo's root); anything else drives the pane's banner.
         "projectFolder": project_folder_status(root.as_deref()),
-        // issue-445: ancestor CLAUDE.md files still carrying a legacy
-        // xmlui-desktop block (Setup names them; this shows them at startup).
-        "legacyAncestorImports": root
-            .as_ref()
-            .map(|p| ancestor_legacy_conventions_imports(p)
-                .iter()
-                .map(|m| m.to_string_lossy().to_string())
-                .collect::<Vec<_>>())
-            .unwrap_or_default(),
         "gitToplevel": git_toplevel,
-        "enhanced": core_installed && claude_installed && codex_installed,
         "activeProvider": active_provider_json,
         "coreInstalled": core_installed,
-        "claudeInstalled": claude_installed,
-        "codexInstalled": codex_installed,
         "claudeNeedsSetup": claude_needs_setup,
         "codexNeedsSetup": codex_needs_setup,
         "opencodeNeedsSetup": opencode_needs_setup,
-        "opencodePluginCurrent": opencode_plugin_current,
-        "opencodePluginCustom": opencode_plugin_custom,
-        "opencodeInstructionsCurrent": opencode_instructions_current,
         "antigravityNeedsSetup": antigravity_needs_setup,
-        "antigravityWanted": antigravity_wanted,
         "antigravityHooks": antigravity_hooks.as_str(),
         "antigravityRulesCurrent": antigravity_rules_current,
         "providerNeedsSetup": provider_needs_setup,
-        "codexInstallStaleOnly": codex_install_stale_only,
         "claudeMd": claude_md_has_marker,
-        "codexAgents": codex_agents_has_marker,
         "sidecar": sidecar_exists,
-        "codexHookBlockCurrent": codex_hook_block_current,
         "codexHooksUntrusted": codex_hooks_untrusted,
-        "codexAgentsCurrent": codex_agents_current,
-        "codexInstrCurrent": codex_instr_current,
         "hookRegistered": hook_registered,
-        "fallbackMode": "watcher-revert",
-        "claudeMdPath": claude_md.display().to_string(),
-        "codexAgentsPath": codex_agents.display().to_string(),
-        "sidecarPath": sidecar.display().to_string(),
-        "settingsPath": settings.display().to_string(),
-        "worklistAuthPath": worklist_auth.display().to_string(),
     });
-    // issue-465: inserted after the literal -- the json! macro above is at
+    // issue-465: inserted after the literal -- the json! macro above was at
     // its recursion limit.
     let mut body = body;
     body["stageManagerSplitsCompanion"] =
@@ -72206,7 +72173,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     body["runningVersion"] = json!(running_version);
     body["checkoutVersion"] = json!(checkout_version_str);
     body["processOlderThanCheckout"] = json!(process_older_than_checkout);
-    // Outside the json! literal above, which is at the macro's recursion limit.
     body["uninstalled"] = serde_json::json!(uninstalled);
     body["staleForgotAtMs"] = serde_json::json!(STALE_FORGOT_AT_MS.get().copied());
     body["providerSetupKind"] = if process_older_than_checkout && provider_needs_setup {
@@ -73229,31 +73195,10 @@ fn stray_home_scaffold_marker(home: &Path, root: &Path) -> Option<PathBuf> {
         .find(|m| m.exists())
 }
 
-// issue-445: Claude Code loads every ancestor CLAUDE.md, so a legacy
-// xmlui-desktop block above the project (typically ~/CLAUDE.md from a
-// pre-rename home Setup) feeds retired conventions into every project
-// below it -- ones the guard now denies, like editing worklist-history.
-// Setup's own migration reads only the project's CLAUDE.md, so it never
-// saw these. Unlike the #294 check this IS an any-ancestor walk: a managed
-// parent can be legitimate, a legacy block never is. Named, not edited --
-// Setup does not write outside the project.
-fn ancestor_legacy_conventions_imports(root: &Path) -> Vec<PathBuf> {
-    root.ancestors()
-        .skip(1)
-        .map(|dir| dir.join("CLAUDE.md"))
-        .filter(|md| {
-            std::fs::read_to_string(md)
-                .map(|s| s.contains(ENHANCE_LEGACY_MARKER_START))
-                .unwrap_or(false)
-        })
-        .collect()
-}
-
 #[cfg(test)]
 mod home_scaffold_tests {
     use super::{
-        ancestor_legacy_conventions_imports, nested_managed_parent, path_is_home_dir,
-        stray_home_scaffold_marker, WORKLIST_AUTH_REL,
+        nested_managed_parent, path_is_home_dir, stray_home_scaffold_marker, WORKLIST_AUTH_REL,
     };
     use std::path::PathBuf;
 
@@ -73335,38 +73280,6 @@ mod home_scaffold_tests {
         // not the stray-scaffold warning's.
         assert!(stray_home_scaffold_marker(&home, &home).is_none());
         let _ = std::fs::remove_dir_all(&home);
-    }
-
-    #[test]
-    fn legacy_block_in_ancestor_claude_md_is_named() {
-        let top = scratch("legacy-ancestor");
-        let proj = top.join("mid").join("proj");
-        std::fs::create_dir_all(&proj).expect("create project dir");
-
-        // A legacy block in the project's own CLAUDE.md is Setup's
-        // migration territory, not this warning's.
-        std::fs::write(
-            proj.join("CLAUDE.md"),
-            "<!-- xmlui-desktop:start -->\n@.claude/xmlui-desktop-conventions.md\n<!-- xmlui-desktop:end -->\n",
-        )
-        .expect("write project CLAUDE.md");
-        // A current Bram block in a parent is a legitimate managed parent.
-        std::fs::write(
-            top.join("mid").join("CLAUDE.md"),
-            "<!-- bram:start -->\n@.claude/bram-conventions.md\n<!-- bram:end -->\n",
-        )
-        .expect("write parent CLAUDE.md");
-        assert!(ancestor_legacy_conventions_imports(&proj).is_empty());
-
-        // A legacy block in a grandparent is named.
-        let legacy = top.join("CLAUDE.md");
-        std::fs::write(
-            &legacy,
-            "# mine\n<!-- xmlui-desktop:start -->\n@.claude/xmlui-desktop-conventions.md\n<!-- xmlui-desktop:end -->\n",
-        )
-        .expect("write grandparent CLAUDE.md");
-        assert_eq!(ancestor_legacy_conventions_imports(&proj), vec![legacy]);
-        let _ = std::fs::remove_dir_all(&top);
     }
 }
 
@@ -73759,17 +73672,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
              treat unmanaged paths under home as a project with an empty worklist \
              (issue #294); remove or rename it",
             marker.display()
-        ));
-    }
-
-    // issue-445: a legacy xmlui-desktop block in an ancestor CLAUDE.md
-    // imports retired conventions into this project. Name it; don't edit it.
-    for md in ancestor_legacy_conventions_imports(&proj) {
-        skipped.push(format!(
-            "{} carries a legacy <!-- xmlui-desktop:start --> … <!-- xmlui-desktop:end --> block \
-             — it imports retired conventions (such as editing resources/worklist-history/) \
-             that the guard now denies, into every project below it (issue #445); delete that block",
-            md.display()
         ));
     }
 

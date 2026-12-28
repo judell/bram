@@ -413,7 +413,6 @@ assert_setup_landed() {
   fi
 
   # #247: claude_installed was lenient, so the button never surfaced.
-  assert_field enhanced true
   assert_field claudeNeedsSetup false
   assert_field codexNeedsSetup false
 

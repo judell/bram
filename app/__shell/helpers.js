@@ -24405,6 +24405,9 @@ window.__bramStackThinkingLine = function (stack) {
   var think = ((stack && stack.byKind) || []).find(function (k) { return k.kind === "thinking"; });
   if (!think || !think.tokens || !total) return "";
   var pct = Math.round((think.tokens / total) * 100);
+  // Only Claude's reasoning is known to be both sent again and unreadable;
+  // __bramStackKindExplain, shown under this line, says what holds elsewhere.
+  if (stack.provider !== "claude") return "Thinking: " + window.__bramStackTokens(think.tokens) + " tokens (" + pct + "%).";
   return window.__bramStackTokens(think.tokens) + " of “Thinking” tokens (" + pct + "%) are the model's own past reasoning riding along, unreadable to you, filling the window like anything else. A fresh session is what clears them.";
 };
 // The headline stays in view; the rest folds under "How these figures are

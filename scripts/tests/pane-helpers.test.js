@@ -477,6 +477,13 @@ test("the freestyle Log quotes the prompt, not the host's notes before it", () =
   assert.match(quoted("[bram: see [the doc](/x) now]\n\nhi there"), /^“hi there”/);
 });
 
+test("only Claude's thinking is told as unreadable and sent again", () => {
+  const w = loadHelpers();
+  const line = (provider) => w.__bramStackThinkingLine({ provider, measured: { tokens: 1000 }, byKind: [{ kind: "thinking", tokens: 250 }] });
+  assert.match(line("claude"), /unreadable to you/);
+  for (const p of ["codex", "opencode", "antigravity"]) same(line(p), "Thinking: 250 tokens (25%).");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

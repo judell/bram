@@ -3518,11 +3518,7 @@ fn story_lines<R: tauri::Runtime>(app: &AppHandle<R>, since: &str, kinds: &[Stri
             .unwrap_or_default();
         session_titles.insert(sid.to_string(), serde_json::Value::String(title));
     }
-    let commit_url_base = git_run(app, &["remote", "get-url", "origin"])
-        .ok()
-        .map(|u| remote_to_html(u.trim()))
-        .filter(|b| !b.is_empty())
-        .map(|b| format!("{}/commit/", b));
+    let commit_url_base = forge_html_base(app).map(|b| format!("{}/commit/", b));
     // The commits on HEAD that no remote has yet: the Log links these to
     // the Commits tab's local view (/commits?sha=), since the forge would
     // 404 on them, and every other sha to the forge.
@@ -18616,11 +18612,7 @@ fn git_log_recent<R: tauri::Runtime>(app: &AppHandle<R>, count: usize) -> Result
     // is no `origin` remote (`local-repo-no-origin-first-class`).
     let unpushed = git_unpushed_shas(app);
     // Resolve the GitHub URL for the html_url field, if any.
-    let remote_url = git_run(app, &["remote", "get-url", "origin"])
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let html_base = remote_to_html(&remote_url);
+    let html_base = forge_html_base(app).unwrap_or_default();
 
     // Local git identity + GitHub login so we can map commits authored by
     // the current user to their actual GH username (not just their email
@@ -21644,19 +21636,10 @@ fn enrich_issue_activity(issue: &mut serde_json::Value) {
 
 // Resolve the GitHub web URL of the configured origin remote. Used by the
 // Issues tab's "New issue" button so the frontend doesn't have to parse the
-// remote URL itself. Returns an empty string for both htmlBase and the
-// composed URLs when there is no GitHub remote.
+// remote URL itself. Returns an empty string for both htmlBase and
+// issuesNewUrl when there is no GitHub remote.
 fn repo_origin_info<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
-    let remote_url = git_run(app, &["remote", "get-url", "origin"])
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let html_base = remote_to_html(&remote_url);
-    let issues_url = if html_base.is_empty() {
-        String::new()
-    } else {
-        format!("{}/issues", html_base)
-    };
+    let html_base = forge_html_base(app).unwrap_or_default();
     let issues_new_url = if html_base.is_empty() {
         String::new()
     } else {
@@ -21664,9 +21647,7 @@ fn repo_origin_info<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, St
     };
     let adapter = forge_adapter(app);
     let info = serde_json::json!({
-        "remoteUrl": remote_url,
         "htmlBase": html_base,
-        "issuesUrl": issues_url,
         "issuesNewUrl": issues_new_url,
         // issue-222-forge-adapter: for forge-aware UI copy in the pane.
         "forge": adapter.label(),
@@ -21706,11 +21687,7 @@ fn remote_to_html(remote: &str) -> String {
 }
 
 fn current_head_commit_url<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
-    let remote_url = git_run(app, &["remote", "get-url", "origin"]).ok()?;
-    let html_base = remote_to_html(remote_url.trim());
-    if html_base.is_empty() {
-        return None;
-    }
+    let html_base = forge_html_base(app)?;
     let sha = git_run(app, &["rev-parse", "HEAD"]).ok()?;
     let sha = sha.trim();
     if sha.is_empty() {
@@ -43482,11 +43459,7 @@ fn run_commit_index_pass<R: tauri::Runtime>(
 ) -> Result<IndexPassOutcome, String> {
     let db = search_index_db_path(app).ok_or("no index db path")?;
     let conn = search_index::open(&db.to_string_lossy()).map_err(|e| e.to_string())?;
-    let remote_url = git_run(app, &["remote", "get-url", "origin"])
-        .unwrap_or_default()
-        .trim()
-        .to_string();
-    let html_base = remote_to_html(&remote_url);
+    let html_base = forge_html_base(app).unwrap_or_default();
     // %at = author date as epoch seconds (avoids ISO parsing); %B last so
     // multi-line bodies reassemble; %x1f fields, %x1e records.
     let format = "--format=%H%x1f%at%x1f%an%x1f%B%x1e";
@@ -106918,9 +106891,8 @@ fn worklist_item_declared_paths(item: &serde_json::Value) -> Vec<String> {
 }
 
 fn commit_url_for_sha<R: tauri::Runtime>(app: &AppHandle<R>, sha: &str) -> Option<String> {
-    let remote_url = git_run(app, &["remote", "get-url", "origin"]).ok()?;
-    let html_base = remote_to_html(remote_url.trim());
-    if html_base.is_empty() || sha.is_empty() {
+    let html_base = forge_html_base(app)?;
+    if sha.is_empty() {
         return None;
     }
     Some(format!("{}/commit/{}", html_base, sha))

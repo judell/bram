@@ -563,9 +563,19 @@ fn refusals(root: &Path, state_dir: &Path) -> Vec<String> {
         out.push("This is Bram's own source repo, which Bram can't be uninstalled from.".into());
         return out;
     }
-    let worklist = std::fs::read(state_dir.join("worklist.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<Worklist>(&b).ok());
+    // Only a missing file means nothing is started: one that can't be read
+    // may hide a started item, and its drafts and history go at quit.
+    let worklist = match std::fs::read(state_dir.join("worklist.json")) {
+        Ok(b) => serde_json::from_slice::<Worklist>(&b).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Worklist { items: Vec::new() }),
+        Err(e) => Err(e.to_string()),
+    };
+    if let Err(e) = &worklist {
+        out.push(format!(
+            "Bram can't read worklist.json ({e}), so it can't tell whether an item is started. \
+             Ask your agent to repair the file, then try again."
+        ));
+    }
     for item in worklist.map(|w| w.items).unwrap_or_default() {
         if item.status == "applied" || item.begun_at_ms.is_some() {
             out.push(format!(
@@ -574,10 +584,15 @@ fn refusals(root: &Path, state_dir: &Path) -> Vec<String> {
             ));
         }
     }
-    let claim =
-        std::fs::read_to_string(state_dir.join(crate::INFLIGHT_CLAIM_REL)).unwrap_or_default();
-    if !claim.trim().is_empty() {
-        out.push("A turn is working on an item. Wait for it to end, or stop it.".into());
+    match std::fs::read_to_string(state_dir.join(crate::INFLIGHT_CLAIM_REL)) {
+        Ok(claim) if claim.trim().is_empty() => {}
+        Ok(_) => out.push("A turn is working on an item. Wait for it to end, or stop it.".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => out.push(format!(
+            "Bram can't read {} ({e}), so it can't tell whether a turn is working on an item. \
+             If none is, delete that file, then try again.",
+            crate::INFLIGHT_CLAIM_REL
+        )),
     }
     out
 }
@@ -1111,5 +1126,34 @@ mod tests {
         assert_eq!(report.refusals.len(), 1);
         assert!(!report.done);
         assert!(root.join(".claude/bram-conventions.md").exists());
+    }
+
+    fn scratch_repo() -> (Scratch, PathBuf) {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let root = s.0.join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        (s, root)
+    }
+
+    #[test]
+    fn a_board_that_cannot_be_read_refuses() {
+        let (_s, root) = scratch_repo();
+        let state = root.join(".bram");
+        write(&root, "keep.md", "x");
+        let refused = |plan: Plan| plan.refusals.len();
+        assert_eq!(refused(run(&root, &state, &[], None, false)), 0, "no board");
+        // One item with no id hides a started one.
+        write(
+            &root,
+            ".bram/worklist.json",
+            r#"{"items":[{"status":"proposed"},{"id":"x","begunAtMs":1}]}"#,
+        );
+        assert_eq!(refused(run(&root, &state, &[], None, false)), 1);
+        write(&root, ".bram/worklist.json", r#"{"items":[]}"#);
+        assert_eq!(refused(run(&root, &state, &[], None, false)), 0);
+        // A claim that exists and can't be read as text.
+        std::fs::write(state.join(crate::INFLIGHT_CLAIM_REL), [0xff, 0xfe]).unwrap();
+        assert_eq!(refused(run(&root, &state, &[], None, false)), 1);
     }
 }

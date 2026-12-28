@@ -22,6 +22,13 @@
 # mode a scenario chooses (Workflow or Freestyle, decision 2026-11-22) is
 # recorded there and never in your own ~/.bram/folders.json.
 #
+# That record is all the isolation covers. The home folder is your real one,
+# since the agents a scenario starts need their logins, so a run also:
+#   - points ~/.bram/bram-guard at BRAM_BIN's guard, as every launch does. A
+#     running Bram points it back within about a minute. After testing a
+#     binary you then delete, start your own Bram, or the link dangles.
+#   - writes Setup's block in ~/.codex/config.toml, as any Setup does.
+#
 # Exit status is the number of failed assertions (0 = all pass).
 
 set -uo pipefail

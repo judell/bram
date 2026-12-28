@@ -1156,13 +1156,16 @@ pub fn antigravity_note_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str,
 fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) -> Limits {
     let now = now_ms();
     let switch_order = switch_order(app);
-    let antigravity = match (refresh_antigravity, begin_agy_run()) {
-        (true, Some(_run)) => {
+    // Claimed only for a refresh: a plain read that held it would make a
+    // turn-end refresh find it busy and skip agy.
+    let run = refresh_antigravity.then(begin_agy_run);
+    let antigravity = match run {
+        Some(Some(_run)) => {
             let reading = antigravity_run(app, "refresh");
             publish(app, &reading, true);
             reading
         }
-        (true, None) => {
+        Some(None) => {
             // Another window's refresh is running; its write will reach this
             // window through the watcher.
             crate::append_bram_trace_line(
@@ -1172,7 +1175,7 @@ fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) ->
             );
             read_shared("antigravity").unwrap_or_else(antigravity_placeholder)
         }
-        (false, _) => read_shared("antigravity").unwrap_or_else(antigravity_placeholder),
+        None => read_shared("antigravity").unwrap_or_else(antigravity_placeholder),
     };
     let claude = read_shared("claude").unwrap_or_else(claude_placeholder);
     let caps = shared_dir().map(|d| read_caps_in(&d)).unwrap_or_default();

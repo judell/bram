@@ -102472,21 +102472,16 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
             let root = dir.to_string_lossy().to_string();
             let file = |rel: &str| dir.join(rel).to_string_lossy().to_string();
             let os = local_machine_identity().0;
-            let signed = format!(
-                "Bram's Claude (Bram {}, main thread, selftest, {}, selftest) speaking from the Selftest project (github.com/example/bram-guard-selftest):\n\nguard self-test",
-                env!("CARGO_PKG_VERSION"),
-                os
-            );
-            let opencode_signed = format!(
-                "Bram's OpenCode (Bram {}, main thread, selftest, {}, selftest) speaking from the Selftest project (github.com/example/bram-guard-selftest):\n\nguard self-test",
-                env!("CARGO_PKG_VERSION"),
-                os
-            );
-            let antigravity_signed = format!(
-                "Bram's Antigravity (Bram {}, main thread, selftest, {}, selftest) speaking from the Selftest project (github.com/example/bram-guard-selftest):\n\nguard self-test",
-                env!("CARGO_PKG_VERSION"),
-                os
-            );
+            let signed_by = |agent: &str| {
+                format!(
+                    "Bram's {agent} (Bram {}, main thread, selftest, {os}, selftest) speaking from the Selftest project (github.com/example/bram-guard-selftest):\n\nguard self-test",
+                    env!("CARGO_PKG_VERSION"),
+                )
+            };
+            let signed = signed_by("Claude");
+            let codex_signed = signed_by("Codex");
+            let opencode_signed = signed_by("OpenCode");
+            let antigravity_signed = signed_by("Antigravity");
             let add = "*** Begin Patch\n*** Add File: src/uncovered.txt\n+y\n*** End Patch";
             let update =
                 "*** Begin Patch\n*** Update File: src/covered.txt\n@@\n-x\n+y\n*** End Patch";
@@ -102544,14 +102539,46 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
                     "codex-worklist",
                     "deny",
                     serde_json::json!({
-                    "tool_name": "apply_patch", "cwd": root, "tool_input": {"input": add}}),
+                    "tool_name": "apply_patch", "cwd": root, "tool_input": {"command": add}}),
                 ),
                 (
                     "codex-patch-covered",
                     "codex-worklist",
                     "allow",
                     serde_json::json!({
-                    "tool_name": "apply_patch", "cwd": root, "tool_input": {"input": update}}),
+                    "tool_name": "apply_patch", "cwd": root, "tool_input": {"command": update}}),
+                ),
+                (
+                    "codex-mcp-write-covered",
+                    "codex-worklist",
+                    "allow",
+                    serde_json::json!({
+                    "tool_name": "mcp__filesystem__write_file", "cwd": root,
+                    "tool_input": {"path": file("src/covered.txt"), "content": "y"}}),
+                ),
+                (
+                    "codex-mcp-write-uncovered",
+                    "codex-worklist",
+                    "deny",
+                    serde_json::json!({
+                    "tool_name": "mcp__filesystem__write_file", "cwd": root,
+                    "tool_input": {"path": file("src/uncovered.txt"), "content": "y"}}),
+                ),
+                (
+                    "codex-forge-unsigned",
+                    "codex-worklist",
+                    "deny",
+                    serde_json::json!({
+                    "tool_name": "Bash", "cwd": root,
+                    "tool_input": {"command": "gh issue comment 5 --body \"guard self-test\""}}),
+                ),
+                (
+                    "codex-forge-signed",
+                    "codex-worklist",
+                    "allow",
+                    serde_json::json!({
+                    "tool_name": "Bash", "cwd": root,
+                    "tool_input": {"command": format!("gh issue comment 5 --body {}", serde_json::json!(codex_signed))}}),
                 ),
                 // opencode-guard-selftest: the events Bram's OpenCode plugin
                 // pipes in, shaped as OpenCode 2.1.4's execute.before sends

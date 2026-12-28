@@ -275,7 +275,10 @@ Status tab, probes that chain:
   - Claude: `Write` covered is allowed; `Write`, `Edit` and an MCP write
     uncovered are denied; an unsigned `gh issue comment` is denied and a
     signed one allowed.
-  - Codex: `apply_patch` uncovered is denied and covered is allowed.
+  - Codex: `apply_patch` and an MCP write, uncovered, are denied and,
+    covered, allowed; the two `gh issue comment` cases as for Claude. Its
+    matcher also names `Write` and `Edit`, which the policy doesn't check for
+    Codex, so they have no case.
 
   Each case reports the guard's actual decision and reason. A guard that
   can't be run is an **error**, never an allow.

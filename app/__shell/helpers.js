@@ -19235,7 +19235,6 @@ window.__bramTaskHeadline = function (report) {
 // The save-task turn, written for the person reading the Transcript (Jon,
 // 2026-11-12: "make this human-friendly"), and plain enough for the agent:
 // the command, its counts, and each way typed as a code line with its runs.
-// The host's placeholder names are left out, as the page left them out.
 window.__bramSaveTaskTurn = function (row) {
   if (!row) return;
   var plural = function (n, one, many) { return n + " " + (n === 1 ? one : many); };

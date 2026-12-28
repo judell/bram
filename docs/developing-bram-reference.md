@@ -401,9 +401,8 @@ The pane's words are for a reader new to repos (Jon: "joyce will not
 have any idea what a runner is"): it says *commands the agents keep
 running*, *ways typed*, and *a file of saved commands*, never "runner",
 "target" or "recipe". Each repeated spelling (the unit a saved command
-would name: `ffmpeg … -af ebur128 …` is a task, `ffmpeg` isn't) carries
-a placeholder name from the host (`ffmpeg-ebur128`, `cargo-test-lib`),
-shown read-only under a note saying so. The real name is the agent's to
+would name: `ffmpeg … -af ebur128 …` is a task, `ffmpeg` isn't) shows
+its text and runs, with no suggested name. The name is the agent's to
 propose when a task is saved, from the context the command ran in, the
 way it names Worklist items (Jon, 2026-11-09), and is editable then. The
 report names single commands: a compound line is split into steps before

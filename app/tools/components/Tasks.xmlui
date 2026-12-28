@@ -175,9 +175,8 @@
             <Column header="Sessions" width="*" bindTo="sessions" />
           </Table>
           <!-- Each repeated spelling is the unit a saved command would name.
-               The host's placeholder names aren't shown (Jon, 2026-11-12:
-               "lose the provisional names"); they still go to the agent in
-               the save-task payload as hints. -->
+               No suggested names (Jon, 2026-11-12: "lose the provisional
+               names"); the agent names a task when it is saved. -->
           <Items data="{window.__bramTaskSpellings($item)}">
             <HStack gap="$space-2" verticalAlignment="start">
               <Text width="3.5rem" fontSize="$fontSize-sm" color="$textColor-secondary" value="{$item.runs + '×'}" />

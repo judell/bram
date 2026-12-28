@@ -40,7 +40,7 @@ UI section.
 - History: Lists and searches your Worklist items.
 
 - Log: Under **More**, tells what Bram did around your work (Start, Commit and Push, your searches, queued messages, session switches, a kept selection after a pane reload, demo instances) over the last five hours and across relaunches. Entries expand and link to History, Commits and the Transcript.
-- Tasks: Under **More**, lists the commands your agents keep re-typing across sessions, ranked, each with a suggested name. A measurement for now; it doesn't save or run anything yet.
+- Tasks: Under **More**, lists the commands your agents keep re-typing across sessions, ranked. A measurement for now; it doesn't save or run anything yet.
 
 - Settings: Shows and changes global (repo-independent) settings.
 

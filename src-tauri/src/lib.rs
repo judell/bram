@@ -134194,7 +134194,6 @@ struct TaskStep {
 struct TaskSpelling {
     text: String,
     runs: usize,
-    name: String,
     // issue-483-save-as-task: what a saved Makefile says this spelling is
     // now (`make rust-tests-module M=x`, or "not a task"); None when unsaved.
     now: Option<String>,
@@ -134625,22 +134624,6 @@ fn task_bram_route_key(
     })
 }
 
-// The placeholder name for a route key: `bram-search`, `worklist-advance`.
-fn task_bram_route_name(key: &str) -> String {
-    let (route, op) = match key.split_once(" op=") {
-        Some((r, o)) => (r, Some(o)),
-        None => (key, None),
-    };
-    let route = route.trim_start_matches("/__");
-    match (route, op) {
-        ("search", _) => "bram-search".to_string(),
-        ("worklist/mutate", Some(op)) => task_slug(&format!("worklist-{}", op)),
-        ("worklist/commit", _) => "worklist-commit".to_string(),
-        (r, Some(op)) => task_slug(&format!("bram-{}-{}", r, op)),
-        (r, None) => task_slug(&format!("bram-{}", r)),
-    }
-}
-
 // A path under a temp or scratch directory, or under a shell variable that
 // names one (`$S/…`, `$T/…`: the sessions' scratchpad and temp shorthands).
 fn task_is_scratch_path(tok: &str) -> bool {
@@ -135043,256 +135026,6 @@ fn task_recipe_key(step: &str) -> String {
     }
 }
 
-// Cut a command at its first `|` outside quotes: the pipeline tail is output
-// processing, not the task.
-fn task_cut_pipeline(text: &str) -> String {
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
-    let mut chars = text.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch == '|' {
-            break;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn task_slug(s: &str) -> String {
-    let mut out = String::new();
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            out.push(ch.to_ascii_lowercase());
-        } else if !out.ends_with('-') {
-            out.push('-');
-        }
-    }
-    let mut out = out.trim_matches('-').to_string();
-    if out.len() > 40 {
-        out.truncate(40);
-        out = out.trim_matches('-').to_string();
-    }
-    out
-}
-
-fn task_is_ident(s: &str) -> bool {
-    s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-}
-
-// Filter / codec words inside ffmpeg-style option values, in order.
-fn task_media_words(toks: &[&str]) -> Vec<String> {
-    const FLAGS: [&str; 12] = [
-        "-af",
-        "-vf",
-        "-filter_complex",
-        "-lavfi",
-        "-c:v",
-        "-c:a",
-        "-codec:a",
-        "-codec:v",
-        "-filter:a",
-        "-filter:v",
-        "-acodec",
-        "-vcodec",
-    ];
-    let mut words = Vec::new();
-    for (i, t) in toks.iter().enumerate() {
-        if !FLAGS.contains(t) {
-            continue;
-        }
-        let Some(val) = toks.get(i + 1) else { continue };
-        let val = val.trim_matches(|c| c == '"' || c == '\'');
-        for part in val.split(|c| c == ',' || c == ';') {
-            let mut part = part;
-            while part.starts_with('[') {
-                match part.find(']') {
-                    Some(p) => part = &part[p + 1..],
-                    None => break,
-                }
-            }
-            let name = part.split('=').next().unwrap_or("");
-            if task_is_ident(name) {
-                words.push(name.to_string());
-            }
-        }
-    }
-    words
-}
-
-// The last one or two URL path segments that are words.
-fn task_url_words(toks: &[&str]) -> Vec<String> {
-    for t in toks.iter().skip(1) {
-        let t = t.trim_matches(|c| c == '"' || c == '\'');
-        let is_url = t.contains("://") || (t.starts_with('$') && t.contains('/'));
-        if !is_url {
-            continue;
-        }
-        let t = t.split(['?', '#']).next().unwrap_or("");
-        let mut segs: Vec<&str> = t.split('/').collect();
-        if !segs.is_empty() {
-            segs.remove(0); // scheme or $BASE
-        }
-        let words: Vec<String> = segs
-            .into_iter()
-            .filter(|s| {
-                !s.is_empty()
-                    && !s.contains(':')
-                    && s.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-                    && s.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-            })
-            .map(|s| s.to_string())
-            .collect();
-        let skip = words.len().saturating_sub(2);
-        return words.into_iter().skip(skip).collect();
-    }
-    Vec::new()
-}
-
-// A suggested, overwriteable name for one spelling of a cluster: the
-// flattened key plus up to two distinctive words from the spelling.
-fn task_suggest_name(key: &str, text: &str) -> String {
-    let words: Vec<&str> = key.split_whitespace().collect();
-    // Flatten the key.
-    let flat_words: Vec<&str> =
-        if words.len() >= 3 && matches!(words[0], "python" | "python3") && words[1] == "-m" {
-            words[2..].to_vec()
-        } else {
-            words.clone()
-        };
-    let flat: Vec<String> = flat_words
-        .iter()
-        .map(|w| {
-            let w = w.trim_start_matches('-');
-            let w = w.rsplit('/').next().unwrap_or(w);
-            match w.rsplit_once('.') {
-                Some((stem, ext))
-                    if !stem.is_empty()
-                        && ext.len() <= 4
-                        && ext.chars().all(|c| c.is_ascii_alphanumeric())
-                        && words.len() == 1 =>
-                {
-                    stem.to_string()
-                }
-                _ => w.to_string(),
-            }
-        })
-        .collect();
-    let cut = task_cut_pipeline(text);
-    let mut toks: Vec<&str> = task_tokens(&cut);
-    // Drop redirections.
-    let mut kept: Vec<&str> = Vec::new();
-    let mut skip_next = false;
-    for t in toks.drain(..) {
-        if skip_next {
-            skip_next = false;
-            continue;
-        }
-        let digits_gt = t.trim_start_matches(|c: char| c.is_ascii_digit());
-        if digits_gt.starts_with('>') || digits_gt.starts_with('<') || t == "&" {
-            if digits_gt == ">" || digits_gt == "<" || digits_gt == ">>" {
-                skip_next = true;
-            }
-            continue;
-        }
-        kept.push(t);
-    }
-    let toks = kept;
-    let tool = words
-        .first()
-        .map(|w| w.rsplit('/').next().unwrap_or(w))
-        .unwrap_or("");
-    let mut extra: Vec<String> = Vec::new();
-    if matches!(tool, "ffmpeg" | "ffprobe" | "ffplay" | "sox") {
-        extra = task_media_words(&toks);
-    } else if matches!(tool, "curl" | "wget") {
-        extra = task_url_words(&toks);
-    } else if key == "python3 -m unittest" || key == "python -m unittest" {
-        if let Some(pos) = toks.iter().position(|t| *t == "unittest") {
-            if let Some(m) = toks.iter().skip(pos + 1).find(|t| !t.starts_with('-')) {
-                extra.push(m.to_string());
-            }
-        }
-    } else if key == "node --check" {
-        if let Some(f) = toks.iter().skip(1).find(|t| !t.starts_with('-')) {
-            let base = f.rsplit('/').next().unwrap_or(f);
-            extra.push(base.split('.').next().unwrap_or(base).to_string());
-        }
-    } else {
-        // Skip the tokens that spell the key itself.
-        let mut consumed = 1;
-        for (i, t) in toks.iter().take(4).enumerate() {
-            let stripped = task_strip_dot_slash(t);
-            if words.contains(t) || words.contains(&stripped.as_str()) {
-                consumed = i + 1;
-            }
-        }
-        let rest = &toks[consumed.min(toks.len())..];
-        let mut i = 0;
-        while i < rest.len() && extra.len() < 2 {
-            let t = rest[i];
-            i += 1;
-            let plain = |s: &str| {
-                !s.contains('/')
-                    && !s.starts_with('$')
-                    && !s.contains(['"', '\'', '=', '.', '*', '(', ')', '`'])
-                    && !s.chars().all(|c| c.is_ascii_digit())
-            };
-            if let Some(flag) = t.strip_prefix("--") {
-                if flag.is_empty() || flag.contains('=') {
-                    continue;
-                }
-                // A flag followed by a path, variable, number or quoted
-                // string has a value: not a distinctive word.
-                let valued = rest.get(i).is_some_and(|n| {
-                    !n.starts_with('-') && (!plain(n) || n.chars().all(|c| c.is_ascii_digit()))
-                });
-                if valued {
-                    i += 1;
-                } else if flag.len() > 2 && task_is_ident(&flag.replace('-', "_")) {
-                    extra.push(flag.to_string());
-                }
-                continue;
-            }
-            if t.starts_with('-') {
-                // Short flags carry no name; skip a value they may take.
-                if rest
-                    .get(i)
-                    .is_some_and(|n| !n.starts_with('-') && !plain(n))
-                {
-                    i += 1;
-                }
-                continue;
-            }
-            if plain(t) && task_is_ident(&t.replace('-', "_")) {
-                extra.push(t.to_string());
-            }
-        }
-    }
-    extra.truncate(2);
-    let mut name = flat.join("-");
-    for e in &extra {
-        name.push('-');
-        name.push_str(e);
-    }
-    let slug = task_slug(&name);
-    if slug.is_empty() {
-        "task".to_string()
-    } else {
-        slug
-    }
-}
-
 #[derive(Default)]
 struct TaskCluster {
     runs: usize,
@@ -135517,8 +135250,8 @@ fn task_candidates_core_with(
         }
     }
     report.sessions = sessions.len();
-    report.candidates = task_finish_clusters(clusters, false);
-    report.bram_routes = task_finish_clusters(route_clusters, true);
+    report.candidates = task_finish_clusters(clusters);
+    report.bram_routes = task_finish_clusters(route_clusters);
     let mut ex: Vec<(String, &'static str, usize)> = excluded
         .into_iter()
         .map(|((t, b), n)| (t, TASK_BUCKETS[b], n))
@@ -135529,11 +135262,9 @@ fn task_candidates_core_with(
     report
 }
 
-// Clusters of at least TASK_MIN_RUNS runs, as ranked rows. `routes` names
-// spellings by the route key instead of the command words.
+// Clusters of at least TASK_MIN_RUNS runs, as ranked rows.
 fn task_finish_clusters(
     clusters: std::collections::HashMap<String, TaskCluster>,
-    routes: bool,
 ) -> Vec<TaskCandidate> {
     let mut out: Vec<TaskCandidate> = Vec::new();
     for (key, c) in clusters {
@@ -135544,11 +135275,6 @@ fn task_finish_clusters(
             .spellings
             .into_iter()
             .map(|(text, runs)| TaskSpelling {
-                name: if routes {
-                    task_bram_route_name(&key)
-                } else {
-                    task_suggest_name(&key, &text)
-                },
                 text,
                 runs,
                 now: None,
@@ -135556,15 +135282,6 @@ fn task_finish_clusters(
             .collect();
         spellings.sort_by(|a, b| b.runs.cmp(&a.runs).then_with(|| a.text.cmp(&b.text)));
         spellings.truncate(TASK_SPELLINGS_MAX);
-        // Two spellings with one name get -2, -3 in spelling order.
-        let mut seen: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
-        for sp in spellings.iter_mut() {
-            let n = seen.entry(sp.name.clone()).or_insert(0);
-            *n += 1;
-            if *n > 1 {
-                sp.name = format!("{}-{}", sp.name, n);
-            }
-        }
         out.push(TaskCandidate {
             key,
             runs: c.runs,
@@ -135601,7 +135318,6 @@ fn task_finish_clusters(
 struct TaskSpellingRow {
     text: String,
     runs: usize,
-    name: String,
     #[serde(default)]
     now: Option<String>,
 }
@@ -135669,7 +135385,6 @@ fn task_candidate_rows(list: &[TaskCandidate]) -> Vec<TaskCandidateRow> {
                 .map(|s| TaskSpellingRow {
                     text: s.text.chars().take(400).collect::<String>(),
                     runs: s.runs,
-                    name: s.name.clone(),
                     now: s.now.clone(),
                 })
                 .collect(),
@@ -136903,9 +136618,6 @@ mod task_candidates_tests {
             .find(|c| c.key.ends_with("op=advance"))
             .unwrap();
         assert_eq!(adv.runs, 3);
-        assert_eq!(adv.spellings[0].name, "worklist-advance");
-        let search = r.bram_routes.iter().find(|c| c.key == "/__search").unwrap();
-        assert_eq!(search.spellings[0].name, "bram-search");
         // The public URL is an ordinary curl candidate; routes aren't.
         let cands: Vec<&str> = r.candidates.iter().map(|c| c.key.as_str()).collect();
         assert_eq!(cands, vec!["curl"]);
@@ -136914,7 +136626,6 @@ mod task_candidates_tests {
         // The wire field carries the same row shape.
         let doc = task_report_json("/r", &r, &TaskRunnerState::default(), false, 1);
         assert_eq!(doc["bramRoutes"].as_array().unwrap().len(), 2);
-        assert!(doc["bramRoutes"][0]["spellings"][0]["name"].is_string());
     }
 
     #[test]
@@ -137104,58 +136815,6 @@ mod task_candidates_tests {
         let r = task_candidates_core("/r", &steps);
         assert_eq!(r.candidates[0].spellings.len(), 8);
         assert_eq!(r.candidates[0].runs, 12);
-    }
-
-    #[test]
-    fn suggested_names() {
-        let cases: &[(&str, &str, &str)] = &[
-            ("ffmpeg", "ffmpeg -hide_banner -nostats -i ~/Desktop/x.mp4 -vn -af ebur128=peak=true -f null - 2>&1 | grep -A14 Summary", "ffmpeg-ebur128"),
-            ("ffmpeg", "ffmpeg -hide_banner -i \"$f\" -af \"loudnorm=print_format=summary\" -f null -", "ffmpeg-loudnorm"),
-            ("ffmpeg", "ffmpeg -v info -i $f -af silencedetect=n=-40dB:d=0.7 -f null - 2>&1 | grep x", "ffmpeg-silencedetect"),
-            ("ffmpeg", "c=$(ffmpeg -ss $2 -t $3 -i \"$1\" -vn -af \"pan=mono|c0=c0,highpass=f=8000,astats\" -f null - 2>&1)", "ffmpeg-pan-highpass"),
-            ("ffmpeg", "ffmpeg -i a.mp4 b.mp4", "ffmpeg"),
-            ("curl", "curl -sS $B/record/status", "curl-record-status"),
-            ("curl", "curl -4 -sS $B/projects | jq .", "curl-projects"),
-            ("cargo test", "cargo test --manifest-path src-tauri/Cargo.toml --lib", "cargo-test-lib"),
-            ("cargo test", "cargo test", "cargo-test"),
-            ("scripts/demo-instance.sh", "scripts/demo-instance.sh launch", "demo-instance-launch"),
-            ("scripts/demo-instance.sh", "env -u A scripts/demo-instance.sh stop 2>&1", "demo-instance-stop"),
-            ("scripts/build.sh", "scripts/build.sh 2>&1 | tail -3", "build"),
-            ("python3 -m py_compile", "python3 -m py_compile a.py", "py-compile"),
-            ("python3 -m unittest", "python3 -m unittest tests.test_foo", "unittest-tests-test-foo"),
-            ("node --check", "node --check app/__shell/helpers.js", "node-check-helpers"),
-        ];
-        for (key, text, want) in cases {
-            assert_eq!(task_suggest_name(key, text), *want, "{}", text);
-        }
-    }
-
-    #[test]
-    fn duplicate_names_get_suffixes() {
-        let steps: Vec<TaskStep> = [
-            "make deploy -k",
-            "make deploy -v",
-            "make deploy -x",
-            "make deploy -y",
-        ]
-        .iter()
-        .map(|c| step(c, "s"))
-        .collect();
-        let r = task_candidates_core("/r", &steps);
-        let names: Vec<&str> = r.candidates[0]
-            .spellings
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect();
-        assert_eq!(
-            names,
-            vec![
-                "make-deploy",
-                "make-deploy-2",
-                "make-deploy-3",
-                "make-deploy-4"
-            ]
-        );
     }
 
     // issue-483-save-as-task: the comment block a save writes.
@@ -137389,7 +137048,7 @@ build:
         let doc = task_report_json("/r", &r, &runner, false, 7);
         assert_eq!(
             serde_json::to_string(&doc["candidates"][0]).unwrap(),
-            r#"{"agents":["claude"],"firstSeenMs":1000,"key":"cargo test","lastSeenMs":1000,"runs":3,"savedAs":["t"],"sessions":1,"spellings":[{"name":"cargo-test","now":"make t","runs":3,"text":"cargo test"}]}"#
+            r#"{"agents":["claude"],"firstSeenMs":1000,"key":"cargo test","lastSeenMs":1000,"runs":3,"savedAs":["t"],"sessions":1,"spellings":[{"now":"make t","runs":3,"text":"cargo test"}]}"#
         );
         assert_eq!(
             serde_json::to_string(&doc["runner"]).unwrap(),

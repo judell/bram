@@ -1260,9 +1260,8 @@ Tasks page counts both, so typing the body by hand shows.
    in the project's words, told apart from every other name by scope and
    effect, kebab-case. `rust-tests-all`, `rust-tests-module`, `rust-fmt`,
    `rust-fmt-check`. Not the tool alone (`cargo-test`), not too thin
-   (`test`), never a number. The host's placeholder is a hint; it never
-   survives. Name an argument for what it is (`M` for a module, `CITY` for a
-   city).
+   (`test`), never a number. Name an argument for what it is (`M` for a
+   module, `CITY` for a city).
 4. **Propose a Worklist item** `task-<name>` (the main job's name), `files:
    ["Makefile"]`, no `closesIssues`. Its draft shows the block you'd add,
    says why each spelling went where it did, and names any spelling left

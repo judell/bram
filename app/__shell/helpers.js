@@ -22659,6 +22659,14 @@ window.__bramStoryTell = (function () {
     // -- gate
     function onClick(t, rest) {
       var j = jsonTail(rest), tg = j.target || "";
+      // A plan with commits and starts goes out as one approval, with no gate
+      // button's line; its other plans press the buttons' own path.
+      if (tg === "gatebar-do-recommended" && j.commit && (j.start || j.resume)) {
+        var p = Ep("gate", t);
+        p.d.target = "plan"; p.deadline = t + 60000;
+        open.push(p);
+        return;
+      }
       if (j.op !== "act" || tg.indexOf("gatebar-") !== 0) return;
       // A click taken while the agent works is told when it is delivered, by
       // that delivery's own line; a cancelled one did nothing.
@@ -22707,7 +22715,7 @@ window.__bramStoryTell = (function () {
     function onCommit(t, rest) {
       var op = kv(rest, "op"), g = find("gate");
       if (op === "committed") {
-        if (g && (g.d.target === "commit" || g.d.target === "start-commit" || g.d.target === null)) {
+        if (g && (g.d.target === "commit" || g.d.target === "start-commit" || g.d.target === "plan" || g.d.target === null)) {
           g.d.sha = kv(rest, "sha"); g.deadline = t + 4000;
         } else {
           simple(t, "gate", "A commit landed (" + shaLink(kv(rest, "sha")) + "), but I saw no gate click for it.");
@@ -22732,16 +22740,16 @@ window.__bramStoryTell = (function () {
       } else if (tg === "drop") {
         s = "You clicked Drop on " + who + ".";
       } else {
-        var label = { start: "Start", commit: "Commit", "start-commit": "Start & commit" }[tg] || tg;
+        var label = { plan: "Do recommended", start: "Start", commit: "Commit", "start-commit": "Start & commit" }[tg] || tg;
         s = "You clicked " + label + " on " + who + ".";
-        if (tg === "commit" || tg === "start-commit") {
+        if (tg !== "start") {
           if (d.sha) {
             s += d.files ? " I staged " + plural(+d.files, "file") + " and committed " + shaLink(d.sha) + "." : " I committed " + shaLink(d.sha) + ".";
           } else if (flushNow < ep.deadline) {
             // Told before its deadline, by the flush at the end of the
             // window: the commit may still be on its way.
             s += " The commit hasn't landed yet.";
-          } else if (tg === "commit") {
+          } else if (tg !== "start-commit") {
             s += " I did not see a commit land within a minute.";
           } else {
             s += " No commit had landed " + dur(START_COMMIT_MS / 1000) + " later.";

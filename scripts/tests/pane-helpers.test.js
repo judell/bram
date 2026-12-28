@@ -456,6 +456,20 @@ test("a queued Commit is told once, when it is delivered", () => {
   assert.match(told[0], /^You clicked Commit on .*committed/);
 });
 
+test("a plan with commits and starts is told as the click it was", () => {
+  const w = loadHelpers();
+  const told = story(w, [
+    click(0, { target: "gatebar-do-recommended", drop: 0, commit: 1, start: 1, resume: 0 }),
+    [1, "auth-record", "op=write kind=approved ids=[a,b]"],
+    [40, "worklist-commit", "op=committed sha=abcdef1234"],
+    [300, "iframe", "subkind=other {}"],
+  ]);
+  same(told.length, 1);
+  assert.match(told[0], /^You clicked Do recommended on .*committed/);
+  // A plan of starts alone goes through Start, whose own line is told.
+  same(story(w, [click(0, { target: "gatebar-do-recommended", commit: 0, start: 1 }), [300, "iframe", "subkind=other {}"]]), []);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

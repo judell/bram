@@ -10862,7 +10862,8 @@ fn session_provider_label(provider: SessionProvider) -> &'static str {
 // The CLI Bram looks for on PATH, and the command a launch starts. For three
 // providers the wire label IS the binary; Antigravity's is `agy`, so probing
 // PATH with the label would report it missing and the launch ladder would fall
-// back to another agent (antigravity-provider-switch).
+// back to another agent (antigravity-provider-switch). `agy` updates itself, so
+// a behaviour change may arrive without a Bram release.
 fn provider_cli_name(provider: SessionProvider) -> &'static str {
     match provider {
         SessionProvider::Antigravity => "agy",
@@ -13379,7 +13380,7 @@ fn agent_status_emit_finished<R: tauri::Runtime>(
     elapsed_text: Option<String>,
     source: &str,
 ) -> bool {
-    if !should_emit_finished_status(pty_permission_menu_pending()) {
+    if pty_permission_menu_pending() {
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
@@ -14196,10 +14197,6 @@ fn should_clear_status_on_turn_activity_stop(
         .unwrap_or(false)
         && !menu_pending
         && !post_escape
-}
-
-fn should_emit_finished_status(menu_pending: bool) -> bool {
-    !menu_pending
 }
 
 fn should_suppress_codex_spinner_after_completion(
@@ -23593,9 +23590,7 @@ fn choose_startup_agent(app: AppHandle, provider: String) -> Result<(), String> 
 
 #[cfg(test)]
 mod startup_agent_pick_tests {
-    use super::{
-        provider_slot, session_evidence, startup_agent_pick, SessionProvider, StartupAgentPick,
-    };
+    use super::{session_evidence, startup_agent_pick, SessionProvider, StartupAgentPick};
 
     // Slots: Claude, Codex, OpenCode, Antigravity.
     const ALL_INSTALLED: [bool; 4] = [true, true, true, true];
@@ -23614,14 +23609,6 @@ mod startup_agent_pick_tests {
             startup_agent_pick(ALL_INSTALLED, session_evidence(claude_only, false)),
             StartupAgentPick::Evidence(SessionProvider::Claude)
         );
-    }
-
-    // Antigravity is now the fourth startup slot, after the established trio.
-    #[test]
-    fn antigravity_is_last_in_startup_slots() {
-        assert_eq!(provider_slot(SessionProvider::Antigravity), Some(3));
-        assert_eq!(provider_slot(SessionProvider::Claude), Some(0));
-        assert_eq!(provider_slot(SessionProvider::Opencode), Some(2));
     }
 
     #[test]
@@ -29535,14 +29522,7 @@ fn fallback_latest_session_id<R: tauri::Runtime>(
     provider: SessionProvider,
 ) -> Option<String> {
     match provider {
-        SessionProvider::Claude => latest_claude_session_path(app)
-            .ok()
-            .flatten()
-            .and_then(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from)),
-        SessionProvider::Codex => latest_codex_session_path(app)
-            .ok()
-            .flatten()
-            .and_then(|p| codex_session_meta(&p).ok().flatten().map(|(id, _)| id)),
+        SessionProvider::Claude | SessionProvider::Codex => live_session_id(app, provider),
         SessionProvider::Opencode => latest_opencode_session_path(app)
             .ok()
             .flatten()
@@ -31343,16 +31323,7 @@ fn shell_args_from_config(shell: Option<&ShellConfig>) -> String {
 }
 
 fn agent_launch_command(provider: &str) -> Option<&'static str> {
-    match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => Some("codex"),
-        "claude" | "claud" => Some("claude"),
-        "opencode" => Some("opencode"),
-        // Antigravity CLI 1.4.12 (docs/agent-specimens/antigravity/version.txt).
-        // It self-updates, so a behaviour change may arrive without a Bram
-        // release.
-        "antigravity" => Some("agy"),
-        _ => None,
-    }
+    SessionProvider::from_str(provider).map(provider_cli_name)
 }
 
 // A named fresh session must not be initialized by sending the requested name
@@ -36683,18 +36654,10 @@ fn validated_last_active_session<R: tauri::Runtime>(
 
 fn session_id_for_path(provider: SessionProvider, path: &Path) -> Option<String> {
     match provider {
-        SessionProvider::Claude => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::to_string),
         SessionProvider::Codex => codex_session_meta(path).ok().flatten().map(|(id, _)| id),
-        // An export is named for its session.
-        SessionProvider::Opencode => path
-            .file_stem()
-            .and_then(|stem| stem.to_str())
-            .map(str::to_string),
-        // No transcript paths for Antigravity until antigravity-sessions-browser.
-        SessionProvider::Antigravity => path
+        // OpenCode's and Antigravity's files are Bram's exports, named for the
+        // session like Claude's own.
+        SessionProvider::Claude | SessionProvider::Opencode | SessionProvider::Antigravity => path
             .file_stem()
             .and_then(|stem| stem.to_str())
             .map(str::to_string),
@@ -49005,14 +48968,7 @@ fn latest_session_path<R: tauri::Runtime>(
     let Some(provider) = hinted else {
         return Ok(None);
     };
-    let path = match provider {
-        SessionProvider::Claude => latest_claude_session_path(app)?,
-        SessionProvider::Codex => latest_codex_session_path(app)?,
-        SessionProvider::Opencode => current_opencode_session_path(app)?,
-        // No session files to compare against the agent hint yet.
-        SessionProvider::Antigravity => latest_session_path_for_provider(app, provider)?,
-    };
-    let Some(path) = path else {
+    let Some(path) = latest_session_path_for_provider(app, provider)? else {
         return Ok(None);
     };
     let Some(hint_mtime) = active_agent_hint_mtime(app) else {
@@ -49239,15 +49195,6 @@ fn one_line_json(value: &serde_json::Value, cap: usize) -> String {
     }
 }
 
-fn count_lines_bytes(s: &str) -> (usize, usize) {
-    let lines = if s.is_empty() {
-        0
-    } else {
-        s.lines().count().max(1)
-    };
-    (lines, s.len())
-}
-
 // Build a unified-diff string for a pending Edit/MultiEdit tool call so
 // the inline permission panel can render it via the existing `<DiffView>`
 // XMLUI component (same renderer the worklist item details use at
@@ -49337,7 +49284,7 @@ fn format_pending_tool_call(call: &PendingToolCall) -> String {
         "Write" => {
             let file_path = field("file_path");
             let content = field("content");
-            let (lines, bytes) = count_lines_bytes(content);
+            let (lines, bytes) = (content.lines().count(), content.len());
             if file_path.is_empty() {
                 format!("Write(<{} lines, {} bytes>)", lines, bytes)
             } else {
@@ -52988,21 +52935,6 @@ fn st_is_synthetic_codex_message(text: &str) -> bool {
     hits >= 2 || (hits >= 1 && compact.chars().count() > 700)
 }
 
-// Extract the inner text of the first <tag>…</tag> pair in a
-// task-notification envelope. Empty when the tag is absent.
-fn st_tag_value(text: &str, tag: &str) -> String {
-    let open = format!("<{}>", tag);
-    let close = format!("</{}>", tag);
-    let Some(start) = text.find(&open) else {
-        return String::new();
-    };
-    let after = &text[start + open.len()..];
-    let Some(end) = after.find(&close) else {
-        return String::new();
-    };
-    after[..end].trim().to_string()
-}
-
 // Task notifications (subagent completion reports) arrive in the session
 // JSONL as user-role records whose text is a <task-notification> envelope
 // (task-id = the subagent's agentId, tool-use-id = the dispatching
@@ -53219,7 +53151,7 @@ fn st_notification_turn(text_joined: &str) -> Option<serde_json::Value> {
         return None;
     }
     let tn = text_joined.trim_start();
-    let summary = st_tag_value(tn, "summary");
+    let summary = st_command_frame_value(tn, "summary").unwrap_or_default();
     let display = if summary.is_empty() {
         let stripped = tn
             .strip_prefix("[SYSTEM NOTIFICATION]")
@@ -53232,9 +53164,9 @@ fn st_notification_turn(text_joined: &str) -> Option<serde_json::Value> {
     Some(serde_json::json!({
         "role": "system",
         "notification": true,
-        "taskId": st_tag_value(tn, "task-id"),
-        "toolUseId": st_tag_value(tn, "tool-use-id"),
-        "status": st_tag_value(tn, "status"),
+        "taskId": st_command_frame_value(tn, "task-id").unwrap_or_default(),
+        "toolUseId": st_command_frame_value(tn, "tool-use-id").unwrap_or_default(),
+        "status": st_command_frame_value(tn, "status").unwrap_or_default(),
         "text": display,
         "entries": [ { "kind": "text", "text": display } ],
         "images": [],
@@ -86127,8 +86059,8 @@ impl IfEmpty for String {
 mod agent_status_tests {
     use super::{
         pty_chunk_has_codex_working_status, should_clear_status_on_turn_activity_stop,
-        should_emit_finished_status, should_set_codex_jsonl_working,
-        should_suppress_codex_spinner_after_completion, JsonlCompletionDecision,
+        should_set_codex_jsonl_working, should_suppress_codex_spinner_after_completion,
+        JsonlCompletionDecision,
     };
 
     #[test]
@@ -86166,12 +86098,6 @@ mod agent_status_tests {
             false,
             true
         ));
-    }
-
-    #[test]
-    fn menu_pending_suppresses_finished_status_emit() {
-        assert!(!should_emit_finished_status(true));
-        assert!(should_emit_finished_status(false));
     }
 
     #[test]

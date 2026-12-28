@@ -47891,7 +47891,12 @@ fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
         return;
     }
     let first_run = status["firstRun"].as_bool().unwrap_or(false);
-    let presence = ProviderPresence::detect();
+    let present = |p| agent_cli_installed(provider_cli_name(p));
+    let (codex_present, opencode_present, antigravity_present) = (
+        present(SessionProvider::Codex),
+        present(SessionProvider::Opencode),
+        present(SessionProvider::Antigravity),
+    );
     match run_enhance(app, false) {
         Ok(body) => {
             let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
@@ -47903,7 +47908,7 @@ fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
                 &format!(
                     "op=ran firstRun={} claudeNeeded={} codexNeeded={} opencodeNeeded={} antigravityNeeded={} codexPresent={} opencodePresent={} antigravityPresent={} wrote={} skipped={}",
                     first_run, claude_needs, codex_needs, opencode_needs, antigravity_needs,
-                    presence.codex, presence.opencode, presence.antigravity, wrote, skipped
+                    codex_present, opencode_present, antigravity_present, wrote, skipped
                 ),
             );
             if first_run && wrote > 0 {
@@ -68664,7 +68669,6 @@ const ENHANCE_CODEX_AGENTS_REL: &str = "AGENTS.md";
 const ENHANCE_CODEX_BUNDLE_REL: &str = "shell/codex-startup-instructions.md";
 const ENHANCE_SETTINGS_REL: &str = ".claude/settings.json";
 const ENHANCE_SETTINGS_LOCAL_REL: &str = ".claude/settings.local.json";
-const ENHANCE_CODEX_HOOK_INSTALL_REL: &str = ".bram/codex-worklist-guard.py";
 // opencode-worklist-guard: OpenCode's guard registration is a project plugin
 // it discovers on its own; the seeded copy is owned by its marker, as skills are.
 const ENHANCE_OPENCODE_PLUGIN_REL: &str = ".opencode/plugins/bram.js";
@@ -70806,7 +70810,6 @@ fn seed_reference_docs<R: tauri::Runtime>(
     app: &AppHandle<R>,
     proj: &Path,
     wrote: &mut Vec<String>,
-    skipped: &mut Vec<String>,
 ) -> Result<(), String> {
     let dir = proj.join(ENHANCE_REFERENCE_DIR_REL);
     let bundled = bundled_reference_names(app);
@@ -70823,7 +70826,7 @@ fn seed_reference_docs<R: tauri::Runtime>(
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {}", parent.display(), e))?;
         }
-        write_template_if_safe(&path, &bytes, true, wrote, skipped)?;
+        write_template_if_changed(&path, &bytes, wrote)?;
     }
     let on_disk: Vec<(String, Vec<u8>)> = std::fs::read_dir(&dir)
         .map(|rd| {
@@ -72185,15 +72188,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
 
-/// Write `new_content` to `path` only when safe to do so without trampling
-/// user-modified disk content. Returns `Ok(true)` if a write occurred,
-/// `Ok(false)` if skipped (either no-op or divergence preserved).
-///
-/// Semantics:
-///   - disk == new_content → no-op, returns Ok(false), neither list updated.
-///   - disk missing       → write, push to `wrote`, returns Ok(true).
-///   - disk differs && force → write, push to `wrote`, returns Ok(true).
-///   - disk differs && !force → preserve, push to `skipped`, returns Ok(false).
 // Ownership marker for Bram-bundled skills (bram-bundled-skills). A
 // .claude/skills/<name>/SKILL.md carrying this substring is Setup-managed
 // and safe to refresh from the app/skills/ bundle; without it the file is
@@ -72240,34 +72234,22 @@ fn bundled_skill_names<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<String> {
     v
 }
 
-fn write_template_if_safe(
+// Write `new_content` to `path` when the bytes differ, and record the write.
+fn write_template_if_changed(
     path: &Path,
     new_content: &[u8],
-    force: bool,
     wrote: &mut Vec<String>,
-    skipped: &mut Vec<String>,
-) -> Result<bool, String> {
+) -> Result<(), String> {
     match std::fs::read(path) {
-        Ok(existing) if existing == new_content => Ok(false),
-        Ok(_) => {
-            if force {
-                std::fs::write(path, new_content)
-                    .map_err(|e| format!("write {}: {}", path.display(), e))?;
-                wrote.push(path.display().to_string());
-                Ok(true)
-            } else {
-                skipped.push(path.display().to_string());
-                Ok(false)
-            }
+        Ok(existing) if existing == new_content => return Ok(()),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            return Err(format!("read {}: {}", path.display(), e));
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::write(path, new_content)
-                .map_err(|e2| format!("write {}: {}", path.display(), e2))?;
-            wrote.push(path.display().to_string());
-            Ok(true)
-        }
-        Err(e) => Err(format!("read {}: {}", path.display(), e)),
+        _ => {}
     }
+    std::fs::write(path, new_content).map_err(|e| format!("write {}: {}", path.display(), e))?;
+    wrote.push(path.display().to_string());
+    Ok(())
 }
 
 // issue-294: Setup pointed at the user's home directory scaffolds
@@ -73407,14 +73389,14 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         // Always write in non-source repos — the sidecar is a whole-file
         // Setup-managed bundle with no user-edit story, and conventions.md
         // changes ship every release. Issue #173.
-        write_template_if_safe(&sidecar_path, &conventions, true, &mut wrote, &mut skipped)?;
+        write_template_if_changed(&sidecar_path, &conventions, &mut wrote)?;
         // Migration: remove the legacy sidecar so the project doesn't end
         // up with two convention files. NotFound is fine (legacy install
         // wasn't there, or already migrated).
         let legacy_sidecar = proj.join(ENHANCE_SIDECAR_LEGACY_REL);
         let _ = std::fs::remove_file(&legacy_sidecar);
         // The core's when-to-read pointers resolve here.
-        seed_reference_docs(app, &proj, &mut wrote, &mut skipped)?;
+        seed_reference_docs(app, &proj, &mut wrote)?;
     }
 
     // Bram-bundled skills (bram-bundled-skills): seed each app/skills/<name>/
@@ -73574,22 +73556,18 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // Codex user-global hook install. Runs unconditionally (incl. source repo)
     // because the install is keyed to $HOME, not the project.
     // setup-skips-absent-provider-cli: only where Codex is installed (#513).
-    let presence = ProviderPresence::detect();
     let codex_config_exists = home_dir()
         .map(|h| h.join(ENHANCE_CODEX_CONFIG_REL).exists())
         .unwrap_or(false);
-    let mut codex_hook_install: Option<CodexHookInstall> = None;
     if codex_home_gate(
-        codex_home_wanted(presence.codex, current_provider(app), codex_config_exists),
+        codex_home_wanted(
+            agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
+            current_provider(app),
+            codex_config_exists,
+        ),
         &mut skipped,
     ) {
-        let codex_hook_install = codex_hook_install.insert(install_codex_worklist_guard(app)?);
-        for path in &codex_hook_install.wrote {
-            wrote.push(path.clone());
-        }
-        for path in &codex_hook_install.skipped {
-            skipped.push(path.clone());
-        }
+        install_codex_worklist_guard(&mut wrote, &mut skipped)?;
         // Developer-instructions install — top-level config.toml scalar carrying
         // the gate prose. Replaced the per-turn UserPromptSubmit injection after
         // verifying developer-role context is salient enough on its own.
@@ -73680,17 +73658,10 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // running agent session predates the instructions. Pane state alone
     // forgot it on every reload.
     record_last_setup(&wrote, "run");
-    // Skipped Codex (absent): the hook was not installed, no paths to name.
-    let codex_hook_installed = codex_hook_install.as_ref().map_or(false, |c| c.installed);
     let body = serde_json::json!({
         "enhanced": true,
-        "isSourceRepo": is_source_repo,
         "wrote": wrote,
         "divergedSkipped": skipped,
-        "codexHookInstalled": codex_hook_installed,
-        "codexHookScriptPath": codex_hook_install.as_ref().map(|c| c.script_path.as_str()).unwrap_or(""),
-        "codexConfigPath": codex_hook_install.as_ref().map(|c| c.config_path.as_str()).unwrap_or(""),
-        "codexHookNeedsTrust": codex_hook_installed,
     });
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
@@ -73855,20 +73826,12 @@ fn apply_self_ignore<R: tauri::Runtime>(
 // is pure and the install it guards is never called.
 #[cfg(test)]
 mod absent_provider_gate_tests {
-    use super::{
-        codex_home_gate, codex_home_wanted, provider_needs_setup_for, ProviderPresence,
-        SessionProvider,
-    };
+    use super::{codex_home_gate, codex_home_wanted, provider_needs_setup_for, SessionProvider};
 
     #[test]
     fn absent_codex_skips_the_home_config_and_names_it() {
-        let presence = ProviderPresence {
-            codex: false,
-            opencode: false,
-            antigravity: false,
-        };
         let mut skipped = Vec::new();
-        let wanted = codex_home_wanted(presence.codex, None, false);
+        let wanted = codex_home_wanted(false, None, false);
         assert!(!codex_home_gate(wanted, &mut skipped));
         assert_eq!(skipped, vec!["codex: not installed".to_string()]);
     }
@@ -74152,27 +74115,6 @@ mod self_ignore_tests {
                 "error"
             ]
         );
-    }
-}
-
-// setup-skips-absent-provider-cli: which provider CLIs this machine has, by
-// the launcher's own probe (agent_cli_on_path, the resolver the startup
-// switch uses), so Setup and the launcher agree. Claude is never gated.
-// Injectable: tests build the struct, so they don't depend on this PATH.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct ProviderPresence {
-    codex: bool,
-    opencode: bool,
-    antigravity: bool,
-}
-
-impl ProviderPresence {
-    fn detect() -> Self {
-        Self {
-            codex: agent_cli_installed(provider_cli_name(SessionProvider::Codex)),
-            opencode: agent_cli_installed(provider_cli_name(SessionProvider::Opencode)),
-            antigravity: agent_cli_installed(provider_cli_name(SessionProvider::Antigravity)),
-        }
     }
 }
 
@@ -75466,23 +75408,12 @@ fn remove_legacy_codex_trust_ack() {
     }
 }
 
-struct CodexHookInstall {
-    installed: bool,
-    script_path: String,
-    config_path: String,
-    wrote: Vec<String>,
-    skipped: Vec<String>,
-}
-
-fn install_codex_worklist_guard<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> Result<CodexHookInstall, String> {
+fn install_codex_worklist_guard(
+    wrote: &mut Vec<String>,
+    skipped: &mut Vec<String>,
+) -> Result<(), String> {
     let home = home_dir().ok_or("no HOME or USERPROFILE")?;
-    let _ = app; // signature kept generic with its callers
-    let script_path = home.join(ENHANCE_CODEX_HOOK_INSTALL_REL);
     let config_path = home.join(ENHANCE_CODEX_CONFIG_REL);
-    let mut wrote: Vec<String> = Vec::new();
-    let mut skipped: Vec<String> = Vec::new();
 
     // retire-python-hooks-rust-only: no Python scripts are installed to
     // ~/.bram; the config block references only the bram-guard link.
@@ -75561,21 +75492,9 @@ fn install_codex_worklist_guard<R: tauri::Runtime>(
     // timeout, command shape) land on existing installs. The strip-and-insert
     // merge above already preserves user-authored TOML outside the marker
     // block. Issue #174.
-    write_template_if_safe(
-        &config_path,
-        new_content.as_bytes(),
-        true,
-        &mut wrote,
-        &mut skipped,
-    )?;
+    write_template_if_changed(&config_path, new_content.as_bytes(), wrote)?;
 
-    Ok(CodexHookInstall {
-        installed: true,
-        script_path: script_path.display().to_string(),
-        config_path: config_path.display().to_string(),
-        wrote,
-        skipped,
-    })
+    Ok(())
 }
 
 fn install_codex_developer_instructions() -> Result<(), String> {

@@ -142,34 +142,10 @@
         onClick="window.__bramAskSequence(gateSel.value)" />
     </Theme>
   </VStack>
-  <!-- remove-last-session-switch-offer (Jon, 2026-11-25: "has not proven
-       useful, is confusing, yank for now"): the "Last worked on in another
-       session … Switch there" line was here; see git history. -->
-  <!-- gate-remove-commit-share-radio: the commit-time "One commit / A commit
-       each" radio is gone. For disjoint selections it changed nothing (the
-       payload was identical, one worklist-commit, one commit), one approval
-       can't yield N commits anyway (#272), and its only live effect was the
-       by-hand hunk separation #273 froze. Commit on N ticked items
-       makes one commit; __bramStartConsequence says so, and separate commits
-       are the serial path: commit one at a time. -->
-  <!-- `when` carries the full expression rather than a same-element var:
-       a `var.` declared on an element scopes to its CHILDREN, so a `when`
-       on that element referencing it fails silently and the control never
-       renders (caught live, first render after the move). -->
-  <!-- gate-withholds-futile-joint-commit-offer: a stale one-at-a-time
-       choice from an earlier selection must not silently narrow a new one
-       — the field case was precisely a default taken unread. Reset on any
-       selection change; the setter/reset helpers return the value so the
-       handlers stay single-call. -->
+  <!-- A selection change cancels a queued gate click. -->
   <ChangeListener
     listenTo="{(gateSel.value || []).join(',')}"
-    onDidChange="window.__bramW2ResetStartMode()" />
-  <!-- gate-withholds-futile-joint-commit-offer, commit side: Commit is still
-       withheld when a still-begun same-click partner is unselected (the host
-       would refuse it), but the "Committable
-       together with … — select both." line that explained it is gone (Jon,
-       2026-11-08: "we can lose this verbiage now"); What's my next move? and
-       its plan answer what to tick. -->
+    onDidChange="window.__bramGateSelectionChanged()" />
   <!-- issue-425-retire-replay (Codex review): what Commit takes for two or
        more ticked items. Each row's "Will commit" assumes that item commits
        alone; together they can route differently (both owners of a file
@@ -653,15 +629,6 @@
       size="xs"
       tooltip="Also includes other edits"
       onClick="gateOutsideDialog.open(window.__bramOutsideEditsExplain(gateTake.value, gateSel.value, gateWorklist.value))" />
-    <!-- switch-to-transcript-on-action: Refine retired. It was never an
-         authorization — the other gate buttons write auth records; Refine
-         wrote none, it was conversation squatting among the signatures from
-         the era when the gate row was the only item-addressed surface. The
-         composer is that surface now: Enter with a selection sends the same
-         iterate fan-out Refine sent (__bramComposerEnterSubmit →
-         __bramWorklist2BatchIterate — one mechanism, same wire payload,
-         guards and host untouched). The gate row is pure lifecycle:
-         Start / Start & commit / Commit / Drop. -->
     <Tooltip>
       <property name="tooltipTemplate">
         <Markdown maxWidth="44ch" content="{window.__bramGateScopeTooltip(gateSel.value, 'drop', null, gateClaim.value)}" />

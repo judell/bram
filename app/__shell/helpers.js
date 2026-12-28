@@ -2421,15 +2421,6 @@ function __bramWriteSS(key, value) {
   } catch (e) {}
 }
 
-// Worklist "message agent" persistence + lifecycle shims. Counterparts
-// for the xs delegators in Globals.xs (audit step 3, 2026-06-14).
-// Each is invoked through bare-name `restoreWorklistDraft(...)` from
-// xmlui markup or other xs code, which resolves to the xs delegator,
-// which routes here. The cost saving is per-call body collapse: each
-// of these used to run through processStatementQueueAsync's 3-await
-// loop for every statement in the body; now the entire body runs as
-// one plain-JS function call (one xs statement total).
-
 // localStorage is one store shared by every Bram window (one app, one
 // WebKit store), so a persisted key that belongs to a project must carry
 // the project in its name (docs/developing-bram.md, "Scope persisted keys
@@ -2743,7 +2734,7 @@ window.__bramFlushMessageAgentPerf = function (reason) {
 
 // The Footer composer and WorklistGateBar are isolated sibling components.
 // A plain window mirror lets the gate read the text at click time, but it does
-// not give XMLUI a reactive dependency for the Refine button's enabled state.
+// not give XMLUI a reactive dependency (the gate's close-contradiction row).
 // Publish the mirror through a PushSource, so each keystroke invalidates only
 // the gate bar rather than widening the composer's hot render boundary.
 window.__bramMessageAgentText = String(window.__bramMessageAgentText || "");
@@ -2823,12 +2814,8 @@ window.__bramMessageAgentInputChanged = function (text) {
 
 // switch-to-transcript-on-action: the placeholder IS the addressee label
 // (Jon: "No extra line. We need to reuse the placeholder that we already
-// have."). Claim-aware per the item draft's resolution 1 — work in flight
-// outranks the tab, because the auto-switch relocates the user as a side
-// effect of acting and must not silently re-address their next message.
-// Signal only: authorization behavior is unchanged until this model
-// survives a drive. Args are the caller's reactive deps; each falls back
-// to the window read for any legacy caller.
+// have."). Args are the caller's reactive deps; each falls back to the window
+// read for any legacy caller.
 // No claim-aware branch here, deliberately (Jon, 2026-09-07): a placeholder
 // that turns into a status message conflates teaching with reporting — the
 // combined footer context line (__bramFooterContextLine) carries in-flight
@@ -2860,12 +2847,12 @@ window.__bramComposerPlaceholderHint = function (pathname, sel) {
   // the Feedback button retired same day — with a selection, Enter and the
   // gate buttons all send feedback, so the placeholder carries the
   // teaching): with a selection the composer IS a feedback box everywhere;
-  // the Worklist wording names the buttons, since there they are. Chat is
-  // the per-message escape. Idle, it chats.
+  // the Worklist wording names the buttons, since there they are. Idle, it
+  // chats.
   if (selection.length > 0) {
-    // Refine retired (same item, later round): Enter IS the feedback-only
-    // verb now, and the gate buttons are pure lifecycle — each sends this
-    // message along WITH its action. The wording teaches that split.
+    // Enter IS the feedback-only verb, and the gate buttons are pure lifecycle
+    // — each sends this message along WITH its action. The wording teaches that
+    // split.
     if (onWorklist) {
       return "Enter sends it" + direct + "; the buttons above send it with their action. Shift+Enter newline, Ctrl-V/Cmd-V paste screenshot.";
     }
@@ -2874,10 +2861,8 @@ window.__bramComposerPlaceholderHint = function (pathname, sel) {
   return "Enter sends" + direct + ", Shift+Enter newline, Ctrl-V/Cmd-V paste screenshot.";
 };
 // switch-to-transcript-on-action: Feedback as a first-class verb. The
-// composer's Feedback path is the gate's Refine in composer clothing — the
-// same fan-out machinery (__bramWorklist2BatchIterate), the same staged-image
-// markers, the same post-send transcript switch — so "message the items" is
-// one mechanism whichever surface invokes it.
+// composer's Feedback path fans out through __bramWorklist2BatchIterate, with
+// staged-image markers and the post-send transcript switch.
 window.__bramSubmitFeedbackForSelection = function (box) {
   if (window.__bramVoiceRepairWait("message-agent", function () {
     window.__bramSubmitFeedbackForSelection(box);
@@ -2892,10 +2877,9 @@ window.__bramSubmitFeedbackForSelection = function (box) {
   window.__bramWorklist2BatchIterate(sel, body);
   // The selection deliberately SURVIVES a feedback send (Jon's repro,
   // 2026-09-07: send → auto-switch → return → "found it unselected").
-  // Clearing was inherited from gate-Refine, but clearing fits LIFECYCLE
-  // actions, whose selection is consumed by the stage change; feedback is a
-  // conversation, and conversations continue — the next Enter addresses the
-  // same set, and the footer context line keeps naming it.
+  // Clearing fits LIFECYCLE actions, whose selection is consumed by the stage
+  // change; feedback is a conversation, and conversations continue — the next
+  // Enter addresses the same set, and the footer context line keeps naming it.
   window.__bramClearComposer();
   try { if (box && typeof box.setValue === "function") box.setValue(""); } catch (e) {}
   window.__bramGateGoTranscript();
@@ -2903,8 +2887,7 @@ window.__bramSubmitFeedbackForSelection = function (box) {
 };
 
 // Enter routes by selection (spec cases 1 / 2A / 2B): a live selection makes
-// Enter send feedback about it; idle, Enter chats. The Chat button bypasses
-// this router and always chats — the per-message escape the placeholder names.
+// Enter send feedback about it; idle, Enter chats.
 // composer-addressee-line: Enter follows the addressee in the placeholder.
 // With items ticked it sends feedback to them. Two misroutes on 2026-10-06
 // (a chat message sent with an item ticked, the sender unsure where it
@@ -5085,15 +5068,6 @@ window.__bramDelegatedReleaseKept = function (sel) {
   return [];
 };
 
-// strip-label-tense-for-applied-items: the Worklist2 summary strip's
-// four-state priority, as one pure function so the binding stays a single
-// call. (1) A live claim covering the item reports the claim verb — the
-// HOST's record of a decision being carried out, never an inference about
-// agent activity. (2) Changes on disk report the activity strip. (3) A
-// quiet proposed item reads "no changes yet". (4) A quiet applied item
-// says NOTHING — badge alone (the just-committed drain window and the
-// stale applied-with-no-work shape alike): badge and message appear
-// together or neither appears.
 // Split an item's CHANGED paths into the ones only it claims and the ones
 // another BEGUN item claims too.
 //
@@ -5105,10 +5079,10 @@ window.__bramDelegatedReleaseKept = function (sel) {
 // to create -- did not exist. Every one of those lines was another item's edit
 // to a shared Worklist.xmlui, and the row read as work in progress.
 //
-// Authorship is not recoverable -- nothing records which item wrote which
-// hunk. But EXCLUSIVITY is: a changed path no other begun item claims cannot
-// be anyone else's, so its numbers are safely this item's. That is the half
-// worth reporting, and the rest is reported as shared rather than as owned.
+// Without the membership partition (below), EXCLUSIVITY is what's known: a
+// changed path no other begun item claims cannot be anyone else's, so its
+// numbers are safely this item's, and the rest is reported as shared rather
+// than as owned.
 // Un-begun sharers are ignored: an item that has never been approved has not
 // run, so it cannot have contributed.
 //
@@ -5318,11 +5292,6 @@ window.__bramWorklist2StripTooltipBase = function (item, claim, items) {
 // message" — was wrong for exactly this case. Iterate sends a message to an
 // agent that still cannot touch the files; the message lands and the guard
 // still denies the edit.
-//
-// So: an item needs starting when nothing currently authorizes it. That covers
-// the never-started item (no stamp, no record) and the displaced one (stamp,
-// no record) with the same test, and it stays false while an authorization or
-// a live claim exists, so Start cannot re-fire under a running turn.
 window.__bramItemNeedsStart = function (item, claim) {
   if (!item) return false;
   if ((item.status || "proposed") === "applied") return false;
@@ -5375,27 +5344,6 @@ window.__bramSelectionAllNeedStart = function (items, sel, claim) {
   });
 };
 
-// Can every ticked item be committed right now?
-//
-// The gate verb read raw `status`, so an item carrying finished work on disk
-// was offered Start -- a step already taken -- and never Commit. Live
-// 2026-08-22: a row showing changes on disk sat beside a Start button, and the
-// reading from the chair was flat -- "we are obviously started, i can commit".
-//
-// `applied` is not the only committable state. What makes an item committable
-// is having work of its own on disk, and a begun `proposed` item with
-// EXCLUSIVE changes has exactly that. Exclusivity is load-bearing: an item
-// whose every changed path is shared must NOT offer Commit, because committing
-// it would land a neighbour's work under its name.
-//
-// No host change was needed -- `gate: "apply-and-commit"` sets `commit_too`,
-// which is what lets worklist_commit_files_for_ids accept `proposed`
-// (allow_proposed). This widens WHEN the pane offers it, not what the host
-// permits. (The worklist.oneClickApproveCommit gate that once conditioned
-// this was retired in the 0.5.3 run.)
-//
-// This predicate is also what the stage icon and the strip key on, so all
-// three surfaces agree by construction rather than by coincidence.
 // unowned-lines-postmortem-fixes: what a whole-file commit of `item` would
 // take that membership credits to no item. Only paths with no begun claimant
 // outside the selection, since the gate refuses a commit of such a path until
@@ -5489,6 +5437,15 @@ window.__bramGateCommitTooltip = function (sel, branch, items, claim, ctx) {
   return scope;
 };
 
+// Can every ticked item be committed right now?
+//
+// Raw `status` is the wrong test: an item carrying finished work on disk was
+// offered Start -- a step already taken -- and never Commit (2026-08-22: "we
+// are obviously started, i can commit"). What makes an item committable is
+// having work of its own on disk, and a begun `proposed` item can have that:
+// `gate: "apply-and-commit"` sets `commit_too`, which is what lets
+// worklist_commit_files_for_ids accept `proposed` (allow_proposed). This
+// widens WHEN the pane offers Commit, not what the host permits.
 window.__bramSelectionAllCommittable = function (items, sel, claim) {
   var chosen = sel || [];
   if (!chosen.length) return false;
@@ -5504,12 +5461,8 @@ window.__bramSelectionAllCommittable = function (items, sel, claim) {
   }
   for (var i = 0; i < picked.length; i++) {
     var it = picked[i];
-    // #336: no `applied` short-circuit. Exclusivity is what makes the Commit
-    // offer safe, and it must cover every committable population -- the old
-    // short-circuit guarded the newer begun-`proposed` items while leaving
-    // the historical `applied` ones unguarded, so two entangled applied
-    // items were both offered a button that would land one item's work
-    // under the other's id. Begun-ness is trivially true for applied items.
+    // #336: no `applied` short-circuit; every committable population gets the
+    // same checks. Begun-ness is trivially true for applied items.
     if (!window.__bramWorklist2Begun(it, claim)) return false;
     // A file another started item also changes is not a reason to withhold
     // here: commitDependsOn (read by __bramSelectionJointMissing above) holds
@@ -5887,12 +5840,6 @@ window.__bramSetDiffScope = function (scopeKeys, itemId, path, value) {
   return window.__bramMapSet(scopeKeys, window.__bramDiffExpansionKey(itemId, path), value);
 };
 
-// will-commit-matches-the-button: the CHANGES cell for a file row. On an
-// entangled path the row leads with the item's own take — the number that
-// actually sums to the "Will commit" header — with the file total as
-// context ("+170 −1 of +404 −18"). On exclusive paths take == total and
-// the cell reads as it always did. Extracted from an inline markup
-// expression per the single-call handler rule.
 // issue-438: an item's declared files that exist on disk but that git ignores
 // (the host's `changedFiles` status "ignored"). Without this the row read
 // "nothing to do" and a withheld Commit said "nothing on disk", true for git
@@ -6321,11 +6268,6 @@ window.__bramWorklist2StripBase = function (item, claim, items, attribution, age
         (cs.total || 0) > changedCount
           ? " · " + changedCount + " of " + (cs.total || 0) + " files so far"
           : "";
-      // issue-273 postscript: the "(N unattributed)" flag was withdrawn the
-      // evening it shipped — three renders, three different wrong numbers
-      // (74,978 → 329 → 427), each a different accounting defect in the
-      // replay-based residue. The host no longer serves unattributedResidue;
-      // the redesign is the drawing-board item.
       // The one committable branch: here (and only here) the close reads as
       // the claim it is — the gate is about to offer the tick.
       return withCloses(
@@ -6852,17 +6794,6 @@ window.__bramSelectionJointMissing = function (items, sel, claim) {
   return missing;
 };
 
-// The choice state. Defaults to "one" — the SAFE, non-foreclosing option —
-// because no-preselection proved unenforceable on first field contact
-// (start-choice-safe-default-commit-language, 2026-09-08 synth: RadioGroup
-// auto-selects its first Option, so the together choice arrived preselected
-// and armed — the foreclosing default, taken unread, the exact failure the
-// radio exists to prevent). With the safe default, choosing the combined
-// commit is the deliberate act, and no withhold-until-choice machinery is
-// needed. The setter returns its value so the markup's onDidChange stays a
-// single call that also assigns the gate bar's reactive var; reset fires on
-// selection change so a stale combined-commit choice from an earlier
-// selection cannot silently foreclose a new one.
 // first-run-lands-on-transcript: decide the one-shot first-run redirect.
 // The repo-startup greeting lives in the Transcript projection; a new
 // repo's pane lands on the empty Worklist, so the introduction goes unseen
@@ -6906,11 +6837,9 @@ window.__bramUpdateLandingAway = function (info, dismissedVersion, pathname) {
   return away;
 };
 
-// issue-404-serial-gate-bar-first-cut: the start-time mode is gone; this
-// reset survives only for its selection-change duty below.
-window.__bramW2ResetStartMode = function () {
-  if (window.__bramGateQueueClear) window.__bramGateQueueClear("selection-changed");
-  return "together";
+// The gate bar's selection changed: drop a queued gate click.
+window.__bramGateSelectionChanged = function () {
+  window.__bramGateQueueClear("selection-changed");
 };
 
 // separate-authorization-from-claim: one click, two meanings. On a fresh item
@@ -7133,11 +7062,7 @@ window.__bramStartConsequence = function (items, sel, claim) {
   // whats-my-sequence-button).
   if (begun.length && unbegun.length) return "";
 
-  // All unbegun: nothing to say. issue-504-one-started-item-per-file: unstarted
-  // items that share a file can no longer be started together (the gate
-  // refuses, and the shared-files line names the file and the way out), so the
-  // old "started together, they'll be committed together" consequence from
-  // issue-404-serial-gate-bar-first-cut has no case left.
+  // All unbegun: nothing to say.
   if (!begun.length) return "";
 
   // All begun. gate-note-planned-overlap-is-not-a-change: the one thing
@@ -7147,14 +7072,6 @@ window.__bramStartConsequence = function (items, sel, claim) {
   // (2026-09-24: two items whose work lived in worktrees, clean checkout)
   // into "entangled in a shared file ... ask the agent to separate their
   // edits".
-  //
-  // The entangled/withheld copy that followed is gone. Since #327,
-  // __bramSelectionAllCommittable offers Commit whenever each item has
-  // changes of its own, exclusive OR shared, so that copy -- computed
-  // without selection context -- told users Commit was withheld while the
-  // button was lit; and its advice was the hunk separation #273 froze. A
-  // selection missing a joint partner is refused by
-  // __bramSelectionJointMissing, which has its own gate note.
   var empty = [];
   for (var b = 0; b < begun.length; b++) {
     var itb = byId[begun[b]];
@@ -7219,8 +7136,7 @@ window.__bramStartConsequence = function (items, sel, claim) {
 // (xmlui.org/docs/managed-react/managed-lifecycle-vocabulary). The handler was
 // two statements plus an inline Object.assign, which the engine classified as
 // async -- so `__bramSetTranscriptMounted(false)` never ran, leaving the
-// mounted flag true from another tab. helpers.js:6870 already carries a
-// route-check workaround for exactly that consequence.
+// mounted flag true from another tab.
 //
 // NOT moved to `onBeforeDispose`, which the engine's own error message
 // recommends: that hook is exposed only by container components (App, Page,
@@ -7413,9 +7329,7 @@ window.__bramOverlapIndex = function (items, claim) {
   return out;
 };
 
-// Board header. `across all N items` when a file is claimed by everyone:
-// universality is the useful collapsed fact, and it is what the clique
-// degenerates to.
+// Board header.
 window.__bramOverlapHeaderLine = function (items, claim) {
   var list = items || [];
   var index = window.__bramOverlapChangedIndex(list, claim);
@@ -9143,21 +9057,6 @@ function __bramBuildCloseIssueLines(state) {
     });
   });
 })();
-// Plain-JS wrappers for the agent-menu pty-menu-changed and
-// turn-state-changed subscriber callbacks. XMLUI's expression engine runs subscriber
-// arrow-function bodies through processStatementQueueAsync
-// (xmlui/src/components-core/script-runner/process-statement-async.ts:115-166),
-// which `await`s three times per statement — onStatementStarted,
-// processStatementAsync, onStatementCompleted. Under iframe load
-// each await is a microtask boundary that yields to the event
-// loop, queueing the body behind pending macrotasks (DataSource
-// polls, ChangeListener fires, JSONL broadcasts). End-to-end:
-// 2-3 s between subscriber-fired (callback wrapper returns in 0 ms)
-// and listener-fired (the iframeTrace inside setAgentMenuFromEvent
-// actually emits). Collapsing the body to one window function call
-// keeps applyAgentMenu, agentMenuTraceFields, iframeTrace, and the
-// menu-pending mirror all on the synchronous JS side so the entire
-// chain is one XMLUI statement instead of N.
 // Native plain-JS AgentMenu state + handlers. The state lives on window, so
 // JS can write it without going through XMLUI's expression engine.
 //
@@ -10375,9 +10274,6 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
 // recompute still cannot depend on another's internal ordering (the same
 // rationale as FooterAgentStatus.xmlui's PushSource split). What is shared is
 // the code that BUILDS a bridge, never anything two bridges hold at runtime.
-// #270 originally asked for one consolidated bridge, which would have reverted
-// that isolation; the issue carries a correction and this is the corrected
-// shape.
 //
 // The suspicious-silence bridge above is deliberately NOT built on this. It
 // carries machinery the other two have no analogue for -- reopening the
@@ -11532,19 +11428,16 @@ window.__bramCopyLocalLinkPreviewPlainLink = function (preview, toastApi) {
 // file-preview-folds-details: <details> / <summary> (README's collapsible
 // sections) fold in the preview the way they do in the issue view
 // (issue-view-details-summary-folds): window.__bramDetailsToMarkdown turns
-// them into `> [!DETAILS] summary` blockquote folds, outside fenced code. This
-// partly reverses files-preview-details-summary, which flattened them to an
-// open bold heading: the "no stray tags" outcome still holds, but sections
-// now fold instead of opening. The preview keeps allowHtml="false": file
-// contents are data
+// them into `> [!DETAILS] summary` blockquote folds, outside fenced code. The
+// preview keeps allowHtml="false": file contents are data
 // (https://www.xmlui.org/docs/reference/components/Markdown#allowhtml).
-// files-preview-links-and-images: the README's demo poster
-// (<a href><img alt src></a>) printed as raw tags too (Jon, 2026-11-10:
-// "different prob now"). Outside inline code, <a href="X">inner</a> becomes
-// [label](X), its label the inner text with any <img> reduced to its alt;
-// a remaining <img alt="A"> becomes *[image: A]* (dropped with no alt). The
-// image isn't rendered: its src is repo-relative and the pane can't load it.
-// Other tags stay literal, as allowHtml="false" intends.
+// files-preview-links-and-images: the README's demo poster (<a href><img alt
+// src></a>) printed as raw tags too (Jon, 2026-11-10: "different prob now").
+// Outside inline code, <a href="X">inner</a> becomes [label](X), its label the
+// inner text with any <img> reduced to its alt; a remaining <img alt="A">
+// becomes *[image: A]* (dropped with no alt). The image isn't rendered: its src
+// is repo-relative and the pane can't load it. Other tags stay literal, as
+// allowHtml="false" intends.
 function __bramPreviewImgAlt(tag) {
   var m = String(tag).match(/\balt\s*=\s*(?:"([^"]*)"|'([^']*)')/i);
   return m ? (m[1] != null ? m[1] : m[2]).trim() : "";
@@ -12002,11 +11895,6 @@ window.bramSubscribeAgentMenu = (function () {
     return factory;
   };
 })();
-
-// (issue-214 candidate #5: the shared raw-JSONL cache, its startup
-// gating, and bramSubscribeLatestJsonl were retired here — no consumer
-// remained. talk-session-changed is now a slim change-signal tick; see
-// startBramLatestJsonlPush below.)
 
 // --- Projected turns (single host projection; docs/turn-transport-redesign.md)
 // Turn-display surfaces bound to the LIVE session consume /__turns through
@@ -13257,8 +13145,8 @@ window.__bramRefetchProjectedTurns = function (reason, forceFull) {
   }, delayMs);
 };
 
-// External subscribe factory for projected turns. Same memoized-singleton
-// shape as bramSubscribeLatestJsonl above.
+// External subscribe factory for projected turns: memoized, so every caller
+// gets one identity.
 window.bramSubscribeProjectedTurns = (function () {
   var factory;
   return function () {
@@ -14217,13 +14105,11 @@ function __bramTranscriptScroller() {
 
 // Ground truth for "did I land at the bottom", independent of any scroller.
 //
-// Three times tonight a scroller-gap reading said landed while the operator was
-// looking at a screen that said otherwise. The last of those exposed why: every
-// reading resolved `scoped-ancestor`, meaning the transcript List is not itself
-// scrollable and the measurement walks up to the page/main scroller. That
-// scroller can legitimately be at its end while the virtualized List has not
-// extended to its final row — two different questions, and only one of them is
-// the user's.
+// A scroller-gap reading can say landed while the screen says otherwise: when
+// it resolves `scoped-ancestor`, the transcript List is not itself scrollable
+// and the measurement walks up to the page/main scroller. That scroller can
+// legitimately be at its end while the virtualized List has not extended to its
+// final row — two different questions, and only one of them is the user's.
 //
 // So measure the thing the user actually cares about: is the final event's row
 // rendered, and is its bottom edge above the fold? `lastRowBottom` is relative
@@ -14421,24 +14307,11 @@ window.__bramBottomJumpRetry = function (listRef, cause, agentId, total) {
   setTimeout(step, 50);
 };
 
-// (98b9f84's __bramStreamSwitchJump lived here and is retired: its premise
-// — that the Transcript instance survives a chip switch and only `data`
-// swaps — was wrong. The switch REMOUNTS the component, so the ChangeListener
-// it served never fired (zero cause=stream-switch traces, ever). The
-// stream-switch landing now rides the mount decision: __bramMountFollow,
-// keyed by the stream that saved the return state.)
-
 // Did a bottom-promise actually land?
 //
-// This check was inert from the day it was written: it read
-// `window.__bramVisibleRange.atBottom`, and NOTHING populates that field while
-// the transcript is mounted. `atBottom` does not exist anywhere in xmlui — the
-// List's visibleRangeDidChange payload carries startIndex/endIndex only, and
-// Transcript's onCleanup is the one writer, at unmount, for the restore path.
-// `undefined !== false` is true, so `landed` was unconditionally true and
-// `op=violation` was unreachable. Six fixes to the follow contract were
-// evaluated against it, including a soak reported as "1,056 bottom-promises,
-// zero violations" (2026-08-18: that soak measured nothing).
+// Never read `window.__bramVisibleRange.atBottom` for this: nothing populates
+// it while the transcript is mounted (the List's visibleRangeDidChange payload
+// carries startIndex/endIndex only; __bramTranscriptUnmount is the one writer).
 //
 // Measure two granularities, because they fail differently and the divergence
 // is itself diagnostic:
@@ -15230,11 +15103,11 @@ window.__bramTranscriptEventsFromTurns = function (payload) {
 // writes the hand-off summary as a `user` record ("This session is being
 // continued from a previous conversation…", isCompactSummary:true), which the
 // host projects as an ordinary user turn, so the live Transcript showed a
-// screen of summary as a "You" turn. The host projection keeps only
-// The host projection (st_parse_lines_to_turns) now flags such turns
-// `compactSummary: true` and copies the preceding compact_boundary's
-// trigger/preTokens/postTokens as compactTrigger/compactPreTokens/
-// compactPostTokens; the shared adapter passes them onto the user event.
+// screen of summary as a "You" turn. The host projection
+// (st_parse_lines_to_turns) now flags such turns `compactSummary: true` and
+// copies the preceding compact_boundary's trigger/preTokens/postTokens as
+// compactTrigger/compactPreTokens/ compactPostTokens; the shared adapter passes
+// them onto the user event.
 
 // Content-derived id (djb2 over the summary text). The row's expand state is
 // keyed by this id, never by position: a sliding transcript window renumbers
@@ -16248,13 +16121,6 @@ window.__bramDiffScrollToActive = function (listRef, rows, needle, activeIndex) 
   return window.__bramDiffRevealPlan(listRef, plan, null);
 };
 
-// A List/Items row template is an isolated binding scope — it can read $item
-// but NOT the enclosing component's reassigned var.* (appliedNeedle/counts/
-// cursor). So the search state must ride in the row's data and be read via
-// $item. These decorators fold it in; callers rebuild only when the search
-// changes (not every render), so the RO-flood fix stays intact. See the
-// feedback_xmlui_list_row_scope_isolated learning.
-
 // transcript-find-in-page-v2: match scan over transcript EVENTS (the
 // Transcript's row shape). Scans the fields the rows actually render,
 // so a match is a visible match.
@@ -16308,26 +16174,6 @@ window.__bramTranscriptFindPreview = function (event, needle) {
   return (start ? "…" : "") + text.slice(start, end) + (end < text.length ? "…" : "");
 };
 
-// __bramMarkdownLiteral lived here: it escaped a plain-text find excerpt into
-// Markdown so the excerpt could borrow Markdown's <mark> engine, since Text had
-// no highlightText. xmlui 0.14.16 (xmlui-org/xmlui#3779) gives Text the same
-// highlightText / highlightActiveIndex props, so the six find-preview rows now
-// render as Text directly and the escape hop is gone.
-
-// Bake find state into transcript rows (rows are isolated scopes — they
-// can't see the outer find vars). Returns NULL when the find is inactive so
-// the caller's `findPlan.rows || events` binding falls back to the live events
-// array — the hot refetch path pays nothing and never sees stale copies.
-// findable-list-udc (phase 1): generalized occurrence-granular find plan.
-// A parameterization of __bramTranscriptFindPlan: the per-row canonical
-// marked surface is supplied by markedTextFn(row) instead of the hardcoded
-// isProse?text:preview logic, and a row MATCHES iff that surface holds >=1
-// occurrence (matching == counting == highlighting: the one invariant).
-// opts.keying (bool) turns on the cursor-stable-except-active idKey + memo
-// (Transcript; thousands of rows). Bounded views leave it off. markedTextFn
-// is passed as a window-helper NAME (string) for robustness — function-valued
-// XMLUI props into JS are the shakiest link; window helpers are the idiom.
-//   returns { rows, total, activeIndex, cursor } or null (no terms).
 // One-shot initial scroll to the active match once a plan first has matches.
 // The scroll-on-step ChangeListener fires on cursor CHANGE, not at mount, so a
 // query seeded at mount (or resolved from cache) left the first match
@@ -16365,6 +16211,22 @@ window.__bramFindableScrollReveal = function (listRef, plan) {
   if (plan && plan.total > 0 && listRef && listRef.scrollToIndex) listRef.scrollToIndex(plan.activeIndex);
   window.__bramRevealActiveMark();
 };
+// Bake find state into transcript rows (rows are isolated scopes — they
+// can't see the outer find vars). Returns NULL when the find is inactive so
+// the caller's `findPlan.rows || events` binding falls back to the live events
+// array — the hot refetch path pays nothing and never sees stale copies.
+// findable-list-udc (phase 1): generalized occurrence-granular find plan.
+// A parameterization of __bramTranscriptFindPlan: the per-row canonical
+// marked surface is supplied by the markedTextName helper instead of the
+// hardcoded isProse?text:preview logic, and a row MATCHES iff that surface
+// holds >=1 occurrence (matching == counting == highlighting: the one
+// invariant). `keying` (bool) turns on the cursor-stable-except-active idKey +
+// memo (Transcript; thousands of rows). Bounded views leave it off.
+// markedTextName is passed as a window-helper NAME (string) for robustness —
+// function-valued XMLUI props into JS are the shakiest link; window helpers are
+// the idiom.
+//   returns { rows, total, activeIndex, cursor } or null (no terms).
+//
 // Scalar params — NOT an opts object: an inline object
 // literal in the XMLUI binding that calls this is the handler-blob anti-pattern
 // (docs/developing-bram.md) that can silently abort the binding.
@@ -16830,11 +16692,6 @@ window.__bramSubagentHeaderLine = function (payload) {
   return "Subagent" + type + ": " + label + " — " + (payload.finished ? "finished" : "running…");
 };
 
-// Passive send-ledger notice (esc/resend redesign phase 3). Returns the
-// status-note text for the most recent RESOLVED ledger entry within the
-// last 10 minutes, or "" for silence. No action buttons by design:
-// recovery is automatic (restore / trust-gated auto-resend), and
-// landed-then-aborted gets silence.
 // The ledger entry a notice would be about: latest resolved. Shared by
 // the notice text builder and the dismissal key
 // (esc-banner-dismissable).
@@ -16850,8 +16707,8 @@ function __bramLatestResolvedLedgerEntry(payload) {
 }
 
 // antigravity-error-state-surfaced: the agent error the footer notice shows,
-// or null. The host puts agy's latest `state=error` message on /__send-ledger
-// (and on the agent-status payload) as agentError {text, atMs}, cleared when
+// or null. The host puts the agent's latest error on /__send-ledger (and on
+// the agent-status payload) as agentError {provider, text, atMs}, cleared when
 // the next turn starts. It outranks a resolved ledger entry when it is newer
 // than that entry's verdict, or when the entry's own verdict is that error
 // (landed, cause agent-error: the ledger's sweep resolves AFTER the marker).
@@ -16870,8 +16727,9 @@ function __bramAgentErrorToShow(payload) {
   return err;
 }
 
-// The notice's words for agy's error. A quota refusal gets its own line,
-// since the remedy is outside Bram; anything else is reported as agy said it.
+// The notice's words for the agent's error, per provider. For agy, a quota
+// refusal gets its own line, since the remedy is outside Bram; anything else is
+// reported as agy said it.
 window.__bramAgentErrorNotice = function (err) {
   var text = String((err && err.text) || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
@@ -16984,31 +16842,10 @@ window.__bramRestoreSendNoticeDismissed = function () {
 
 // Banner dismissed-version restore (banner-dismissed-flash-on-load): read
 // synchronously in the App var default so the dismissed version is known on the
-// very first render — no async gap where the banner flashes before onInit's
-// read lands. Mirrors __bramRestoreSendNoticeDismissed. (The tool-descriptions
-// banner's twin retired with retire-tool-desc-launch-banner; its stale
-// localStorage key is simply never read again.)
-//
-// update-banner-dismiss-is-session-scoped: sessionStorage, NOT localStorage.
-// The X means "not now", and localStorage made it mean "never, on this whole
-// machine". Three properties combined badly: nothing ever cleared the value;
-// the tools pane runs at ONE origin, so a dismissal in the main window also
-// blanked the banner in every other instance including fresh scratch projects;
-// and `latest` comes from the GitHub API with no override, so nothing could
-// make the gate pass again. A user who clicked X once had permanently
-// forfeited one-click update for that release.
-//
-// Recovery was worse than it looks, which is why an escape hatch was not the
-// fix: the value is not a top-level key. __bramReadLS uses dot-path semantics
-// (see __bramSplitKey), so it lived at
-// JSON.parse(localStorage.bram).updateBannerDismissedVersion, and the obvious
-// localStorage.removeItem("bram.updateBannerDismissedVersion") is a no-op.
-//
-// sessionStorage fixes all three at once: per-window, so instances stop
-// interfering; cleared on relaunch, which is the natural cadence for an update
-// prompt; and synchronous, so the no-flash property above still holds. Anyone
-// currently stuck by the old localStorage value is freed by this change — it is
-// simply never read again, the same disposition the tool-descriptions key has.
+// very first render, with no flash. sessionStorage, NOT localStorage
+// (update-banner-dismiss-is-session-scoped): the X means "not now", so it lasts
+// one launch and one window. In localStorage it hid that release's one-click
+// update for good, in every Bram window.
 window.__bramRestoreUpdateBannerDismissed = function () {
   try {
     return sessionStorage.getItem("bram.updateBannerDismissedVersion") || "";
@@ -17071,15 +16908,6 @@ window.__bramCloseQueueBanner = function (queue, commits) {
 
 // issue-380: one pending close, rendered as the reason the HOST decided
 // rather than a generic sentence the client inferred.
-//
-// The banner used to say "completes when the commit reaches the default
-// branch" for every deferral, whatever was actually holding it. That
-// sentence is true of `deferred-not-on-default` and useless for the other
-// two: `awaiting-push` completes on a push, and `deferred-unknown-default`
-// is a fault that completes on nothing until someone fixes the remote.
-// #282 had already corrected the wording once and a974e6e added
-// pending-since; both corrected what the sentence SAID without changing
-// where it got its facts, which is why the same shape kept recurring.
 //
 // An unrecognized reason renders ITSELF rather than falling through to a
 // generic sentence. A host state with no client case is exactly the defect
@@ -17179,16 +17007,11 @@ window.__bramCloseQueueRows = function (queue) {
 //
 // The "Push will close #N" banner and the per-row "closes #N on push" badge
 // both read `pendingCloses`, which the host attaches to each COMMIT row
-// (attach_pending_closes, lib.rs) -- not to the close-queue payload. An
-// earlier version of this helper refetched only the queue, so a withdrawal
-// emptied /__issue-close-queue while both visible claims stayed put
-// indefinitely (observed 2026-09-21, still asserting "Push will close #382"
-// 37s after the record was gone).
-//
-// That is not a cosmetic staleness: those strings state what the user's next
-// Push will do to a forge, read at the moment they decide whether to push. So
-// both DataSources are refetched, and the one that actually feeds the claim is
-// `commitsDs`.
+// (attach_pending_closes, lib.rs) -- not to the close-queue payload, so
+// refetching the queue alone leaves both visible claims in place. Those strings
+// state what the user's next Push will do to a forge, read at the moment they
+// decide whether to push. So both DataSources are refetched, and the one that
+// actually feeds the claim is `commitsDs`.
 //
 // Refetching on a FAILED withdrawal is deliberate, not an oversight: a refetch
 // re-reads the host, so a record that is still queued simply re-renders as
@@ -23262,16 +23085,9 @@ window.__bramStoryTell = (function () {
   }
 
   // What the Log shows, opt-in (Jon, 2026-11-05: "show nothing until I ask
-  // for it"). Every kind is still told; only these reach the Log. Add a kind
-  // here when it's asked for. Known kinds: queue-add, queue, turn, gate,
-  // stall, refusal, launch, queue-delete, selection, push, search, demo,
-  // switch. switch: asked for 2026-11-07 (log-tells-session-switches).
-  // gate, push and search were asked for on 2026-11-07
-  // (log-shows-start-commit-push-search: "Start, Commit, Push, Search").
-  // demo: asked for 2026-11-07 (log-records-demo-instances, "log when we
-  // run a demo instance").
-  // queue: asked for by Jon, 2026-11-08 (log-shows-queue-sends,
-  // "I sent a queue message that should have been logged.").
+  // for it"). Every kind is still told; only these reach the Log. Known kinds:
+  // queue-add, queue, turn, gate, stall, refusal, launch, queue-delete,
+  // selection, push, search, demo, switch.
   var STORY_SHOW = ["queue-add", "queue", "queue-delete", "selection", "gate", "push", "search", "demo", "switch"];
   // log-reads-across-trace-rotation: the Log's URL names these kinds, and the
   // host sends only the lines they're told from (story_kind_wants in lib.rs),

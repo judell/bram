@@ -64781,6 +64781,10 @@ fn guard_matcher_shape_current(value: &serde_json::Value, expected_command: &str
     missing.is_empty() && extra.is_empty()
 }
 
+// What marks a command as Bram's worklist guard, whatever path precedes it:
+// the current subcommand, and the retired Python script.
+const CLAUDE_WORKLIST_GUARD_MARKERS: [&str; 2] = ["guard claude-worklist", "worklist-guard.py"];
+
 fn settings_has_worklist_guard_hook(settings_path: &Path, expected_command: Option<&str>) -> bool {
     let content = match std::fs::read_to_string(settings_path) {
         Ok(s) => s,
@@ -64790,12 +64794,10 @@ fn settings_has_worklist_guard_hook(settings_path: &Path, expected_command: Opti
         Ok(v) => v,
         Err(_) => return false,
     };
-    if !settings_event_hook_current(
-        &value,
-        "PreToolUse",
-        "claude-worklist-guard.py",
-        expected_command,
-    ) {
+    if !CLAUDE_WORKLIST_GUARD_MARKERS
+        .iter()
+        .all(|m| settings_event_hook_current(&value, "PreToolUse", m, expected_command))
+    {
         return false;
     }
     match expected_command {
@@ -64929,11 +64931,10 @@ fn merge_claude_curl_allowlist_into_settings(settings_path: &Path) -> Result<boo
     })
 }
 
-// Ensure settings.json contains exactly one PreToolUse hook entry whose
-// command matches ENHANCE_HOOK_COMMAND for this platform, preserving
-// other keys. Existing worklist-guard.py entries with a different
-// command string (e.g. the pre-cfg-windows bare path on a Windows
-// project that was set up before the py-launcher migration) are
+// Ensure settings.json contains exactly one PreToolUse hook entry per
+// matcher whose command is `expected_command`, preserving other keys.
+// Existing worklist guard entries with a different command string (the
+// retired Python script, or another home folder's bram-guard link) are
 // removed and the correct entry is appended. Returns Ok(true) if any
 // change was made, Ok(false) if the settings already had the exact
 // entry and nothing needed migrating.
@@ -64963,11 +64964,11 @@ fn merge_worklist_guard_into_settings(
         }
         let pre_arr = pre.as_array_mut().unwrap();
 
-        // Drop worklist-guard.py entries that are stale in either dimension:
+        // Drop worklist guard entries that are stale in either dimension:
         //
-        // - command differs from the currently expected command — migrates legacy
-        //   installs (bare-path Windows, `py -3 ...`) to the resolved-interpreter
-        //   form, and handles a project moving between platforms;
+        // - command differs from the currently expected command — migrates the
+        //   retired Python installs, and handles a project copied from another
+        //   machine or account, whose link path fails at every call here;
         // - matcher is not one of CLAUDE_GUARD_MATCHERS — migrates the legacy
         //   list form ("Write|Edit"), which carries the right command but is never
         //   invoked on some Claude Code builds (#249).
@@ -64990,7 +64991,10 @@ fn merge_worklist_guard_into_settings(
                 let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
                     return true;
                 };
-                !(cmd.contains("worklist-guard.py") && (cmd != expected_command || !matcher_ok))
+                !(CLAUDE_WORKLIST_GUARD_MARKERS
+                    .iter()
+                    .any(|m| cmd.contains(m))
+                    && (cmd != expected_command || !matcher_ok))
             });
             if hooks_arr.len() != before {
                 migrated = true;
@@ -65170,6 +65174,55 @@ mod guard_shadow_registration_tests {
             std::fs::write(&path, b).unwrap();
         }
         path
+    }
+
+    // A registration carrying another home folder's link (a copied project, a
+    // renamed home), or the current command under a matcher that isn't one of
+    // Bram's, is stale: status says so, and Setup replaces it.
+    #[test]
+    fn a_stale_guard_registration_is_replaced() {
+        for (name, matcher, command) in [
+            ("matcher", "Write|Edit", SHADOW),
+            (
+                "old-link",
+                "Write",
+                "\"/Users/old/.bram/bram-guard\" guard claude-worklist",
+            ),
+            (
+                "old-link-win",
+                "Write",
+                "\"C:/Users/old/.bram/bram-guard.exe\" guard claude-worklist",
+            ),
+        ] {
+            let path = temp_settings(name, None);
+            merge_worklist_guard_into_settings(&path, SHADOW).unwrap();
+            let clean = std::fs::read_to_string(&path).unwrap();
+            let mut v: serde_json::Value = serde_json::from_str(&clean).unwrap();
+            v["hooks"]["PreToolUse"]
+                .as_array_mut()
+                .unwrap()
+                .push(serde_json::json!({
+                    "matcher": matcher,
+                    "hooks": [
+                        { "type": "command", "command": command },
+                        { "type": "command", "command": "my-linter" }
+                    ]
+                }));
+            std::fs::write(&path, v.to_string()).unwrap();
+            assert!(
+                !settings_has_worklist_guard_hook(&path, Some(SHADOW)),
+                "{name}: reads as registered"
+            );
+            assert!(merge_worklist_guard_into_settings(&path, SHADOW).unwrap());
+            assert!(
+                settings_has_worklist_guard_hook(&path, Some(SHADOW)),
+                "{name}: still stale after Setup"
+            );
+            let after = std::fs::read_to_string(&path).unwrap();
+            assert!(!after.contains("/old/"), "{name}: {after}");
+            assert!(after.contains("my-linter"), "{name}: the user's hook stays");
+            assert!(!merge_worklist_guard_into_settings(&path, SHADOW).unwrap());
+        }
     }
 
     // --- guards-rust-authority-covers-menu-hooks ---------------------------

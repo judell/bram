@@ -409,6 +409,18 @@ fn a_provider_without_a_reader_gets_the_unsupported_stack_whatever_the_file_hold
 }
 
 #[test]
+fn a_label_is_relative_only_inside_the_project() {
+    let rel = |root, path| relative(Some(root), path);
+    assert_eq!(rel("/x/app", "/x/app/CLAUDE.md"), "CLAUDE.md");
+    assert_eq!(
+        rel("/x/app", "/x/app-shared/CLAUDE.md"),
+        "/x/app-shared/CLAUDE.md"
+    );
+    assert_eq!(rel(r"C:\x\app", r"C:\x\app\docs\a.md"), r"docs\a.md");
+    assert_eq!(rel(r"C:\x\app", "c:/x/app/CLAUDE.md"), "CLAUDE.md");
+}
+
+#[test]
 fn an_instruction_path_keeps_its_spaces_and_drive() {
     let root = "/Users/x/My Project";
     let text = "<system-reminder>\nContents of /Users/x/My Project/CLAUDE.md (project instructions, checked into the codebase):\n\nRules\n\nContents of C:\\Users\\x\\MEMORY.md:\n\nNotes\n</system-reminder>";

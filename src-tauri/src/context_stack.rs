@@ -1361,12 +1361,22 @@ fn scale(
 }
 
 fn relative(root: Option<&str>, path: &str) -> String {
-    if let Some(root) = root {
-        if let Some(rest) = path.strip_prefix(root) {
-            let rest = rest.trim_start_matches('/');
-            if !rest.is_empty() {
-                return rest.to_string();
-            }
+    // Compared with `\` as `/` and a drive's case ignored; both keep the length.
+    let fold = |p: &str| {
+        let p = p.replace('\\', "/");
+        if p.as_bytes().get(1) == Some(&b':') {
+            p.to_ascii_lowercase()
+        } else {
+            p
+        }
+    };
+    if let Some(root) = root.map(fold) {
+        let rest_len = fold(path)
+            .strip_prefix(root.trim_end_matches('/'))
+            .and_then(|rest| rest.strip_prefix('/'))
+            .map_or(0, str::len);
+        if rest_len > 0 {
+            return path[path.len() - rest_len..].to_string();
         }
     }
     path.to_string()

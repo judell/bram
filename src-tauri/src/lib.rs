@@ -8669,6 +8669,16 @@ mod terminal_attention_login_tests {
             pane_input_blocking_prompt(CODEX_SIGN_IN, Some(SessionProvider::Codex)),
             Some("codex-login")
         );
+        // A Codex reply that ends by quoting Claude's footer.
+        let quote = "Claude then says Not logged in · Run /login\nWorked for 7s • 8:12 PM";
+        assert_eq!(
+            pane_input_blocking_prompt(quote, Some(SessionProvider::Codex)),
+            None
+        );
+        assert_eq!(
+            pane_input_blocking_prompt(quote, None),
+            Some("claude-login")
+        );
         // Codex's screen counts only while Codex is the live agent.
         assert_eq!(
             pane_input_blocking_prompt(CODEX_SIGN_IN, Some(SessionProvider::Claude)),
@@ -62140,8 +62150,8 @@ fn opencode_only_prompt_shape(shape: &str) -> bool {
     )
 }
 
-// The live provider decides which agent-only shapes count. The rest (folder
-// trust, claude-login) count under any agent, as they always have.
+// The live provider decides which agent-only shapes count. Folder trust counts
+// under any agent: its markers cover Claude's and Codex's prompts.
 //
 // terminal-attention-slash-panel-claude-only: slash-panel's one marker is
 // the "esc to cancel" footer of Claude's /status panel, and Antigravity
@@ -62170,6 +62180,10 @@ fn prompt_shape_for_provider(
 }
 
 fn pane_input_blocking_prompt(
+        } else if *shape == "claude-login" {
+            // Another agent's reply can end in a quote of it. Before any
+            // agent is recorded, it still counts.
+            provider.is_none_or(|p| p == SessionProvider::Claude)
     stripped_tail: &str,
     provider: Option<SessionProvider>,
 ) -> Option<&'static str> {

@@ -25996,16 +25996,20 @@ fn clear_delivered_host_notes<R: tauri::Runtime>(app: &AppHandle<R>, delivered: 
         return;
     };
     let remaining = host_notes_without(notes, &ids);
-    let _ = write_host_notes(&path, &remaining);
-    append_bram_trace_line(
-        app,
-        "host-note",
-        &format!(
+    let line = match write_host_notes(&path, &remaining) {
+        Ok(()) => format!(
             "op=delivered ids={} remaining={}",
             ids.join(","),
             remaining.len()
         ),
-    );
+        // Still on disk, so the next turn carries them again.
+        Err(e) => format!(
+            "op=delivered-clear-failed ids={} error={}",
+            ids.join(","),
+            e
+        ),
+    };
+    append_bram_trace_line(app, "host-note", &line);
 }
 
 // footer-selection-label-follows-selection: an `iterate:` turn for X sent

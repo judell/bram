@@ -124,7 +124,7 @@ struct PtyState {
 struct AppState(Mutex<Option<PtyState>>);
 
 // Lifecycle owner for an optional whisper-server child. Spawn via the
-// whisper_start command; killed by whisper_stop or on app exit.
+// whisper_start command; killed on app exit.
 #[derive(Default)]
 struct WhisperState(Mutex<Option<std::process::Child>>);
 
@@ -34938,44 +34938,6 @@ fn whisper_start(
         }
     }
     Err(format!("failed to spawn whisper-server: {}", last_err))
-}
-
-#[tauri::command]
-fn whisper_stop(app: AppHandle, state: State<'_, WhisperState>) -> Result<(), String> {
-    let mut guard = state.0.lock().unwrap();
-    if let Some(mut child) = guard.take() {
-        let started = std::time::Instant::now();
-        let pid = child.id();
-        let kill_result = child.kill();
-        whisper_trace(
-            &app,
-            &format!(
-                "kill phase=child-kill pid={} ok={}",
-                pid,
-                kill_result.is_ok()
-            ),
-        );
-        let wait_started = std::time::Instant::now();
-        let wait_result = child.wait();
-        whisper_trace(
-            &app,
-            &format!(
-                "kill phase=wait pid={} ok={} elapsed_ms={}",
-                pid,
-                wait_result.is_ok(),
-                wait_started.elapsed().as_millis()
-            ),
-        );
-        whisper_trace(
-            &app,
-            &format!(
-                "kill phase=done pid={} total_elapsed_ms={}",
-                pid,
-                started.elapsed().as_millis()
-            ),
-        );
-    }
-    Ok(())
 }
 
 #[tauri::command]
@@ -125070,7 +125032,6 @@ pub fn run() {
             get_right_pane_url,
             get_tools_pane_url,
             whisper_start,
-            whisper_stop,
             whisper_status,
             whisper_preflight,
         ]))

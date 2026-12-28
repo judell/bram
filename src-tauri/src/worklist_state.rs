@@ -38,7 +38,7 @@
 //! compares the current file contents against the latest matching rows in
 //! this db; run it after touching either side of the mirror.
 
-use rusqlite::{params, Connection, OptionalExtension, Result};
+use rusqlite::{params, Connection, OptionalExtension, Result, Transaction, TransactionBehavior};
 
 /// Bump when the on-disk schema shape changes. Unlike `search_index.rs`,
 /// this is NOT a rebuildable cache — see the module doc comment. A bump
@@ -877,7 +877,11 @@ pub fn mirror_items_sync(
     items: &[WorklistItemSnapshot],
     source: &str,
 ) -> Result<ItemsSyncCounts> {
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE because this reads before it writes. A deferred transaction
+    // would hold a read snapshot, and SQLite refuses to turn that into a
+    // write at once, without the busy timeout, when another connection is
+    // writing or has committed since.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let mut counts = ItemsSyncCounts::default();
     let mut seen_ids: Vec<&str> = Vec::with_capacity(items.len());
 
@@ -2251,5 +2255,28 @@ mod tests {
         let w = claims_overlapping(&conn, 0, 1000).unwrap();
         assert_eq!(w.len(), 2);
         assert_eq!((w[1].from_ms, w[1].to_ms), (300, 301));
+    }
+
+    #[test]
+    fn items_sync_waits_for_another_writer() {
+        let path = std::env::temp_dir().join(format!("bram-mirror-{}.db", uuid::Uuid::new_v4()));
+        let p = path.to_string_lossy().to_string();
+        let first = open(&p).unwrap();
+        let second = open(&p).unwrap();
+        first.execute_batch("BEGIN IMMEDIATE").unwrap();
+        append_transition(&first, 1, None, "claim-write", "{}", "test").unwrap();
+        let sync = std::thread::spawn(move || {
+            let items = [snap("item-a", "proposed", None, "[]", "[]")];
+            mirror_items_sync(&second, 1000, &items, "watcher").map(|c| c.upserts)
+        });
+        // Well inside the 250 ms busy timeout.
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        first.execute_batch("COMMIT").unwrap();
+        let got = sync.join().unwrap();
+        drop(first);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{p}{ext}"));
+        }
+        assert_eq!(got.unwrap(), 1);
     }
 }

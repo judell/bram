@@ -10,7 +10,10 @@
 
 use crate::redact_sensitive_text;
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
+use rusqlite::{
+    params, params_from_iter, Connection, OptionalExtension, Result, Transaction,
+    TransactionBehavior,
+};
 
 /// **The FTS table's shape, or the semantics of the content stored in it.
 /// Bumping this REBUILDS THE WHOLE INDEX — measured at ~50 minutes over 440 MB
@@ -507,7 +510,10 @@ pub fn index_doc(conn: &Connection, row: &IndexRow, mtime: i64, size: i64) -> Re
     let (safe_content, content_hits) = redact_sensitive_text(&row.content);
     let (safe_intent, intent_hits) = redact_sensitive_text(&row.intent);
     let redacted = content_hits + intent_hits;
-    let tx = conn.unchecked_transaction()?;
+    // IMMEDIATE because this reads before it writes: a deferred transaction
+    // fails at once, without the busy timeout, when another connection is
+    // writing.
+    let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     let existing: Option<i64> = tx
         .query_row(
             "SELECT rowid_ref FROM indexed_files WHERE path = ?1",
@@ -1288,5 +1294,28 @@ mod tests {
             )
             .unwrap();
         assert_eq!(has, 1);
+    }
+
+    #[test]
+    fn index_doc_waits_for_another_writer() {
+        let path = std::env::temp_dir().join(format!("bram-index-{}.db", uuid::Uuid::new_v4()));
+        let p = path.to_string_lossy().to_string();
+        let first = open(&p).unwrap();
+        let second = open(&p).unwrap();
+        first.execute_batch("BEGIN IMMEDIATE").unwrap();
+        first
+            .execute("INSERT INTO session_tools VALUES ('t', '/s.jsonl')", [])
+            .unwrap();
+        let writer = std::thread::spawn(move || {
+            index_doc(&second, &row("commit", "commit:1", "c", "words"), 1, 0).map(|_| ())
+        });
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        first.execute_batch("COMMIT").unwrap();
+        let got = writer.join().unwrap();
+        drop(first);
+        for ext in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{p}{ext}"));
+        }
+        got.unwrap();
     }
 }

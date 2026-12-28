@@ -5372,21 +5372,6 @@ fn emit_talk_session_changed_for_provider<R: tauri::Runtime>(
             mark_reserved_claude_session_current(app);
         }
         let ordinary_latest = latest_session_path_for_provider(app, provider).unwrap_or(None);
-        // opencode-resume-marks-session-current: OpenCode's live session is
-        // the one Bram resumed or its events named, not the newest export;
-        // otherwise this path re-marks the newest export current.
-        let ordinary_latest = if provider == SessionProvider::Opencode {
-            match opencode_live_session_cell()
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
-            {
-                Some(id) => opencode_session_path_for_id(app, &id),
-                None => ordinary_latest,
-            }
-        } else {
-            ordinary_latest
-        };
         // A Bram-created Codex session initially contains only bootstrap
         // context, so ordinary discovery intentionally keeps following the
         // previous real conversation. The pending-title record is the narrow
@@ -47922,31 +47907,26 @@ fn list_sessions<R: tauri::Runtime>(
     let live_id = live_session_id(app, provider);
     let provider_is_current = current_provider(app) == Some(provider);
     let sf = shell_foreground();
+    let row = |session: SessionRecord, current: bool| {
+        let (context, floor) = session_row_context(session.provider, &session.path);
+        SessionEntry {
+            context,
+            floor,
+            id: session.id,
+            mtime: session.mtime,
+            size: session.size,
+            title: session.title,
+            provider: session.provider,
+            current,
+            pending: false,
+            running: session_delete_refused(provider_is_current, current, sf.seen, sf.at_prompt),
+        }
+    };
     let mut entries: Vec<SessionEntry> = sessions
         .into_iter()
         .map(|session| {
-            let current = match &live_id {
-                Some(live_id) => session.id == *live_id,
-                None => false,
-            };
-            let (context, floor) = session_row_context(session.provider, &session.path);
-            SessionEntry {
-                context,
-                floor,
-                id: session.id,
-                mtime: session.mtime,
-                size: session.size,
-                title: session.title,
-                provider: session.provider,
-                current,
-                pending: false,
-                running: session_delete_refused(
-                    provider_is_current,
-                    current,
-                    sf.seen,
-                    sf.at_prompt,
-                ),
-            }
+            let current = live_id.as_deref() == Some(session.id.as_str());
+            row(session, current)
         })
         .collect();
     // session-groups: the [current] row comes first. Rows are newest-modified
@@ -47963,27 +47943,7 @@ fn list_sessions<R: tauri::Runtime>(
             .ok()
             .and_then(|(_, all)| all.into_iter().find(|s| s.id == live));
         if let Some(session) = found {
-            let (context, floor) = session_row_context(session.provider, &session.path);
-            entries.insert(
-                0,
-                SessionEntry {
-                    context,
-                    floor,
-                    id: session.id,
-                    mtime: session.mtime,
-                    size: session.size,
-                    title: session.title,
-                    provider: session.provider,
-                    current: true,
-                    pending: false,
-                    running: session_delete_refused(
-                        provider_is_current,
-                        true,
-                        sf.seen,
-                        sf.at_prompt,
-                    ),
-                },
-            );
+            entries.insert(0, row(session, true));
             entries.truncate(limit);
         }
     }
@@ -49385,35 +49345,27 @@ fn sweep_subagents_for_pending_call(session_path: &Path) -> (Option<PendingToolC
 
 fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToolCallLookup {
     use std::io::{Read, Seek, SeekFrom};
+    let none_found = |reason: &'static str, tail_bytes: usize| PendingToolCallLookup {
+        signature: None,
+        tool_use_id: None,
+        diff: None,
+        content: None,
+        reason,
+        tail_bytes,
+    };
+    let write_content = |call: &PendingToolCall| {
+        (call.name == "Write")
+            .then(|| call.input.get("content")?.as_str().map(str::to_string))
+            .flatten()
+    };
     let Some(path) = latest_claude_session_path(app).ok().flatten() else {
-        return PendingToolCallLookup {
-            signature: None,
-            tool_use_id: None,
-            diff: None,
-            content: None,
-            reason: "no-session-path",
-            tail_bytes: 0,
-        };
+        return none_found("no-session-path", 0);
     };
     let Ok(mut file) = std::fs::File::open(&path) else {
-        return PendingToolCallLookup {
-            signature: None,
-            tool_use_id: None,
-            diff: None,
-            content: None,
-            reason: "open-failed",
-            tail_bytes: 0,
-        };
+        return none_found("open-failed", 0);
     };
     let Ok(metadata) = file.metadata() else {
-        return PendingToolCallLookup {
-            signature: None,
-            tool_use_id: None,
-            diff: None,
-            content: None,
-            reason: "metadata-failed",
-            tail_bytes: 0,
-        };
+        return none_found("metadata-failed", 0);
     };
     let file_size = metadata.len();
     // Tail read budget. 256 KB turned out to be too small in practice:
@@ -49428,25 +49380,11 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
     let want: u64 = 4 * 1024 * 1024;
     let read_from = file_size.saturating_sub(want);
     if file.seek(SeekFrom::Start(read_from)).is_err() {
-        return PendingToolCallLookup {
-            signature: None,
-            tool_use_id: None,
-            diff: None,
-            content: None,
-            reason: "seek-failed",
-            tail_bytes: 0,
-        };
+        return none_found("seek-failed", 0);
     }
     let mut tail = Vec::with_capacity((file_size - read_from) as usize);
     if file.read_to_end(&mut tail).is_err() {
-        return PendingToolCallLookup {
-            signature: None,
-            tool_use_id: None,
-            diff: None,
-            content: None,
-            reason: "read-failed",
-            tail_bytes: 0,
-        };
+        return none_found("read-failed", 0);
     }
     let tail_bytes = tail.len();
     let text = String::from_utf8_lossy(&tail);
@@ -49471,14 +49409,6 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
     }
     match result {
         Some(call) => {
-            let content = if call.name == "Write" {
-                call.input
-                    .get("content")
-                    .and_then(|v| v.as_str())
-                    .map(|s| s.to_string())
-            } else {
-                None
-            };
             PendingToolCallLookup {
                 signature: Some(format_pending_tool_call(&call)),
                 tool_use_id: Some(call.id.clone()),
@@ -49488,7 +49418,7 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
                 // menu identity and the fence fingerprint are unchanged.
                 diff: build_batch_rollup_diff(app, &cluster)
                     .or_else(|| pending_tool_call_diff(&call, app)),
-                content,
+                content: write_content(&call),
                 reason: "found",
                 tail_bytes,
             }
@@ -49501,19 +49431,11 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
             // subagent menu.
             let (subagent_call, live_count) = sweep_subagents_for_pending_call(&path);
             if let Some(call) = subagent_call {
-                let content = if call.name == "Write" {
-                    call.input
-                        .get("content")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                } else {
-                    None
-                };
                 return PendingToolCallLookup {
                     signature: Some(format_pending_tool_call(&call)),
                     tool_use_id: Some(call.id.clone()),
                     diff: pending_tool_call_diff(&call, app),
-                    content,
+                    content: write_content(&call),
                     // menu-identity-labels-primary: ≥2 live subagents means
                     // this call is one guess among several — flows into
                     // signature_reason traces via the existing plumbing.
@@ -49525,14 +49447,7 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
                     tail_bytes,
                 };
             }
-            PendingToolCallLookup {
-                signature: None,
-                tool_use_id: None,
-                diff: None,
-                content: None,
-                reason: "no-unmatched-tool-use",
-                tail_bytes,
-            }
+            none_found("no-unmatched-tool-use", tail_bytes)
         }
     }
 }
@@ -53442,50 +53357,10 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                                 c.get("content").unwrap_or(&serde_json::Value::Null),
                             );
                             let errored = st_is_error_result(c);
-                            let first_line = txt
-                                .split('\n')
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(200)
-                                .collect::<String>();
-                            if let Some(turn_obj) =
-                                turns.get_mut(turn_idx).and_then(|t| t.as_object_mut())
+                            if let Some(entry) = st_turn_entry_mut(&mut turns, turn_idx, entry_idx)
                             {
-                                if let Some(entries_arr) =
-                                    turn_obj.get_mut("entries").and_then(|e| e.as_array_mut())
-                                {
-                                    if let Some(entry_obj) = entries_arr
-                                        .get_mut(entry_idx)
-                                        .and_then(|e| e.as_object_mut())
-                                    {
-                                        entry_obj.insert(
-                                            "result".to_string(),
-                                            serde_json::Value::String(st_cap_chars(&txt, 4000)),
-                                        );
-                                        entry_obj.insert(
-                                            "isError".to_string(),
-                                            serde_json::Value::Bool(errored),
-                                        );
-                                        if !errored {
-                                            intent_searches.label_result(
-                                                tool_use_id,
-                                                &txt,
-                                                entry_obj,
-                                            );
-                                        }
-                                        if errored {
-                                            entry_obj.insert(
-                                                "errored".to_string(),
-                                                serde_json::Value::Bool(true),
-                                            );
-                                            entry_obj.insert(
-                                                "errorText".to_string(),
-                                                serde_json::Value::String(first_line),
-                                            );
-                                        }
-                                    }
-                                }
+                                let searches = &intent_searches;
+                                st_write_tool_result(entry, tool_use_id, &txt, errored, searches);
                             }
                         }
                     } else if c_typ == "thinking" {
@@ -53664,75 +53539,44 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                         if let Some((text, errored, structured)) = st_codex_tool_output(p) {
                             let running_cell_id = st_codex_running_cell_id(&text);
                             let mut background_command: Option<(String, String)> = None;
-                            let first_line = text
-                                .split('\n')
-                                .next()
-                                .unwrap_or("")
-                                .chars()
-                                .take(200)
-                                .collect::<String>();
-                            if let Some(turn_obj) =
-                                turns.get_mut(turn_idx).and_then(|t| t.as_object_mut())
+                            if let Some(entry_obj) =
+                                st_turn_entry_mut(&mut turns, turn_idx, entry_idx)
                             {
-                                if let Some(entries_arr) =
-                                    turn_obj.get_mut("entries").and_then(|e| e.as_array_mut())
-                                {
-                                    if let Some(entry_obj) = entries_arr
-                                        .get_mut(entry_idx)
-                                        .and_then(|e| e.as_object_mut())
-                                    {
-                                        if let Some(cell_id) = running_cell_id.as_ref() {
-                                            let entry_name = entry_obj
-                                                .get("name")
-                                                .and_then(|v| v.as_str())
-                                                .unwrap_or("");
-                                            if entry_name == "exec" || entry_name == "exec_command"
-                                            {
-                                                let command = entry_obj
-                                                    .get("commandDisplay")
+                                if let Some(cell_id) = running_cell_id.as_ref() {
+                                    let entry_name = entry_obj
+                                        .get("name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("");
+                                    if entry_name == "exec" || entry_name == "exec_command" {
+                                        let command = entry_obj
+                                            .get("commandDisplay")
+                                            .and_then(|v| v.as_str())
+                                            .filter(|v| !v.is_empty())
+                                            .or_else(|| {
+                                                entry_obj
+                                                    .get("summary")
                                                     .and_then(|v| v.as_str())
                                                     .filter(|v| !v.is_empty())
-                                                    .or_else(|| {
-                                                        entry_obj
-                                                            .get("summary")
-                                                            .and_then(|v| v.as_str())
-                                                            .filter(|v| !v.is_empty())
-                                                    });
-                                                if let Some(command) = command {
-                                                    background_command = Some((
-                                                        cell_id.clone(),
-                                                        command.to_string(),
-                                                    ));
-                                                }
-                                            }
-                                        }
-                                        entry_obj.insert(
-                                            "result".to_string(),
-                                            serde_json::Value::String(st_cap_chars(&text, 4000)),
-                                        );
-                                        entry_obj.insert(
-                                            "isError".to_string(),
-                                            serde_json::Value::Bool(errored),
-                                        );
-                                        entry_obj.insert(
-                                            "resultStructured".to_string(),
-                                            serde_json::Value::Bool(structured),
-                                        );
-                                        if !errored {
-                                            intent_searches.label_result(id, &text, entry_obj);
-                                        }
-                                        if errored {
-                                            entry_obj.insert(
-                                                "errored".to_string(),
-                                                serde_json::Value::Bool(true),
-                                            );
-                                            entry_obj.insert(
-                                                "errorText".to_string(),
-                                                serde_json::Value::String(first_line),
-                                            );
+                                            });
+                                        if let Some(command) = command {
+                                            background_command =
+                                                Some((cell_id.clone(), command.to_string()));
                                         }
                                     }
                                 }
+                                entry_obj.insert(
+                                    "resultStructured".to_string(),
+                                    serde_json::Value::Bool(structured),
+                                );
+                                // After the read of the entry's name above:
+                                // this can rename it.
+                                st_write_tool_result(
+                                    entry_obj,
+                                    id,
+                                    &text,
+                                    errored,
+                                    &intent_searches,
+                                );
                             }
                             if let Some((cell_id, command)) = background_command {
                                 codex_background_commands.insert(cell_id, command);
@@ -54400,6 +54244,39 @@ fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
     false
 }
 
+// The entry a tool call was projected to.
+fn st_turn_entry_mut(
+    turns: &mut [serde_json::Value],
+    turn_idx: usize,
+    entry_idx: usize,
+) -> Option<&mut serde_json::Map<String, serde_json::Value>> {
+    turns
+        .get_mut(turn_idx)?
+        .get_mut("entries")?
+        .get_mut(entry_idx)?
+        .as_object_mut()
+}
+
+// Put a tool's result on its call's entry.
+fn st_write_tool_result(
+    entry: &mut serde_json::Map<String, serde_json::Value>,
+    id: &str,
+    text: &str,
+    errored: bool,
+    searches: &IntentSearches,
+) {
+    entry.insert("result".to_string(), st_cap_chars(text, 4000).into());
+    entry.insert("isError".to_string(), errored.into());
+    if errored {
+        let first_line = text.split('\n').next().unwrap_or("");
+        let first_line: String = first_line.chars().take(200).collect();
+        entry.insert("errored".to_string(), true.into());
+        entry.insert("errorText".to_string(), first_line.into());
+    } else {
+        searches.label_result(id, text, entry);
+    }
+}
+
 // roster-resumed-subagent-reads-finished: a resumed subagent (message-to-agent
 // continues the same transcript) leaves its round-one completion notice in
 // the parent session forever, so the one-way scan above reads it finished for
@@ -54421,35 +54298,28 @@ fn st_parent_task_finished_after(
     let Some(start) = last_start_ms else {
         return true;
     };
+    // An interim notice (waiting on its own background work) is not a finish,
+    // so a resumed agent that stops to wait keeps reading not-finished even
+    // though an earlier round's final notice exists.
+    st_latest_task_notice_ms(session_text, agent_id, false).is_none_or(|newest| newest >= start)
+}
+
+// When the parent session last recorded a notice naming this agent, counting
+// only interim notices or only final ones. A real delivery has a record
+// timestamp. Echoes of the notice text (api-request-blob, five per agent in the
+// 2026-11-09 session) lack one, and counting those made every resumed agent
+// read finished.
+fn st_latest_task_notice_ms(session_text: &str, agent_id: &str, interim: bool) -> Option<i64> {
     let marker = format!("<task-id>{}</task-id>", agent_id);
-    let mut latest: Option<i64> = None;
-    for line in session_text.lines() {
-        if !line.contains(marker.as_str()) || !line.contains("<task-notification>") {
-            continue;
-        }
-        // An interim notice (waiting on its own background work) is not a
-        // finish, so a resumed agent that stops to wait keeps reading
-        // not-finished even though an earlier round's final notice exists.
-        if st_task_notification_is_interim(line) {
-            continue;
-        }
-        // A real delivery has a record timestamp. Echoes of the notice text
-        // (api-request-blob, five per agent in the 2026-11-09 session) lack
-        // one, and counting those made every resumed agent read finished.
-        let ts = line.rfind("\"timestamp\":\"").and_then(|i| {
-            let rest = &line[i + 13..];
-            rest.find('"')
-                .and_then(|e| parse_iso_to_epoch_ms(&rest[..e]))
-        });
-        let Some(t) = ts else {
-            continue;
-        };
-        latest = Some(latest.map_or(t, |l| l.max(t)));
-    }
-    match latest {
-        Some(newest) => newest >= start,
-        None => true,
-    }
+    session_text
+        .lines()
+        .filter(|line| line.contains(marker.as_str()) && line.contains("<task-notification>"))
+        .filter(|line| st_task_notification_is_interim(line) == interim)
+        .filter_map(|line| {
+            let rest = &line[line.rfind("\"timestamp\":\"")? + 13..];
+            parse_iso_to_epoch_ms(&rest[..rest.find('"')?])
+        })
+        .max()
 }
 
 // subagent-paused-reads-waiting-at-once: the interim notice is positive
@@ -54467,29 +54337,8 @@ fn st_parent_interim_pause_after(
     if agent_id.is_empty() {
         return None;
     }
-    let marker = format!("<task-id>{}</task-id>", agent_id);
-    let mut latest: Option<i64> = None;
-    for line in session_text.lines() {
-        if !line.contains(marker.as_str())
-            || !line.contains("<task-notification>")
-            || !st_task_notification_is_interim(line)
-        {
-            continue;
-        }
-        let ts = line.rfind("\"timestamp\":\"").and_then(|i| {
-            let rest = &line[i + 13..];
-            rest.find('"')
-                .and_then(|e| parse_iso_to_epoch_ms(&rest[..e]))
-        });
-        let Some(t) = ts else {
-            continue;
-        };
-        if last_start_ms.is_some_and(|s| t < s) {
-            continue;
-        }
-        latest = Some(latest.map_or(t, |l| l.max(t)));
-    }
-    latest
+    st_latest_task_notice_ms(session_text, agent_id, true)
+        .filter(|t| last_start_ms.is_none_or(|start| *t >= start))
 }
 
 // Recency window for the roster's `running` verdict. A subagent's JSONL
@@ -61554,59 +61403,35 @@ fn record_outbound_send<R: tauri::Runtime>(app: &AppHandle<R>, payload: &str) {
     let ms_since_pty_out = if last_out > 0 { now - last_out } else { -1 };
     let menu_at_inject = turn_state_menu_present();
     let turn_open_at_inject = send_ledger_turn_now().open;
-    let entry = match outbound_turn_id_from_frame(payload) {
-        Some(id) => SendLedgerEntry {
-            id,
-            kind: "framed",
-            match_text: String::new(),
-            preview: body.chars().take(60).collect(),
-            mode: mode.to_string(),
-            injected_at_ms: now,
-            jsonl_offset_at_inject: jsonl_offset,
-            session_path_at_inject: session_path_at_inject.clone(),
-            session_rebuilt,
-            session_anchor_uuid: session_anchor_uuid.clone(),
-            state: "injected",
-            resolved_at_ms: 0,
-            via_queue: false,
-            cause: "",
-            payload: payload.to_string(),
-            retried: false,
-            menu_at_inject,
-            ms_since_pty_out_at_inject: ms_since_pty_out,
-            nudged: false,
-            would_notice_at_ms: 0,
-            turn_open_at_inject,
-            restored: false,
-            landed_late: false,
-            last_unresolved_reason: "",
-        },
-        None => SendLedgerEntry {
-            id: format!("{}-inline", now),
-            kind: "inline",
-            match_text: payload.to_string(),
-            preview: body.chars().take(60).collect(),
-            mode: mode.to_string(),
-            injected_at_ms: now,
-            jsonl_offset_at_inject: jsonl_offset,
-            session_path_at_inject: session_path_at_inject.clone(),
-            session_rebuilt,
-            session_anchor_uuid: session_anchor_uuid.clone(),
-            state: "injected",
-            resolved_at_ms: 0,
-            via_queue: false,
-            cause: "",
-            payload: payload.to_string(),
-            retried: false,
-            menu_at_inject,
-            ms_since_pty_out_at_inject: ms_since_pty_out,
-            nudged: false,
-            would_notice_at_ms: 0,
-            turn_open_at_inject,
-            restored: false,
-            landed_late: false,
-            last_unresolved_reason: "",
-        },
+    let (id, kind, match_text) = match outbound_turn_id_from_frame(payload) {
+        Some(id) => (id, "framed", String::new()),
+        None => (format!("{}-inline", now), "inline", payload.to_string()),
+    };
+    let entry = SendLedgerEntry {
+        id,
+        kind,
+        match_text,
+        preview: body.chars().take(60).collect(),
+        mode: mode.to_string(),
+        injected_at_ms: now,
+        jsonl_offset_at_inject: jsonl_offset,
+        session_path_at_inject,
+        session_rebuilt,
+        session_anchor_uuid,
+        state: "injected",
+        resolved_at_ms: 0,
+        via_queue: false,
+        cause: "",
+        payload: payload.to_string(),
+        retried: false,
+        menu_at_inject,
+        ms_since_pty_out_at_inject: ms_since_pty_out,
+        nudged: false,
+        would_notice_at_ms: 0,
+        turn_open_at_inject,
+        restored: false,
+        landed_late: false,
+        last_unresolved_reason: "",
     };
     // issue-305 (observe-only): a send racing a live terminal modal gets a
     // companion line, joinable to the inject breadcrumb by id.

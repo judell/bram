@@ -10514,6 +10514,12 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     if (value && value.shape === "codex-session-lock") {
       return "Codex says this conversation is open in another app. Open the terminal to retry, fork or exit.";
     }
+    if (value && value.shape === "codex-update") {
+      return "Codex is offering an update in the terminal. Answer it there.";
+    }
+    if (value && value.shape === "codex-hooks-manage") {
+      return "Codex has its hooks screen open in the terminal. Press Esc there to close it.";
+    }
     // opencode-terminal-prompts.
     if (value && value.shape === "opencode-dialog") {
       return "OpenCode has a dialog open in the terminal. Press Esc there to close it.";
@@ -17571,16 +17577,13 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   // prompt (its default trusts the folder), so the send came back.
   if (p && p.reason === "prompt-on-screen" && typeof toastApi === "function") {
     var who = window.__bramProviderKey(p.provider) ? window.__bramProviderLabel(p.provider) : "The agent";
-    // opencode-terminal-prompts: the host names the shape it refused at.
-    if (p.shape === "opencode-dialog") {
-      toastApi("OpenCode has a dialog open in the terminal, so your message wasn't sent. Press Esc there to close it, then send again. Your message is back in the message box.");
-    } else if (p.shape === "opencode-permission") {
-      toastApi("OpenCode is asking permission in the terminal, so your message wasn't sent. Answer it there, then send again. Your message is back in the message box.");
-    } else if (p.shape === "opencode-question") {
-      toastApi("OpenCode is asking you a question in the terminal, so your message wasn't sent. Answer it there, then send again. Your message is back in the message box.");
-    } else {
-      toastApi(who + " is waiting on a trust prompt in the terminal, so your message wasn't sent. Answer the prompt there, then send again. Your message is back in the message box.");
-    }
+    // The host names the shape it refused at; only these two are trust prompts
+    // for every agent that shows them.
+    var trust = !p.shape || p.shape === "folder-trust" || p.shape === "hooks-trust";
+    toastApi(
+      (trust ? who + " is waiting on a trust prompt in the terminal. Answer it there." : window.__bramTerminalAttentionText(p)) +
+      " Your message wasn't sent. It's back in the message box: send it again after that."
+    );
   }
 };
 

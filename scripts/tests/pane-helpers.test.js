@@ -323,6 +323,30 @@ test("a file shared with a started item promises no commit or start the host ref
     "b is also changing f.js. Commit or Drop b first, or send this change as feedback on it.");
 });
 
+test("a send refused at a screen names that screen", () => {
+  const w = loadHelpers();
+  const said = (shape, provider) => {
+    const out = [];
+    w.__bramApplySendRestore({ payload: { text: "hi", reason: "prompt-on-screen", shape, provider } }, null, (m) => out.push(m));
+    return out[0];
+  };
+  const shapes = {
+    claude: ["claude-login"],
+    codex: ["codex-hooks-manage", "codex-update", "codex-login", "codex-session-lock"],
+    opencode: ["opencode-dialog", "opencode-permission", "opencode-question"],
+    antigravity: ["antigravity-login", "antigravity-resume-picker", "antigravity-permission", "antigravity-question"],
+  };
+  for (const [provider, list] of Object.entries(shapes)) {
+    for (const shape of list) {
+      assert.doesNotMatch(said(shape, provider), /trust|can't answer/, shape);
+      assert.match(said(shape, provider), /back in the message box/);
+    }
+  }
+  assert.match(said("folder-trust", "claude"), /^Claude is waiting on a trust prompt/);
+  assert.match(said("hooks-trust", "codex"), /^Codex is waiting on a trust prompt/);
+  assert.match(said("antigravity-folder-trust", "antigravity"), /trust this folder/);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

@@ -105000,11 +105000,12 @@ fn git_index_tree(root: &Path) -> Option<String> {
         .map(|t| t.trim().to_string())
 }
 
-// Set `paths` in the real index to what `rev` (a commit or a tree) holds,
-// waiting out another process's index.lock. Other entries stay as they are.
-fn git_reset_index_paths(root: &Path, rev: &str, paths: &[String]) -> Result<String, String> {
-    let mut args: Vec<&str> = vec!["--literal-pathspecs", "reset", "-q", rev, "--"];
-    args.extend(paths.iter().map(|p| p.as_str()));
+// Set the paths `pathspecs` match in the real index to what `rev` (a commit
+// or a tree) holds, waiting out another process's index.lock. Other entries
+// stay as they are.
+fn git_reset_index_paths(root: &Path, rev: &str, pathspecs: &[String]) -> Result<String, String> {
+    let mut args: Vec<&str> = vec!["reset", "-q", rev, "--"];
+    args.extend(pathspecs.iter().map(|p| p.as_str()));
     retry_on_index_lock(
         || git_in(root, None, &args),
         std::time::Duration::from_millis(INDEX_LOCK_RETRY_STEP_MS),
@@ -105127,7 +105128,8 @@ fn git_tab_commit(
         // failure here (another process holding index.lock) would leave the
         // commit's reversal staged, for the next plain `git commit` to record.
         let index_before = git_index_tree(root);
-        git_reset_index_paths(root, &sha, &clean).map_err(|e| {
+        let literal: Vec<String> = clean.iter().map(|p| format!(":(literal){}", p)).collect();
+        git_reset_index_paths(root, &sha, &literal).map_err(|e| {
             if index_lock_gave_up(&e) {
                 "another git command is running in this folder, so nothing was committed. \
                  Click Commit again in a moment; if this repeats, ask the agent to look \
@@ -105140,7 +105142,7 @@ fn git_tab_commit(
         let old = if has_head { base.as_str() } else { "" };
         if let Err(e) = git_in(root, None, &["update-ref", "-m", &log, "HEAD", &sha, old]) {
             if let Some(tree) = index_before {
-                let _ = git_reset_index_paths(root, &tree, &clean);
+                let _ = git_reset_index_paths(root, &tree, &literal);
             }
             return Err(e);
         }
@@ -105444,6 +105446,43 @@ mod git_tab_tests {
         std::fs::write(dir.join("base.txt"), "both\n").unwrap();
         g(&dir, &["commit", "-qam", "merged"]);
         assert_eq!(git_tab_commit_refusal(&dir, &base), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // What a refused Worklist commit relies on: the paths it staged go back
+    // to exactly what the index held, a half-staged edit included.
+    #[test]
+    fn index_goes_back_after_staging_part_of_an_item() {
+        let dir = temp_repo("unstage");
+        std::fs::write(dir.join(".gitignore"), "build/\n").unwrap();
+        std::fs::write(dir.join("gone.txt"), "g\n").unwrap();
+        g(&dir, &["add", "-A"]);
+        g(&dir, &["commit", "-qm", "more"]);
+        std::fs::write(dir.join("base.txt"), "staged part\n").unwrap();
+        g(&dir, &["add", "base.txt"]);
+        std::fs::write(dir.join("base.txt"), "staged part\nand more\n").unwrap();
+        std::fs::remove_file(dir.join("gone.txt")).unwrap();
+        std::fs::create_dir_all(dir.join("new")).unwrap();
+        std::fs::write(dir.join("new/café.txt"), "n\n").unwrap();
+        std::fs::create_dir_all(dir.join("build")).unwrap();
+        std::fs::write(dir.join("build/out.log"), "x\n").unwrap();
+        let before = g(&dir, &["ls-files", "-s"]);
+        let files: Vec<String> = ["base.txt", "gone.txt", "new/", "never.txt", "build/out.log"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        let tree = git_index_tree(&dir).unwrap();
+        for f in &files[..3] {
+            g(&dir, &["add", "-A", "--", f]);
+        }
+        assert!(git_in(&dir, None, &["add", "-A", "--", "build/out.log"]).is_err());
+        assert_ne!(g(&dir, &["ls-files", "-s"]), before);
+        git_reset_index_paths(&dir, &tree, &files).unwrap();
+        assert_eq!(g(&dir, &["ls-files", "-s"]), before);
+        assert_eq!(
+            std::fs::read_to_string(dir.join("base.txt")).unwrap(),
+            "staged part\nand more\n"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -108525,6 +108564,25 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     if let Err(e) = ensure_no_unrelated_staged_files(&staged_before, &files) {
         return json_error(400, e);
     }
+    let Some(root) = project_root(Some(app)) else {
+        return json_error(500, "no project root");
+    };
+    // Every refusal below, up to the commit, puts the index back as it was:
+    // files left staged make the next item's commit refuse as "unrelated
+    // files are staged". HEAD stands in for an index that holds conflicts.
+    let index_before = git_index_tree(&root).unwrap_or_else(|| "HEAD".to_string());
+    let unstage = || {
+        if let Err(e) = git_reset_index_paths(&root, &index_before, &files) {
+            append_bram_trace_line(
+                app,
+                "worklist-commit",
+                &format!(
+                    "op=unstage-failed detail={}",
+                    e.lines().next().unwrap_or("")
+                ),
+            );
+        }
+    };
 
     // Stage per-file, tolerating paths git cannot match at all — even
     // with `-A`, a pathspec that matches neither the working tree nor
@@ -108573,6 +108631,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                     "worklist-commit",
                     &format!("op=refuse-ignored-path path={}", file),
                 );
+                unstage();
                 return json_error(
                     409,
                     format!(
@@ -108581,6 +108640,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                     ),
                 );
             }
+            unstage();
             return json_error(500, format!("git add failed: {}", e.trim()));
         }
     }
@@ -108593,9 +108653,13 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     }
     let staged_after = match git_staged_files(app) {
         Ok(files) => files,
-        Err(e) => return json_error(500, e),
+        Err(e) => {
+            unstage();
+            return json_error(500, e);
+        }
     };
     if let Err(e) = ensure_no_unrelated_staged_files(&staged_after, &files) {
+        unstage();
         return json_error(400, e);
     }
     // A deletion staged before this call also fails `git add` as
@@ -108628,18 +108692,15 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // classification covered. Unstage and refuse — a retry re-snapshots.
     // issue-434: decided from raw bytes plus git's own index-vs-file
     // check, not a predicted staged blob (wrong for CRLF index blobs).
-    let Some(root) = project_root(Some(app)) else {
-        return json_error(500, "no project root");
-    };
     let drift_check = match gate_drift_after_staging(&root, &worktree_snapshot, &staged_after) {
         Ok(d) => d,
-        Err(e) => return json_error(500, e),
+        Err(e) => {
+            unstage();
+            return json_error(500, e);
+        }
     };
     if let Some((reason, drift)) = drift_check {
-        let mut unstage = vec!["reset".to_string(), "-q".to_string(), "--".to_string()];
-        unstage.extend(staged_after.iter().cloned());
-        let unstage_refs: Vec<&str> = unstage.iter().map(|a| a.as_str()).collect();
-        let _ = worklist_git_lock_retry(app, &unstage_refs);
+        unstage();
         append_bram_trace_line(
             app,
             "worklist-commit",
@@ -108708,6 +108769,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 &format!("op=left-behind count={}", left_behind.len()),
             );
         }
+        unstage();
         return json_error(
         500,
         format!(
@@ -108736,6 +108798,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 ),
             );
         }
+        unstage();
         return json_error(500, format!("git commit failed: {}", e.trim()));
     }
     sha = match git_run(app, &["rev-parse", "HEAD"]) {

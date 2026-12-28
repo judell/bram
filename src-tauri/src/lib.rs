@@ -26183,7 +26183,7 @@ fn iterate_turn_with_delegation_note(turn_text: &str, bound: &[String]) -> Optio
         .join(", ");
     let item_list = items.join(", ");
     let note = format!(
-        "[bram: a subagent is working on {other}. If this feedback is about that work, flag it with flag-item (.claude/bram-reference/worklist-mechanics.md, Feedback about another item's running work). If this turn edits no tracked file, release {item} with POST /__worklist/end {{\"ids\":{ids}}} so the subagent's lines stay {other}'s.]",
+        "[bram: a subagent is working on {other}. If this feedback is about that work, flag it with flag-item (.claude/bram-reference/worklist-mechanics.md, Feedback about another item's running work). If this turn edits no tracked file, release {item} early (POST /__worklist/end, or the worklist-end intent from Codex or Antigravity) with {{\"ids\":{ids}}}, so the subagent's lines stay {other}'s.]",
         other = other_list,
         item = item_list,
         ids = ids_json_str(&items),

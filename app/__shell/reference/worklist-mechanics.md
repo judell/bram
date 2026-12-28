@@ -1395,8 +1395,9 @@ The companion rule: when feedback on X arrives while a subagent holds Y's
 claim and your turn will edit no tracked file (it flags, answers a
 question, or the message really is about X but needs no edit), release
 X's id early so the subagent's lines stay Y's alone:
-`POST /__worklist/end` with `{"ids":["<X>"]}`. If your turn will edit,
-don't release; the edits are X's.
+`POST /__worklist/end` (Codex and Antigravity: the `worklist-end` intent)
+with `{"ids":["<X>"]}`. If your turn will edit, don't release; the edits
+are X's.
 
 When this applies, Bram adds a `hostNote` key to the `iterate:` payload
 itself, naming the item the subagent works on and the item ticked. It comes

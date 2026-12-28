@@ -53836,11 +53836,23 @@ fn st_command_note(display: String) -> serde_json::Value {
 // transcript-shell-command-note: a `!` command typed in Claude Code is
 // written as a user record `<bash-input>cmd</bash-input>`, then one holding
 // `<bash-stdout>…</bash-stdout><bash-stderr>…</bash-stderr>`. Same treatment
-// as a slash command: a quiet command note, never a "You" bubble. The format
-// is Claude Code's own; no other provider's session records the user's
-// shell commands, so there is nothing to reclassify for them.
+// as a slash command: a quiet command note, never a "You" bubble. Codex writes
+// one user record holding both, `<user_shell_command><command>…</command>
+// <result>…Output:…</result>`. No such record was found in an OpenCode or
+// Antigravity session (2026-12-28).
 fn st_shell_command_turn(text: &str) -> Option<serde_json::Value> {
     let trimmed = text.trim_start();
+    if trimmed.starts_with("<user_shell_command>") {
+        let cmd = st_command_frame_value(trimmed, "command").filter(|c| !c.is_empty())?;
+        let result = st_command_frame_value(trimmed, "result").unwrap_or_default();
+        let output = result.split_once("Output:").map_or("", |(_, out)| out);
+        let output = st_clip_shell_output(st_clean_command_output(output));
+        return Some(st_command_note(if output.is_empty() {
+            format!("! {}", cmd)
+        } else {
+            format!("! {} \u{2192} {}", cmd, output)
+        }));
+    }
     if !trimmed.starts_with("<bash-input>") {
         return None;
     }
@@ -53868,13 +53880,15 @@ fn st_shell_output_text(text: &str) -> Option<String> {
         .map(|raw| st_clean_command_output(&raw))
         .filter(|s| !s.is_empty() && s != "(Bash completed with no output)")
         .collect();
-    let joined = parts.join(" ");
-    if joined.chars().count() > ST_SHELL_OUTPUT_CAP {
-        let cut: String = joined.chars().take(ST_SHELL_OUTPUT_CAP).collect();
-        Some(format!("{}\u{2026}", cut.trim_end()))
-    } else {
-        Some(joined)
+    Some(st_clip_shell_output(parts.join(" ")))
+}
+
+fn st_clip_shell_output(output: String) -> String {
+    if output.chars().count() <= ST_SHELL_OUTPUT_CAP {
+        return output;
     }
+    let cut: String = output.chars().take(ST_SHELL_OUTPUT_CAP).collect();
+    format!("{}\u{2026}", cut.trim_end())
 }
 
 fn st_clean_command_output(raw: &str) -> String {
@@ -90072,6 +90086,22 @@ mod session_turn_tests {
         // The metadata is used once: an ordinary turn after it gets none.
         assert!(turns[1].get("compactSummary").is_none());
         assert!(turns[1].get("compactTrigger").is_none());
+    }
+
+    #[test]
+    fn a_codex_shell_command_the_user_ran_is_a_command_note() {
+        let rec = |text: &str| {
+            serde_json::json!({"type":"response_item","payload":{"type":"message","role":"user",
+                "content":[{"type":"input_text","text":text}]}})
+            .to_string()
+        };
+        let ran = rec("<user_shell_command>\n<command>\npwd\n</command>\n<result>\nExit code: 0\nDuration: 0.0148 seconds\nOutput:\n/p\n\n</result>\n</user_shell_command>");
+        let silent = rec("<user_shell_command>\n<command>\ntrue\n</command>\n<result>\nExit code: 0\nDuration: 0.01 seconds\nOutput:\n\n</result>\n</user_shell_command>");
+        let turns = st_parse_lines_to_turns(&format!("{ran}\n{silent}"));
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[0]["role"], "system");
+        assert_eq!(turns[0]["text"], "! pwd \u{2192} /p");
+        assert_eq!(turns[1]["text"], "! true");
     }
 
     #[test]

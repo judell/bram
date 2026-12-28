@@ -1722,13 +1722,16 @@ function __gridReadStatus() {
     }
     // The retry line can be on screen with no spinner row beside it; report
     // the retry alone (no verb or elapsed known) so the banner still says so.
-    if (retry && !reportedClaudeStatus) {
+    // Not beside the other agent's status row: that agent is the one running,
+    // the words are text on its screen, and this report would replace its own
+    // in the host's one status cell. The same goes for the reconnect row below.
+    if (retry && !reportedClaudeStatus && !reportedCodexStatus) {
       invoke("report_grid_status", {
         payload: { provider: "claude", verb: "working", elapsed: "", substate: null, retry, running },
       }).catch(() => {});
     }
     // The reconnect row can be up with no "Working" row beside it.
-    if (reconnect && !reportedCodexStatus) {
+    if (reconnect && !reportedCodexStatus && !reportedClaudeStatus) {
       invoke("report_grid_status", {
         payload: { provider: "codex", verb: "Working", elapsed: "", substate: null, retry: reconnect },
       }).catch(() => {});

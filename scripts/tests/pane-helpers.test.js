@@ -35,6 +35,17 @@ test("a dismissal the host couldn't save is said, not shown as done", async () =
   same(await dismiss(false), ["toast"]);
 });
 
+test("an approval with nothing left to name approves nothing", () => {
+  const w = loadHelpers();
+  const items = [{ id: "started", status: "applied" }, { id: "waiting", status: "applied" }];
+  let sent = null;
+  w.submitAuthorizedWorklistTurn = (r) => (sent = r);
+  // A queued Start, delivered after its item was applied.
+  w.__bramGateAct("start", items, ["started"], null, { now: true, delivery: true, text: "" });
+  same(sent.authorizationPayload.items, []);
+  same(sent.turnText, 'approved: {"items":[]}');
+});
+
 // The pane with a host that records what it was asked to write to the terminal.
 const withHost = (reply = () => undefined) => {
   const writes = [];

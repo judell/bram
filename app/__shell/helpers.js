@@ -8465,20 +8465,14 @@ window.__bramItemGate = function (i) {
   return (((i && i.status) || "proposed") === "applied") ? "to commit" : "to apply";
 };
 
-// rung8-batch-as-selection: batching is selection, not a mode. Targets
-// come from an explicit selectedIds list when given (the tickboxes);
-// the no-selection fallback keeps the legacy all-applied behavior.
+// rung8-batch-as-selection: batching is selection, not a mode. Targets are
+// the ids named; none named is no target.
 // Feedback may be a string (same for all) or the feedbackDraftsById map
 // (per-item feedback boxes keep working in a batch).
 function __bramBatchTargets(items, selectedIds) {
-  var list = items || [];
-  if (selectedIds && selectedIds.length) {
-    return list.filter(function (i) {
-      return selectedIds.indexOf(i.id) !== -1;
-    });
-  }
-  return list.filter(function (i) {
-    return (i.status || "proposed") === "applied";
+  var ids = selectedIds || [];
+  return (items || []).filter(function (i) {
+    return ids.indexOf(i.id) !== -1;
   });
 }
 function __bramBatchFeedbackFor(feedback, id) {
@@ -8756,10 +8750,9 @@ window.__bramPrepareBatchWorklistActionSubmission = function (opts) {
   window.__bramIframeTrace("gate-click", { stage: "prep-begin", scope: "batch" });
   var items = opts.items || [];
   var kind = opts.kind === "drop" ? "drop" : "approved";
-  var sel = opts.selectedIds && opts.selectedIds.length ? opts.selectedIds : null;
+  var sel = opts.selectedIds || [];
   var feedback = opts.feedbackDraftsById || "";
-  var target =
-    (kind === "drop" ? "drop" : "approve") + (sel ? "-selection" : "-all");
+  var target = (kind === "drop" ? "drop" : "approve") + "-selection";
   var targets = __bramBatchTargets(items, sel);
   window.__bramIframeTrace("click", { target: target, count: targets.length });
   window.__bramIframeTrace("inflight-set", { item: targets.length > 0 ? targets[0].id : null, via: "click", target: target });

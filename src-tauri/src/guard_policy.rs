@@ -1652,7 +1652,7 @@ pub(crate) fn mask_heredoc_bodies(command: &str) -> String {
 
 // --- Bash write-target extraction (issue-387) --------------------------------
 //
-// `bash_writes` / `codex_bash_writes` already answer "is this command a
+// `bash_writes` already answers "is this command a
 // write"; the functions below answer "to what path", for the tractable
 // subset named in the item: `>`, `>>`, `tee`, and heredoc redirects (the
 // heredoc's own `>` target, not its body). They exist because neither Bash
@@ -5117,9 +5117,6 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 //   policy, which has no such gate.)
 // - **`.bram/worklist-citations/` is an exemption of its own** here; the
 //   Claude policy has it among its lifecycle prefixes.
-// - **No `gh issue <verb>` write pattern,** hence no
-//   `forge_issue_only_write` exemption — `gh issue close 5` is simply not a
-//   write on this side.
 // - **Subagent gates ahead of the branches** (codex-patch-subagent-rules).
 //   codex-cli 0.179.0 sends `agent_id` for a child's `apply_patch` (specimen
 //   PreToolUse.child-edit.json), and OpenCode's `patch` arrives here with the
@@ -5272,13 +5269,6 @@ fn codex_items_by_id(content: &str) -> Vec<(String, Value)> {
         }
     }
     out
-}
-
-/// Codex `bash_writes`: identical to the Claude core minus the
-/// `gh issue <write-verb>` pattern, which this guard's
-/// `_BASH_WRITE_PATTERNS` does not carry at all.
-fn codex_bash_writes(command: &str) -> bool {
-    write_patterns_match(command, SkipPattern::GhIssueWrite)
 }
 
 // --- pending-intent gate (#130, no Claude counterpart) -----------------------
@@ -5955,7 +5945,7 @@ fn codex_writes_user_mode_record(tool_name: &str, tool_input: &Value) -> Option<
         patch_targets(tool_input)
     } else if tool_name == "Bash" {
         let command = str_field(tool_input, "command");
-        let writes = codex_bash_writes(&command) || has_redirect(&command);
+        let writes = bash_writes(&command) || has_redirect(&command);
         return (writes && bash_names_user_mode_record(&command)).then(|| "-".to_string());
     } else if tool_name.starts_with("mcp__") && mcp_is_mutation(tool_name) {
         let mut strings = Vec::new();
@@ -6002,7 +5992,7 @@ fn codex_subagent_verdict(
             return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, "-");
         }
         let writes =
-            codex_bash_writes(&command) || (has_redirect(&command) && redirect_is_write(&command));
+            bash_writes(&command) || (has_redirect(&command) && redirect_is_write(&command));
         if writes {
             for raw in redirect_targets(&command) {
                 let rel = codex_normalize_target(cwd, &raw);
@@ -6199,14 +6189,10 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // #299 (case 1): a pure forge read is a read. Unlike the Claude guard this
-    // side has no `gh issue <verb>` write pattern, so the forge verbs were
-    // never captured here and this changes no verdict — it is pinned so a
-    // future widening of the write patterns cannot silently recapture them.
-    if forge_read_command(&command) && !codex_bash_writes(&command) {
-        return codex_allow("passed-checks", "-");
+    if forge_issue_only_write(&command) {
+        return codex_allow("forge-issue-only", "-");
     }
-    if !codex_bash_writes(&command) {
+    if !bash_writes(&command) {
         // #299 (case 3) rides in through the quote-aware `has_redirect`.
         if has_redirect(&command) && !redirect_is_write(&command) {
             return codex_allow("bash-write-nonrepo-target", "-");
@@ -6244,7 +6230,7 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         return codex_allow("post-commit-push-grace", "-");
     }
     let mut message = format!(
-        "Bash blocked: this command writes to the filesystem, and \
+        "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and \
 {} has no proposed or applied items covering the change. \
 Propose the work in the worklist first, or have the user issue a direct-edit \
 authorization.{}",
@@ -6258,8 +6244,7 @@ tab; an agent push is allowed only in the 10-minute window after a gate commit \
 (see judell/bram#283).",
         );
     }
-    let token =
-        write_patterns_token(&command, SkipPattern::GhIssueWrite).unwrap_or_else(|| "?".into());
+    let token = write_patterns_token(&command, SkipPattern::None).unwrap_or_else(|| "?".into());
     let reason = format!(
         "bash-write-no-coverage:token={}:root={}",
         token,
@@ -9536,7 +9521,7 @@ mod codex_guard_policy_tests {
             "cat > src-tauri/src/lib.rs",
             "cat > /tmp/b.md && git commit -m x",
         ] {
-            assert!(codex_bash_writes(c), "{c}");
+            assert!(bash_writes(c), "{c}");
         }
     }
 
@@ -9552,24 +9537,7 @@ mod codex_guard_policy_tests {
             "cat > /tmp/body.md",
             "cat > /private/tmp/x/body.md",
         ] {
-            assert!(!codex_bash_writes(c), "{c}");
-        }
-    }
-
-    /// The load-bearing difference between the two policies' write patterns:
-    /// Codex carries no `gh issue <verb>` entry, so forge issue writes are
-    /// simply not writes on this side (and there is no `forge_issue_only_write`
-    /// exemption to compensate).
-    #[test]
-    fn codex_has_no_gh_issue_write_pattern() {
-        for c in [
-            "gh issue close 119 --repo judell/bram",
-            "gh issue delete 5",
-            "gh issue transfer 5 other/repo",
-            "gh issue pin 5",
-        ] {
-            assert!(!codex_bash_writes(c), "{c}");
-            assert!(bash_writes(c), "claude side still writes: {c}");
+            assert!(!bash_writes(c), "{c}");
         }
     }
 
@@ -9785,25 +9753,6 @@ mod codex_guard_policy_tests {
 request (route=None, nonce=None, age=0s)"
         ));
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // --- judell/bram#299 inheritance ------------------------------------------
-
-    #[test]
-    fn issue_299_codex_pure_forge_reads_are_reads() {
-        // Pure forge reads. This guard never had a `gh` write pattern,
-        // so the predicate changes no verdict here — pinned so a future
-        // widening cannot silently recapture it.
-        for c in [
-            "gh issue list",
-            "gh issue list --state all --json number,title,state,updatedAt --limit 200",
-            "gh issue view 299 --json title,body",
-            "glab issue list --state opened",
-        ] {
-            assert!(forge_read_command(c), "{c}");
-            assert!(!codex_bash_writes(c), "{c}");
-        }
-        assert!(codex_bash_writes("gh issue list && git commit -m x"));
     }
 
     // --- codex-specific helpers ------------------------------------------------
@@ -10946,7 +10895,6 @@ mod guard_gap_tests {
             "git status; git -C x push",
         ] {
             assert!(bash_writes(cmd), "must be a write: {cmd}");
-            assert!(codex_bash_writes(cmd), "must be a write: {cmd}");
         }
         for cmd in [
             "git -C /repo status",
@@ -11065,6 +11013,31 @@ mod guard_gap_tests {
             ] {
                 let v = decide(provider, &root, "Bash", json!({ "command": command }));
                 assert_eq!(v.decision, "allow", "{provider}: {command}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn deleting_or_moving_an_issue_needs_an_item_on_every_provider() {
+        let root = project("issue-verbs");
+        board(&root, json!([]));
+        for provider in PROVIDERS {
+            let run = |command: &str| decide(provider, &root, "Bash", json!({"command": command}));
+            for verb in [
+                "delete 5",
+                "transfer 5 o/r",
+                "pin 5",
+                "unpin 5",
+                "lock 5",
+                "unlock 5",
+            ] {
+                let v = run(&format!("gh issue {verb}"));
+                assert_eq!(v.decision, "deny", "{provider} {verb}");
+            }
+            // Issue-only work with no repo change needs no item.
+            for command in ["gh issue close 5", "gh issue reopen 5", "gh issue list"] {
+                assert_eq!(run(command).decision, "allow", "{provider} {command}");
             }
         }
         let _ = std::fs::remove_dir_all(&root);

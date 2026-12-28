@@ -74508,21 +74508,44 @@ fn membership_runs(
     out
 }
 
-// Two-slot process-local memo: current plus previous. Single-slot (the
-// pre-split shape) has nothing to fall back to on a miss, so a miss had to
-// either compute or return nothing — exactly the tail this item removes from
-// the serve path. The previous slot is what lets a serve answer with
-// SOMETHING (marked stale) instead of ever reaching the probe loop itself.
-#[derive(Default)]
-struct MembershipMemoSlots {
-    current: Option<(
-        String,
-        std::collections::BTreeMap<String, MembershipPathBuckets>,
-    )>,
-    previous: Option<(
-        String,
-        std::collections::BTreeMap<String, MembershipPathBuckets>,
-    )>,
+// Process-local memo: the newest finished partition and its state key. Only a
+// finished compute replaces it, so a serve that misses answers with it,
+// marked stale, instead of ever reaching the probe loop itself.
+type MembershipMemo = Option<(
+    String,
+    std::collections::BTreeMap<String, MembershipPathBuckets>,
+)>;
+
+// What a serve may answer from the memo: the partition, and whether it is for
+// `state_key` (fresh) or an earlier state (stale).
+fn membership_memo_answer(
+    memo: &MembershipMemo,
+    state_key: &str,
+) -> Option<(
+    std::collections::BTreeMap<String, MembershipPathBuckets>,
+    bool,
+)> {
+    let (key, partition) = memo.as_ref()?;
+    Some((partition.clone(), key == state_key))
+}
+
+#[cfg(test)]
+mod membership_memo_tests {
+    // The startup compute stored state k1; a serve at k2 had k1 in memory and
+    // answered "no partition".
+    #[test]
+    fn a_miss_answers_with_the_newest_partition_marked_stale() {
+        let mut partition = std::collections::BTreeMap::new();
+        partition.insert("a.js".to_string(), super::MembershipPathBuckets::default());
+        let memo = Some(("k1".to_string(), partition));
+        let answer = |key| {
+            super::membership_memo_answer(&memo, key)
+                .map(|(p, fresh)| (p.contains_key("a.js"), fresh))
+        };
+        assert_eq!(answer("k1"), Some((true, true)));
+        assert_eq!(answer("k2"), Some((true, false)));
+        assert!(super::membership_memo_answer(&None, "k1").is_none());
+    }
 }
 
 // Dedupe: one `op=membership-unavailable` line per distinct state key, not
@@ -75071,8 +75094,8 @@ fn membership_budget_check<R: tauri::Runtime>(
 // replay-free, so it is safe to run off the request path. Traces
 // `op=membership` (cost, every run; `cached=` distinguishes a memo hit from
 // a real compute, `fresh=` distinguishes a live result — compute or
-// exact-key hit — from a carried-over previous partition) and, on a serve
-// with neither an exact hit nor a previous slot, `op=membership-unavailable
+// exact-key hit — from an earlier state's partition) and, on a serve before
+// any partition has been computed, `op=membership-unavailable
 // reason=no-partition`. Credit comes from the line rule
 // (`membership_line_credit`, issue-273): one `git diff -U0` per claim-store
 // step plus one for the universe, scoped to live begun items' declared
@@ -75290,9 +75313,9 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
     //
     // `cached`: false on a real compute (this state was not in the memo, or
     // this call exited before reaching the memo check at all), true on a
-    // memo hit (current OR previous). `fresh`: true when the returned
+    // memo hit, stale or not. `fresh`: true when the returned
     // partition is a live answer for THIS state (compute or exact-key hit),
-    // false when it is the carried-over previous partition.
+    // false when it is an earlier state's partition.
     let trace_cost = |app: &AppHandle<R>,
                       paths: usize,
                       spawns: usize,
@@ -75409,8 +75432,7 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
     // stale partition when an edit swaps a line without changing the
     // added/removed counts — a correctness hazard given consumers may read
     // this cached value from step 2 on. Built here, before the expensive
-    // per-path probe loop below, so a hit (current OR previous) skips every
-    // probe.
+    // per-path probe loop below, so a hit skips every probe.
     let state_key = {
         use std::collections::hash_map::DefaultHasher;
         use std::hash::{Hash, Hasher};
@@ -75457,56 +75479,35 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
         intervals_raw.hash(&mut hasher);
         format!("{:016x}", hasher.finish())
     };
-    static MEMBERSHIP_MEMO: std::sync::OnceLock<std::sync::Mutex<MembershipMemoSlots>> =
+    static MEMBERSHIP_MEMO: std::sync::OnceLock<std::sync::Mutex<MembershipMemo>> =
         std::sync::OnceLock::new();
-    let memo =
-        MEMBERSHIP_MEMO.get_or_init(|| std::sync::Mutex::new(MembershipMemoSlots::default()));
+    let memo = MEMBERSHIP_MEMO.get_or_init(|| std::sync::Mutex::new(None));
     match memo.lock() {
-        Ok(guard) => {
-            if let Some((key, cached)) = guard.current.as_ref() {
-                if *key == state_key {
-                    let cached = cached.clone();
-                    let ambiguous_paths = cached.values().filter(|m| m.ambiguous != (0, 0)).count();
-                    // CACHE HIT: this state was already observed. A divergence
-                    // or conservation-breach line would be a verbatim repeat of
-                    // what already ran for this exact state, so `membership_report`
-                    // decides what to emit based on `fresh` — here true.
-                    trace_cost(
-                        app,
-                        cached.len(),
-                        spawns.get(),
-                        ambiguous_paths,
-                        started,
-                        true,
-                        true,
-                    );
-                    return Some((cached, true, state_key));
-                }
+        Ok(guard) => match membership_memo_answer(&guard, &state_key) {
+            // A fresh hit was already observed: a divergence or
+            // conservation-breach line would repeat what already ran for this
+            // exact state, so `membership_report` decides what to emit from
+            // `fresh`. A stale one answers only a serve, which never computes:
+            // this returns before the probe loop below.
+            Some((cached, fresh)) if fresh || !allow_compute => {
+                let ambiguous_paths = cached.values().filter(|m| m.ambiguous != (0, 0)).count();
+                trace_cost(
+                    app,
+                    cached.len(),
+                    spawns.get(),
+                    ambiguous_paths,
+                    started,
+                    true,
+                    fresh,
+                );
+                return Some((cached, fresh, state_key));
             }
-            if !allow_compute {
-                // SERVE PATH, no exact hit: fall back to the previous slot
-                // instead of computing — THE core invariant this item
-                // exists to establish. This branch always returns, which is
-                // what makes the probe loop below unreachable from a serve.
-                return if let Some((_, prev)) = guard.previous.as_ref() {
-                    let prev = prev.clone();
-                    let ambiguous_paths = prev.values().filter(|m| m.ambiguous != (0, 0)).count();
-                    trace_cost(
-                        app,
-                        prev.len(),
-                        spawns.get(),
-                        ambiguous_paths,
-                        started,
-                        true,
-                        false,
-                    );
-                    Some((prev, false, state_key))
-                } else {
-                    membership_trace_unavailable_once(app, &state_key);
-                    None
-                };
+            None if !allow_compute => {
+                membership_trace_unavailable_once(app, &state_key);
+                return None;
             }
-        }
+            _ => {}
+        },
         Err(_) => {
             if !allow_compute {
                 // Mutex poisoned: the serve still must not compute.
@@ -75546,9 +75547,7 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
         let empty: std::collections::BTreeMap<String, MembershipPathBuckets> = Default::default();
         trace_cost(app, 0, spawns.get(), 0, started, false, true);
         if let Ok(mut guard) = memo.lock() {
-            let old_current = guard.current.take();
-            guard.previous = old_current;
-            guard.current = Some((state_key.clone(), empty.clone()));
+            *guard = Some((state_key.clone(), empty.clone()));
         }
         MEMBERSHIP_STORED_NEW.store(true, std::sync::atomic::Ordering::SeqCst);
         return Some((empty, true, state_key));
@@ -75745,9 +75744,7 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
         true,
     );
     if let Ok(mut guard) = memo.lock() {
-        let old_current = guard.current.take();
-        guard.previous = old_current;
-        guard.current = Some((state_key.clone(), per_path.clone()));
+        *guard = Some((state_key.clone(), per_path.clone()));
     }
     MEMBERSHIP_STORED_NEW.store(true, std::sync::atomic::Ordering::SeqCst);
     Some((per_path, true, state_key))
@@ -75757,8 +75754,8 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
 // Delegates to `membership_partition_engine_keyed` with `allow_compute=false`,
 // hard-coded here and nowhere else — the serve calls only this function, never
 // the engine directly, so it structurally cannot reach the probe loop. `fresh`
-// in the returned tuple distinguishes a live result from a carried-over
-// previous partition; pass it straight through to `membership_report`.
+// in the returned tuple distinguishes a live result from an earlier state's
+// partition; pass it straight through to `membership_report`.
 fn membership_partition_keyed<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> Option<(
@@ -75784,8 +75781,8 @@ static MEMBERSHIP_PRECOMPUTE_INFLIGHT: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 // A state-changing event can arrive while the probe loop is running. Keep
 // that trigger instead of losing it: otherwise the worker can finish with an
-// older state key and, if no later event occurs, the serve path will fall back
-// to the previous partition forever.
+// older state key and, if no later event occurs, the serve path will answer
+// with that older partition forever.
 static MEMBERSHIP_PRECOMPUTE_PENDING: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
@@ -99042,7 +99039,7 @@ fn route_request<R: tauri::Runtime>(
             // startup. `membership_report` runs the conservation check against
             // whatever came back; `fresh`
             // (true = compute or exact-key hit, false = carried-over
-            // previous partition) gates the conservation check specifically
+            // earlier partition) gates the conservation check specifically
             // — see membership_report's header for why a stale check would
             // manufacture a false breach. `membershipStale` below is the
             // payload's observation of that same fact.
@@ -108186,7 +108183,7 @@ fn release_claim_on_commit_refusal<R: tauri::Runtime>(
 // gate-computes-membership-fresh: at every real commit, obtain a membership
 // partition that is fresh for the CURRENT state (allow_compute = true either
 // computes or hits the memo slot keyed on exactly this HEAD + diff +
-// untracked + roster + intervals, never the stale previous slot), and trace
+// untracked + roster + intervals, never a stale memo), and trace
 // its cost. The gate routes by it (membership_entangling_owners,
 // issue-425-gate-routes-by-membership); None means membership had no answer,
 // which the gate refuses on. The comparison with the replay that ran here

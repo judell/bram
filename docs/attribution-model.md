@@ -706,7 +706,7 @@ shape as the joint refusal Bram already ships.
    mechanism. `gate_membership_observe` runs on every real `worklist-commit`
    before any staging decision. It calls the engine with `allow_compute =
    true`, which returns either a fresh compute or an exact-state memo hit,
-   never the previous slot, and compares membership's owner sets with the
+   never a stale memo, and compares membership's owner sets with the
    replay's on the paths the commit would stage. It traces
    `op=gate-membership ms= paths= fresh= agrees=` and one
    `op=gate-membership-diverges` per disagreeing path. The replay still
@@ -848,10 +848,10 @@ observe → display → gate → retire sequence.
    triggers collapse to one run. The board serve calls only
    `membership_partition_keyed` (the read-only entry point,
    `allow_compute=false` hard-coded at its single call site), which reads
-   the memo — now TWO-SLOT, current plus previous — and never falls
-   through to a compute: an exact-state hit returns `fresh=true`, a miss
-   with a previous slot present returns that partition `fresh=false`, and
-   a miss with nothing to fall back to returns `None` (traced
+   the memo — the newest finished partition and its state key — and never
+   falls through to a compute: an exact-state hit returns `fresh=true`, a
+   miss returns the partition in the memo as `fresh=false`, and a serve
+   before any compute has finished returns `None` (traced
    `op=membership-unavailable reason=no-partition`, deduped per state
    key). `membership_report` runs unconditionally on whatever came back,
    but the conservation check runs ONLY when `fresh=true` — deliberately:

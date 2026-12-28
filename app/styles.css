@@ -97,17 +97,8 @@ iframe.pane-tools {
   user-select: none;
 }
 
-.h-splitter {
-  flex: 0 0 6px;
-  background: #333;
-  cursor: col-resize;
-  user-select: none;
-}
-
 .splitter:hover,
-.splitter.dragging,
-.h-splitter:hover,
-.h-splitter.dragging {
+.splitter.dragging {
   background: #4a90d9;
 }
 

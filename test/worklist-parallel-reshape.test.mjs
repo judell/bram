@@ -28,7 +28,7 @@ const body = name => {
   return helpers.slice(start, helpers.indexOf("\n}", start) + 3);
 };
 for (const name of [
-  "DeclaredFiles", "DeclaredCovers", "ItemStarted", "SharedFilesBlock", "SharedFilesBlocker", "Worklist2Begun",
+  "DeclaredFiles", "DeclaredCovers", "ItemStarted", "BoundIds", "SharedFilesBlock", "SharedFilesBlocker", "Worklist2Begun",
   "PlanVisible", "ShowSequenceButton", "NextMoveSlot", "ReshapeShares", "ReshapeOffer", "ReshapeShown",
   "GateBlockLineShown", "ReshapeWhy", "ReshapeFeedback", "ReshapeSend", "ReshapeDismiss",
 ]) {

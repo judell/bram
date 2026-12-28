@@ -53,8 +53,7 @@ These surfaces use several transports:
   under the current sandbox.
 - **Tauri IPC commands and events** carry direct WebView-to-host commands and
   invalidation signals. `app/__shell/helpers.js:getTauriInvoke` formalizes a
-  `window.__TAURI__` -> `window.parent.__TAURI__` -> `window.top.__TAURI__`
-  fallback chain.
+  `window.__TAURI__` -> `window.parent.__TAURI__` fallback chain.
 - **Filesystem coordination** is now the preferred direction for agent
   lifecycle work: intent/result files, authorization records, inflight claims,
   worklist state, and history.

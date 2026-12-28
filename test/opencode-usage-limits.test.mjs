@@ -9,7 +9,7 @@ const from = helpers.indexOf("window.__bramLimitsProviders = function");
 const to = helpers.indexOf("window.__bramLimitsWindowLine = function");
 assert.ok(from >= 0 && to > from);
 const names = { opencode: "OpenCode", codex: "Codex", claude: "Claude", antigravity: "Antigravity" };
-const window = { __bramLimitsProviderName: p => names[p] || p, __bramIframeTrace() {} };
+const window = { __bramProviderKey: p => names[p] ? p : "", __bramLimitsProviderName: p => names[p] || p, __bramIframeTrace() {} };
 vm.runInNewContext(helpers.slice(from, to), { window });
 
 const NOW = 1_000_000_000_000;

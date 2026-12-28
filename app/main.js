@@ -2,10 +2,6 @@
 // https://v2.tauri.app/reference/javascript/api/
 const { invoke, Channel } = window.__TAURI__.core;
 
-invoke("log_from_right_pane", {
-  payload: { kind: "main.js-loaded", at: new Date().toISOString() },
-}).catch(() => {});
-
 // Parent main-thread liveness watchdog (xterm-wedge-liveness-
 // instrumentation). xterm renders on THIS thread; when it freezes the
 // user feels a wedged terminal, but until the 2026-07-07 codex-esc
@@ -1514,9 +1510,10 @@ function __gridShadowCheck() {
       above: menu.above,
       picker: !!menu.picker,
       prose: inflightProse,
-      // Provenance travels WITH the snapshot: the keep-alive interval
-      // below re-sends this capture-time offset, not a fresh one — the
-      // frame is still the one parsed at capture. (Pre-fix, the 1 s
+      // Provenance stamp (causal-menu-staleness): the PTY output offset this
+      // frame was parsed from. It travels WITH the snapshot: the keep-alive
+      // interval below re-sends this capture-time offset, not a fresh one —
+      // the frame is still the one parsed at capture. (Pre-fix, the 1 s
       // keep-alive re-reported unstamped and overwrote the stamped
       // first report in the host cell: 686 parsed_offset=none vs a
       // handful stamped in the 2026-07-06 census.)
@@ -1527,17 +1524,7 @@ function __gridShadowCheck() {
     // missed). `above` carries the command/context lines for the Codex build
     // (Codex renders no header, so the confirmed command lives there).
     invoke("report_grid_menu", {
-      payload: {
-        present: true,
-        header: menu.header,
-        options: menu.options,
-        above: menu.above,
-        picker: !!menu.picker,
-        prose: inflightProse,
-        // Provenance stamp: the PTY output offset this frame was parsed
-        // from (causal-menu-staleness).
-        parsedOffset: __ptyParsedOffset,
-      },
+      payload: { present: true, ...__gridLastMenu },
     }).catch(() => {});
   } catch (e) {
     invoke("log_from_right_pane", {
@@ -1561,15 +1548,7 @@ term.onWriteParsed(() =>
 setInterval(() => {
   if (__gridMenuPresent && __gridLastMenu) {
     invoke("report_grid_menu", {
-      payload: {
-        present: true,
-        header: __gridLastMenu.header,
-        options: __gridLastMenu.options,
-        above: __gridLastMenu.above,
-        picker: !!__gridLastMenu.picker,
-        prose: __gridLastMenu.prose,
-        parsedOffset: __gridLastMenu.parsedOffset,
-      },
+      payload: { present: true, ...__gridLastMenu },
     }).catch(() => {});
   }
 }, 1000);
@@ -2641,10 +2620,6 @@ listen("pty-send-sent", (e) => {
       voiceLog("whisper-status-error", { error: String(e) });
       return { ready: false, reason: "status-error" };
     }
-    voiceLog("whisper-status", {
-      running: !!(status && status.running),
-      pid: status && status.pid ? status.pid : null,
-    });
     voiceLog("ensure-server-status-result", {
       running: !!(status && status.running),
       pid: status && status.pid ? status.pid : null,
@@ -2681,7 +2656,6 @@ listen("pty-send-sent", (e) => {
       voiceLog("whisper-started", { pid });
     } catch (e) {
       console.error("whisper_start", e);
-      voiceLog("whisper-start-error", { error: String(e) });
       voiceLog("ensure-server-start-error", { error: String(e) });
       return { ready: false, reason: "start-failed" };
     }
@@ -2697,11 +2671,9 @@ listen("pty-send-sent", (e) => {
           poll: polls,
         });
         if (res.ok) {
-          voiceLog("whisper-ready", { httpStatus: res.status });
           voiceLog("ensure-server-ready", { elapsedMs: Date.now() - startedAt });
           return { ready: true, reason: "started" };
         }
-        voiceLog("whisper-ready-poll", { httpStatus: res.status });
       } catch (e) {
         voiceLog("ensure-server-poll-tick", {
           elapsedMs: Date.now() - startedAt,
@@ -2709,11 +2681,9 @@ listen("pty-send-sent", (e) => {
           error: String(e),
           poll: polls,
         });
-        voiceLog("whisper-ready-poll-error", { error: String(e) });
       }
       await new Promise((r) => setTimeout(r, READY_POLL_MS));
     }
-    voiceLog("whisper-ready-timeout", { timeoutMs: READY_TIMEOUT_MS });
     voiceLog("ensure-server-timeout", {
       elapsedMs: Date.now() - startedAt,
       totalPolls: polls,
@@ -2737,22 +2707,22 @@ listen("pty-send-sent", (e) => {
       .filter(([, c]) => !(c && c.found))
       .map(([name]) => name);
 
+  // Post a message to the agent pane; a failure is logged as `<stage>-error`.
+  const postToAgentPane = (stage, message) => {
+    try {
+      const tools = document.getElementById("tools-pane");
+      if (tools && tools.contentWindow) tools.contentWindow.postMessage(message, "*");
+    } catch (e) {
+      voiceLog(stage + "-error", { error: String(e) });
+    }
+  };
+
   // Send the setup report to the agent pane, which opens its setup dialog.
   // `blocking` is true when dictation can't start.
   const notifyVoiceSetup = (setup, missing) => {
     const blocking = missing.includes("whisper-server") || missing.includes("model");
     voiceLog("setup-notice", { missing, blocking });
-    try {
-      const tools = document.getElementById("tools-pane");
-      if (tools && tools.contentWindow) {
-        tools.contentWindow.postMessage(
-          { type: "bram-voice-setup", missing, blocking, report: setup },
-          "*",
-        );
-      }
-    } catch (e) {
-      voiceLog("setup-notice-error", { error: String(e) });
-    }
+    postToAgentPane("setup-notice", { type: "bram-voice-setup", missing, blocking, report: setup });
   };
 
   const notifyWhisperUnavailable = (reason, kind, detail) => {
@@ -2761,22 +2731,14 @@ listen("pty-send-sent", (e) => {
       kind: String(kind || ""),
       detail: String(detail || ""),
     });
-    try {
-      const tools = document.getElementById("tools-pane");
-      if (tools && tools.contentWindow) {
-        const notice = { type: "bram-whisper-unavailable", reason: String(reason || "") };
-        // Preserve the original server-not-running message shape. Typed fields
-        // are added only for failures after recording has already succeeded.
-        if (kind) notice.kind = String(kind);
-        if (detail) notice.detail = String(detail);
-        tools.contentWindow.postMessage(
-          notice,
-          "*",
-        );
-      }
-    } catch (e) {
-      voiceLog("whisper-unavailable-notice-error", { error: String(e) });
-    }
+    // Preserve the original server-not-running message shape. Typed fields
+    // are added only for failures after recording has already succeeded.
+    postToAgentPane("whisper-unavailable-notice", {
+      type: "bram-whisper-unavailable",
+      reason: String(reason || ""),
+      ...(kind ? { kind: String(kind) } : {}),
+      ...(detail ? { detail: String(detail) } : {}),
+    });
   };
 
   const notifyVoiceBusy = (requester) => {
@@ -2791,23 +2753,13 @@ listen("pty-send-sent", (e) => {
       activeTarget,
       activeAgeMs: activeAgeMs(),
     });
-    try {
-      const tools = document.getElementById("tools-pane");
-      if (tools && tools.contentWindow) {
-        tools.contentWindow.postMessage(
-          {
-            type: "bram-voice-busy",
-            requester: requester || "",
-            activeWas,
-            activeRequestId,
-            activeTarget,
-          },
-          "*",
-        );
-      }
-    } catch (e) {
-      voiceLog("voice-busy-notice-error", { error: String(e) });
-    }
+    postToAgentPane("voice-busy-notice", {
+      type: "bram-voice-busy",
+      requester: requester || "",
+      activeWas,
+      activeRequestId,
+      activeTarget,
+    });
   };
 
   const stopStream = () => {
@@ -2948,6 +2900,14 @@ listen("pty-send-sent", (e) => {
     resetActiveState();
   };
 
+  // Tell an iframe its dictation came to nothing: an empty transcript.
+  const postEmptyResult = (source, fields) => {
+    if (!source) return;
+    try {
+      source.postMessage({ type: "voice-into-result", transcript: "", ...fields }, "*");
+    } catch (_) {}
+  };
+
   const startRecording = async (target) => {
     const incomingId = target && target.requestId;
     voiceLog("startRecording-enter", {
@@ -2967,22 +2927,15 @@ listen("pty-send-sent", (e) => {
         });
         notifyVoiceBusy("iframe");
         // Already busy: tell the new requester nothing came of it.
-        if (target && typeof target === "object" && target.source) {
-          try {
-            target.source.postMessage(
-              {
-                type: "voice-into-result",
-                requestId: target.requestId,
-                target: target.voiceTarget || "",
-                transcript: "",
-                rejected: true,
-                reason: "busy",
-                activeWas: activeKind(),
-                activeRequestId: currentRequestId(),
-              },
-              "*",
-            );
-          } catch (_) {}
+        if (target && typeof target === "object") {
+          postEmptyResult(target.source, {
+            requestId: target.requestId,
+            target: target.voiceTarget || "",
+            rejected: true,
+            reason: "busy",
+            activeWas: activeKind(),
+            activeRequestId: currentRequestId(),
+          });
         }
         return;
       }
@@ -3005,18 +2958,8 @@ listen("pty-send-sent", (e) => {
       postIframeVoiceState("idle", { reason: serverResult.reason || "whisper-unavailable" });
       const t = active;
       resetActiveState();
-      if (t && typeof t === "object" && t.source) {
-        try {
-          t.source.postMessage(
-            {
-              type: "voice-into-result",
-              requestId: t.requestId,
-              transcript: "",
-              reason: "whisper-unavailable",
-            },
-            "*",
-          );
-        } catch (_) {}
+      if (t && typeof t === "object") {
+        postEmptyResult(t.source, { requestId: t.requestId, reason: "whisper-unavailable" });
       }
       return;
     }
@@ -3036,14 +2979,7 @@ listen("pty-send-sent", (e) => {
       postIframeVoiceState("idle", { reason: "getUserMedia-error" });
       const t = active;
       resetActiveState();
-      if (t && typeof t === "object" && t.source) {
-        try {
-          t.source.postMessage(
-            { type: "voice-into-result", requestId: t.requestId, transcript: "" },
-            "*",
-          );
-        } catch (_) {}
-      }
+      if (t && typeof t === "object") postEmptyResult(t.source, { requestId: t.requestId });
       return;
     }
     voiceLog("getUserMedia-ok", {
@@ -3067,14 +3003,7 @@ listen("pty-send-sent", (e) => {
       stopStream();
       const t = active;
       resetActiveState();
-      if (t && typeof t === "object" && t.source) {
-        try {
-          t.source.postMessage(
-            { type: "voice-into-result", requestId: t.requestId, transcript: "" },
-            "*",
-          );
-        } catch (_) {}
-      }
+      if (t && typeof t === "object") postEmptyResult(t.source, { requestId: t.requestId });
       return;
     }
     mediaRecorder.ondataavailable = (e) => {
@@ -3283,20 +3212,12 @@ listen("pty-send-sent", (e) => {
           sourceMatches:
             !!(active && typeof active === "object" && ev.source && active.source === ev.source),
         });
-        try {
-          ev.source &&
-            ev.source.postMessage(
-              {
-                type: "voice-into-result",
-                requestId: d.requestId,
-                target: d.target || "",
-                transcript: "",
-                stopAtMs: stopAtMs,
-                stopToDeliverMs: Date.now() - stopAtMs,
-              },
-              "*",
-            );
-        } catch (_) {}
+        postEmptyResult(ev.source, {
+          requestId: d.requestId,
+          target: d.target || "",
+          stopAtMs: stopAtMs,
+          stopToDeliverMs: Date.now() - stopAtMs,
+        });
         return;
       }
       stopRecording(stopAtMs);

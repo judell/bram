@@ -89,7 +89,6 @@ const HELPER_OK = {
   __bramIssueCommentHeader: { reads: ["@clock"], why: "cosmetic: 'N min ago', refreshed with the issue" },
   __bramSendLedgerNotice: { reads: ["@clock"], why: "cosmetic: the notice's 2-minute expiry; prefers the payload's nowMs" },
   __bramGateStrandedExitLine: { reads: ["@clock"], why: "gateLockTick is bumped by its Timer" },
-  __bramFormatToolResult: { reads: ["@clock"], why: "timing for a trace line only" },
   __bramWorklist2Strip: { reads: ["@clock"], why: "cosmetic: 'started 3h ago' (__bramGreenLitAge), hour granularity" },
   liveIds: { reads: ["@clock"], why: "30-minute backstop; the host clears the turn context when the addressed turn ends" },
   __bramAddressedBlockMessage: { reads: ["@clock"], why: "a declared wait's 'overdue' wording; gateWaitTick is bumped by its Timer while a wait is declared" },

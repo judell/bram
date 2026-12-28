@@ -3,9 +3,7 @@
        sources like FooterContextLine (judell/bram#470): the boot read is
        /__session-size, and the host's replayable `session-context-changed`
        event (emitted at each turn end; payload is the route's `context`
-       object) is pushed, not polled. Contract:
-         props   sessionTitle — the current session's title, for the
-                 "continue: <title>" name of the new session
+       object) is pushed, not polled.
        Renders nothing until the host sends a `context` with `tokens`.
        https://www.xmlui.org/docs/reference/components/PushSource
        https://www.xmlui.org/docs/reference/components/DataSource -->
@@ -144,7 +142,7 @@
             enabled="{!briefRequestedAt}"
             size="xs"
             variant="outlined"
-            onClick="briefRequestedAt = window.__bramSessionContextNewSession(ctx, $props.sessionTitle)" />
+            onClick="briefRequestedAt = window.__bramSessionContextNewSession()" />
         </Tooltip>
         <Button
           label="✕"

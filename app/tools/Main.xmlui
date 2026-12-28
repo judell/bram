@@ -1805,7 +1805,7 @@
               content="{window.__bramFooterStatusMarkdown(window.__bramFooterSessionLine(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster), null)}" />
           </Theme>
           <!-- session-context-pane: the context figure, after the session text. -->
-          <FooterSessionContext sessionTitle="{window.__bramSessionContextTitle(window.__bramCurrentSessionOf(footerSessions.value))}" />
+          <FooterSessionContext />
           <!-- limits-footer-figure: the current agent's usage limit, beside
                its context figure; its little-i opens every provider's. -->
           <FooterLimits session="{window.__bramFooterLimitsSession(window.__bramCurrentSessionOf(footerSessions.value), sessionRoster)}" />

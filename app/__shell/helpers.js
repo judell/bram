@@ -6,8 +6,8 @@
 // Both iframes (right pane and agent-tools drawer) are same-origin with
 // the parent shell at tauri://localhost, so these helpers call Tauri IPC
 // directly via window.parent.__TAURI__.core.invoke. `getTauriInvoke()`
-// formalizes the lookup with a window.__TAURI__ → window.parent → window.top
-// fallback chain. The legacy postMessage bridge to app/main.js has been
+// formalizes the lookup with a window.__TAURI__ → window.parent fallback
+// chain. The legacy postMessage bridge to app/main.js has been
 // retired; voice recording (voiceStart / voiceStop) is the one remaining
 // exception, because the parent shell owns the MediaRecorder pipeline.
 
@@ -3086,8 +3086,8 @@ window.__bramW2CloseMap = {};
 // (the issue-345 contradiction row) pass that tick.
 window.__bramW2CloseMapVersion = 0;
 window.__bramGateCloseToggle = function (itemId, issueNumber, checked, closesIssues) {
-  window.__bramW2CloseMap = window.__bramInlineCloseToggle(
-    window.__bramW2CloseMap, itemId, issueNumber, checked, closesIssues);
+  window.__bramW2CloseMap = window.__bramInlineClosePatch(
+    window.__bramW2CloseMap, itemId, issueNumber, { close: !!checked }, closesIssues);
   return ++window.__bramW2CloseMapVersion;
 };
 // The row-expansion comment box writes the window map directly too (the
@@ -3294,8 +3294,8 @@ window.__bramMisaddressedDismissClick = function (ds) {
 };
 
 window.__bramGateCloseComment = function (itemId, issueNumber, text, closesIssues) {
-  window.__bramW2CloseMap = window.__bramInlineCloseComment(
-    window.__bramW2CloseMap, itemId, issueNumber, text, closesIssues);
+  window.__bramW2CloseMap = window.__bramInlineClosePatch(
+    window.__bramW2CloseMap, itemId, issueNumber, { comment: text || "" }, closesIssues);
   return ++window.__bramW2CloseMapVersion;
 };
 // Flat rows for the gate line: selected items' closesIssues with their
@@ -4362,11 +4362,6 @@ window.__bramExtractImagePaths = function (text) {
   while ((m = re.exec(text)) !== null) paths.push(m[1]);
   return paths;
 };
-function __bramExtractImagePaths(text) {
-  // Kept as a local alias so the step-3 submission trio above (defined
-  // before the window helper) still resolves.
-  return window.__bramExtractImagePaths(text);
-}
 
 // Submission trio. submitWorklistMessageFast needs the xs-side
 // voiceTarget (still an xs var; step 4 will mirror it onto window).
@@ -4380,7 +4375,7 @@ window.__bramSubmitWorklistMessageFast = function (text, voiceTarget) {
   if (typeof window.toTurn === "function") window.toTurn(toSend);
   window.__bramIframeTrace("message-agent-submit", { stage: "after-toTurn", chars: toSend.length, sentAt: sentAt });
   __bramWriteMessageDraft("", "submit");
-  return { images: __bramExtractImagePaths(toSend) };
+  return { images: window.__bramExtractImagePaths(toSend) };
 };
 
 window.__bramWithStagedImageMarkers = function (text, target, voiceTarget) {
@@ -4626,7 +4621,7 @@ window.__bramFooterContextLine = function (claim, proposing, sel, agentStatus) {
           : "")
     );
   } else if (ids.length && !(claim && claim.heldByDelegation)) {
-    var bound = window.__bramFooterBoundIds(claim);
+    var bound = window.__bramBoundIds(claim);
     var own = ids.filter(function (id) { return bound.indexOf(id) < 0; });
     if (own.length) ids = own;
     // The parenthesised verb asserts work in flight, so it needs the same
@@ -4652,7 +4647,7 @@ window.__bramFooterContextLine = function (claim, proposing, sel, agentStatus) {
 // "" when there are none. /__inflight's `delegated` lists each binding.
 window.__bramFooterDelegationNote = function (claim, sel) {
   var selection = sel || [];
-  var away = window.__bramFooterBoundIds(claim).filter(function (id) {
+  var away = window.__bramBoundIds(claim).filter(function (id) {
     return selection.indexOf(id) < 0;
   });
   if (!away.length) return "";
@@ -4666,7 +4661,7 @@ window.__bramFooterDelegationNote = function (claim, sel) {
 };
 
 // Every item id a subagent is bound to, from /__inflight's `delegated`.
-window.__bramFooterBoundIds = function (claim) {
+window.__bramBoundIds = function (claim) {
   var bound = [];
   var list = (claim && claim.delegated) || [];
   for (var i = 0; i < list.length; i++) {
@@ -4935,12 +4930,7 @@ window.__bramSharedFilesBlock = function (claim, sel, items) {
   var chosen = sel || [];
   var list = items || [];
   if (!chosen.length) return null;
-  var bound = [];
-  window.__bramDelegatedBindings(claim).forEach(function (b) {
-    (b.ids || []).forEach(function (id) {
-      if (bound.indexOf(id) === -1) bound.push(id);
-    });
-  });
+  var bound = window.__bramBoundIds(claim);
   var busyIds = bound.slice();
   list.forEach(function (it) {
     if (it && it.id && window.__bramItemStarted(it) && busyIds.indexOf(it.id) === -1) busyIds.push(it.id);
@@ -5284,11 +5274,7 @@ window.__bramWorklist2StripTooltipBase = function (item, claim, items) {
     var takesRemoved = wc.removed;
     var changed = split.exclusive.length + split.shared.length;
     var lines = [];
-    lines.push(
-      (item.commitDependsOn || []).length
-        ? "Commits only together with " + item.commitDependsOn.join(", ")
-        : "Commits +" + takesAdded + " −" + takesRemoved,
-    );
+    lines.push("Commits +" + takesAdded + " −" + takesRemoved);
     lines.push("Changed " + changed + " of " + (cs.total || 0) + " planned files");
     if (cs.lastChangeMs) {
       lines.push("Last change: " + new Date(cs.lastChangeMs).toLocaleTimeString());
@@ -5605,14 +5591,6 @@ window.__bramGreenLitAge = function (item) {
   return days === 1 ? "yesterday" : days + "d ago";
 };
 
-// issue-327: how many of a file's changed lines this item actually wrote,
-// from the ownership runs (__bramOwnershipRunsByPath). Runs describe lines PRESENT in
-// the final file, so this counts additions only -- a deletion leaves no line to
-// attribute. Reporting a "-" figure here would be inventing one.
-window.__bramOwnClause = function (item, attribution) {
-  var own = window.__bramItemOwnAdded(item, attribution);
-  return own === null ? "" : " \u00b7 unique: +" + own;
-};
 
 // issues-blank-bram-cell-starts-item: a ResultList row is clickable
 // anywhere (Card onClick → detail modal), so a link INSIDE a row also
@@ -5906,13 +5884,7 @@ window.__bramDiffScope = function (scopeKeys, itemId, path, runs) {
   return "__all";
 };
 window.__bramSetDiffScope = function (scopeKeys, itemId, path, value) {
-  var map = scopeKeys || {};
-  var next = {};
-  for (var k in map) {
-    if (Object.prototype.hasOwnProperty.call(map, k)) next[k] = map[k];
-  }
-  next[window.__bramDiffExpansionKey(itemId, path)] = value;
-  return next;
+  return window.__bramMapSet(scopeKeys, window.__bramDiffExpansionKey(itemId, path), value);
 };
 
 // will-commit-matches-the-button: the CHANGES cell for a file row. On an
@@ -5983,6 +5955,9 @@ window.__bramOwnershipRunsByPath = function (board) {
   return out;
 };
 
+// issue-327: how many of the item's changed lines it actually wrote, from the
+// ownership runs (__bramOwnershipRunsByPath). Runs describe lines PRESENT in
+// the final file, so this counts additions only.
 window.__bramItemOwnAdded = function (item, attribution) {
   var attr = attribution || {};
   var files = (item && item.changedFiles) || [];
@@ -6353,11 +6328,6 @@ window.__bramWorklist2StripBase = function (item, claim, items, attribution, age
       // the redesign is the drawing-board item.
       // The one committable branch: here (and only here) the close reads as
       // the claim it is — the gate is about to offer the tick.
-      // The gate refuses this item alone while another started item owns
-      // lines in its files (commitDependsOn), so no number is promised.
-      if ((item.commitDependsOn || []).length) {
-        return withCloses("Commits only together with " + item.commitDependsOn.join(", "), true);
-      }
       return withCloses(
         "Will commit +" + takesAdded + " −" + takesRemoved + partialFlag,
         true,
@@ -6387,7 +6357,7 @@ window.__bramWorklist2StripBase = function (item, claim, items, attribution, age
     var ownLines = wcShared
       ? (Number(wcShared.added) || 0) + (Number(wcShared.removed) || 0)
       : null;
-    if (ownLines === 0 || !window.__bramOwnClause(item, attribution)) {
+    if (ownLines === 0 || window.__bramItemOwnAdded(item, attribution) === null) {
       // strip-begun-item-names-uncredited-edits: "No changes yet" beside a
       // file table full of changes was false. Say they're there and not
       // credited here; the tooltip says to whom and what to check.
@@ -6701,11 +6671,13 @@ window.__bramNotCreditedPhrase = function (list, code, full) {
   }
   return parts.join("\n\n");
 };
-// The gate tooltips' input: the selection's uncredited paths, but only when
-// EVERY selected item is not begun -- the strip's own branch -- so a begun
-// row's credited changes are never called uncredited. Mixed selections get
-// their own explainer (__bramStartConsequence).
-window.__bramSelectionUncreditedPaths = function (items, sel, claim) {
+// The gate tooltips' input: the selection's paths from `pathsOf`
+// (__bramUncreditedDeclaredPaths' strings, or __bramOwnedDeclaredPaths'
+// {path, owners} for changes another item owns), but only when EVERY selected
+// item is not begun -- the strip's own branch -- so a begun row's credited
+// changes are never called uncredited. Mixed selections get their own
+// explainer (__bramStartConsequence).
+window.__bramSelectionNotBegunPaths = function (items, sel, claim, pathsOf) {
   var chosen = sel || [];
   var list = items || [];
   var out = [];
@@ -6714,26 +6686,9 @@ window.__bramSelectionUncreditedPaths = function (items, sel, claim) {
     var it = null;
     for (var i = 0; i < list.length; i++) if (list[i] && list[i].id === chosen[s]) it = list[i];
     if (!it || window.__bramWorklist2Begun(it, claim)) return [];
-    var paths = window.__bramUncreditedDeclaredPaths(it);
-    for (var p = 0; p < paths.length; p++) {
-      if (!seen[paths[p]]) { seen[paths[p]] = true; out.push(paths[p]); }
-    }
-  }
-  return out;
-};
-// strip-uncredited-checks-membership: the same, for changes another item
-// owns, with the same not-begun-only rule.
-window.__bramSelectionOwnedPaths = function (items, sel, claim) {
-  var chosen = sel || [];
-  var list = items || [];
-  var out = [];
-  var seen = {};
-  for (var s = 0; s < chosen.length; s++) {
-    var it = null;
-    for (var i = 0; i < list.length; i++) if (list[i] && list[i].id === chosen[s]) it = list[i];
-    if (!it || window.__bramWorklist2Begun(it, claim)) return [];
-    window.__bramOwnedDeclaredPaths(it).forEach(function (x) {
-      if (!seen[x.path]) { seen[x.path] = true; out.push(x); }
+    pathsOf(it).forEach(function (x) {
+      var path = x.path || x;
+      if (!seen[path]) { seen[path] = true; out.push(x); }
     });
   }
   return out;
@@ -6796,11 +6751,6 @@ window.__bramWorklist2Begun = function (item, claim) {
 // the stage icon agree by construction rather than by coincidence.
 // ---------------------------------------------------------------------------
 
-window.__bramItemFiles = function (item) {
-  if (!item) return [];
-  if (item.files && item.files.length) return item.files;
-  return item.file ? [item.file] : [];
-};
 
 // Every path claimed by 2+ items, ordered HAZARD BEFORE POPULARITY.
 //
@@ -7114,13 +7064,13 @@ window.__bramGateScopeTooltip = function (sel, kind, branch, claim, items) {
   }
   // strip-says-when-declared-file-has-uncredited-changes: the strip's
   // sentence, on the two buttons that act on it. Only for a selection of
-  // not-begun items (__bramSelectionUncreditedPaths returns [] otherwise).
+  // not-begun items (__bramSelectionNotBegunPaths returns [] otherwise).
   if (kind === "start" || kind === "start-commit") {
-    var uncredited = window.__bramSelectionUncreditedPaths(items, ids, claim);
+    var uncredited = window.__bramSelectionNotBegunPaths(items, ids, claim, window.__bramUncreditedDeclaredPaths);
     if (uncredited.length) {
       lines.push("**Already on disk:** " + window.__bramUncreditedPhrase(uncredited, true, true));
     }
-    var ownedSel = window.__bramSelectionOwnedPaths(items, ids, claim);
+    var ownedSel = window.__bramSelectionNotBegunPaths(items, ids, claim, window.__bramOwnedDeclaredPaths);
     if (ownedSel.length) {
       lines.push("**Already on disk:** " + window.__bramOwnedPhrase(ownedSel, true, true));
     }
@@ -7436,7 +7386,7 @@ window.__bramOverlapIndex = function (items, claim) {
     if (list[i] && list[i].id) byId[list[i].id] = list[i];
   }
   for (i = 0; i < list.length; i++) {
-    files = window.__bramItemFiles(list[i]);
+    files = window.__bramDeclaredFiles(list[i]);
     for (f = 0; f < files.length; f++) {
       if (!byPath[files[f]]) byPath[files[f]] = [];
       byPath[files[f]].push(list[i].id);
@@ -7709,25 +7659,14 @@ window.__bramInlineCloseState = function (map, item) {
   if (map && item && map[item.id]) return map[item.id];
   return __bramDefaultCloseState((item && item.closesIssues) || []);
 };
-window.__bramInlineCloseToggle = function (map, itemId, issueNumber, checked, closesIssues) {
+// A new close map with `patch` merged into one issue's state: {close} from the
+// tick, {comment} from the per-issue note (issue-267-close-comment-box), which
+// the host prepends to its automatic "Closed by <commit-url>" comment.
+window.__bramInlineClosePatch = function (map, itemId, issueNumber, patch, closesIssues) {
   var next = Object.assign({}, map || {});
   var st = next[itemId] || __bramDefaultCloseState(closesIssues || []);
-  var prev = st[issueNumber] || { close: true, comment: "" };
   var updated = Object.assign({}, st);
-  updated[issueNumber] = Object.assign({}, prev, { close: !!checked });
-  next[itemId] = updated;
-  return next;
-};
-// issue-267-close-comment-box: optional per-issue note, prepended by the
-// host to the automatic "Closed by <commit-url>" comment. Same map shape
-// as the toggle; the composer already emits `close-issue: N comment: "..."`
-// when comment is non-empty.
-window.__bramInlineCloseComment = function (map, itemId, issueNumber, text, closesIssues) {
-  var next = Object.assign({}, map || {});
-  var st = next[itemId] || __bramDefaultCloseState(closesIssues || []);
-  var prev = st[issueNumber] || { close: true, comment: "" };
-  var updated = Object.assign({}, st);
-  updated[issueNumber] = Object.assign({}, prev, { comment: text || "" });
+  updated[issueNumber] = Object.assign({}, st[issueNumber] || { close: true, comment: "" }, patch);
   next[itemId] = updated;
   return next;
 };
@@ -7892,43 +7831,28 @@ window.__bramStateHeldError = function (act) {
 // heading | text | button | tooltip | runnable. Three variants: first install,
 // already set up (names what was found; never says "install"), and a process
 // older than its checkout (Setup is not the remedy, so no button).
-window.__bramSetupReasonText = function (code) {
-  var m = {
-    "claude-instructions-stale": "This project's Bram instructions are out of date",
-    "claude-hook-missing": "The worklist guard hook isn't registered",
-    "claude-menu-hook-missing": "The permission hook isn't registered",
-    "codex-hook-missing": "Codex's Bram hooks are missing or out of date",
-    "codex-developer-instructions-missing": "Codex's Bram developer instructions are missing or out of date",
-    "codex-instructions-stale": "This project's AGENTS.md instructions for Codex are out of date",
-    "opencode-plugin-missing": "The OpenCode guard plugin is missing or out of date",
-    "opencode-instructions-missing": "OpenCode isn't configured to load the Bram instructions",
-    "antigravity-hook-missing": "Antigravity's Bram hooks are missing or out of date",
-    "antigravity-rules-stale": "Antigravity's Bram rule files are missing or out of date",
-    "reference-docs-stale": "This project's Bram reference files are out of date",
-  };
-  return m[code] || code;
+// What's missing, then what skipping Setup costs until it runs, so the banner
+// answers "do I have to press this?" The guard hook is the only one that
+// changes what agents can do.
+var __BRAM_SETUP_REASONS = {
+  "claude-instructions-stale": "This project's Bram instructions are out of date. Until then the agent works from older instructions.",
+  "claude-hook-missing": "The worklist guard hook isn't registered. Until then the Worklist isn't enforced: the agent can edit files no item covers.",
+  "claude-menu-hook-missing": "The permission hook isn't registered. Until then permission prompts appear only in the terminal.",
+  "codex-hook-missing": "Codex's Bram hooks are missing or out of date. Until then the Worklist may not be enforced for Codex.",
+  "codex-developer-instructions-missing": "Codex's Bram developer instructions are missing or out of date. Until then Codex works from older instructions.",
+  "codex-instructions-stale": "This project's AGENTS.md instructions for Codex are out of date. Until then Codex works from older instructions.",
+  "opencode-plugin-missing": "The OpenCode guard plugin is missing or out of date. Until then the Worklist isn't enforced for OpenCode.",
+  "opencode-instructions-missing": "OpenCode isn't configured to load the Bram instructions. Until then OpenCode works without Bram's instructions.",
+  "antigravity-hook-missing": "Antigravity's Bram hooks are missing or out of date. Until then the Worklist isn't enforced for Antigravity.",
+  "antigravity-rules-stale": "Antigravity's Bram rule files are missing or out of date. Until then Antigravity works without current Bram instructions.",
+  "reference-docs-stale": "This project's Bram reference files are out of date. Until then the agent works from older instructions.",
 };
-// What skipping Setup costs until it runs, so the banner answers "do I have to
-// press this?" The guard hook is the only one that changes what agents can do.
-window.__bramSetupReasonCost = function (code) {
-  var m = {
-    "claude-instructions-stale": "Until then the agent works from older instructions.",
-    "claude-hook-missing": "Until then the Worklist isn't enforced: the agent can edit files no item covers.",
-    "claude-menu-hook-missing": "Until then permission prompts appear only in the terminal.",
-    "codex-hook-missing": "Until then the Worklist may not be enforced for Codex.",
-    "codex-developer-instructions-missing": "Until then Codex works from older instructions.",
-    "codex-instructions-stale": "Until then Codex works from older instructions.",
-    "opencode-plugin-missing": "Until then the Worklist isn't enforced for OpenCode.",
-    "opencode-instructions-missing": "Until then OpenCode works without Bram's instructions.",
-    "antigravity-hook-missing": "Until then the Worklist isn't enforced for Antigravity.",
-    "antigravity-rules-stale": "Until then Antigravity works without current Bram instructions.",
-    "reference-docs-stale": "Until then the agent works from older instructions.",
-  };
-  return m[code] || "";
+window.__bramSetupReason = function (code) {
+  return __BRAM_SETUP_REASONS[code] || code + ".";
 };
 // issue-465: the banner's ⓘ dialog. Markdown, because Text prints backticks
 // literally. It lists every situation the banner can report, so keep it in
-// step with __bramSetupReasonText and __bramSetupReasonCost.
+// step with __BRAM_SETUP_REASONS.
 window.__bramSetupInfoMarkdown = function () {
   return [
     "Bram sets up this repo so AI agents share the Worklist: agents propose changes, and you start and commit them. Setup installs a small set of files, and running it again is safe.",
@@ -8269,13 +8193,6 @@ window.__bramOrientOfferAllowed = function (status) {
   // An older host (no `mode`): the greeting alone decides, as before.
   if (s.mode === undefined) return !!s.startupGreetingVisible;
   if (s.mode !== "workflow" || s.modeCreatedRepo) return false;
-  // The offer sends a turn, so it waits for an agent to be running (the
-  // agent question, when there is one, comes first), and for that session
-  // to postdate Setup: the tour starts as a Worklist item, which needs the
-  // conventions, so the Setup banner's ask comes first (Jon, 2026-11-22).
-  var launched = s.agentLaunchedAtMs || 0;
-  if (launched === 0) return false;
-  if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) return false;
   // Either the first-wake greeting is up, or the workflow choice was made in
   // this process (a freestyle folder upgraded in a later launch never sees
   // the greeting again, and still deserves the tour; 2026-11-22).
@@ -8361,6 +8278,9 @@ window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetu
   var s = status || {};
   var launched = s.agentLaunchedAtMs || 0;
   // The agent question, when there is one, comes first; then Setup's ask.
+  // The orient, first-commit and app-setup offers send a turn, so they need a
+  // running agent, and one that postdates Setup: they start Worklist items,
+  // which need the conventions (Jon, 2026-11-22).
   if (launched === 0) return "";
   if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) return "";
   if (!appSetupDone && window.__bramAppSetupOfferAllowed(s, rp)) return "appSetup";
@@ -8448,13 +8368,6 @@ window.__bramFirstCommitOfferAllowed = function (status) {
   // offer proposed Setup's 19 files in a folder where "I created no files").
   // An older host has no `folderOnlyBram`; `undefined` keeps the offer.
   if (s.folderOnlyBram === true) return false;
-  // One ask at a time (Jon, 2026-11-22): the offer sends a turn, so it waits
-  // for an agent to be running, and for that session to postdate Setup (the
-  // Setup-complete banner's own condition has cleared).
-  var launched = s.agentLaunchedAtMs || 0;
-  if (launched === 0) return false;
-  var last = s.lastSetup;
-  if (last && last.atMs && last.atMs > launched) return false;
   return true;
 };
 // The offer's natural end is the commit itself (repoUnborn turns false), so
@@ -8477,9 +8390,7 @@ window.__bramSetupBanner = function (status, field) {
   var firstInstall = reasons.indexOf("not-installed") >= 0 || !reasons.length;
   var found = reasons
     .filter(function (c) { return c !== "not-installed"; })
-    .map(function (c) {
-      return (window.__bramSetupReasonText(c) + ". " + window.__bramSetupReasonCost(c)).trim();
-    });
+    .map(window.__bramSetupReason);
   if (older) {
     if (field === "heading") return "Restart Bram";
     if (field === "text")
@@ -8961,20 +8872,7 @@ window.__bramFormatToolCommand = function (command, description) {
   if (description) {
     head = "# " + String(description).replace(/\s+/g, " ").trim() + "\n";
   }
-  var scan = head + display;
-  var longest = 0, run = 0;
-  for (var i = 0; i < scan.length; i++) {
-    if (scan.charAt(i) === "`") {
-      run++;
-      if (run > longest) longest = run;
-    } else {
-      run = 0;
-    }
-  }
-  var fenceLen = Math.max(3, longest + 1);
-  var fence = "";
-  for (var j = 0; j < fenceLen; j++) fence += "`";
-  return fence + "bash\n" + head + display + "\n" + fence;
+  return window.__bramFenceMarkdown(head + display, "bash");
 };
 
 // History helpers. All pure.
@@ -9224,15 +9122,6 @@ function __bramBuildCloseIssueLines(state) {
       orig.apply(console, args);
     };
   });
-
-  var previousOnError = window.onerror;
-  window.onerror = function (message, source, lineno, colno, error) {
-    emit("console-error", runtimeErrorFields(message, source, lineno, colno, error, "window.onerror"));
-    if (typeof previousOnError === "function") {
-      return previousOnError.apply(this, arguments);
-    }
-    return false;
-  };
 
   window.addEventListener("error", function (e) {
     emit("console-error", runtimeErrorFields(
@@ -15155,51 +15044,15 @@ window.__bramFormatToolResult = function (result, toolName, hint) {
     var qa = window.__bramAskUserQuestionQA(text);
     if (qa) return qa;
   }
-  // tool-format sync bracket (variant-B expansion freeze, 2026-07-11
-  // 22:48Z): the freeze lives somewhere in formatter → Markdown → WebKit
-  // layout of a large expanded row, with the click handler exonerated by
-  // the host-side describe route entry. Bracket the formatter's string
-  // work synchronously (logToHost → invoke survives a freeze) for large
-  // inputs only: begin-no-end names the formatter; begin+end then silence
-  // names Markdown/layout by elimination. longestLine captures the
-  // dimension the 16KB cap below does NOT bound — the rg row's 11.5K-char
-  // single line is the prime layout suspect.
-  var bracketT0 = 0;
-  var bracketBig = text.length > 8000;
-  if (bracketBig) {
-    var lineLongest = 0, lineCur = 0;
-    for (var bi = 0; bi < text.length; bi++) {
-      if (text.charCodeAt(bi) === 10) { lineCur = 0; }
-      else { lineCur++; if (lineCur > lineLongest) lineLongest = lineCur; }
-    }
-    bracketT0 = performance.now();
-    window.__bramIframeTrace("tool-format", {
-      stage: "begin", tool: String(toolName || ""),
-      chars: text.length, longestLine: lineLongest,
-    });
-  }
   // Strip ANSI escape sequences so raw \x1b[...m bytes don't render literally.
   text = text.replace(/\x1b\[[0-9;?]*[ -\/]*[@-~]/g, "");
   text = window.__bramNormalizeStructuredToolResult(text);
-
-  var MAX_RENDER = 16000;
 
   // Feedback-draft Reads: strip the cat -n line-number gutter and return
   // unfenced prose; the Transcript pairs this with overflowMode="flow" via
   // __bramFreeformResultMode so it wraps.
   if (window.__bramIsFeedbackDraftRead(toolName, hint)) {
-    var prose = text.replace(/^\s*\d+\t/gm, "");
-    if (prose.length > MAX_RENDER) {
-      prose = prose.slice(0, MAX_RENDER) +
-        "\n… (+" + (prose.length - MAX_RENDER) + " more chars — full output in the session JSONL)";
-    }
-    if (bracketBig) {
-      window.__bramIframeTrace("tool-format", {
-        stage: "end", tool: String(toolName || ""),
-        ms: Math.round(performance.now() - bracketT0), outChars: prose.length,
-      });
-    }
-    return prose;
+    return text.replace(/^\s*\d+\t/gm, "");
   }
 
   var lang = "";
@@ -15234,31 +15087,14 @@ window.__bramFormatToolResult = function (result, toolName, hint) {
   // in the webview is the recurring codex-session killer, so bound the
   // rendered block; the full output remains in the session JSONL
   // (Sessions tab / /__tool-detail).
+  var MAX_RENDER = 16000;
   if (body.length > MAX_RENDER) {
     body =
       body.slice(0, MAX_RENDER) +
       "\n… (+" + (body.length - MAX_RENDER) + " more chars — full output in the session JSONL)";
   }
 
-  // Fence-safety: the fence must be longer than the longest backtick run in
-  // the body, or content containing ``` would break the block.
-  var longest = 0, run = 0;
-  for (var i = 0; i < body.length; i++) {
-    if (body.charAt(i) === "`") { run++; if (run > longest) longest = run; }
-    else { run = 0; }
-  }
-  var fence = "";
-  var fenceLen = Math.max(3, longest + 1);
-  for (var j = 0; j < fenceLen; j++) { fence += "`"; }
-
-  var out = fence + lang + "\n" + body + "\n" + fence;
-  if (bracketBig) {
-    window.__bramIframeTrace("tool-format", {
-      stage: "end", tool: String(toolName || ""),
-      ms: Math.round(performance.now() - bracketT0), outChars: out.length,
-    });
-  }
-  return out;
+  return window.__bramFenceMarkdown(body, lang);
 };
 
 // Presentation adapter: flatten projected turns (host shape: { role, text,
@@ -16401,22 +16237,9 @@ window.__bramDiffRevealPlan = function (listRef, plan, visibleRange) {
     listRef.scrollToIndex(r);
     return false;
   }
-  if (typeof requestAnimationFrame === "function" && typeof document !== "undefined") {
-    // scrollToIndex reaches the row top; a wrapped line wraps into many visual
-    // rows inside that one tall List row, so a mark deep in it stays off-screen.
-    requestAnimationFrame(function () {
-      requestAnimationFrame(function () {
-        // Text renders the active hit as <mark data-active="true"> since
-        // 0.14.16, so the anchor is the element itself rather than a testId
-        // we attached to a hand-built segment Text. Kept (rather than left
-        // to Text's own reveal, which also fires) because ours is
-        // block:"nearest" — it scrolls the minimum needed inside a tall
-        // wrapped row, where block:"center" would jump the row.
-        var el = document.querySelector('mark[data-active="true"]');
-        if (el && el.scrollIntoView) el.scrollIntoView({ block: "nearest", inline: "nearest" });
-      });
-    });
-  }
+  // scrollToIndex reaches the row top; a wrapped line wraps into many visual
+  // rows inside that one tall List row, so a mark deep in it stays off-screen.
+  window.__bramRevealActiveMark();
   return true;
 };
 
@@ -16523,7 +16346,10 @@ window.__bramFindableInitScroll = function (listRef, plan) {
 // turn / comment / phase / commit message) stays off-screen. After the block is
 // laid out (double-rAF), scrollIntoView the active mark. Only one exists at a
 // time; when the active block is a DiffView (Commit file block) there is no
-// Markdown mark — this no-ops and DiffView's own reveal handles it.
+// Markdown mark, and Text's own `<mark data-active="true">` (0.14.16) is found
+// instead. Kept beside Text's own reveal, which also fires, because
+// block:"nearest" scrolls the minimum needed inside a tall wrapped row, where
+// block:"center" would jump the row.
 window.__bramRevealActiveMark = function () {
   if (typeof requestAnimationFrame !== "function" || typeof document === "undefined") return;
   requestAnimationFrame(function () {
@@ -18020,23 +17846,14 @@ window.__bramGitSelected = function (selected, path) {
 window.__bramGitAllPaths = function (wt) {
   return ((wt && wt.entries) || []).map(function (e) { return e.path; });
 };
+function __bramGitPathItems(wt) {
+  return window.__bramGitAllPaths(wt).map(function (p) { return { id: p }; });
+}
 window.__bramGitAllSelected = function (wt, selected) {
-  var paths = window.__bramGitAllPaths(wt);
-  var chosen = selected || [];
-  if (!paths.length) return false;
-  for (var i = 0; i < paths.length; i++) {
-    if (chosen.indexOf(paths[i]) === -1) return false;
-  }
-  return true;
+  return window.__bramW2AllSelected(__bramGitPathItems(wt), selected);
 };
 window.__bramGitSomeSelected = function (wt, selected) {
-  var paths = window.__bramGitAllPaths(wt);
-  var chosen = selected || [];
-  var n = 0;
-  for (var i = 0; i < paths.length; i++) {
-    if (chosen.indexOf(paths[i]) !== -1) n++;
-  }
-  return n > 0 && n < paths.length;
+  return window.__bramW2SomeSelected(__bramGitPathItems(wt), selected);
 };
 // Click: all ticked when any was missing; none when all were ticked.
 window.__bramGitSelectAll = function (wt, selected) {
@@ -18061,9 +17878,7 @@ window.__bramGitSuggestedMessage = function (selected, wt) {
   var entries = (wt && wt.entries) || [];
   var isNew = function (p) { return entries.some(function (e) { return e.path === p && e.state === "untracked"; }); };
   var name = function (p) { return String(p).split("/").pop(); };
-  var join = function (list) {
-    return list.length < 2 ? list.join("") : list.slice(0, -1).join(", ") + " and " + list[list.length - 1];
-  };
+  var join = window.__bramStoryJoin;
   var added = paths.filter(isNew).map(name);
   var changed = paths.filter(function (p) { return !isNew(p); }).map(name);
   if (paths.length > 4) return (changed.length ? "Update " : "Add ") + paths.length + " files";
@@ -20170,23 +19985,13 @@ window.__bramWorklistAccept = function (payload) {
   if (!payload || typeof payload !== "object") return payload;
   var v = typeof payload.version === "number" ? payload.version : null;
   if (v === null) return payload; // nothing to reason with; never withhold
-  if (__bramWlSeen === null || v >= __bramWlSeen) {
-    __bramWlSeen = v;
-    __bramWlAccepted = payload;
-    __bramWlRefusals = 0;
-    __bramW2PruneSelectionToBoard();
-    return payload;
+  var op = "";
+  if (__bramWlSeen !== null && v < __bramWlSeen) {
+    op = __bramWlSeen - v > __BRAM_WL_RESET_DELTA ? "reset"
+      : __bramWlRefusals >= __BRAM_WL_MAX_REFUSALS ? "refuse-cap" : "stale";
   }
-  if (__bramWlSeen - v > __BRAM_WL_RESET_DELTA) {
-    window.__bramIframeTrace("worklist-accept", { op: "reset", seen: __bramWlSeen, got: v });
-    __bramWlSeen = v;
-    __bramWlAccepted = payload;
-    __bramWlRefusals = 0;
-    __bramW2PruneSelectionToBoard();
-    return payload;
-  }
-  if (__bramWlRefusals >=__BRAM_WL_MAX_REFUSALS) {
-    window.__bramIframeTrace("worklist-accept", { op: "refuse-cap", seen: __bramWlSeen, got: v });
+  if (op !== "stale") {
+    if (op) window.__bramIframeTrace("worklist-accept", { op: op, seen: __bramWlSeen, got: v });
     __bramWlSeen = v;
     __bramWlAccepted = payload;
     __bramWlRefusals = 0;
@@ -20689,17 +20494,6 @@ document.addEventListener("click", function (e) {
     text: linkText,
     tagName: String((e.target && e.target.tagName) || ""),
   });
-  // log-shows-start-commit-push-search: on the Log tab a Markdown link to
-  // the forge (a commit's URL) opens in the system browser, the way every
-  // forge link in the pane does (openExternal), instead of navigating the
-  // pane away. Scoped to the Log's route; other tabs keep their own rules.
-  if (/^https?:\/\//.test(href) && String(window.location.hash || "").indexOf("#/log") === 0 &&
-      typeof window.openExternal === "function") {
-    e.preventDefault();
-    e.stopPropagation();
-    try { window.openExternal(href); } catch (oe) {}
-    return;
-  }
   if (href.indexOf("://") === -1 && /\.md(?:[?#].*)?$/i.test(href)) {
     if (typeof __contextMemorySelector === "function") {
       e.preventDefault();
@@ -20793,11 +20587,6 @@ function getTauriInvoke() {
   try {
     if (window.parent && window.parent.__TAURI__ && window.parent.__TAURI__.core && typeof window.parent.__TAURI__.core.invoke === "function") {
       return window.parent.__TAURI__.core.invoke.bind(window.parent.__TAURI__.core);
-    }
-  } catch (e) {}
-  try {
-    if (window.top && window.top.__TAURI__ && window.top.__TAURI__.core && typeof window.top.__TAURI__.core.invoke === "function") {
-      return window.top.__TAURI__.core.invoke.bind(window.top.__TAURI__.core);
     }
   } catch (e) {}
   return null;
@@ -21558,9 +21347,6 @@ window.__bramSessionContextPick = function (pushValue, routeValue, currentSessio
 window.__bramSessionContextKey = function (s) {
   return s && s.provider && s.id ? s.provider + ":" + s.id : "";
 };
-window.__bramSessionContextTitle = function (s) {
-  return (s && s.title) || "";
-};
 // The line's three parts, so each figure can carry its own little-i
 // (Jon, 2026-11-23: "a little-i modal for both context and floor").
 window.__bramSessionContextTokensLabel = function (ctx) {
@@ -21764,8 +21550,7 @@ window.__bramSessionContextShowButton = function (ctx, dismissedBoundaryMs) {
 // `save-task:` turn. The agent writes its handoff brief into each begun
 // item's draft and posts the suggestion itself, which opens the dialog
 // (conventions, §Suggest a fresh session). A plain toTurn, never
-// item-addressed, whatever row is ticked. Without a PTY bridge, fall back to
-// the pre-filled dialog with an empty brief, as before.
+// item-addressed, whatever row is ticked.
 window.__bramSessionContextNewSessionTurn = function () {
   return (
     "new-session: I clicked Start a new session. Hand the work over as the " +
@@ -21780,28 +21565,14 @@ window.__bramSessionContextNewSessionTurn = function () {
     "(§Suggest a fresh session, step 3). Don't start the work here."
   );
 };
-window.__bramSessionContextNewSession = function (ctx, title) {
-  if (typeof window.toTurn === "function" && window.getTauriInvoke && window.getTauriInvoke()) {
-    window.__bramIframeTrace("new-session-client", { op: "brief-requested" });
-    window.toTurn(window.__bramSessionContextNewSessionTurn());
-    window.__bramGateGoTranscript();
-    // The footer dims its button until the suggestion arrives (Jon,
-    // 2026-12-04: "the Start new session button should dim when clicked").
-    return Date.now();
-  }
-  window.__bramIframeTrace("new-session-client", { op: "brief-fallback" });
-  var name = "continue: " + (title || "this session");
-  // No agent turn: the dialog opens at once, so the button needn't dim.
-  window
-    .fetch("/__sessions/suggest", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      // new-session-opener-by-cause: this button shows only past the
-      // context threshold, so the cause is known without an agent.
-      body: JSON.stringify({ name: name, whatsNext: "", cause: "limit" }),
-    })
-    .catch(function () {});
-  return 0;
+window.__bramSessionContextNewSession = function () {
+  if (!(window.getTauriInvoke && window.getTauriInvoke())) return 0;
+  window.__bramIframeTrace("new-session-client", { op: "brief-requested" });
+  window.toTurn(window.__bramSessionContextNewSessionTurn());
+  window.__bramGateGoTranscript();
+  // The footer dims its button until the suggestion arrives (Jon,
+  // 2026-12-04: "the Start new session button should dim when clicked").
+  return Date.now();
 };
 // The footer's button label while the agent writes the brief. Reads only
 // its argument (check-bound-helpers).
@@ -23596,15 +23367,8 @@ window.__bramLimitsProviderName = function (provider) {
 window.__bramLimitsProviders = function (data) {
   return data && Array.isArray(data.providers) ? data.providers : [];
 };
-// The session row's provider, spelled the way /__limits spells it.
-function __bramLimitsProviderOf(session) {
-  var p = String((session && session.provider) || "").toLowerCase();
-  if (p === "claud") return "claude";
-  if (p === "agy") return "antigravity";
-  return p;
-}
 window.__bramLimitsIsCurrent = function (item, session) {
-  return !!item && item.provider === __bramLimitsProviderOf(session);
+  return !!item && item.provider === window.__bramProviderKey(session && session.provider);
 };
 // A window whose reset has passed no longer describes anything.
 function __bramLimitsLive(item, nowTick) {
@@ -23713,7 +23477,7 @@ function __bramLimitsLimitedNow(item, nowTick) {
   return !!__bramLimitsLimitedInfo(item, nowTick);
 }
 function __bramLimitsReading(data, session) {
-  var want = __bramLimitsProviderOf(session);
+  var want = window.__bramProviderKey(session && session.provider);
   var item = window.__bramLimitsProviders(data).find(function (p) { return p && p.provider === want; }) || null;
   // The model the session is answering with, as the footer names it
   // (`__bramFooterLimitsSession`): the stored reading may not carry one.
@@ -23913,15 +23677,7 @@ function __bramLimitsRoomWindows(item, nowTick) {
 }
 function __bramLimitsHasRoom(item, nowTick) {
   if (!item || item.unavailable || __bramLimitsProviderLimited(item, nowTick)) return false;
-  var live = __bramLimitsLive(item, nowTick);
-  if (!live.length) return false;
-  var groups = __bramLimitsGroups(live);
-  if (groups.length > 1) {
-    return groups.some(function (g) {
-      return __bramLimitsGroupHasRoom(live.filter(function (w) { return w.group === g; }));
-    });
-  }
-  return __bramLimitsGroupHasRoom(live);
+  return __bramLimitsGroupHasRoom(__bramLimitsRoomWindows(item, nowTick));
 }
 // The host's switchOrder: the other providers ranked for a switch from the
 // current one by this project's history (its session groups and session
@@ -25169,9 +24925,11 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
       confine: true,
       extraCssText: "max-width:420px;white-space:normal;line-height:1.45;",
       formatter: function (params) {
-        var p = Array.isArray(params) ? params[0] : params;
+        // Stacked, every kind's points carry the same tip; one is shown.
+        var list = Array.isArray(params) ? params : [params];
+        var p = list.filter(function (x) { return x && x.data && x.data.tip; })[0];
         if (p && Number.isFinite(p.dataIndex)) window.__bramGrowthTipIndex = p.dataIndex;
-        return (p && p.data && p.data.tip) || "";
+        return (p && p.data.tip) || "";
       }
     };
   }
@@ -25182,7 +24940,6 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
   if (filtered) {
     // The whole context stays as a faint line for scale; each selected kind
     // is a stacked area in its chip's colour, so the top edge is their sum.
-    // Every kind's points carry the same tip; the formatter shows one.
     series = [
       { type: "line", name: "All context", showSymbol: false, silent: true, data: calls.map(function (c) { return [c.atMs, c.context]; }),
         yAxisIndex: split ? 1 : 0, lineStyle: { color: "#b8bec8", width: 1 }, itemStyle: { color: "#b8bec8" } }
@@ -25193,12 +24950,6 @@ window.__bramContextGrowthChart = function (history, session, stack, turns, kind
         lineStyle: { color: color, width: 1.5 }, itemStyle: { color: color },
         areaStyle: { color: color, opacity: 0.35 } };
     }));
-    tooltip.formatter = function (params) {
-      var list = Array.isArray(params) ? params : [params];
-      var p = list.filter(function (x) { return x && x.data && x.data.tip; })[0];
-      if (p && Number.isFinite(p.dataIndex)) window.__bramGrowthTipIndex = p.dataIndex;
-      return (p && p.data.tip) || "";
-    };
   }
   // The range kept from the last zoom on this session (the PushSource's
   // snapshot), else the full span.

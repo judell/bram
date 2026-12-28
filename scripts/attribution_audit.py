@@ -552,14 +552,8 @@ def parse_line_diff(text: str) -> list[dict[str, Any]]:
 
 
 def _blob_lines(git: Git, head: str, path: str) -> int:
-    proc = subprocess.run(
-        ["git", "-C", git.repo, "cat-file", "blob", f"{head}:{path}"],
-        capture_output=True,
-    )
-    if proc.returncode != 0:
-        return 0
-    data = proc.stdout
-    return data.count(b"\n") + (0 if data == b"" or data.endswith(b"\n") else 1)
+    text = git.run("cat-file", "blob", f"{head}:{path}") or ""
+    return text.count("\n") + (0 if text == "" or text.endswith("\n") else 1)
 
 
 def propagate(

@@ -240,14 +240,8 @@ def _topic_tokens(text: str) -> set[str]:
 
 
 def _union(parent: list[int], left: int, right: int) -> None:
-    def root(index: int) -> int:
-        while parent[index] != index:
-            parent[index] = parent[parent[index]]
-            index = parent[index]
-        return index
-
-    left_root = root(left)
-    right_root = root(right)
+    left_root = _root(parent, left)
+    right_root = _root(parent, right)
     if left_root != right_root:
         parent[right_root] = left_root
 
@@ -548,6 +542,23 @@ def query_search_ladder(
     return [], list(terms), attempts
 
 
+def _search(
+    endpoint: str | None, terms: Sequence[str], types: str, limit: int
+) -> tuple[list[dict], list[str], list[str], str | None]:
+    """The ladder's hits, terms used and attempts, plus why there are none."""
+    if not endpoint:
+        return [], list(terms), [], "SQLite search disabled"
+    try:
+        return *query_search_ladder(endpoint, terms, types=types, limit=limit), None
+    except SearchFailure as error:
+        return [], list(terms), [], str(error)
+
+
+def _hit_fields(hits: Sequence[dict]) -> list[dict]:
+    keys = ("type", "key", "source", "date", "link", "snippet")
+    return [{key: hit.get(key) for key in keys} for hit in hits]
+
+
 def _evidence_text(hits: Sequence[dict]) -> str:
     text = " ".join(
         str(hit.get("snippet") or "") + " " + str(hit.get("source") or "")
@@ -831,7 +842,6 @@ def analyze_signals(
     endpoint: str | None,
     types: str,
     search_limit: int,
-    opener: Callable = urllib.request.urlopen,
 ) -> list[dict]:
     rows: list[dict] = []
     for query, signal in signals.items():
@@ -840,19 +850,9 @@ def analyze_signals(
             continue
         terms = nominate_terms([query])
         matches = howto_matches(terms, docs)
-        hits: list[dict] = []
-        used_terms = list(terms)
-        search_attempts: list[str] = []
-        error_text = None
-        if endpoint:
-            try:
-                hits, used_terms, search_attempts = query_search_ladder(
-                    endpoint, terms, types=types, limit=search_limit, opener=opener
-                )
-            except SearchFailure as error:
-                error_text = str(error)
-        else:
-            error_text = "SQLite search disabled"
+        hits, used_terms, search_attempts, error_text = _search(
+            endpoint, terms, types, search_limit
+        )
         classification, reasons = classify_signal(
             signal, lean, note, hits, matches, error_text
         )
@@ -897,13 +897,7 @@ def analyze_signals(
                     "howto_reads": [],
                 },
                 "howto_matches": matches,
-                "search_hits": [
-                    {
-                        key: hit.get(key)
-                        for key in ("type", "key", "source", "date", "link", "snippet")
-                    }
-                    for hit in hits
-                ],
+                "search_hits": _hit_fields(hits),
                 "search_error": error_text,
             }
         )
@@ -917,28 +911,13 @@ def analyze(
     endpoint: str | None,
     types: str,
     search_limit: int,
-    opener: Callable = urllib.request.urlopen,
 ) -> list[dict]:
     rows: list[dict] = []
     for episode in episodes:
         matches = howto_matches(episode.terms, docs)
-        hits: list[dict] = []
-        used_terms = list(episode.terms)
-        search_attempts: list[str] = []
-        error_text = None
-        if endpoint:
-            try:
-                hits, used_terms, search_attempts = query_search_ladder(
-                    endpoint,
-                    episode.terms,
-                    types=types,
-                    limit=search_limit,
-                    opener=opener,
-                )
-            except SearchFailure as error:
-                error_text = str(error)
-        else:
-            error_text = "SQLite search disabled"
+        hits, used_terms, search_attempts, error_text = _search(
+            endpoint, episode.terms, types, search_limit
+        )
         classification, reasons = classify(episode, hits, matches, error_text)
         rows.append(
             {
@@ -961,13 +940,7 @@ def analyze(
                     "howto_reads": episode.howto_reads,
                 },
                 "howto_matches": matches,
-                "search_hits": [
-                    {
-                        key: hit.get(key)
-                        for key in ("type", "key", "source", "date", "link", "snippet")
-                    }
-                    for hit in hits
-                ],
+                "search_hits": _hit_fields(hits),
                 "search_error": error_text,
             }
         )

@@ -168,28 +168,6 @@ const VIEWPORT_RESTORE_WINDOW_MS = 750;
 
 const container = document.getElementById("terminal");
 term.open(container);
-window.submitTerminalEnter = function () {
-  try {
-    term.focus();
-    invoke("pty_write", { data: "\r" }).catch((e) =>
-      console.error("submitTerminalEnter pty_write", e),
-    );
-  } catch (e) {
-    console.error("submitTerminalEnter", e);
-  }
-};
-
-window.submitTerminalTurn = function (text) {
-  try {
-    term.focus();
-    invoke("pty_write", { data: String(text) })
-      .then(() => invoke("pty_write", { data: "\r" }))
-      .catch((e) => console.error("submitTerminalTurn pty_write", e));
-  } catch (e) {
-    console.error("submitTerminalTurn", e);
-  }
-};
-
 // xterm-renderer (#441): which renderer xterm draws with, and whether the
 // WebGL context was lost. A loss used to be disposed silently, so the trace
 // couldn't say when xterm had switched renderers. One line at boot,
@@ -2518,7 +2496,6 @@ listen("pty-send-sent", (e) => {
   // active === { source, requestId, voiceTarget } → pane round-trip; transcript → postMessage
   let active = null;
   let activeStopAtMs = null;
-  let activeStopReceivedAtMs = null;
   let activeStartedAtMs = null;
   let activeRecorderStarted = false;
   let activeStopRequested = false;
@@ -2565,7 +2542,6 @@ listen("pty-send-sent", (e) => {
     abortLive();
     active = null;
     activeStopAtMs = null;
-    activeStopReceivedAtMs = null;
     activeStartedAtMs = null;
     activeRecorderStarted = false;
     activeStopRequested = false;
@@ -3042,7 +3018,6 @@ listen("pty-send-sent", (e) => {
     activeRecorderStarted = false;
     activeStopRequested = false;
     activeStopAtMs = null;
-    activeStopReceivedAtMs = null;
     const serverResult = await ensureServerRunning();
     if (!serverResult.ready) {
       console.error("whisper-server did not become ready");
@@ -3265,16 +3240,13 @@ listen("pty-send-sent", (e) => {
     else startLive(stream, target, incomingId, sendReady);
   };
 
-  const stopRecording = (stopAtMs, source) => {
-    activeStopAtMs = typeof stopAtMs === "number" ? stopAtMs : Date.now();
-    activeStopReceivedAtMs = Date.now();
+  const stopRecording = (stopAtMs) => {
+    activeStopAtMs = stopAtMs;
     activeStopRequested = true;
     clearActiveWatchdog();
     voiceLog("stopRecording", {
       requestId: currentRequestId(),
-      source: source || "unknown",
       stopAtMs: activeStopAtMs,
-      stopToParentReceiveMs: activeStopReceivedAtMs - activeStopAtMs,
       mediaRecorderState: mediaRecorder ? mediaRecorder.state : "null",
     });
     if (mediaRecorder && mediaRecorder.state === "recording") {
@@ -3353,7 +3325,7 @@ listen("pty-send-sent", (e) => {
         } catch (_) {}
         return;
       }
-      stopRecording(stopAtMs, "iframe-message");
+      stopRecording(stopAtMs);
     }
   });
 })();

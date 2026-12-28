@@ -24486,11 +24486,6 @@ window.__bramStoryTell = (function () {
       }
     });
     out.sort(function (a, b) { return b.t - a.t; });
-    // A queue-send row links to its add row only when that row is shown.
-    var shownAdds = {};
-    out.forEach(function (o) {
-      if (o.kind === "queue-add" && o.queueId && STORY_SHOW.indexOf("queue-add") >= 0) shownAdds[o.queueId] = true;
-    });
     return foldDemoRuns(out
       .filter(function (o) { return STORY_SHOW.indexOf(o.kind) >= 0; })
       .map(function (o) {
@@ -25270,7 +25265,7 @@ var __bramCostUsdOf = function (f, rate) {
 };
 // Fold the report's session rows by provider:id: the main thread's figures
 // with its subagents' calls and context added, plus what only the main row
-// knows (first/peak context, compactions, item count, time span).
+// knows (compactions, models).
 window.__bramCostSessionFolds = function (report, rates) {
   var by = {};
   var order = [];
@@ -25281,7 +25276,7 @@ window.__bramCostSessionFolds = function (report, rates) {
     if (!f) {
       f = by[key] = {
         key: key, provider: s.provider, id: s.id, calls: 0, context: 0, cacheRead: 0, input: 0, cacheCreation: 0, output: 0,
-        subCalls: 0, subContext: 0, peak: 0, floor: 0, compactions: 0, items: 0, firstMs: 0, lastMs: 0, models: [], hasMain: false,
+        peak: 0, compactions: 0, firstMs: 0, lastMs: 0, models: [],
       };
       order.push(key);
     }
@@ -25293,14 +25288,8 @@ window.__bramCostSessionFolds = function (report, rates) {
     f.cacheCreation += s.cacheCreation || 0;
     f.output += s.output || 0;
     f.peak = Math.max(f.peak, c.peak || 0);
-    if (s.thread === "subagent") {
-      f.subCalls += s.calls || 0;
-      f.subContext += c.total || 0;
-    } else {
-      f.hasMain = true;
-      f.floor = c.first || 0;
+    if (s.thread !== "subagent") {
       f.compactions += s.compactions || 0;
-      f.items = (s.items || []).length;
       f.models = s.models || f.models;
     }
     if (s.firstMs && (!f.firstMs || s.firstMs < f.firstMs)) f.firstMs = s.firstMs;

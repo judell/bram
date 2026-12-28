@@ -44,9 +44,8 @@ re-anchored; the item commits what is left, or Drop it if nothing is.
   `<state>/.worklist-direct-edit.json` — the grant's own sidecar,
   separate from the single-slot `.worklist-authorization.json` that any
   gate click replaces. The single Codex `PreToolUse` hook reads it via
-  `fresh_bypass()` (legacy records in `.worklist-authorization.json`
-  stay honored for one release). The same `toTurn` path records a
-  `direct-edit` line in the audit ledger.
+  `fresh_bypass()`. The same `toTurn` path records a `direct-edit` line
+  in the audit ledger.
 - **OpenCode, prose opt-out.** Same host-side record as Codex: OpenCode
   writes no transcript a guard could read the phrase from. Its guard
   (the `.opencode/plugins/bram.js` plugin, deciding through

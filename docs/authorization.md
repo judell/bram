@@ -258,8 +258,8 @@ must not carry it forward as standing permission. Its implementation differs:
   writes `.bram/.worklist-direct-edit.json` with wildcard paths and a
   **one-hour TTL**. The guard checks time and paths, not a turn identity.
   Thus the stored grant can mechanically outlive the initiating turn.
-- The dedicated sidecar survives a later gate click (#352). The guard still
-  accepts legacy direct-edit records in the shared authorization file.
+- The dedicated sidecar survives a later gate click (#352), and the
+  guard reads direct-edit records from nowhere else.
 
 None of these creates an approved/drop record for lifecycle calls. General
 chat-to-commit authorization remains a separate design question. Whether a

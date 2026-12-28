@@ -76285,8 +76285,8 @@ fn worklist_auth_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> 
 // authorization file is single-slot and gate-scoped; a grant is TTL-scoped
 // consent, and sharing the slot meant any gate click destroyed a live grant
 // mid-window (op=clobber prior_kind=direct-edit, ~20s into a 1h TTL, the
-// authorized edit denied 25s later). The guards read this file first and
-// honor a legacy-located record for one release.
+// authorized edit denied 25s later). The guards read grants only from
+// this file.
 const WORKLIST_DIRECT_EDIT_REL: &str = ".worklist-direct-edit.json";
 
 fn worklist_direct_edit_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {

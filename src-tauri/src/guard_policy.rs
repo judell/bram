@@ -218,7 +218,7 @@ const SUBAGENT_WORKLIST_WRITE_BODY: &str = "Worklist proposals and claim edits (
 /// fallback to the raw detail token.
 fn bypass_detail_label(root: &Path, detail: &str) -> String {
     match detail {
-        "absent" => format!("no {} there", state_rel(root, AUTH_LEAF)),
+        "absent" => format!("no {} there", state_rel(root, DIRECT_EDIT_LEAF)),
         "wrong-kind" => "a record exists there but isn't a direct-edit bypass".to_string(),
         "stale" => "a direct-edit record there has expired (>1h old)".to_string(),
         "path-not-covered" => {
@@ -3834,12 +3834,7 @@ pub(crate) fn withdrawn_approval_body(w: &WithdrawnApproval) -> String {
 
 fn trace_would_deny_unaddressed(project_root: &Path, provider: &str, tool: &str, rel: &str) {
     // A live grant is an authorized general-turn edit, not the observed class.
-    let bypassed = if provider.starts_with("codex") {
-        codex_fresh_bypass(project_root, rel)
-    } else {
-        fresh_bypass(project_root, rel)
-    };
-    if bypassed {
+    if fresh_bypass(project_root, rel) {
         return;
     }
     // would-deny-keys-on-authorization: the decision input is AUTHORIZATION,
@@ -4001,46 +3996,14 @@ fn now_ms() -> f64 {
         .unwrap_or(0.0)
 }
 
-fn num_field(rec: &serde_json::Map<String, Value>, keys: &[&str]) -> f64 {
-    for k in keys {
-        if let Some(v) = rec.get(*k).and_then(|v| v.as_f64()) {
-            if v != 0.0 {
-                return v;
-            }
-        }
-    }
-    0.0
-}
-
 // issue-352: direct-edit grants moved to their own sidecar so a gate click
 // (which replaces the single-slot shared authorization file) can no longer
 // destroy a live grant mid-TTL — the Budget-project incident: a Drop click
-// clobbered a 20s-old grant and the just-authorized edit was denied. The
-// sidecar is authoritative; the legacy shared-file location stays honored
-// for one release so a grant written by an old binary survives the upgrade
-// mid-window.
+// clobbered a 20s-old grant and the just-authorized edit was denied.
 const DIRECT_EDIT_LEAF: &str = ".worklist-direct-edit.json";
 
 fn bypass_lookup_detail(project_root: &Path, path_rel: &str) -> (bool, &'static str) {
-    let primary = bypass_lookup_in(&state_path(project_root, DIRECT_EDIT_LEAF), path_rel);
-    if primary.0 {
-        return primary;
-    }
-    let legacy = bypass_lookup_in(&state_path(project_root, AUTH_LEAF), path_rel);
-    if legacy.0 {
-        return legacy;
-    }
-    // Neither matched: report the more informative failure for the deny
-    // message (a stale/path-not-covered beats a bare absent).
-    if primary.1 != "absent" {
-        primary
-    } else {
-        legacy
-    }
-}
-
-fn bypass_lookup_in(file: &Path, path_rel: &str) -> (bool, &'static str) {
-    let Ok(text) = std::fs::read_to_string(file) else {
+    let Ok(text) = std::fs::read_to_string(state_path(project_root, DIRECT_EDIT_LEAF)) else {
         return (false, "absent");
     };
     let Ok(doc) = serde_json::from_str::<Value>(&text) else {
@@ -4052,7 +4015,10 @@ fn bypass_lookup_in(file: &Path, path_rel: &str) -> (bool, &'static str) {
     if rec.get("kind").and_then(|v| v.as_str()) != Some("direct-edit") {
         return (false, "wrong-kind");
     }
-    let issued = num_field(rec, &["issuedAtMs", "issued_at_ms"]);
+    let issued = rec
+        .get("issuedAtMs")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     if now_ms() - issued > BYPASS_TTL_MS {
         return (false, "stale");
     }
@@ -4121,7 +4087,10 @@ fn post_commit_push_grace(project_root: &Path) -> bool {
     if rec.get("kind").and_then(|v| v.as_str()) != Some("approved") {
         return false;
     }
-    let consumed = num_field(rec, &["consumedAtMs", "consumed_at_ms"]);
+    let consumed = rec
+        .get("consumedAtMs")
+        .and_then(|v| v.as_f64())
+        .unwrap_or(0.0);
     if consumed == 0.0 {
         return false;
     }
@@ -5142,7 +5111,7 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 //   `.bram/.worklist-authorization.json` allows unconditionally.
 // - **No transcript, no prose opt-out at PreToolUse.** The host writes a
 //   `direct-edit` record for the opt-out phrase, and PreToolUse reads that
-//   record through `codex_fresh_bypass()`. Codex registers no prompt hook.
+//   record through `fresh_bypass()`. Codex registers no prompt hook.
 // - **`apply_patch`, not Write/Edit.** Targets come out of the patch body
 //   (`*** Update File:` / `+++ b/`), and the worklist-json validators work on
 //   a reconstructed post-patch file.
@@ -5266,45 +5235,6 @@ fn codex_normalize_target(cwd: &Path, target: &str) -> Option<String> {
     } else {
         None
     }
-}
-
-/// Codex `fresh_bypass`: reads ONLY snake_case `issued_at_ms` (the Claude
-/// guard accepts `issuedAtMs` first), and has no per-root detail vocabulary.
-/// issue-352: sidecar first, legacy shared file honored for one release —
-/// the same precedence as the Claude arm's bypass_lookup_detail.
-fn codex_fresh_bypass(cwd: &Path, path_rel: &str) -> bool {
-    codex_fresh_bypass_in(&state_path(cwd, DIRECT_EDIT_LEAF), path_rel)
-        || codex_fresh_bypass_in(&state_path(cwd, AUTH_LEAF), path_rel)
-}
-
-fn codex_fresh_bypass_in(file: &Path, path_rel: &str) -> bool {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return false;
-    };
-    let Ok(doc) = serde_json::from_str::<Value>(&text) else {
-        return false;
-    };
-    let Some(rec) = doc.as_object() else {
-        return false;
-    };
-    if rec.get("kind").and_then(|v| v.as_str()) != Some("direct-edit") {
-        return false;
-    }
-    let issued = rec
-        .get("issued_at_ms")
-        .and_then(|v| v.as_f64())
-        .unwrap_or(0.0);
-    if now_ms() - issued > BYPASS_TTL_MS {
-        return false;
-    }
-    rec.get("paths")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str())
-                .any(|s| s == path_rel || s == "*")
-        })
-        .unwrap_or(false)
 }
 
 fn is_worklist_citation(root: &Path, rel: &str) -> bool {
@@ -6192,7 +6122,7 @@ verify coverage."
             return v;
         }
         let (is_covered, worktree) = coverage_verdict(covered, &rel);
-        if is_covered || codex_fresh_bypass(cwd, &rel) {
+        if is_covered || fresh_bypass(cwd, &rel) {
             if is_covered {
                 trace_would_deny_unaddressed(cwd, "codex-rs", "apply_patch", &rel);
             }
@@ -6352,7 +6282,7 @@ and retry. See judell/bram#277.",
         v.message = withdrawn_approval_body(&w);
         return v;
     }
-    if !covered.is_empty() || codex_fresh_bypass(cwd, "*") {
+    if !covered.is_empty() || fresh_bypass(cwd, "*") {
         // issue-387: same coarse-allow refinement as the Claude Bash branch.
         trace_bash_would_deny(cwd, "codex-rs", &command, covered, |raw| {
             codex_normalize_target(cwd, raw)
@@ -6464,7 +6394,7 @@ shape whose resulting content the guard can inspect.",
             continue;
         }
         let (is_covered, worktree) = coverage_verdict(covered, &rel);
-        if is_covered || codex_fresh_bypass(cwd, &rel) {
+        if is_covered || fresh_bypass(cwd, &rel) {
             if is_covered {
                 trace_would_deny_unaddressed(cwd, "codex-rs", tool_name, &rel);
             }
@@ -7203,30 +7133,7 @@ mod guard_policy_tests {
             ),
         )
         .unwrap();
-        assert!(
-            fresh_bypass(&td, "README.md"),
-            "Claude arm: grant must survive"
-        );
-        assert!(
-            codex_fresh_bypass(&td, "README.md"),
-            "Codex arm: grant must survive"
-        );
-        // Legacy compat: a grant still in the shared file (old binary) is
-        // honored when no sidecar exists.
-        let _ = std::fs::remove_file(td.join(DIRECT_EDIT_REL));
-        std::fs::write(
-            td.join(AUTH_REL),
-            format!(
-                "{{\"kind\":\"direct-edit\",\"issued_at_ms\":{},\"issuedAtMs\":{},\"paths\":[\"*\"]}}",
-                now, now
-            ),
-        )
-        .unwrap();
-        assert!(
-            fresh_bypass(&td, "README.md"),
-            "legacy location still honored"
-        );
-        assert!(codex_fresh_bypass(&td, "README.md"));
+        assert!(fresh_bypass(&td, "README.md"), "the grant must survive");
         // A stale sidecar grant reports stale, not absent, and does not pass.
         std::fs::write(
             td.join(DIRECT_EDIT_REL),
@@ -7237,7 +7144,6 @@ mod guard_policy_tests {
             ),
         )
         .unwrap();
-        std::fs::write(td.join(AUTH_REL), "{\"kind\":\"none\"}").unwrap();
         assert_eq!(bypass_lookup_detail(&td, "README.md"), (false, "stale"));
         let _ = std::fs::remove_dir_all(&td);
     }
@@ -8224,11 +8130,11 @@ mod guard_policy_tests {
             "paths": paths,
             "issuedAtMs": now_ms() - age_ms,
         });
-        std::fs::write(root.join(AUTH_REL), rec.to_string()).unwrap();
+        std::fs::write(root.join(DIRECT_EDIT_REL), rec.to_string()).unwrap();
     }
 
     fn clear_auth(root: &Path) {
-        let _ = std::fs::remove_file(root.join(AUTH_REL));
+        let _ = std::fs::remove_file(root.join(DIRECT_EDIT_REL));
     }
 
     #[test]
@@ -8240,7 +8146,7 @@ mod guard_policy_tests {
         crate::guard_policy::test_make_state_dir(&session_root).unwrap();
 
         // resolve_session_root walks up to the marker, and fails quietly.
-        write_auth(&session_root, "direct-edit", &["*"], 0.0);
+        std::fs::write(session_root.join(AUTH_REL), "{}").unwrap();
         assert_eq!(
             resolve_session_root(&serde_json::json!({"cwd": session_root.to_string_lossy()})),
             Some(abspath_of(&session_root))
@@ -8257,7 +8163,6 @@ mod guard_policy_tests {
         );
         assert_eq!(resolve_session_root(&serde_json::json!({})), None);
         assert_eq!(resolve_session_root(&serde_json::json!({"cwd": 123})), None);
-        clear_auth(&session_root);
 
         // (a) target root only -> matched via target, session never consulted.
         write_auth(&target_root, "direct-edit", &["*"], 0.0);
@@ -8313,6 +8218,11 @@ mod guard_policy_tests {
             cross_root_bypass_verdict(&target_root, "some/file.txt", None),
             (false, None, "absent", None)
         );
+
+        // A grant that names paths covers only those.
+        write_auth(&target_root, "direct-edit", &["app/x.txt"], 0.0);
+        assert!(fresh_bypass(&target_root, "app/x.txt"));
+        assert!(!fresh_bypass(&target_root, "app/y.txt"));
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10372,53 +10282,6 @@ request (route=None, nonce=None, age=0s)"
             vec!["a", "b"]
         );
         assert!(items_by_id(text).is_none(), "claude side collapses");
-    }
-
-    #[test]
-    fn codex_fresh_bypass_reads_snake_case_only() {
-        let root = scratch("bypass");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        // camelCase issuedAtMs is NOT read by this guard: with no snake_case
-        // field the record reads as issued at epoch 0, hence stale.
-        std::fs::write(
-            root.join(AUTH_REL),
-            serde_json::json!({"kind": "direct-edit", "paths": ["*"], "issuedAtMs": now_ms()})
-                .to_string(),
-        )
-        .unwrap();
-        assert!(!codex_fresh_bypass(&root, "any/path"));
-        assert!(fresh_bypass(&root, "any/path"), "claude side accepts it");
-
-        std::fs::write(
-            root.join(AUTH_REL),
-            serde_json::json!({"kind": "direct-edit", "paths": ["*"], "issued_at_ms": now_ms()})
-                .to_string(),
-        )
-        .unwrap();
-        assert!(codex_fresh_bypass(&root, "any/path"));
-
-        std::fs::write(
-            root.join(AUTH_REL),
-            serde_json::json!({
-                "kind": "direct-edit", "paths": ["app/x.txt"], "issued_at_ms": now_ms()
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(codex_fresh_bypass(&root, "app/x.txt"));
-        assert!(!codex_fresh_bypass(&root, "app/y.txt"));
-
-        std::fs::write(
-            root.join(AUTH_REL),
-            serde_json::json!({
-                "kind": "direct-edit", "paths": ["*"],
-                "issued_at_ms": now_ms() - BYPASS_TTL_MS - 60_000.0
-            })
-            .to_string(),
-        )
-        .unwrap();
-        assert!(!codex_fresh_bypass(&root, "any/path"));
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // --- pipeline-level checks -------------------------------------------------

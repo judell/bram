@@ -470,6 +470,13 @@ test("a plan with commits and starts is told as the click it was", () => {
   same(story(w, [click(0, { target: "gatebar-do-recommended", commit: 0, start: 1 }), [300, "iframe", "subkind=other {}"]]), []);
 });
 
+test("the freestyle Log quotes the prompt, not the host's notes before it", () => {
+  const w = loadHelpers();
+  const quoted = (text) => w.__bramStoryPromptLines({ turns: [{ role: "user", ts: "2026-12-01T10:00:00Z", text }] })[0].text;
+  assert.match(quoted("[bram: a]\n[bram: b]\n\nhi there"), /^“hi there”/);
+  assert.match(quoted("[bram: see [the doc](/x) now]\n\nhi there"), /^“hi there”/);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

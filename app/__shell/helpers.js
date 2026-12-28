@@ -17829,8 +17829,8 @@ window.__bramStoryPromptLines = function (turnsPayload) {
     var u = turns[i];
     var text = u && u.role === "user" && typeof u.text === "string" ? u.text.trim() : "";
     if (!text) continue;
-    // A host-written note leads a user turn ([bram: …]); it is not the prompt.
-    text = text.replace(/^\[bram:[^\]]*\]\s*/, "").trim();
+    // Host-written notes lead a user turn ([bram: …]); they are not the prompt.
+    text = window.__bramSplitHostNotes(text).text.trim();
     // A skill's own record ("Base directory for this skill: …") rides as a
     // user turn; nobody typed it.
     if (!text || text.indexOf("Base directory for this skill") === 0) continue;

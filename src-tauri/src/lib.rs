@@ -63017,9 +63017,18 @@ fn project_stack_user_blocks<R: tauri::Runtime>(
         if display.trim().is_empty() || display == b.text {
             continue;
         }
-        b.shown_from = Some(stack_user_shown_from(&b.text));
+        b.shown_from = stack_shown_from(&b.text, &display);
         b.label = context_stack::first_line(&display);
         b.shown = Some(display);
+    }
+}
+
+// None when only Claude Code's paste tags were taken off: the words are what
+// was sent, and no file or gate line stood in for them.
+fn stack_shown_from(raw: &str, display: &str) -> Option<String> {
+    match unwrap_pasted_content(raw) {
+        Some(inner) if inner.trim() == display.trim() => None,
+        inner => Some(stack_user_shown_from(inner.unwrap_or(raw))),
     }
 }
 
@@ -63049,7 +63058,18 @@ fn stack_user_shown_from(text: &str) -> String {
 
 #[cfg(test)]
 mod stack_user_shown_from_tests {
-    use super::stack_user_shown_from;
+    use super::{stack_shown_from, stack_user_shown_from};
+
+    #[test]
+    fn a_pasted_block_is_named_by_what_it_holds() {
+        let wrap = |t: &str| format!("<pasted_content id=\"5\">\n{t}\n</pasted_content id=\"5\">");
+        let shown = |t: &str, display: &str| stack_shown_from(&wrap(t), display);
+        assert_eq!(
+            shown(r#"iterate: {"items":[]}"#, "make it blue").as_deref(),
+            Some("gate-line")
+        );
+        assert_eq!(shown("a long paste", "a long paste"), None);
+    }
 
     #[test]
     fn pointer_gives_the_turn_file_path() {

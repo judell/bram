@@ -484,8 +484,11 @@ Parallelize the *work*; serialize the *gates*.
 
 - Subagents receive file paths and instructions only. They do **not**
   call `/__worklist/resolve`, `/__worklist/mutate`, or
-  `worklist-commit`. Every lifecycle call stays in the orchestrator's
-  own turn, after the subagents return.
+  `worklist-commit`, nor any other route that changes the Worklist or
+  posts to the user (end, plan, wait, misaddressed, drop, clear-landed,
+  reorder, a session suggestion). Every such call stays in the
+  orchestrator's own turn, after the subagents return. A subagent may
+  search and ask what would commit.
 - The reason is structural: the inflight sentinel holds one claim
   (writing a second overwrites the first), and authorization is one
   shared record. Per-id retirement supports serial completion of a

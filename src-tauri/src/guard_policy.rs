@@ -477,7 +477,18 @@ const MCP_WRITE_TOKENS: &[&str] = &[
 // is `mcp_candidate_paths`' question, asked of every string in the input rather
 // than of a list of key names (judell/bram#384).
 
+/// Routes a subagent's shell may not name: every one an agent can call that
+/// changes the Worklist or asks the user something. `INTENT_READ_ONLY_ROUTES`
+/// is the same rule for the request file; keep the two in step.
 const WORKLIST_LIFECYCLE_ROUTES: &[&str] = &[
+    "/__worklist/end",
+    "/__worklist/plan",
+    "/__worklist/wait",
+    "/__worklist/misaddressed",
+    "/__worklist/drop",
+    "/__worklist/clear-landed",
+    "/__worklist/reorder",
+    "/__sessions/suggest",
     "/__agent/dispatch",
     "/__agent/subagent/release",
     "/__worklist/resolve",
@@ -2818,7 +2829,7 @@ fn subagent_worklist_write_denied(root: &Path, rel: Option<&str>, agent_id: &str
 
 /// codex-patch-subagent-rules: the `Bash` / MCP deny text for a subagent's
 /// lifecycle call, shared by every branch that refuses one.
-const SUBAGENT_LIFECYCLE_BODY: &str = "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md.";
+const SUBAGENT_LIFECYCLE_BODY: &str = "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit, and every other route that changes the Worklist or posts to the user) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md.";
 
 /// codex-patch-subagent-rules: intent routes that only read. Anything else
 /// (resolve, mutate, commit, end, plan, wait, misaddressed, sessions-suggest)
@@ -9113,7 +9124,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "subagent-lifecycle-call");
         assert_eq!(
             body_of(&v),
-            "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md."
+            "Worklist lifecycle calls (/__worklist/resolve, /__worklist/mutate, worklist-commit, and every other route that changes the Worklist or posts to the user) stay in the orchestrator's own turn, after delegated subagents return. A subagent transcript cannot make them directly. See 'Delegating worklist items to subagents' in conventions.md."
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -10831,6 +10842,46 @@ mod guard_gap_tests {
             assert_eq!(decide(provider, &root, "Bash", input).decision, "deny");
             let input = json!({"command": "git -C . status"});
             assert_eq!(decide(provider, &root, "Bash", input).decision, "allow");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_subagent_cannot_curl_any_route_that_changes_the_worklist() {
+        let root = project("child-routes");
+        let call = |provider: &str, path: &str, child: bool| {
+            let mut payload = json!({
+                "tool_name": "Bash",
+                "tool_input": {"command": format!("curl -sS http://127.0.0.1:1{path}")},
+                "cwd": root.to_string_lossy(),
+            });
+            if child {
+                payload["agent_id"] = json!("agent-7");
+            }
+            let policy = match provider {
+                "codex-rs" => "codex-rs",
+                _ => "claude-rs",
+            };
+            shadow_worklist_decision_for(policy, provider, &payload).unwrap()
+        };
+        for provider in PROVIDERS {
+            for route in [
+                "/__worklist/end",
+                "/__worklist/plan",
+                "/__worklist/wait",
+                "/__worklist/misaddressed",
+                "/__worklist/drop",
+                "/__worklist/clear-landed",
+                "/__worklist/reorder",
+                "/__sessions/suggest",
+            ] {
+                let v = call(provider, route, true);
+                assert_eq!(v.reason, "subagent-lifecycle-call", "{provider} {route}");
+                assert_eq!(call(provider, route, false).decision, "allow");
+            }
+            for route in ["/__search?q=x", "/__worklist/will-commit?ids=a"] {
+                assert_eq!(call(provider, route, true).decision, "allow", "{route}");
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }

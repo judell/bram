@@ -347,7 +347,10 @@ removing the items, and a move onto or away from that file is refused.
 **The subagent lifecycle check reads only inline command text.**
 `subagent_lifecycle_denied` (`guard_policy.rs`) denies a subagent's Bash
 call when the payload carries an `agent_id` and the command string contains
-a worklist lifecycle route. It is a substring test. A route called from a
+a route in `WORKLIST_LIFECYCLE_ROUTES`: the lifecycle calls, and the ones that
+end a claim, post a plan or wait, flag, drop, clear, reorder or suggest a
+session. Searching and will-commit stay open to it. It is a substring test, so
+a read of the plan or misaddressed route is refused too. A route called from a
 script file, a shell function or an alias is not seen; a command whose text
 merely mentions a route (writing a message template that names it, grepping
 the docs for it) is denied. The host routes do not know the caller's

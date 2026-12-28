@@ -915,7 +915,10 @@
   //   audio      getUserMedia audio constraints, to choose a microphone
   //              (e.g. { deviceId: { exact: id } }); default: the browser's
   //              default input
-  //   onState    (state, extra) with "starting" | "recording" | "processing" | "idle"
+  //   onState    (state, extra) with "starting" | "recording" | "processing" | "idle".
+  //              "recording" comes when the microphone delivers sound, up to a
+  //              second after start() resolves: words spoken before it are lost
+  // A stop() while it is starting cancels it, and start() resolves false.
   // start() rejects with an Error whose .code is "engine-unavailable",
   // "no-microphone" or "capture-unavailable". This script cannot start the
   // speech engine: a page gets dictation only while the engine is already
@@ -934,6 +937,7 @@
     let field = null;
     let stream = null;
     let busy = false;
+    let cancelled = false; // a stop() came while starting
     const stopStream = () => {
       if (stream) {
         stream.getTracks().forEach((t) => t.stop());
@@ -944,7 +948,15 @@
     const start = async () => {
       if (busy) return false;
       busy = true;
+      cancelled = false;
       state("starting");
+      const abandon = () => {
+        stopStream();
+        field = null;
+        busy = false;
+        state("idle");
+        return false;
+      };
       try {
         let up = false;
         try {
@@ -957,11 +969,14 @@
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           throw fail("no-microphone", "This page can't reach the microphone.");
         }
+        if (cancelled) return abandon();
         try {
           stream = await navigator.mediaDevices.getUserMedia({ audio: o.audio || true });
         } catch (e) {
           throw fail("no-microphone", "Microphone access failed: " + String(e));
         }
+        if (cancelled) return abandon();
+        let heard = false;
         const requestId = "dictation-" + Date.now() + "-" + Math.random().toString(36).slice(2);
         const thisLoop = createLoop({
           engine,
@@ -970,6 +985,11 @@
           pauseMs: o.pauseMs,
           workletUrl: o.workletUrl,
           onPartial: (p) => field && field.showLive(p),
+          shouldAttach: () => !cancelled,
+          onHearing: () => {
+            heard = true;
+            if (loop === thisLoop) state("recording");
+          },
         });
         field = createField({
           get: o.get,
@@ -980,11 +1000,16 @@
             trace("voice-edit-boundary", { requestId, fromSeq, accepted: r.accepted, segmentClosed: r.segmentClosed });
           },
         });
-        if (!(await thisLoop.start(stream))) {
+        const started = await thisLoop.start(stream);
+        if (cancelled) {
+          if (started) thisLoop.abort();
+          return abandon();
+        }
+        if (!started) {
           throw fail("capture-unavailable", "Audio capture couldn't start.");
         }
         loop = thisLoop;
-        state("recording");
+        if (heard) state("recording");
         return true;
       } catch (e) {
         stopStream();
@@ -999,7 +1024,10 @@
     // Stop, write the final text into the field, and resolve to the
     // transcript.
     const stop = async () => {
-      if (!loop) return "";
+      if (!loop) {
+        cancelled = busy;
+        return "";
+      }
       const thisLoop = loop;
       const thisField = field;
       loop = null;

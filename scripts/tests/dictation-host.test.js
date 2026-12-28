@@ -188,6 +188,39 @@ test("a recording whose page is gone is dropped at the first check", async () =>
   assert.strictEqual(h.tracks.length, 2);
 });
 
+// A project page's dictation, on the same stub microphone.
+const attached = (h) => {
+  const states = [];
+  const d = h.w.BramDictation.attach({ get: () => "", set: () => {}, onState: (s) => states.push(s) });
+  return { d, states };
+};
+
+test("a page is told it is recording when the mic delivers sound", async () => {
+  const h = shell();
+  const { d, states } = attached(h);
+  assert.strictEqual(await d.start(), true);
+  h.hear(0.3, 0); // a fresh mic's zeros
+  assert.deepStrictEqual(states, ["starting"]);
+  h.hear(0.3, 0.001);
+  assert.deepStrictEqual(states, ["starting", "recording"]);
+  await d.stop();
+  assert.deepStrictEqual(states, ["starting", "recording", "processing", "idle"]);
+});
+
+test("a page's stop while the mic is opening cancels it", async () => {
+  let open;
+  const h = shell({ mic: (newStream) => new Promise((r) => (open = () => r(newStream()))) });
+  const { d, states } = attached(h);
+  const started = d.start();
+  await wait(20);
+  assert.strictEqual(await d.stop(), "");
+  open();
+  assert.strictEqual(await started, false);
+  assert.strictEqual(d.recording, false);
+  assert.deepStrictEqual(h.tracks.map((t) => t.stopped), [true]);
+  assert.deepStrictEqual(states, ["starting", "idle"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

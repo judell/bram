@@ -530,6 +530,10 @@ Two options a page may want:
   copy the built-in one: `Object.assign({}, BramDictation.engines.whisper,
   { host: "http://127.0.0.1:8767", url: "http://127.0.0.1:8767/inference" })`.
 
+`onState` reports `recording` when the microphone delivers sound, which can
+be a second after `start()` resolves; words spoken before that are lost. A
+`stop()` while it is starting cancels it, and `start()` resolves `false`.
+
 `start()` rejects with an error whose `code` is `engine-unavailable`,
 `no-microphone` or `capture-unavailable`. The script cannot start the
 speech engine: `whisper_start` is IPC-only, so a page gets dictation only

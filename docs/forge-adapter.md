@@ -14,7 +14,6 @@ call sites (`src-tauri/src/lib.rs`):
 trait ForgeAdapter: Sync {
     fn label(&self) -> &'static str;
     fn issues_list(&self, root, limit) -> Result<Vec<Value>, String>;
-    fn issues_search_fetch(&self, root, query) -> Result<SearchFetch, String>;
     fn issue_view(&self, root, number) -> Result<Value, String>;
     fn issue_comment(&self, root, number, body) -> Result<(), String>;
     fn issue_close(&self, root, number, comment) -> Result<(), String>;
@@ -24,9 +23,7 @@ trait ForgeAdapter: Sync {
 ```
 
 Routes call `forge_adapter(app).method(…)`. Orchestration that is
-forge-neutral stays **above** the trait: activity enrichment, the
-local-grep search pipeline (fed by `SearchFetch::LocalGrep` vs
-`ServerFiltered` — each forge declares its search strategy), and
+forge-neutral stays **above** the trait: activity enrichment and
 close-authority policy (the closing-keyword lint and the
 close-on-commit dialog are policy, not adapter behavior).
 
@@ -66,7 +63,6 @@ default GitHub. The detected forge is exposed as `forge` on
 | --- | --- | --- |
 | Issue list | `gh issue list --json …` | `glab issue list --all --output json --per-page 100`, normalized via `glab_issue_to_gh_shape` (`iid`→`number`, `opened`→`OPEN`, `web_url`→`url`, label strings → `{name}` objects) |
 | Issue view | `gh issue view --json …` | `glab issue view --output json`, same normalization (`description`→`body`) |
-| Issue search | full fetch + local grep with hit highlighting | `glab issue list --search` server-side; results carry empty `hits` (no highlighting yet) |
 | Comment | `gh issue comment` | `glab issue note -m` |
 | Close with comment | `gh issue close -c` | `glab issue note -m` then `glab issue close` (glab close has no comment flag; a failed note still closes) |
 | Commit visible on origin | `gh api repos/<slug>/commits/<sha>` | `git branch -r --contains <sha>` (git-level; the Push updates remote-tracking refs) |
@@ -117,7 +113,6 @@ editing it.
   latest-comment author, both GitHub-only. GitLab's analogue is the **todos
   API** (`glab api /todos`), an unbuilt follow-up — the adapter gains a
   read-only `notifications`/`todos` capability with the GitHub arm first.
-- No search-hit highlighting on GitLab.
 - **Out of scope by design**: the release/install/update pipeline
   (GitHub Actions workflow, release bodies, install scripts, the
   `/__app-info` update check). Those concern where *Bram itself* is

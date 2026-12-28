@@ -21008,8 +21008,8 @@ fn glab_run(root: &Path, args: &[&str]) -> Result<Vec<u8>, String> {
 // route returns its empty envelope and logs to stderr. Phase-1 bounds
 // (single page of 100, comments not expanded) are documented in
 // docs/forge-adapter.md.
-fn glab_issues_list_bytes(root: &Path, search: Option<&str>) -> Result<Vec<u8>, String> {
-    let mut args = vec![
+fn glab_issues_list(root: &Path) -> Result<Vec<serde_json::Value>, String> {
+    let args = [
         "issue",
         "list",
         "--all",
@@ -21018,23 +21018,18 @@ fn glab_issues_list_bytes(root: &Path, search: Option<&str>) -> Result<Vec<u8>, 
         "--per-page",
         "100",
     ];
-    if let Some(q) = search {
-        args.push("--search");
-        args.push(q);
-    }
     let stdout = glab_run(root, &args)?;
     let issues: Vec<serde_json::Value> =
         serde_json::from_slice(&stdout).map_err(|e| format!("glab issue list parse: {}", e))?;
-    let mapped: Vec<serde_json::Value> = issues.iter().map(glab_issue_to_gh_shape).collect();
-    serde_json::to_vec(&mapped).map_err(|e| e.to_string())
+    Ok(issues.iter().map(glab_issue_to_gh_shape).collect())
 }
 
-fn glab_issue_view_bytes(root: &Path, number: u64) -> Result<Vec<u8>, String> {
+fn glab_issue_view(root: &Path, number: u64) -> Result<serde_json::Value, String> {
     let n = number.to_string();
     let stdout = glab_run(root, &["issue", "view", &n, "--output", "json"])?;
     let issue: serde_json::Value =
         serde_json::from_slice(&stdout).map_err(|e| format!("glab issue view parse: {}", e))?;
-    serde_json::to_vec(&glab_issue_to_gh_shape(&issue)).map_err(|e| e.to_string())
+    Ok(glab_issue_to_gh_shape(&issue))
 }
 
 // issue-222-forge-adapter (trait consolidation): the per-forge seam.
@@ -21560,8 +21555,7 @@ impl ForgeAdapter for GitLabForge {
     }
 
     fn issues_list(&self, root: &Path, _limit: usize) -> Result<Vec<serde_json::Value>, String> {
-        let bytes = glab_issues_list_bytes(root, None)?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("[glab issue list] parse: {}", e))
+        glab_issues_list(root)
     }
 
     fn issues_change_probe(&self, _root: &Path) -> Result<Option<Vec<(u64, i64)>>, String> {
@@ -21581,8 +21575,7 @@ impl ForgeAdapter for GitLabForge {
     }
 
     fn issue_view(&self, root: &Path, number: u64) -> Result<serde_json::Value, String> {
-        let bytes = glab_issue_view_bytes(root, number)?;
-        serde_json::from_slice(&bytes).map_err(|e| format!("[glab issue view] parse: {}", e))
+        glab_issue_view(root, number)
     }
 
     fn issue_comment(&self, root: &Path, number: u64, body: &str) -> Result<(), String> {

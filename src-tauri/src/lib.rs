@@ -45537,9 +45537,8 @@ fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
     );
     match run_enhance(app, false) {
         Ok(body) => {
-            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
-            let wrote = parsed["wrote"].as_array().map(|a| a.len()).unwrap_or(0);
-            let skipped = parsed["skipped"].as_array().map(|a| a.len()).unwrap_or(0);
+            let ran: SetupRun = serde_json::from_slice(&body).unwrap_or_default();
+            let (wrote, skipped) = (ran.wrote.len(), ran.diverged_skipped.len());
             append_bram_trace_line(
                 app,
                 "auto-setup",
@@ -67732,6 +67731,36 @@ fn git_toplevel_of(dir: &Path) -> Option<PathBuf> {
 // last launched an agent; the status reports both and the pane compares. A
 // Bram relaunch starts a new agent, which clears the condition by itself.
 
+/// `run_enhance`'s answer, served by /__enhance/run.
+#[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+struct SetupRun {
+    diverged_skipped: Vec<String>,
+    enhanced: bool,
+    wrote: Vec<String>,
+}
+
+#[cfg(test)]
+mod setup_run_tests {
+    use super::SetupRun;
+
+    // Auto-setup counts the skips from the same body the route serves.
+    #[test]
+    fn the_answer_reads_back_with_its_skips() {
+        let run = SetupRun {
+            diverged_skipped: vec!["codex: not installed".into()],
+            enhanced: true,
+            wrote: vec!["/p/AGENTS.md".into()],
+        };
+        let body = serde_json::to_string(&run).unwrap();
+        assert_eq!(
+            body,
+            r#"{"divergedSkipped":["codex: not installed"],"enhanced":true,"wrote":["/p/AGENTS.md"]}"#
+        );
+        assert_eq!(serde_json::from_str::<SetupRun>(&body).unwrap(), run);
+    }
+}
+
 #[derive(Clone, Debug, Default, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LastSetup {
@@ -69075,12 +69104,12 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // running agent session predates the instructions. Pane state alone
     // forgot it on every reload.
     record_last_setup(&wrote, "run");
-    let body = serde_json::json!({
-        "enhanced": true,
-        "wrote": wrote,
-        "divergedSkipped": skipped,
-    });
-    serde_json::to_vec(&body).map_err(|e| e.to_string())
+    serde_json::to_vec(&SetupRun {
+        diverged_skipped: skipped,
+        enhanced: true,
+        wrote,
+    })
+    .map_err(|e| e.to_string())
 }
 
 // judell/bram#469 decision 7: Setup's files in `.opencode/` and `.agents/`

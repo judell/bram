@@ -468,16 +468,6 @@ window.__bramPaneHealthFields = function () {
 // its own load profile.
 (function heartbeat() {
   if (window.location.pathname.indexOf("/tools/") === -1) return;
-  setTimeout(function () {
-    try {
-      window.logToHost && window.logToHost({
-        kind: "iframe-trace",
-        subkind: "helpers-js-loaded",
-        build: "batch-v2",
-        at: new Date().toISOString(),
-      });
-    } catch (e) {}
-  }, 500);
   var TICK_MS = 200;
   // Threshold is configurable via appGlobals.heartbeatDriftThresholdMs
   // (see config.json). Defaults to 500ms when unset. Lower values
@@ -2634,74 +2624,6 @@ try {
     window.__bramIframeTrace("pane-visibility", { state: "focus", via: "window" });
   });
 } catch (e) { /* observe-only: absent, not broken */ }
-
-// asset-probe (promote-tool-descriptions-to-row forensics): the pane
-// rendered pre-feature markup while the host provably served enriched
-// projections, and a full WebKit cache clear did not change it. Every
-// layer was verified EXCEPT the bytes the webview receives for the
-// component markup itself — so observe them. 3s after boot in the
-// tools pane, fetch our own Transcript.xmlui through the same origin
-// the component loader uses, cached and no-store, and trace size +
-// whether the new bindings are present. One grep then names the stale
-// layer: cached==old & no-store==new -> cache; both old -> the serving
-// store is stale (embedded assets); both new -> the loader itself.
-try {
-  if (window.location.pathname.indexOf("/tools/") !== -1) {
-    setTimeout(function () {
-      ["default", "no-store"].forEach(function (mode) {
-        try {
-          window
-            .fetch("components/Transcript.xmlui", mode === "no-store" ? { cache: "no-store" } : {})
-            .then(function (r) {
-              return r.text().then(function (t) {
-                window.__bramIframeTrace("asset-probe", {
-                  path: "components/Transcript.xmlui",
-                  mode: mode,
-                  status: r.status,
-                  bytes: t.length,
-                  hasNameDetail: t.indexOf("nameDetail") >= 0,
-                  hasAiDescription: t.indexOf("aiDescription") >= 0,
-                  hasEagerComment: t.indexOf("inverted") >= 0,
-                  origin: String(window.location.origin || ""),
-                });
-              });
-            })
-            .catch(function (e) {
-              window.__bramIframeTrace("asset-probe", {
-                path: "components/Transcript.xmlui",
-                mode: mode,
-                error: String(e),
-              });
-            });
-        } catch (e) {}
-      });
-    }, 3000);
-  }
-} catch (e) { /* observe-only */ }
-
-// Cascade-diagnosis instrumentation (refs #93). Emits a helper-call
-// record when a hot JSONL-walking helper exceeds the threshold. Cheap
-// paths (no-op early returns, cache hits) don't log because their _t0
-// measurement is sub-ms. Threshold deliberately low to catch
-// sub-frame stalls that compound across the cascade.
-window.__bramTraceHelperTiming = function (name, t0, extra) {
-  try {
-    var elapsed = (typeof performance !== "undefined" && performance.now)
-      ? performance.now() - t0
-      : Date.now() - t0;
-    if (elapsed < 2) return;
-    if (typeof window.logToHost !== "function") return;
-    var payload = {
-      kind: "iframe-trace",
-      subkind: "helper-call",
-      name: name,
-      ms: Math.round(elapsed),
-      at: new Date().toISOString(),
-    };
-    if (extra && typeof extra === "object") Object.assign(payload, extra);
-    window.logToHost(payload);
-  } catch (e) {}
-};
 
 // Plain-JS equivalents of XMLUI's xs-only readLocalStorage /
 // writeLocalStorage built-ins
@@ -10736,34 +10658,6 @@ window.subscribeTalkSessionChange = function (key, fn) {
   };
   return window[key];
 };
-// Cascade-diagnosis instrumentation (refs #93). Counts every
-// talk-session-changed delivery and emits a rolling batch record
-// every 10 events so we can see per-event cost + frequency without
-// flooding bram-trace.
-var __tscBatch = { count: 0, totalMs: 0, maxMs: 0, sinceMs: 0 };
-function __tscBatchTick(elapsedMs) {
-  if (__tscBatch.count === 0) __tscBatch.sinceMs = Date.now();
-  __tscBatch.count += 1;
-  __tscBatch.totalMs += elapsedMs;
-  if (elapsedMs > __tscBatch.maxMs) __tscBatch.maxMs = elapsedMs;
-  if (__tscBatch.count >= 10) {
-    try {
-      if (typeof window.logToHost === "function" && !window.__bramMenuPending) {
-        window.logToHost({
-          kind: "iframe-trace",
-          subkind: "talk-session-batch",
-          at: new Date().toISOString(),
-          count: __tscBatch.count,
-          sumMs: Math.round(__tscBatch.totalMs * 10) / 10,
-          avgMs: Math.round((__tscBatch.totalMs / __tscBatch.count) * 10) / 10,
-          maxMs: Math.round(__tscBatch.maxMs * 10) / 10,
-          spanMs: Date.now() - __tscBatch.sinceMs,
-        });
-      }
-    } catch (e) {}
-    __tscBatch = { count: 0, totalMs: 0, maxMs: 0, sinceMs: 0 };
-  }
-}
 // Parent-window-scoped Tauri-listener dedup, fixing the iframe-reload
 // accumulation leak.
 //
@@ -10854,7 +10748,6 @@ try {
   if (window.parent && window.parent.__TAURI__ && window.parent.__TAURI__.event) {
     __bramListenWithDedup(window.parent.__TAURI__.event, "talk-session-changed", function (event) {
       window.__bramLastTauriEventMs = Date.now(); // pane-alive sinceEventMs (#515)
-      var t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
       // Per-emit correlation id from the host (see Rust
       // emit_talk_session_changed). Logged here so the trace records
       // the parent→iframe hand-off independently of any subscriber's
@@ -10883,8 +10776,6 @@ try {
       for (var i = 0; i < n; i++) {
         try { __talkSessionSubscribers[i](correlationId, atHostMs, payload); } catch (e) {}
       }
-      var t1 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
-      __tscBatchTick(t1 - t0);
     });
   }
 } catch (e) {}
@@ -11000,20 +10891,6 @@ window.subscribeTauriEvent = function (key, eventName, fn, replayOnReady) {
 // updates window.bramAgentMenu in plain JS before XMLUI consumers read it.
 window.subscribeTauriEvent("__bramNativePtyMenuUnsub", "pty-menu-changed", function (e) {
   window.__bramSetAgentMenuFromEvent(e, "agent-menu");
-});
-// Diagnostic tap for the send-restore chain (2026-07-03): the host emit
-// reaches the iframe (event-received traces) but the markup applier has
-// never traced. This native subscriber proves whether payloads survive
-// the bridge; the actual restore logic stays in __bramApplySendRestore.
-window.subscribeTauriEvent("__bramNativeSendRestoreUnsub", "send-restore", function (e) {
-  try {
-    var p = (e && e.payload) || null;
-    window.__bramIframeTrace("send-restore", {
-      stage: "native",
-      hasPayload: !!p,
-      chars: (p && p.text && p.text.length) || 0,
-    });
-  } catch (err) {}
 });
 window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", function (e) {
   window.__bramSetAgentMenuFromTurnState((e && e.payload) || {}, "agent-menu");
@@ -12058,26 +11935,10 @@ function __bramVoiceTrackScroll(rec, el) {
 }
 function __bramVoiceFollow(rec) {
   var el = rec.el;
-  if (!el || !rec.follow) {
-    __bramVoiceScrollTrace(rec, "skip");
-    return;
-  }
+  if (!el || !rec.follow) return;
   var go = function () { el.scrollTop = el.scrollHeight; };
   setTimeout(go, 0);
-  setTimeout(function () { go(); __bramVoiceScrollTrace(rec, "after"); }, 80);
-}
-// Trace only when the box is scrollable or following changed, to keep the
-// log quiet while the text still fits.
-function __bramVoiceScrollTrace(rec, stage) {
-  var el = rec.el;
-  var info = el
-    ? { sh: el.scrollHeight, st: Math.round(el.scrollTop), ch: el.clientHeight, follow: !!rec.follow }
-    : { hasEl: false };
-  var key = JSON.stringify([stage, info.follow, el ? el.scrollHeight > el.clientHeight : null]);
-  if (el && el.scrollHeight <= el.clientHeight && rec.lastScrollKey === key) return;
-  rec.lastScrollKey = key;
-  info.stage = "live-scroll-" + stage;
-  try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", info); } catch (e) {}
+  setTimeout(go, 80);
 }
 window.__bramVoiceShowLive = function (box, partial, target) {
   if (!box || !partial || !target || partial.target !== target) return;
@@ -12094,9 +11955,6 @@ window.__bramVoiceShowLive = function (box, partial, target) {
   // "we don't scroll to the bottom … my words are not visible"), unless you
   // scrolled up to read. Following is tracked from the element's own scroll
   // events, and the scroll is applied after XMLUI has rendered the new value
-  // (and an autoSize box has grown). A single requestAnimationFrame right
-  // after setValue didn't scroll in Jon's test (cause unconfirmed; the
-  // live-scroll trace records scrollHeight/scrollTop to settle it).
   // focus() may land after the first partial; pick the textarea up later.
   if (!rec.el && document.activeElement && document.activeElement.tagName === "TEXTAREA") {
     __bramVoiceTrackScroll(rec, document.activeElement);
@@ -19390,10 +19248,6 @@ window.__bramLogRowToggle = function (e, expanded, id) {
     op: "toggle", id: String(id), open: next.indexOf(id) >= 0, reachedRow: !!(t && t.tagName),
   });
   return next;
-};
-// log-demo-restart-and-expanders: the Log's open-entries state changed.
-window.__bramLogExpandedTrace = function (expanded) {
-  window.__bramIframeTrace("log-row-expanded", { open: (expanded || []).length, ids: (expanded || []).slice(-3) });
 };
 // The expanded detail's line for a demo entry: which saved demo board it ran.
 window.__bramStoryScenarioLine = function (item) {

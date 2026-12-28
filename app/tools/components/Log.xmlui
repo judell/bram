@@ -25,12 +25,6 @@
     subscribe="{window.bramSubscribeTauriEvent('turn-context-changed')}" />
   <ChangeListener listenTo="{storyEvt.value &amp;&amp; storyEvt.value.tick}"
     onDidChange="storyTick = storyTick + 1" />
-  <!-- log-demo-restart-and-expanders: confirms parent state changes.
-       A row can still show stale state; this trace alone is not proof that
-       the visible entry expanded.
-       https://www.xmlui.org/docs/reference/components/ChangeListener -->
-  <ChangeListener listenTo="{expanded.join(',')}"
-    onDidChange="window.__bramLogExpandedTrace(expanded)" />
   <!-- /log?focus=<row id>: a sent message's inline ↗ links here to the row
        that added it. The param sets focusId, as History reads ?entry=
        ($queryParams, re-read on a same-route link); one ChangeListener

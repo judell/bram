@@ -6,69 +6,6 @@ invoke("log_from_right_pane", {
   payload: { kind: "main.js-loaded", at: new Date().toISOString() },
 }).catch(() => {});
 
-// ResizeObserver flood detector (diagnostic, #150 startup unresponsiveness).
-// Parent-window twin of the iframe detector in helpers.js — catches the
-// terminal fitAddon/webgl observers and shell-button layout here, while the
-// iframe copy catches XMLUI Splitters. Wraps the constructor (class extends so
-// observe/disconnect/instanceof keep working) and logs to bram-trace, once per
-// second while the global fire rate exceeds a flood threshold, WHICH element
-// is looping. Installed before the Terminal + observeTerminalSize() below.
-// Remove once the flood source is identified.
-(function installResizeObserverFloodDetector() {
-  const Native = window.ResizeObserver;
-  if (!Native || Native.__bramFloodWrapped) return;
-  const FLOOD_PER_SEC = 50;
-  let total = 0;
-  let counts = Object.create(null);
-  const describe = (el) => {
-    try {
-      if (!el || el.nodeType !== 1) return String(el);
-      const id = el.id ? "#" + el.id : "";
-      const cls = typeof el.className === "string" && el.className.trim()
-        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
-        : "";
-      return el.tagName.toLowerCase() + id + cls;
-    } catch (e) {
-      return "?";
-    }
-  };
-  const Wrapped = class extends Native {
-    constructor(cb) {
-      super(function (entries, observer) {
-        total += entries.length || 1;
-        for (let i = 0; i < entries.length; i++) {
-          const k = describe(entries[i] && entries[i].target);
-          counts[k] = (counts[k] || 0) + 1;
-        }
-        return cb.call(this, entries, observer);
-      });
-    }
-  };
-  Wrapped.__bramFloodWrapped = true;
-  window.ResizeObserver = Wrapped;
-  setInterval(() => {
-    const t = total;
-    total = 0;
-    const snap = counts;
-    counts = Object.create(null);
-    if (t < FLOOD_PER_SEC) return;
-    const top = Object.keys(snap)
-      .map((k) => [k, snap[k]])
-      .sort((a, b) => b[1] - a[1])
-      .slice(0, 6)
-      .map((p) => p[0] + "=" + p[1]);
-    invoke("log_from_right_pane", {
-      payload: {
-        kind: "iframe-trace",
-        subkind: "resizeobserver-flood",
-        context: "parent",
-        firesPerSec: t,
-        top,
-      },
-    }).catch(() => {});
-  }, 1000);
-})();
-
 // Parent main-thread liveness watchdog (xterm-wedge-liveness-
 // instrumentation). xterm renders on THIS thread; when it freezes the
 // user feels a wedged terminal, but until the 2026-07-07 codex-esc
@@ -943,16 +880,6 @@ const tracePaneReload = (stage, fields = {}) => {
   });
 })();
 
-// The tools drawer is always visible. The old "agent tools" toolbar
-// toggle persisted a hidden state in localStorage that survived every
-// reset short of DevTools surgery and presented as a broken app
-// (Andrew's 2026-08-07 blank-pane outage); the feature existed only to
-// maximize an embedded target app, a minority case not worth durable
-// invisible state. Clear any stale key so stuck installs self-heal.
-try {
-  localStorage.removeItem("bram.tools.hidden");
-} catch {}
-
 // PTY wiring: stdout from Rust arrives over a Channel; stdin goes via invoke.
 // https://v2.tauri.app/develop/calling-frontend/#channels
 const ptyChannel = new Channel();
@@ -1620,18 +1547,8 @@ function __gridShadowCheck() {
     __gridLastMenuKey = key;
     // menu-stack-pty-inflight-prose: extract the in-flight turn's prose from
     // the grid (fail-silent → "" when ambiguous) so the host can ship it with
-    // the menu. Trace it so we can verify the extractor against real menus
-    // before the iframe render consumes it.
+    // the menu.
     const inflightProse = __gridExtractInflightProse(rows, menu.blockTop);
-    invoke("log_from_right_pane", {
-      payload: {
-        kind: "iframe-trace",
-        subkind: "inflight-prose",
-        blockTop: menu.blockTop,
-        chars: inflightProse.length,
-        preview: inflightProse.slice(0, 240),
-      },
-    }).catch(() => {});
     __gridMenuPresent = true;
     __gridLastMenu = {
       header: menu.header,
@@ -1661,18 +1578,6 @@ function __gridShadowCheck() {
         prose: inflightProse,
         // Provenance stamp: the PTY output offset this frame was parsed
         // from (causal-menu-staleness).
-        parsedOffset: __ptyParsedOffset,
-      },
-    }).catch(() => {});
-    // Light shadow trace for comparison against the host's parse.
-    invoke("log_from_right_pane", {
-      payload: {
-        kind: "iframe-trace",
-        subkind: "xterm-grid-menu",
-        header: menu.header,
-        options: menu.options,
-        sceneRows: menu.above.length,
-        sceneBounded: !!menu.header,
         parsedOffset: __ptyParsedOffset,
       },
     }).catch(() => {});
@@ -2606,12 +2511,6 @@ listen("pty-send-sent", (e) => {
       ).catch(() => {});
     } catch (e) {}
   };
-  // Last few transcripts (keyed by requestId) so we can detect when whisper
-  // returns a byte-for-byte duplicate of a recent response — the most
-  // suspect failure mode behind the "stuck on 'push it'" symptom.
-  const recentTranscripts = [];
-  const RECENT_TRANSCRIPT_WINDOW_MS = 60_000;
-
   let mediaRecorder = null;
   let audioChunks = [];
   let stream = null;
@@ -3326,29 +3225,6 @@ listen("pty-send-sent", (e) => {
           errorName: e && e.name ? e.name : "",
           errorMessage: e && e.message ? e.message : "",
         });
-      }
-      // Stale-duplicate detection: warn if whisper returned exactly the same
-      // text as a recent prior response. This is the prime suspect behind
-      // the "different utterance, same wrong transcript" bug.
-      if (transcript) {
-        const now = Date.now();
-        for (let i = recentTranscripts.length - 1; i >= 0; i--) {
-          const r = recentTranscripts[i];
-          if (now - r.at > RECENT_TRANSCRIPT_WINDOW_MS) {
-            recentTranscripts.splice(0, i + 1);
-            break;
-          }
-          if (r.text === transcript) {
-            voiceLog("whisper-duplicate-transcript", {
-              requestId: reqId,
-              previousRequestId: r.requestId,
-              ageMs: now - r.at,
-              transcriptPreview: transcript.slice(0, 80),
-            });
-            break;
-          }
-        }
-        recentTranscripts.push({ requestId: reqId, text: transcript, at: now });
       }
       deliverTranscript(transcript);
     };

@@ -104,7 +104,6 @@ _NOISE_IFRAME_SUBKINDS = {
     "inspector-tap-tick",
     "agent-header-status-loaded",
     "agent-header-branch",
-    "talk-session-batch",
     "jsonl-pipeline-ms",
     "jsonl-fanout",
     "jsonl-broadcast",

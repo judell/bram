@@ -52888,51 +52888,6 @@ text(c);
     }
 }
 
-// promote-tool-descriptions-to-row iterate: Codex analog of the Bash
-// transcript-search-tool-rendering: agent-side /__search curls are
-// semantic searches, so project them as a Search tool use instead of a
-// generic Bash row. Extracts a display string per /__search request found
-// in a shell command (several often ride one Bash call). Expansion still
-// shows the real command — this labels, it does not disguise.
-fn st_shell_words(input: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    for ch in input.chars() {
-        if escaped {
-            word.push(ch);
-            escaped = false;
-            continue;
-        }
-        if ch == '\\' && quote != Some('\'') {
-            escaped = true;
-            continue;
-        }
-        if let Some(q) = quote {
-            if ch == q {
-                quote = None;
-            } else {
-                word.push(ch);
-            }
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-        } else if ch.is_whitespace() {
-            if !word.is_empty() {
-                words.push(std::mem::take(&mut word));
-            }
-        } else {
-            word.push(ch);
-        }
-    }
-    if !word.is_empty() {
-        words.push(word);
-    }
-    words
-}
-
 fn st_search_data_arg(words: &[String], key: &str) -> String {
     for (idx, word) in words.iter().enumerate() {
         let value = if word == "--data" || word == "--data-urlencode" {
@@ -52951,6 +52906,11 @@ fn st_search_data_arg(words: &[String], key: &str) -> String {
     String::new()
 }
 
+// transcript-search-tool-rendering: agent-side /__search curls are
+// semantic searches, so project them as a Search tool use instead of a
+// generic Bash row. Extracts a display string per /__search request found
+// in a shell command (several often ride one Bash call). Expansion still
+// shows the real command — this labels, it does not disguise.
 fn st_extract_search_queries(cmd: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = cmd;
@@ -52978,7 +52938,7 @@ fn st_extract_search_queries(cmd: &str) -> Vec<String> {
                 }
             }
         } else {
-            let words = st_shell_words(after);
+            let words = split_shell_words_limited(after, usize::MAX);
             q = st_search_data_arg(&words, "q");
             mode = st_search_data_arg(&words, "mode");
             types = st_search_data_arg(&words, "types");

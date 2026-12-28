@@ -148,10 +148,15 @@
       return "](" + blobUrl(resolved) + ")";
     });
   }
+  // For either dialog when the fetch failed: the file isn't at that commit, or
+  // the forge refuses a script's read (gitlab.com always, GitHub for a private
+  // repo). Main.xmlui shows a link to the forge under it.
+  const unread = (path) => path ? "`" + path + "` couldn't be read here. It may not exist at that commit, or "
+    + forgeLabel + " may only show it to you directly: use the link below." : "";
   // For the reader dialog: the Markdown of one doc section, from the fetched
   // text. A missing heading says so rather than showing nothing.
   function section(text, heading, path) {
-    if (text == null) return "";
+    if (text == null) return unread(path);
     const lines = sectionOf(text, heading);
     if (lines == null) return "*No heading \"" + heading + "\" in " + path + " at this site's pin.*";
     const head = heading ? "## " + heading + "\n\n" : "";
@@ -244,7 +249,7 @@
     const [, path, commit, from, to] = m;
     return {path, from: +from, to: +to,
       label: path + ":" + from + (to !== from ? "-" + to : "") + (commit ? " at " + commit.slice(0, 8) : ""),
-      raw: rawUrl(path, commit), link: blobUrl(path, commit) + "?plain=1#L" + from + "-L" + to};
+      raw: rawUrl(path, commit), link: blobUrl(path, commit) + "?plain=1#L" + from + (forgeLabel === "GitHub" ? "-L" : "-") + to};
   }
   const FENCE_LANG = {rs: "rust", js: "js", ts: "ts", md: "markdown", json: "json", toml: "toml",
     xmlui: "xml", xml: "xml", html: "html", sh: "bash", py: "python", ps1: "powershell", yml: "yaml", yaml: "yaml"};
@@ -252,7 +257,8 @@
   // file says so rather than showing nothing.
   function citeExcerpt(text, spec) {
     const c = cite(spec);
-    if (!c || text == null) return "";
+    if (!c) return "";
+    if (text == null) return unread(c.path);
     const lines = text.split("\n");
     if (c.from > lines.length) return "*Line " + c.from + " is past the end of " + c.path + " (" + lines.length + " lines) at the cited commit.*";
     const last = Math.min(c.to, lines.length);

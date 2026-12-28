@@ -76,7 +76,7 @@ One agent runs in the terminal at a time; the current one is read from the activ
 
 ## works on, under its parent's claim
 
-<!-- read: docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md -->
+[Read the decision note: delegated work binds to the spawning claim](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md)
 
 "Claude only, for now." "A subagent inherits the claim it was spawned under. On `SubagentStart`, if the main turn holds a claim, the host binds the subagent's `agent_id` to that claim's item ids." "While the binding is live, its items stay locked for Commit, Start & commit and Drop, and the subagent's writes are credited to them." [`docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md:9-16`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md?plain=1#L9-L16) The route is `handle_agent_subagent`. [`src-tauri/src/lib.rs:72849-72893`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/src-tauri/src/lib.rs?plain=1#L72849-L72893)
 

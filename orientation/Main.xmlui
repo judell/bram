@@ -58,7 +58,10 @@
         <DataSource id="citeDoc" dataType="text" when="{Arch.cite($queryParams.cite)}" url="{Arch.cite($queryParams.cite).raw}" />
         <Text when="{!citeDoc.loaded}" variant="caption">Fetching from the repo at the cited commit…</Text>
         <Markdown when="{citeDoc.loaded}" content="{Arch.citeExcerpt(citeDoc.value, $queryParams.cite)}" />
-        <HStack><Button label="Close" onClick="navigate($pathname)" /></HStack>
+        <HStack gap="$space-3">
+          <Link when="{$queryParams.cite}" to="{Arch.cite($queryParams.cite)?.link}" target="_blank">Open on {Arch.forgeLabel}</Link>
+          <Button label="Close" onClick="navigate($pathname)" />
+        </HStack>
       </VStack>
     </ModalDialog>
     <VStack when="{Arch.page === 'diagrams'}">

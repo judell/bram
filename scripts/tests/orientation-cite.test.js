@@ -6,8 +6,8 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const root = path.join(__dirname, "../..");
-const load = (file) => {
-  const src = fs.readFileSync(path.join(root, file), "utf8");
+const load = (file, edit = (s) => s) => {
+  const src = edit(fs.readFileSync(path.join(root, file), "utf8"));
   const win = { location: { pathname: "/", hash: "", search: "" }, addEventListener() {} };
   const document = { addEventListener() {}, querySelector: () => null, documentElement: {} };
   vm.runInNewContext(src, Object.assign(win, { window: win, document, console, fetch: () => new Promise(() => {}), setTimeout }));
@@ -42,6 +42,13 @@ assert.strictEqual(Arch.section(doc, "A", "d.md"), "## A\n\none\n```text\n# Befo
 assert.strictEqual(Arch.anchorOf("Lifecycle: propose → triage → mechanical transitions"),
   "lifecycle-propose--triage--mechanical-transitions");
 assert.strictEqual(Arch.anchorOf("`snake_case` über"), "snake_case-über");
+
+// A failed fetch says so, and the citation dialog's link has the forge's shape.
+assert.ok(Arch.citeExcerpt(undefined, spec).startsWith("`src/a.rs` couldn't be read here."));
+assert.ok(Arch.section(undefined, "A", "d.md").startsWith("`d.md` couldn't be read here."));
+const lab = load("orientation/arch.js", (s) => s.replace('repo: "judell/bram"', 'repo: "g/r", forgeHost: "gitlab.com"'));
+assert.ok(lab.cite("src/a.rs:10-20").link.startsWith("https://gitlab.com/g/r/-/blob/"));
+assert.ok(lab.cite("src/a.rs:10-20").link.endsWith("/src/a.rs?plain=1#L10-20"));
 
 // The dialogs fetch text: XMLUI would hand over a cited .json file parsed.
 for (const dir of ["orientation", "app/__shell/reference/orientation-template"]) {

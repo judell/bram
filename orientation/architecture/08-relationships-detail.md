@@ -130,13 +130,13 @@ In `switch_agent`: "a switch never lands in another group's session. From inside
 
 ## a subagent spawned under it inherits its ids
 
-<!-- read: docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md -->
+[Read the decision note: delegated work binds to the spawning claim](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md)
 
 "Claude only, for now." "A subagent inherits the claim it was spawned under. On `SubagentStart`, if the main turn holds a claim, the host binds the subagent's `agent_id` to that claim's item ids. A subagent spawned with no claim (a chat turn) binds to nothing." [`docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md:9-10`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md?plain=1#L9-L10) The route is `handle_agent_subagent`; on `SubagentStart` it calls `bind_locked`, which reads the claim and returns `bind-skipped reason=no-claim` when there is none. [`src-tauri/src/lib.rs:72849-72893`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/src-tauri/src/lib.rs?plain=1#L72849-L72893) [`src-tauri/src/lib.rs:72519-72540`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/src-tauri/src/lib.rs?plain=1#L72519-L72540) Bindings live in `.delegated-bindings.json`. [`src-tauri/src/lib.rs:72185-72185`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/src-tauri/src/lib.rs?plain=1#L72185-L72185)
 
 ## edits credited; rows locked until its stop
 
-<!-- read: docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md -->
+[Read the decision note: delegated work binds to the spawning claim](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md)
 
 "While the binding is live, its items stay locked for Commit, Start & commit and Drop, and the subagent's writes are credited to them." "A binding is released only on evidence, never on a timeout": `SubagentStop`, the end of the spawning session, a Bram restart, or a traced **Release** on the row. [`docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md:10-16`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/docs/decisions/2026-11-04-delegated-work-binds-to-the-spawning-claim.md?plain=1#L10-L16) The pane's `heldByDelegation` says when every claimed id is held only by subagents. [`src-tauri/src/lib.rs:88152-88152`](https://github.com/judell/bram/blob/f5f4078303b57960c74ffd6cd6a6ccc9412b6f4a/src-tauri/src/lib.rs?plain=1#L88152-L88152)
 

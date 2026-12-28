@@ -98952,7 +98952,7 @@ fn route_request<R: tauri::Runtime>(
         // each changedFiles record gains sharedWith = sibling item ids
         // that also list that path.
         if let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) {
-            let listings: Vec<(String, std::collections::HashSet<String>)> = items
+            let listings: Vec<(String, Vec<String>)> = items
                 .iter()
                 .map(|item| {
                     let id = item
@@ -98960,9 +98960,7 @@ fn route_request<R: tauri::Runtime>(
                         .and_then(|v| v.as_str())
                         .unwrap_or("")
                         .to_string();
-                    let set: std::collections::HashSet<String> =
-                        worklist_item_files(item).into_iter().collect();
-                    (id, set)
+                    (id, worklist_item_files(item))
                 })
                 .collect();
             for (idx, item) in items.iter_mut().enumerate() {
@@ -98978,11 +98976,14 @@ fn route_request<R: tauri::Runtime>(
                     else {
                         continue;
                     };
+                    // The row is a real file; a sibling may declare its folder.
                     let shared: Vec<serde_json::Value> = listings
                         .iter()
                         .enumerate()
-                        .filter(|(j, (oid, oset))| {
-                            *j != idx && !oid.is_empty() && oset.contains(&path)
+                        .filter(|(j, (oid, declared))| {
+                            *j != idx
+                                && !oid.is_empty()
+                                && declared.iter().any(|d| declared_covers(d, &path))
                         })
                         .map(|(_, (oid, _))| serde_json::Value::String(oid.clone()))
                         .collect();

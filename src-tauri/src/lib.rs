@@ -18605,7 +18605,7 @@ fn git_log_recent<R: tauri::Runtime>(app: &AppHandle<R>, count: usize) -> Result
 }
 
 // Keep a value the pane or a poll reads back by key (`get_extra`) beside the
-// index. Its content is empty, so it never matches a text query.
+// index. `search_index::query` leaves these kinds out of a search.
 fn put_cached_extra(conn: &rusqlite::Connection, kind: &str, key: &str, extra: &str) {
     let row = search_index::IndexRow {
         kind: kind.to_string(),

@@ -45,6 +45,11 @@ use rusqlite::{
 /// old values.
 const SCHEMA_VERSION: i64 = 15;
 
+/// The kinds a search returns. The other rows are lists the pane or a poll
+/// reads back by key (`put_cached_extra` in lib.rs); their text columns are
+/// empty, but `type` is tokenized too, so a search for "issue" matches them.
+const SEARCHED_KINDS: [&str; 4] = ["session", "commit", "issue", "worklist-history"];
+
 /// The row that keeps the issue poll's memory (`IssuePollState`).
 pub const ISSUE_POLL_KIND: &str = "issue-poll-state";
 
@@ -798,7 +803,7 @@ pub fn list_by_type(conn: &Connection, kind: &str, limit: usize) -> Result<Vec<H
 /// highlighted `snippet()` from the best matching column. Existing columns
 /// retain weight 1.0; generated intent is deliberately supplemental at 0.35.
 /// `q` must be a valid FTS5 MATCH expression — callers sanitize raw user input.
-/// When `types` is non-empty, results are restricted to those `type` values.
+/// Results are restricted to `types`, or to `SEARCHED_KINDS` when it is empty.
 pub fn query(conn: &Connection, q: &str, limit: usize, types: &[String]) -> Result<Vec<Hit>> {
     let mut sql = String::from(
         "SELECT type, source, date, link, \
@@ -808,17 +813,15 @@ pub fn query(conn: &Connection, q: &str, limit: usize, types: &[String]) -> Resu
          FROM search_index WHERE search_index MATCH ?",
     );
     let mut args: Vec<Value> = vec![Value::Text(q.to_string())];
-    if !types.is_empty() {
-        sql.push_str(" AND type IN (");
-        for (i, t) in types.iter().enumerate() {
-            if i > 0 {
-                sql.push(',');
-            }
-            sql.push('?');
-            args.push(Value::Text(t.clone()));
-        }
-        sql.push(')');
-    }
+    let kinds: Vec<&str> = if types.is_empty() {
+        SEARCHED_KINDS.to_vec()
+    } else {
+        types.iter().map(String::as_str).collect()
+    };
+    sql.push_str(" AND type IN (");
+    sql.push_str(&vec!["?"; kinds.len()].join(","));
+    sql.push(')');
+    args.extend(kinds.iter().map(|k| Value::Text(k.to_string())));
     sql.push_str(" ORDER BY bm25(search_index, 1.0, 1.0, 1.0, 1.0, 1.0, 0.35) LIMIT ?");
     args.push(Value::Integer(limit as i64));
 
@@ -1138,6 +1141,22 @@ mod tests {
         r.extra = hit.extra.clone();
         index_doc(&conn, &r, 2, 1).unwrap();
         assert_eq!(read().extra, hit.extra);
+    }
+
+    #[test]
+    fn a_cached_list_is_not_a_search_hit() {
+        let conn = open_in_memory().unwrap();
+        let mut list = row("issue-list", "issues:list", "", "");
+        list.extra = "[]".into();
+        index_doc(&conn, &list, 0, 0).unwrap();
+        index_doc(&conn, &row("issue", "issue:1", "#1 An issue", "body"), 1, 1).unwrap();
+        let keys: Vec<String> = query(&conn, "issue", 5, &[])
+            .unwrap()
+            .into_iter()
+            .map(|h| h.key)
+            .collect();
+        assert_eq!(keys, ["issue:1"]);
+        assert!(query(&conn, "list", 5, &[]).unwrap().is_empty());
     }
 
     fn seed(conn: &Connection) {

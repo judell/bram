@@ -67,6 +67,18 @@ class SearchSignalTests(unittest.TestCase):
         )
 
 
+class TimestampTests(unittest.TestCase):
+    def test_any_number_of_fractional_digits(self):
+        # Python before 3.11 refuses all but 3 and 6 on its own.
+        for text, micros in (
+            ("2026-12-28T02:14:40.75919-05:00", 759190),
+            ("2026-12-28T02:14:40.7591-05:00", 759100),
+            ("2026-12-28T02:14:40.759191234Z", 759191),
+            ("2026-12-28T02:14:40Z", 0),
+        ):
+            self.assertEqual(miner.parse_timestamp(text).microsecond, micros)
+
+
 class EpisodeTests(unittest.TestCase):
     def test_groups_shared_topics_but_splits_unrelated_nearby_queries(self):
         events = [

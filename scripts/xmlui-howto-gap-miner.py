@@ -166,6 +166,9 @@ class SearchFailure(RuntimeError):
 
 
 def parse_timestamp(value: str) -> dt.datetime:
+    # Python before 3.11 takes only 3 or 6 fractional digits; the MCP server
+    # trims trailing zeros, so any number of them occurs.
+    value = re.sub(r"\.(\d+)", lambda m: "." + m[1][:6].ljust(6, "0"), value)
     parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=dt.timezone.utc)
@@ -1033,12 +1036,7 @@ def render_text(
 
 
 def parse_since(value: str | None) -> dt.datetime | None:
-    if not value:
-        return None
-    parsed = dt.datetime.fromisoformat(value.replace("Z", "+00:00"))
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=dt.timezone.utc)
-    return parsed
+    return parse_timestamp(value) if value else None
 
 
 def build_parser() -> argparse.ArgumentParser:

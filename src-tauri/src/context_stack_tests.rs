@@ -793,7 +793,6 @@ fn the_request_chain_gives_the_exact_live_list_with_the_shape_first() {
         s.unaccounted_tokens.abs() <= s.blocks.len() as i64,
         "rounding only"
     );
-    assert!(w.first_request_bytes < live_bytes);
     assert_eq!(fx.asst1_hash.len(), 64);
 }
 

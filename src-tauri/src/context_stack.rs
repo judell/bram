@@ -198,7 +198,6 @@ pub struct Wire {
     /// Whether the last request's shape (system prompt and tools) was found.
     pub shape_known: bool,
     pub live_bytes: u64,
-    pub first_request_bytes: u64,
     pub images: usize,
     /// Requests the two-rate fit had to work with.
     pub fit_rows: usize,
@@ -2128,33 +2127,6 @@ mod requests {
             }
         }
         wire.dropped_messages = dropped_hashes.len();
-
-        // Bytes of the first request, for the record.
-        let mut first_names: HashMap<String, String> = HashMap::new();
-        let mut first_turn = 0usize;
-        let mut first_bytes: u64 = 0;
-        if let Some(shape) = r.shapes.get(&r.reqs[0].shape_hash) {
-            first_bytes += shape_blocks(shape, None)
-                .iter()
-                .map(|b| b.bytes)
-                .sum::<u64>();
-        }
-        for h in &lists[0] {
-            if let Some((message, ts)) = r.index.get(h) {
-                first_bytes += message_blocks(
-                    message,
-                    ts.as_ref(),
-                    &mut first_turn,
-                    0,
-                    &mut first_names,
-                    root,
-                )
-                .iter()
-                .map(|b| b.bytes)
-                .sum::<u64>();
-            }
-        }
-        wire.first_request_bytes = first_bytes;
         wire.live_bytes = blocks.iter().map(|b| b.bytes).sum();
         wire.images = blocks.iter().map(|b| b.images).sum();
 

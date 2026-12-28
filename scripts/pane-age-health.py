@@ -195,12 +195,6 @@ def active_minutes(beats, phases):
     return sorted(mins)
 
 
-def print_table(header, rows):
-    print(header)
-    for r in rows:
-        print(r)
-
-
 def tables(title, rows, beats_ctx, nloads_note=""):
     """rows: (t, size, age_h, active_h, ms). beats_ctx: (t, size, age_h, active_h, drift)."""
     print(f"\n=== {title}: {len(rows)} ticks, {len(beats_ctx)} focused drift lines {nloads_note}")
@@ -213,7 +207,7 @@ def tables(title, rows, beats_ctx, nloads_note=""):
         print(f"\nby {name}")
         print(f"{'bin':>10} {'ticks':>6} {'p50 ms':>7} {'p90 ms':>7} {'active h':>8} {'spikes>1s':>9} {'per h':>6}")
         for k in range(len(bins) - 1):
-            ms = [r[4] for r in rows if bin_of(r[col] if col == 1 else r[col], bins) == k]
+            ms = [r[4] for r in rows if bin_of(r[col], bins) == k]
             bs = [b for b in beats_ctx if bin_of(b[col], bins) == k]
             if not ms and not bs:
                 continue

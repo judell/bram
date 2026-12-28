@@ -97,7 +97,6 @@ class Event:
     timestamp: dt.datetime
     tool: str
     text: str
-    arguments: dict
 
 
 @dataclasses.dataclass
@@ -135,7 +134,6 @@ class SearchSignal:
     """One schema-v2 `search_query` analytics record: the search OUTCOME."""
 
     timestamp: dt.datetime
-    query: str
     confidence: str
     top_score: float
     score_gap: float
@@ -153,7 +151,6 @@ class SearchSignal:
     term_coverage: tuple
     matched_file_count: int
     yielded_results: bool
-    corpus_version: str
 
     def absent_terms(self) -> list[str]:
         """Query terms absent from every result (title=0 and content=0)."""
@@ -217,7 +214,7 @@ def load_events(path: Path, since: dt.datetime | None = None) -> list[Event]:
                 continue
             if since is not None and timestamp < since:
                 continue
-            events.append(Event(timestamp, tool, text, arguments))
+            events.append(Event(timestamp, tool, text))
     events.sort(key=lambda event: event.timestamp)
     return events
 
@@ -651,7 +648,6 @@ def load_search_signals(
                 continue
             out[query] = SearchSignal(
                 timestamp=timestamp,
-                query=query,
                 confidence=str(record.get("confidence") or ""),
                 top_score=float(record.get("top_score") or 0.0),
                 score_gap=float(record.get("score_gap") or 0.0),
@@ -675,7 +671,6 @@ def load_search_signals(
                 ),
                 matched_file_count=int(record.get("matched_file_count") or 0),
                 yielded_results=bool(record.get("yielded_results", True)),
-                corpus_version=str(record.get("corpus_version") or ""),
             )
     return out
 

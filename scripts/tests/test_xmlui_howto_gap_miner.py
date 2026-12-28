@@ -17,14 +17,10 @@ SPEC.loader.exec_module(miner)
 
 
 def event(minute, tool, text):
-    arguments = {"component": text} if tool == "xmlui_component_docs" else {"query": text}
-    if tool == "xmlui_read_file":
-        arguments = {"path": text}
     return miner.Event(
         dt.datetime(2026, 7, 1, 12, minute, tzinfo=dt.timezone.utc),
         tool,
         text,
-        arguments,
     )
 
 
@@ -102,13 +98,11 @@ class EpisodeTests(unittest.TestCase):
                 dt.datetime(2026, 5, 1, tzinfo=dt.timezone.utc),
                 "xmlui_search_howto",
                 "APICall onSuccess execute params",
-                {"query": "APICall onSuccess execute params"},
             ),
             miner.Event(
                 dt.datetime(2026, 7, 1, tzinfo=dt.timezone.utc),
                 "xmlui_search_howto",
                 "APICall execute parameter request body",
-                {"query": "APICall execute parameter request body"},
             ),
         ]
         episodes = miner.build_episodes(events)

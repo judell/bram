@@ -13351,8 +13351,6 @@ fn kill_current_codex_turn_from_pty_cancel<R: tauri::Runtime>(app: &AppHandle<R>
     invalidate_worklist_authorization(app, "codex-pty-output-user-cancel");
     if agent_status_emit_finished(app, "codex", None, None, "pty-output-user-cancel") {
         pty_menu_clear_for_outcome(app, "turn-end");
-        trace_emit_signal(app, "agent-turn-killed");
-        let _ = app.emit("agent-turn-killed", ());
     }
 }
 
@@ -13514,13 +13512,7 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
             if provider == "antigravity" {
                 clear_antigravity_turn_cell();
             }
-            // Dedicated "real end-of-turn" signal — distinct from the eager
-            // `agent-turn-end` event which fires on any 800 ms silence. The
-            // worklist's awaitingResponse gate keys on this; agent-turn-end
-            // would clear it on every inter-burst pause.
             pty_menu_clear_for_outcome(&app_handle, "turn-end");
-            trace_emit_signal(&app_handle, "agent-turn-killed");
-            let _ = app_handle.emit("agent-turn-killed", ());
         }
     });
 }
@@ -18055,16 +18047,13 @@ fn schedule_single_esc_soft_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, esca
                         ),
                     );
                 }
-                if agent_status_emit_finished(
+                agent_status_emit_finished(
                     &app_handle,
                     "claude",
                     None,
                     None,
                     "pty-single-esc-idle",
-                ) {
-                    trace_emit_signal(&app_handle, "agent-turn-killed");
-                    let _ = app_handle.emit("agent-turn-killed", ());
-                }
+                );
                 return;
             }
             if waited >= MAX_WAIT_MS {

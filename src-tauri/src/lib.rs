@@ -45188,8 +45188,7 @@ fn git_show_patch_stream<R: tauri::Runtime>(
             }
         }
     }
-    let (tail, _max) = stream.finish();
-    records.extend(tail);
+    records.extend(stream.finish());
     let status = child.wait().map_err(|e| e.to_string())?;
     if !status.success() {
         return Err(format!("git show exited with {}", status));

@@ -899,12 +899,6 @@ impl PatchSanitizer {
         }
     }
 
-    /// Retained bytes right now (sanitized text + line buffer) — the bound
-    /// the regression test asserts.
-    pub fn retained_bytes(&self) -> usize {
-        self.out.len() + self.line.len()
-    }
-
     pub fn finish(mut self) -> (String, usize, usize) {
         if self.line_len > 0 {
             self.end_line();
@@ -933,7 +927,6 @@ pub struct PatchStream {
     header: Vec<u8>,
     in_body: bool,
     sanitizer: PatchSanitizer,
-    max_retained: usize,
 }
 
 impl PatchStream {
@@ -942,7 +935,6 @@ impl PatchStream {
             header: Vec::new(),
             in_body: false,
             sanitizer: PatchSanitizer::new(),
-            max_retained: 0,
         }
     }
 
@@ -984,7 +976,6 @@ impl PatchStream {
                 match rest.iter().position(|&b| b == 0x1e) {
                     Some(pos) => {
                         self.sanitizer.feed(&rest[..pos]);
-                        self.max_retained = self.max_retained.max(self.sanitizer.retained_bytes());
                         rest = &rest[pos + 1..];
                         if let Some(rec) = self.take_record() {
                             done.push(rec);
@@ -992,7 +983,6 @@ impl PatchStream {
                     }
                     None => {
                         self.sanitizer.feed(rest);
-                        self.max_retained = self.max_retained.max(self.sanitizer.retained_bytes());
                         rest = &[];
                     }
                 }
@@ -1001,13 +991,12 @@ impl PatchStream {
         done
     }
 
-    pub fn finish(mut self) -> (Vec<(String, (String, usize, usize))>, usize) {
-        let max = self.max_retained;
+    pub fn finish(mut self) -> Vec<(String, (String, usize, usize))> {
         let mut done = Vec::new();
         if let Some(rec) = self.take_record() {
             done.push(rec);
         }
-        (done, max)
+        done
     }
 }
 
@@ -1239,11 +1228,13 @@ mod tests {
 
         let mut stream = PatchStream::new();
         let mut records = Vec::new();
+        let mut max_retained = 0;
         for chunk in raw.as_bytes().chunks(8 * 1024) {
             records.extend(stream.feed(chunk));
+            max_retained =
+                max_retained.max(stream.sanitizer.out.len() + stream.sanitizer.line.len());
         }
-        let (tail, max_retained) = stream.finish();
-        records.extend(tail);
+        records.extend(stream.finish());
 
         assert_eq!(
             records

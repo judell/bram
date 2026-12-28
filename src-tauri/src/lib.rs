@@ -44848,7 +44848,7 @@ fn repo_startup_greeting_turn() -> serde_json::Value {
     // hides Orient me and shows the chooser, so the default copy points at
     // the chooser instead of a button that isn't there.
     let root = determine_project_root();
-    let created_repo = folder_mode_record(&root).map_or(false, |r| r.created_repo);
+    let created_repo = setup_created_repo(folder_mode_record(&root).as_ref(), &root);
     // The banner's own test: the last Setup postdates the running agent.
     let setup_ask = last_setup().is_some_and(|s| s.at_ms > agent_launched_at_ms());
     let default_copy = match folder_mode(&root) {
@@ -67153,9 +67153,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // Orient me tour stays hidden (nothing to orient in).
     body["modeCreatedRepo"] = json!(root
         .as_ref()
-        .and_then(|p| folder_mode_record(p))
-        .map(|r| r.created_repo)
-        .unwrap_or(false));
+        .is_some_and(|p| setup_created_repo(folder_mode_record(p).as_ref(), p)));
     // The chooser's freestyle card reads "for a new project" alone when the
     // folder holds nothing but Bram's own entries (Jon, 2026-11-22).
     body["folderEmpty"] = json!(root.as_ref().map(|p| folder_is_empty(p)).unwrap_or(false));
@@ -67705,6 +67703,14 @@ fn folder_mode_record(root: &Path) -> Option<FolderModeRecord> {
         .cloned()
 }
 
+// Whether Setup made this folder's repository. The record says so once the
+// choice went through; a Setup that failed after `git init` left no record,
+// or one from a later try that found a repository, so an uncommitted repo's
+// own mark counts too.
+fn setup_created_repo(record: Option<&FolderModeRecord>, root: &Path) -> bool {
+    record.is_some_and(|r| r.created_repo) || uninstall::removable_created_repo(root).is_some()
+}
+
 // Read on every call, not fixed at launch: `POST /__mode` changes it and the
 // pane's next status fetch must see the new answer.
 fn folder_mode(root: &Path) -> FolderModeState {
@@ -67829,7 +67835,8 @@ fn handle_mode_choice<R: tauri::Runtime>(
     let record = FolderModeRecord {
         mode,
         chosen_at_ms: now_ms,
-        created_repo,
+        // An earlier try may have made the repository, then failed in Setup.
+        created_repo: created_repo || uninstall::removable_created_repo(root).is_some(),
     };
     if let Err(e) = write_folder_mode(&path, &key, record) {
         append_bram_trace_line(app, "mode", &format!("op=record-failed error={}", e));
@@ -67970,6 +67977,46 @@ mod folder_mode_tests {
         std::fs::remove_file(&path).unwrap();
         write_folder_mode(&path, "/Users/me/b", record()).unwrap();
         assert_eq!(read_folder_modes(&path).folders.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_repo_made_before_a_failed_setup_still_counts_as_setups() {
+        let dir = super::test_scratch("created-repo-retry");
+        let git = |args: &[&str]| {
+            assert!(super::hidden_command("git")
+                .current_dir(&dir)
+                .args(args)
+                .output()
+                .unwrap()
+                .status
+                .success());
+        };
+        git(&["init", "-q"]);
+        assert!(!super::setup_created_repo(None, &dir), "the user's own");
+        crate::uninstall::mark_created_repo(&dir).unwrap();
+        // No record (the first try failed), or a retry's record saying false.
+        let retried = FolderModeRecord {
+            mode: FolderMode::Workflow,
+            chosen_at_ms: 1,
+            created_repo: false,
+        };
+        assert!(super::setup_created_repo(None, &dir));
+        assert!(super::setup_created_repo(Some(&retried), &dir));
+        // With a commit in it, it's a repo like any other: the mark outlives
+        // an uninstall, and a later first run there has something to orient in.
+        git(&[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "commit",
+            "-q",
+            "--allow-empty",
+            "-m",
+            "x",
+        ]);
+        assert!(!super::setup_created_repo(None, &dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

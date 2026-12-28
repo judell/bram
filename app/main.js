@@ -500,6 +500,13 @@ term.attachCustomKeyEventHandler((ev) => {
   return true;
 });
 
+// index.html's tooltips name the Mac key; the handler above takes Ctrl elsewhere.
+if (!isMac) {
+  for (const id of ["font-smaller", "font-larger"]) {
+    const button = document.getElementById(id);
+    if (button) button.title = button.title.replace("Cmd", "Ctrl");
+  }
+}
 document
   .getElementById("font-smaller")
   ?.addEventListener("click", () => setTerminalFontSize(term.options.fontSize - 1));

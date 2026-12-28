@@ -1756,6 +1756,11 @@ fn agy_step_takes_the_last_selection_at_or_before_it() {
     let pf = parse_antigravity_text(text, "c1", None, &sels);
     assert_eq!(pf.calls.len(), 1);
     assert_eq!(pf.calls[0].model, "B");
+    // Since agy 1.5.20 the record names its model; a subagent's can differ
+    // from the one the user picked.
+    let named = text.replacen('{', r#"{"model":"gemini-4-hydrogen-tiered-high","#, 1);
+    let pf = parse_antigravity_text(&named, "c1", None, &sels);
+    assert_eq!(pf.calls[0].model, "gemini-4-hydrogen-tiered-high");
 }
 
 // --- token-accounting-files-one-row-per-file: shell line sets, paths, coverage

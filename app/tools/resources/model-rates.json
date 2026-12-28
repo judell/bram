@@ -17,7 +17,19 @@
     "Gemini 4 Carbon (High)": "gemini-4-carbon",
     "Gemini 4 Carbon (Medium)": "gemini-4-carbon",
     "Gemini 4 Hydrogen (High)": "gemini-4-hydrogen",
-    "Gemini 4 Hydrogen (Medium)": "gemini-4-hydrogen"
+    "Gemini 4 Hydrogen (Medium)": "gemini-4-hydrogen",
+    "Gemini Neon (High)": "gemini-4-neon",
+    "gemini-4-neon-high": "gemini-4-neon",
+    "gemini-4-neon-medium": "gemini-4-neon",
+    "gemini-4-neon-low": "gemini-4-neon",
+    "gemini-4-argon-high": "gemini-4-argon",
+    "gemini-4-argon-medium": "gemini-4-argon",
+    "gemini-4-argon-low": "gemini-4-argon",
+    "gemini-4-carbon-high": "gemini-4-carbon",
+    "gemini-4-carbon-medium": "gemini-4-carbon",
+    "gemini-4-hydrogen-high": "gemini-4-hydrogen",
+    "gemini-4-hydrogen-medium": "gemini-4-hydrogen",
+    "gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen"
   },
   "models": {
     "claude-fable-5-2": { "provider": "anthropic", "source": "anthropic", "input": 8, "cacheRead": 0.2, "cacheWrite5m": 10, "cacheWrite1h": 16, "output": 40 },

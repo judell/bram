@@ -35,9 +35,10 @@
 //!   `transcript_full.jsonl` is one call. `input_tokens` EXCLUDES cache
 //!   (observed: step 1 input 21787 beside cache_read 0, step 3 input 2547
 //!   beside cache_read 19733, so the 22.3k context carried over), so `context
-//!   = input_tokens + cache_read_tokens`. No record names a model: it comes
-//!   from agy's own selection log (see `agy_model_selections`) and is marked
-//!   `modelSource: "selection-log"` in the report.
+//!   = input_tokens + cache_read_tokens`. Since agy 1.5.20 the record names
+//!   its model; an older one doesn't, and its model comes from agy's own
+//!   selection log (see `agy_model_selections`), the report's
+//!   `modelSource: "selection-log"`.
 //!
 //! Uncached tokens per call (the prompt processing a server with no prompt
 //! cache would do) is `context - cacheRead` for every provider.
@@ -2488,6 +2489,8 @@ struct AgyRecord {
     #[serde(default)]
     created_at: Option<String>,
     #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
     input_tokens: Option<AgyNum>,
     #[serde(default)]
     cache_read_tokens: Option<AgyNum>,
@@ -2497,7 +2500,8 @@ struct AgyRecord {
 
 /// One model call from a transcript line, or None for any other record.
 /// `input_tokens` excludes cache, so `context = input + cache_read`. The
-/// model is left empty: the caller fills it from the selection log.
+/// model is empty when the record names none (agy before 1.5.20): the caller
+/// then fills it from the selection log.
 pub fn agy_call(line: &str) -> Result<Option<RawCall>, ()> {
     let r: AgyRecord = serde_json::from_str(line).map_err(|_| ())?;
     if r.kind.as_deref() != Some("PLANNER_RESPONSE") {
@@ -2516,7 +2520,7 @@ pub fn agy_call(line: &str) -> Result<Option<RawCall>, ()> {
     Ok(Some(RawCall {
         key: step.get().to_string(),
         at_ms,
-        model: String::new(),
+        model: r.model.unwrap_or_default(),
         context: input + cache_read,
         input,
         cache_read,
@@ -2798,7 +2802,9 @@ fn fetch_antigravity(
         }
         match agy_call(line) {
             Ok(Some(mut c)) => {
-                c.model = agy_model_at(models, c.at_ms);
+                if c.model.is_empty() {
+                    c.model = agy_model_at(models, c.at_ms);
+                }
                 // A step written twice is one call: the later record wins.
                 match calls.iter_mut().find(|x| x.key == c.key) {
                     Some(prev) => *prev = c,

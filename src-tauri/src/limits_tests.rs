@@ -15,23 +15,10 @@ fn codex_quota_windows_are_labeled_by_duration() {
 }
 
 #[test]
-fn claude_statusline_maps_both_windows_and_resets() {
-    let input = br#"{"session_id":"s1","rate_limits":{"five_hour":{"used_percentage":25.0,"resets_at":"2026-12-02T23:00:00Z"},"seven_day":{"used_percentage":50.0,"resets_at":"2026-12-08T23:00:00Z"}}}"#;
-    let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
-    let result = claude_reading(&data);
-    assert_eq!(result.windows.len(), 2);
-    assert_eq!(result.windows[0].label, "5-hour");
-    assert_eq!(result.windows[0].used_percent, 25.0);
-    assert_eq!(result.windows[1].label, "Weekly");
-    assert!(result.windows[0].resets_at_ms.is_some());
-}
-
-#[test]
 fn public_types_serialize_in_camel_case() {
     let result = Limits {
         providers: vec![ProviderLimits {
             provider: "codex".into(),
-            source: "rollout".into(),
             as_of_ms: Some(10),
             windows: vec![window(
                 "monthly".into(),
@@ -53,7 +40,6 @@ fn public_types_serialize_in_camel_case() {
     assert_eq!(value["switchOrder"][0]["provider"], "codex");
     assert_eq!(value["switchOrder"][0]["reason"], "pairedHere");
     assert_eq!(value["providers"][0]["windows"][0]["windowMinutes"], 43_200);
-    assert_eq!(value["providers"][0]["windows"][0]["resetPassed"], false);
 }
 
 #[test]
@@ -103,7 +89,6 @@ fn a_used_up_window_marks_the_provider_limited_until_its_last_reset() {
     // After every used-up window resets, the provider is no longer limited.
     let later = settle(p, now + 700_000);
     assert!(later.limited.is_none());
-    assert!(later.windows.iter().all(|w| w.reset_passed));
 }
 
 fn opencode_free_hit() -> serde_json::Value {
@@ -133,15 +118,13 @@ fn an_opencode_limit_names_the_model_and_what_it_covers() {
         .unwrap();
     assert_eq!(free.scope, Some(LimitScope::Free));
     assert_eq!(free.model.as_deref(), Some("deepseek-v4.1-flash-free"));
-    assert_eq!(free.model_provider.as_deref(), Some("opencode"));
     assert_eq!(
         serde_json::to_value(&free).unwrap(),
         serde_json::json!({
             "resetsAtMs": 3_601_000,
             "message": "Free usage limit reached on deepseek-v4.1-flash-free",
             "scope": "free",
-            "model": "deepseek-v4.1-flash-free",
-            "modelProvider": "opencode"
+            "model": "deepseek-v4.1-flash-free"
         })
     );
     // A paid model's own 429 covers that model.
@@ -225,14 +208,7 @@ fn claude_statusline_accepts_the_documented_payload_shape() {
 }
 
 #[test]
-fn claude_statusline_accepts_millisecond_and_decimal_epoch_resets() {
-    let millis =
-        br#"{"rate_limits":{"five_hour":{"used_percentage":1.0,"resets_at":1738425600000}}}"#;
-    let data: ClaudeStatus = serde_json::from_slice(millis).unwrap();
-    assert_eq!(
-        claude_reading(&data).windows[0].resets_at_ms,
-        Some(1_738_425_600_000)
-    );
+fn claude_statusline_accepts_a_decimal_epoch_reset() {
     let decimal =
         br#"{"rate_limits":{"five_hour":{"used_percentage":1.0,"resets_at":1738425600.5}}}"#;
     let data: ClaudeStatus = serde_json::from_slice(decimal).unwrap();
@@ -355,7 +331,6 @@ fn codex_rollout_reading_takes_the_last_rate_limits_line() {
         r#"{"timestamp":"2026-12-02T23:58:00Z","type":"response_item","payload":{"type":"message"}}"#,
     );
     let r = codex_reading_from_text(text).unwrap();
-    assert_eq!(r.plan.as_deref(), Some("free"));
     assert_eq!(r.windows.len(), 1);
     assert_eq!(r.windows[0].label, "Monthly");
     assert_eq!(r.windows[0].group, None);
@@ -374,7 +349,6 @@ const CLAUDE_LIVE_PAYLOAD: &str = r#"{"session_id":"s-live","transcript_path":"/
 fn claude_live_payload_gives_both_windows() {
     let data: ClaudeStatus = serde_json::from_str(CLAUDE_LIVE_PAYLOAD).unwrap();
     let r = claude_reading(&data);
-    assert_eq!(r.session_id.as_deref(), Some("s-live"));
     let got: Vec<_> = r
         .windows
         .iter()

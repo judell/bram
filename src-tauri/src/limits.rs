@@ -28,12 +28,6 @@ pub struct Limits {
 pub struct ProviderLimits {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub plan: Option<String>,
-    #[serde(default)]
-    pub source: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub as_of_ms: Option<i64>,
     #[serde(default)]
     pub windows: Vec<LimitWindow>,
@@ -41,8 +35,6 @@ pub struct ProviderLimits {
     pub limited: Option<Limited>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unavailable: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub rate_limit_reached_type: Option<String>,
     /// The model the agent last reported answering with (Claude's statusLine
     /// `model.display_name`); the pane drops a cap's offer once it differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -64,8 +56,6 @@ pub struct LimitWindow {
     pub used_percent: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub resets_at_ms: Option<i64>,
-    #[serde(default)]
-    pub reset_passed: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -80,9 +70,6 @@ pub struct Limited {
     /// The model whose call reported the limit (OpenCode's `model.id`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
-    /// The service that model was reached through (OpenCode's `providerID`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub model_provider: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,38 +150,14 @@ struct ClaudeRateLimits {
 struct ClaudeWindow {
     #[serde(default)]
     used_percentage: Option<f64>,
+    /// Unix epoch seconds.
     #[serde(default)]
-    resets_at: Option<ResetsAt>,
+    resets_at: Option<f64>,
 }
 
-/// Claude Code's statusLine sends `rate_limits.*.resets_at` as Unix epoch
-/// **seconds** (docs.claude.com, "Customize your status line"), while the
-/// fixtures that shaped this code used RFC 3339. A typed `Option<String>`
-/// rejects the real payload with a 400 before any window is read, so accept
-/// either. Numbers arrive as `f64` so an integer or a decimal epoch both parse.
-#[derive(Deserialize, Debug, PartialEq)]
-#[serde(untagged)]
-enum ResetsAt {
-    Iso(String),
-    Epoch(f64),
-}
-
-/// Epoch values under 10¹² are seconds (10¹² s is well past year 30000);
-/// larger ones are already milliseconds.
-fn epoch_to_ms(value: f64) -> i64 {
-    let ms = if value.abs() < 1e12 {
-        value * 1000.0
-    } else {
-        value
-    };
-    ms as i64
-}
-
-fn resets_at_ms(value: Option<&ResetsAt>) -> Option<i64> {
-    match value? {
-        ResetsAt::Iso(text) => parse_iso_ms(text),
-        ResetsAt::Epoch(number) => Some(epoch_to_ms(*number)),
-    }
+/// Unix epoch seconds, as Claude sends its reset times, in milliseconds.
+fn epoch_to_ms(seconds: f64) -> i64 {
+    (seconds * 1000.0) as i64
 }
 
 /// A shared reading is rewritten when its content changes, or when the
@@ -204,10 +167,6 @@ const SHARED_RESTAMP_MS: i64 = 60_000;
 
 fn now_ms() -> i64 {
     crate::unix_now_ms()
-}
-
-fn reset_passed(reset: Option<i64>, now: i64) -> bool {
-    reset.is_some_and(|r| r <= now)
 }
 
 /// The window's name as the pane shows it: "5-hour", "Weekly", "Monthly".
@@ -234,25 +193,18 @@ fn window(
     used: f64,
     reset: Option<i64>,
 ) -> LimitWindow {
-    let reset = real_reset(reset);
     LimitWindow {
         label,
         group,
         window_minutes: minutes,
         used_percent: used,
-        resets_at_ms: reset,
-        reset_passed: reset_passed(reset, now_ms()),
+        resets_at_ms: real_reset(reset),
     }
 }
 
-/// Refresh the time-dependent fields of a reading for `now`: whether each
-/// window's reset has passed, and whether the provider is limited. A
-/// provider is limited while any window is used up and its reset is still
+/// Refresh whether the provider is limited, for `now`. A provider is limited while any window is used up and its reset is still
 /// ahead; it stays limited until the last such window resets.
 fn settle(mut p: ProviderLimits, now: i64) -> ProviderLimits {
-    for w in &mut p.windows {
-        w.reset_passed = reset_passed(w.resets_at_ms, now);
-    }
     if p.limited.as_ref().is_some_and(|l| l.resets_at_ms <= now) {
         p.limited = None;
     }
@@ -338,7 +290,6 @@ fn shared_needs_write(stored: Option<&ProviderLimits>, next: &ProviderLimits) ->
     };
     let content = |p: &ProviderLimits| {
         (
-            p.plan.clone(),
             p.windows
                 .iter()
                 .map(|w| {
@@ -531,13 +482,9 @@ fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
 }
 
 fn codex_reading(v: &serde_json::Value, timestamp: Option<&str>) -> ProviderLimits {
-    let text = |key: &str| v.get(key).and_then(|x| x.as_str()).map(str::to_owned);
     let mut out = ProviderLimits {
         provider: "codex".into(),
-        source: "latest Codex rollout".into(),
         as_of_ms: timestamp.and_then(parse_iso_ms),
-        plan: text("plan_type"),
-        rate_limit_reached_type: text("rate_limit_reached_type"),
         ..Default::default()
     };
     for slot in ["primary", "secondary"] {
@@ -616,7 +563,6 @@ fn codex() -> ProviderLimits {
     }
     ProviderLimits {
         provider: "codex".into(),
-        source: "latest Codex rollout".into(),
         unavailable: Some("No Codex rate limit reading found in local rollouts".into()),
         ..Default::default()
     }
@@ -729,8 +675,6 @@ fn parse_iso_ms(s: &str) -> Option<i64> {
 fn claude_reading(data: &ClaudeStatus) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "claude".into(),
-        source: "Claude Code statusLine".into(),
-        session_id: data.session_id.clone(),
         as_of_ms: Some(now_ms()),
         model: data
             .model
@@ -742,7 +686,7 @@ fn claude_reading(data: &ClaudeStatus) -> ProviderLimits {
         for (minutes, w) in [(300, &r.five_hour), (10080, &r.seven_day)] {
             if let Some(w) = w {
                 if let Some(used) = w.used_percentage {
-                    let reset = resets_at_ms(w.resets_at.as_ref());
+                    let reset = w.resets_at.map(epoch_to_ms);
                     out.windows.push(window(
                         window_name(minutes),
                         None,
@@ -785,7 +729,6 @@ fn merge_claude(
 fn claude_placeholder() -> ProviderLimits {
     ProviderLimits {
         provider: "claude".into(),
-        source: "Claude Code statusLine".into(),
         unavailable: Some(
             "Claude reports its limits only in sessions Bram starts, after its first reply".into(),
         ),
@@ -838,21 +781,18 @@ struct OpencodeHit {
     retry_ms: i64,
     scope: LimitScope,
     model: Option<String>,
-    model_provider: Option<String>,
 }
 
 /// The limit a stored assistant message records, if it records one. The
-/// message's own `model` (`{"id", "providerID"}`) names what was limited;
+/// message's own `model.id` names what was limited;
 /// `provider.free-limit` is OpenCode's free usage, shared by its free models.
 fn opencode_hit(created_ms: i64, v: &serde_json::Value) -> Option<OpencodeHit> {
     let retry_ms = open_code_limit(v)?;
-    let text = |key: &str| {
-        v.pointer(&format!("/model/{key}"))
-            .and_then(|x| x.as_str())
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned)
-    };
-    let model = text("id");
+    let model = v
+        .pointer("/model/id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let free = v.pointer("/error/type").and_then(|x| x.as_str()) == Some("provider.free-limit");
     let scope = match (free, model.is_some()) {
         (true, _) => LimitScope::Free,
@@ -864,7 +804,6 @@ fn opencode_hit(created_ms: i64, v: &serde_json::Value) -> Option<OpencodeHit> {
         retry_ms,
         scope,
         model,
-        model_provider: text("providerID"),
     })
 }
 
@@ -873,7 +812,6 @@ fn opencode_hit(created_ms: i64, v: &serde_json::Value) -> Option<OpencodeHit> {
 fn opencode_from_hit(hit: Option<OpencodeHit>, now: i64, missing: Option<&str>) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "opencode".into(),
-        source: "OpenCode error database".into(),
         ..Default::default()
     };
     match hit {
@@ -889,7 +827,6 @@ fn opencode_from_hit(hit: Option<OpencodeHit>, now: i64, missing: Option<&str>) 
                 },
                 scope: Some(hit.scope),
                 model: hit.model,
-                model_provider: hit.model_provider,
             });
         }
         _ => {
@@ -963,7 +900,6 @@ fn antigravity_windows(v: &serde_json::Value) -> Vec<LimitWindow> {
 fn antigravity_placeholder() -> ProviderLimits {
     ProviderLimits {
         provider: "antigravity".into(),
-        source: "agy /usage".into(),
         unavailable: Some("Not read yet. Opening this dialog asks Antigravity.".into()),
         ..Default::default()
     }
@@ -1149,13 +1085,9 @@ fn antigravity_reading_for_error(
     let limited = antigravity_quota_limit_from_error(text, now)?;
     let mut out = stored.unwrap_or_else(|| ProviderLimits {
         provider: "antigravity".into(),
-        source: "agy /usage".into(),
         ..Default::default()
     });
     out.provider = "antigravity".into();
-    if out.source.is_empty() {
-        out.source = "agy /usage".into();
-    }
     out.as_of_ms = Some(now);
     out.limited = Some(limited);
     out.unavailable = None;
@@ -1167,7 +1099,6 @@ fn antigravity_reading_for_error(
 fn antigravity_run<R: tauri::Runtime>(app: &AppHandle<R>, cause: &str) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "antigravity".into(),
-        source: "agy /usage".into(),
         as_of_ms: Some(now_ms()),
         ..Default::default()
     };
@@ -2089,7 +2020,6 @@ mod antigravity_refresh_tests {
         // Subsequent `agy /usage` success with fresh windows replaces/clears `limited`.
         let fresh = ProviderLimits {
             provider: "antigravity".into(),
-            source: "agy /usage".into(),
             as_of_ms: Some(now + 3_000),
             windows: vec![window(
                 "weekly".into(),
@@ -2148,7 +2078,6 @@ mod antigravity_refresh_tests {
         let now = 1_700_000_000_000;
         let one_pool_exhausted = ProviderLimits {
             provider: "antigravity".into(),
-            source: "agy /usage".into(),
             as_of_ms: Some(now),
             windows: vec![
                 window(

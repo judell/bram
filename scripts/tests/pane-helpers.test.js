@@ -140,6 +140,16 @@ test("Release asks first while a subagent runs, whoever named the hold", () => {
   same(asks("dispatch-1", [{ agentId: "rollout-9", state: "finished" }]), []);
 });
 
+test("the transcript's row snapshot is the main list's, not a subagent peek's", () => {
+  const w = loadHelpers();
+  const said = (text) => ({ turns: [{ role: "user", text }] });
+  const main = w.__bramLiveTranscriptEvents(said("main"));
+  w.__bramTranscriptEventsFromTurns(said("peek"));
+  same(w.__bramLastTranscriptEvents, main);
+  w.__bramLiveTranscriptEvents({ turns: [] }); // an empty session
+  same(w.__bramLastTranscriptEvents, []);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

@@ -15007,9 +15007,6 @@ window.__bramFormatToolResult = function (result, toolName, hint) {
 // re-mount them.
 window.__bramProjectedEventCache = (typeof WeakMap === "function") ? new WeakMap() : null;
 window.__bramTranscriptEventsFromTurns = function (payload) {
-  // viewport-priority describe: the pump maps mounted rows' data-index
-  // back to entries through this snapshot of the adapter's last output.
-
   var turns = (payload && payload.turns) || [];
   var events = [];
   for (var ti = 0; ti < turns.length; ti++) {
@@ -15122,7 +15119,6 @@ window.__bramTranscriptEventsFromTurns = function (payload) {
       if (window.__bramProjectedEventCache) window.__bramProjectedEventCache.set(t, slice);
     }
     for (var si = 0; si < slice.length; si++) events.push(slice[si]);
-  window.__bramLastTranscriptEvents = events;
   }
   return events;
 };
@@ -15202,6 +15198,10 @@ window.__bramSplitHostNotes = function (text) {
 window.__bramHostNotesEventCache = (typeof WeakMap === "function") ? new WeakMap() : null;
 window.__bramLiveTranscriptEvents = function (payload) {
   var events = window.__bramTranscriptEventsFromTurns(payload);
+  // viewport-priority describe: the pump maps mounted rows' data-index back to
+  // entries through this snapshot of the main list. Set here, not in the
+  // shared adapter: a subagent peek and a session's detail use that too.
+  window.__bramLastTranscriptEvents = events;
   for (var i = 0; i < events.length; i++) {
     var ev = events[i];
     if (!ev || ev.kind !== "user") continue;

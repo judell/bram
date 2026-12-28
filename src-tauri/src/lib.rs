@@ -33362,6 +33362,15 @@ fn wait_for_loopback_http(port: u16, total_ms: u64) -> bool {
     false
 }
 
+// Have `cmd` run the user's command line as typed. `arg` would write its quotes
+// as \", which cmd doesn't read as an escape. /S makes cmd strip only the
+// outer pair added here.
+#[cfg(windows)]
+fn cmd_run_line(c: &mut std::process::Command, line: &str) {
+    use std::os::windows::process::CommandExt;
+    c.args(["/S", "/C"]).raw_arg(format!("\"{line}\""));
+}
+
 // Spawn the project's server per ServerConfig. Returns the Child on
 // success. stdout/stderr are piped and forwarded to Bram's
 // stderr with a `[server]` prefix. Caller is responsible for waiting
@@ -33381,7 +33390,7 @@ fn spawn_project_server(
     #[cfg(windows)]
     let mut command = {
         let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(&cfg.command);
+        cmd_run_line(&mut c, &cfg.command);
         c
     };
     #[cfg(not(windows))]
@@ -46824,7 +46833,7 @@ fn launch_run_process(
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let mut c = std::process::Command::new("cmd");
-        c.arg("/C").arg(command);
+        cmd_run_line(&mut c, command);
         c.creation_flags(CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP);
         c
     };

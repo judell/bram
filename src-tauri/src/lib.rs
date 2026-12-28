@@ -74840,46 +74840,40 @@ fn promote_feedback_drafts_for_items<R: tauri::Runtime>(
         return;
     }
     if let Err(e) = std::fs::create_dir_all(&history_dir) {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "feedback-draft",
-                &format!("op=promote-dir-failed reason={} error={}", reason, e),
-            );
-        }
+        append_bram_trace_line(
+            app,
+            "feedback-draft",
+            &format!("op=promote-dir-failed reason={} error={}", reason, e),
+        );
         return;
     }
     for (path, file_name, item_id) in matched {
         let dest = unique_feedback_history_path(&history_dir, &file_name);
         match std::fs::rename(&path, &dest) {
             Ok(()) => {
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "feedback-draft",
-                        &format!(
-                            "op=promote reason={} item_id={} feedback_id={}",
-                            reason,
-                            item_id,
-                            file_name.strip_suffix(".md").unwrap_or(&file_name)
-                        ),
-                    );
-                }
+                append_bram_trace_line(
+                    app,
+                    "feedback-draft",
+                    &format!(
+                        "op=promote reason={} item_id={} feedback_id={}",
+                        reason,
+                        item_id,
+                        file_name.strip_suffix(".md").unwrap_or(&file_name)
+                    ),
+                );
             }
             Err(e) => {
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "feedback-draft",
-                        &format!(
-                            "op=promote-failed reason={} item_id={} feedback_id={} error={}",
-                            reason,
-                            item_id,
-                            file_name.strip_suffix(".md").unwrap_or(&file_name),
-                            e
-                        ),
-                    );
-                }
+                append_bram_trace_line(
+                    app,
+                    "feedback-draft",
+                    &format!(
+                        "op=promote-failed reason={} item_id={} feedback_id={} error={}",
+                        reason,
+                        item_id,
+                        file_name.strip_suffix(".md").unwrap_or(&file_name),
+                        e
+                    ),
+                );
             }
         }
     }
@@ -79264,9 +79258,7 @@ fn flush_deferred_tools_reload<R: tauri::Runtime>(app: &AppHandle<R>) {
     if PENDING_TOOLS_RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst) {
         let forced = PENDING_TOOLS_RELOAD_FORCED.swap(false, std::sync::atomic::Ordering::SeqCst);
         if forced || tools_pane_hot_reload_enabled(app) {
-            if bram_trace_enabled() {
-                append_bram_trace_line(app, "tools-pane-reload", "op=flushed-on-clear");
-            }
+            append_bram_trace_line(app, "tools-pane-reload", "op=flushed-on-clear");
             // Replayable: same late-attach reasoning as right-pane-reload
             // above. A reload-on-attach refreshes the agent-tools drawer
             // iframe with current state, which is idempotent. Refs #170.
@@ -79352,13 +79344,11 @@ fn inflight_sentinel_is_active<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
 // so a reload never blows away mid-cycle context.
 fn emit_or_defer_tools_pane_reload<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) {
     if !force && !tools_pane_hot_reload_enabled(app) {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "tools-pane-reload",
-                "op=skipped reason=disabled-by-setting",
-            );
-        }
+        append_bram_trace_line(
+            app,
+            "tools-pane-reload",
+            "op=skipped reason=disabled-by-setting",
+        );
         return;
     }
     if inflight_sentinel_is_active(app) {
@@ -79366,13 +79356,11 @@ fn emit_or_defer_tools_pane_reload<R: tauri::Runtime>(app: &AppHandle<R>, force:
         if force {
             PENDING_TOOLS_RELOAD_FORCED.store(true, std::sync::atomic::Ordering::SeqCst);
         }
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "tools-pane-reload",
-                &format!("op=deferred reason=sentinel-active force={}", force),
-            );
-        }
+        append_bram_trace_line(
+            app,
+            "tools-pane-reload",
+            &format!("op=deferred reason=sentinel-active force={}", force),
+        );
         return;
     }
     trace_emit_signal(app, "tools-pane-reload");
@@ -79415,13 +79403,11 @@ fn clear_active_sentinel<R: tauri::Runtime>(app: &AppHandle<R>) {
 }
 
 fn clear_active_sentinel_with_reason<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "inflight-sentinel",
-            &format!("op=clear-request reason={}", reason),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "inflight-sentinel",
+        &format!("op=clear-request reason={}", reason),
+    );
     let active_claim = inflight_claim_ids_and_claimed_at(app);
     let claimed_after = active_claim
         .as_ref()
@@ -79441,13 +79427,11 @@ fn clear_active_sentinel_with_reason<R: tauri::Runtime>(app: &AppHandle<R>, reas
     if let Some((ids, _claimed_at)) = active_claim {
         clear_inflight_claim_sentinel(app, &ids, reason);
     } else {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "inflight-sentinel",
-                &format!("op=clear-miss-emitted reason={}", reason),
-            );
-        }
+        append_bram_trace_line(
+            app,
+            "inflight-sentinel",
+            &format!("op=clear-miss-emitted reason={}", reason),
+        );
         emit_replayable_signal(app, "inflight-claim-changed");
     }
 }
@@ -82694,18 +82678,16 @@ fn declared_work_ended<R: tauri::Runtime>(app: &AppHandle<R>, freed: &[String], 
             if let Ok(body) = serde_json::to_string_pretty(&record) {
                 let _ = std::fs::write(&path, format!("{}\n", body));
             }
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "auth-record",
-                    &format!(
-                        "op=work-ended reason={} ids={} atMs={}",
-                        reason,
-                        ids_json_str(freed),
-                        now
-                    ),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "auth-record",
+                &format!(
+                    "op=work-ended reason={} ids={} atMs={}",
+                    reason,
+                    ids_json_str(freed),
+                    now
+                ),
+            );
         }
     }
     // parked-grants-survive-a-later-click: a parked grant's window runs from
@@ -82744,16 +82726,14 @@ fn declared_work_ended<R: tauri::Runtime>(app: &AppHandle<R>, freed: &[String], 
     if released.is_empty() {
         return;
     }
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "worklist-wait",
-            &format!(
-                "op=release reason=subagent-ended ids={}",
-                ids_json_str(&released)
-            ),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "worklist-wait",
+        &format!(
+            "op=release reason=subagent-ended ids={}",
+            ids_json_str(&released)
+        ),
+    );
     clear_worklist_wait_ids(app, &released, "subagent-ended");
 }
 
@@ -82946,17 +82926,15 @@ fn delegated_refusal_response<R: tauri::Runtime>(
     delegated_narrow_pending(app);
     let bindings = read_delegated_bindings(app);
     let (ids, agents) = bindings.refusal(requested)?;
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            category,
-            &format!(
-                "op=refuse-delegated-live ids={} agents={}",
-                ids_json_str(&ids),
-                ids_json_str(&agents)
-            ),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        category,
+        &format!(
+            "op=refuse-delegated-live ids={} agents={}",
+            ids_json_str(&ids),
+            ids_json_str(&agents)
+        ),
+    );
     Some(json_reply(
         409,
         serde_json::json!({
@@ -83050,18 +83028,16 @@ fn shared_files_busy_refusal<R: tauri::Runtime>(
         .unwrap_or_default();
     let conflicts = shared_files_busy_conflicts(requested, &bound, &items);
     let (id, busy, files) = conflicts.into_iter().next()?;
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "delegated",
-            &format!(
-                "op=refuse-shared-files-busy ids={} busy={} files={}",
-                ids_json_str(&[id.clone()]),
-                ids_json_str(&[busy.clone()]),
-                ids_json_str(&files)
-            ),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "delegated",
+        &format!(
+            "op=refuse-shared-files-busy ids={} busy={} files={}",
+            ids_json_str(&[id.clone()]),
+            ids_json_str(&[busy.clone()]),
+            ids_json_str(&files)
+        ),
+    );
     let message = format!(
         "{} shares {} with {}, which a subagent is still working on. Start it after {} is committed.",
         id,
@@ -83191,18 +83167,16 @@ fn shared_files_started_refusal<R: tauri::Runtime>(
     let c = shared_files_started_conflicts(requested, &items)
         .into_iter()
         .next()?;
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "worklist-authorize",
-            &format!(
-                "op=refuse-shared-files-started ids={} busy={} files={}",
-                ids_json_str(requested),
-                ids_json_str(&[c.busy.clone()]),
-                ids_json_str(&c.files)
-            ),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "worklist-authorize",
+        &format!(
+            "op=refuse-shared-files-started ids={} busy={} files={}",
+            ids_json_str(requested),
+            ids_json_str(&[c.busy.clone()]),
+            ids_json_str(&c.files)
+        ),
+    );
     let message = shared_files_started_message(&c);
     Some(message)
 }
@@ -85442,9 +85416,7 @@ fn cleanup_stale_pty_intents<R: tauri::Runtime>(app: &AppHandle<R>) {
         return;
     }
     let _ = std::fs::remove_file(&path);
-    if bram_trace_enabled() {
-        append_bram_trace_line(app, "pty-intent", "op=stale-startup-clear");
-    }
+    append_bram_trace_line(app, "pty-intent", "op=stale-startup-clear");
 }
 
 fn empty_worklist_json() -> &'static str {
@@ -108260,13 +108232,11 @@ fn worklist_git_lock_retry<R: tauri::Runtime>(
         std::time::Duration::from_millis(INDEX_LOCK_RETRY_STEP_MS),
         std::time::Duration::from_millis(INDEX_LOCK_RETRY_MAX_WAIT_MS),
         |attempt| {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "worklist-commit",
-                    &format!("op=index-lock-wait attempt={} cmd={}", attempt, verb),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "worklist-commit",
+                &format!("op=index-lock-wait attempt={} cmd={}", attempt, verb),
+            );
         },
     );
     if let Err(e) = &result {
@@ -109188,18 +109158,16 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
             kind
         }
         Err(e) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "auth-record",
-                    &format!(
-                        "op=refuse route=mutate mutate_op={} detail={} ids={}",
-                        op,
-                        e,
-                        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
-                    ),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "auth-record",
+                &format!(
+                    "op=refuse route=mutate mutate_op={} detail={} ids={}",
+                    op,
+                    e,
+                    serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+                ),
+            );
             // issue-337 papercut: a refusal specifically for TTL expiry
             // proves the authorization dead — the claim it anchored is dead
             // with it. Retire the refused ids from the inflight claim in the
@@ -109337,16 +109305,14 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
             // refs #133). Emit the reconcile signal anyway so the Worklist iframe
             // refetches /__inflight and clears its click-time optimistic
             // `submitting`, instead of orphaning the spinner.
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "inflight-sentinel",
-                    &format!(
-                        "op=reconcile-no-claim ids={}",
-                        serde_json::to_string(completion_ids).unwrap_or_else(|_| "[]".to_string())
-                    ),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "inflight-sentinel",
+                &format!(
+                    "op=reconcile-no-claim ids={}",
+                    serde_json::to_string(completion_ids).unwrap_or_else(|_| "[]".to_string())
+                ),
+            );
             emit_replayable_signal(app, "inflight-claim-changed");
         }
     }
@@ -110285,17 +110251,15 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             // and, minutes later, an unexplained non-200 correlated only by
             // timing. Naming the reason and the ids here makes
             // invalidate -> refuse one grep in any project.
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "auth-record",
-                    &format!(
-                        "op=refuse route=commit detail={} ids={}",
-                        e,
-                        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
-                    ),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "auth-record",
+                &format!(
+                    "op=refuse route=commit detail={} ids={}",
+                    e,
+                    serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+                ),
+            );
             return json_error(400, e);
         }
     }
@@ -110539,13 +110503,11 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // committing, committed — put the phase edges in the trace so "still
     // working" and "stuck" can be told apart without touching git state.
     // Counts and the short sha only; never file contents.
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "worklist-commit",
-            &format!("op=staging files={}", files.len()),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "worklist-commit",
+        &format!("op=staging files={}", files.len()),
+    );
 
     let staged_before = match git_staged_files(app) {
         Ok(files) => files,
@@ -110597,13 +110559,11 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             if e.contains("ignored by one of your .gitignore")
                 || e.contains("Use -f if you really want to add them")
             {
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "worklist-commit",
-                        &format!("op=refuse-ignored-path path={}", file),
-                    );
-                }
+                append_bram_trace_line(
+                    app,
+                    "worklist-commit",
+                    &format!("op=refuse-ignored-path path={}", file),
+                );
                 return json_error(
                     409,
                     format!(
@@ -110638,13 +110598,11 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         // item's declared files carry no changes (parked, or already
         // committed). Refuse before git commit, releasing the claim so the
         // row does not strand; nothing is pruned, queued, or recorded.
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                "op=refuse-empty-commit stage=whole-file",
-            );
-        }
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            "op=refuse-empty-commit stage=whole-file",
+        );
         release_claim_on_commit_refusal(app, &ids, "no changes to commit");
         return json_error(
             409,
@@ -122322,13 +122280,11 @@ fn pane_on_new_window<R: tauri::Runtime>(
             }
         }
         PaneLinkDecision::Deny(reason) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "pane-link",
-                    &format!("op=deny reason={} url={}", reason.as_str(), url),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "pane-link",
+                &format!("op=deny reason={} url={}", reason.as_str(), url),
+            );
         }
     }
     tauri::webview::NewWindowResponse::Deny
@@ -122441,9 +122397,7 @@ fn pane_download_upstream_url(url: &str, upstream: &str) -> Option<String> {
 fn pane_download_fallback<R: tauri::Runtime>(app: AppHandle<R>, url: String, fetch: String) {
     thread::spawn(move || {
         let trace = |body: String| {
-            if bram_trace_enabled() {
-                append_bram_trace_line(&app, "pane-download", &body);
-            }
+            append_bram_trace_line(&app, "pane-download", &body);
         };
         trace(format!("op=fallback url={} upstream={}", url, fetch));
         let saved = (|| -> Result<std::path::PathBuf, String> {
@@ -122484,26 +122438,22 @@ fn pane_on_download<R: tauri::Runtime>(
     match event {
         tauri::webview::DownloadEvent::Requested { url, destination } => {
             let Ok(dir) = app.path().download_dir() else {
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "pane-download",
-                        &format!("op=refuse reason=no-downloads-dir url={}", url),
-                    );
-                }
+                append_bram_trace_line(
+                    app,
+                    "pane-download",
+                    &format!("op=refuse reason=no-downloads-dir url={}", url),
+                );
                 return false;
             };
             // wry seeds `destination` with the webview's suggested name.
             let suggested = destination.file_name().and_then(|n| n.to_str());
             let name = pane_download_name(suggested, url.as_str());
             let path = unique_download_path(&dir, &name, |p| p.exists());
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "pane-download",
-                    &format!("op=start url={} path={}", url, path.display()),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "pane-download",
+                &format!("op=start url={} path={}", url, path.display()),
+            );
             if let Ok(mut map) = downloads.lock() {
                 map.insert(url.to_string(), path.clone());
             }
@@ -122751,13 +122701,11 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
         .map(|v| !v.trim().eq_ignore_ascii_case("identity"))
         .unwrap_or(false);
     if is_compressed {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "target-scheme",
-                &format!("op=preview-shim-skipped reason=compressed rel={}", rel),
-            );
-        }
+        append_bram_trace_line(
+            app,
+            "target-scheme",
+            &format!("op=preview-shim-skipped reason=compressed rel={}", rel),
+        );
         return response;
     }
     let (parts, body) = response.into_parts();
@@ -122769,21 +122717,19 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
     let project_origin = spawned_server_origin(app);
     match insert_preview_shim(html, project_origin.as_deref()) {
         Some(new_html) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "target-scheme",
-                    &format!(
-                        "op=preview-shim-injected rel={} origin={}",
-                        rel,
-                        if project_origin.is_some() {
-                            "yes"
-                        } else {
-                            "no"
-                        }
-                    ),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "target-scheme",
+                &format!(
+                    "op=preview-shim-injected rel={} origin={}",
+                    rel,
+                    if project_origin.is_some() {
+                        "yes"
+                    } else {
+                        "no"
+                    }
+                ),
+            );
             let mut parts = parts;
             let new_body = new_html.into_bytes();
             parts.headers.insert(
@@ -122794,13 +122740,11 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
             http::Response::from_parts(parts, new_body)
         }
         None => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "target-scheme",
-                    &format!("op=preview-shim-skipped reason=no-head rel={}", rel),
-                );
-            }
+            append_bram_trace_line(
+                app,
+                "target-scheme",
+                &format!("op=preview-shim-skipped reason=no-head rel={}", rel),
+            );
             http::Response::from_parts(parts, body)
         }
     }
@@ -122935,18 +122879,16 @@ fn load_app_data<R: tauri::Runtime>(app: &AppHandle<R>, proj_root: &Path) -> Git
         .map(|s| s.data)
         .unwrap_or_default();
     let (pats, skipped) = app_data_patterns(&entries);
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "watcher",
-            &format!(
-                "op=app-data paths={} suffixes={} skipped={}",
-                pats.paths.len(),
-                pats.suffixes.len(),
-                skipped
-            ),
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "watcher",
+        &format!(
+            "op=app-data paths={} suffixes={} skipped={}",
+            pats.paths.len(),
+            pats.suffixes.len(),
+            skipped
+        ),
+    );
     pats
 }
 
@@ -124122,17 +124064,15 @@ pub fn run() {
                     out
                 }
                 let gitignore_dirs = gitignore_ignored_dir_names(&proj_root_path);
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        &app_handle,
-                        "watcher",
-                        &format!(
-                            "op=gitignore-dirs count={} dirs={}",
-                            gitignore_dirs.len(),
-                            gitignore_dirs.join(",")
-                        ),
-                    );
-                }
+                append_bram_trace_line(
+                    &app_handle,
+                    "watcher",
+                    &format!(
+                        "op=gitignore-dirs count={} dirs={}",
+                        gitignore_dirs.len(),
+                        gitignore_dirs.join(",")
+                    ),
+                );
                 // watcher-skips-database-files: the file patterns too.
                 let gitignore_files = gitignore_file_patterns(
                     &std::fs::read_to_string(proj_root_path.join(".gitignore")).unwrap_or_default(),
@@ -124410,17 +124350,15 @@ pub fn run() {
                             .ok()
                             .and_then(|mut t| t.note(unix_now_ms()));
                         if let Some(count) = summary {
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
-                                    &app_handle,
-                                    "watcher",
-                                    &format!(
-                                        "op=access-skipped count={} window_s={}",
-                                        count,
-                                        WATCHER_ACCESS_SUMMARY_MS / 1000
-                                    ),
-                                );
-                            }
+                            append_bram_trace_line(
+                                &app_handle,
+                                "watcher",
+                                &format!(
+                                    "op=access-skipped count={} window_s={}",
+                                    count,
+                                    WATCHER_ACCESS_SUMMARY_MS / 1000
+                                ),
+                            );
                         }
                         continue;
                     }

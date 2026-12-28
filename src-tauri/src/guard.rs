@@ -116,9 +116,10 @@ pub fn run_guard_mode(args: &[String]) -> i32 {
 // esc-strand-missed-arrow-in-message: agy's PreInvocation is its prompt
 // surface. `lastUserInput` repeats on every invocation of a turn
 // (docs/agent-specimens/antigravity/hooks/payloads/PreInvocation.jsonl), so
-// only the first is the submission; a subagent's carries none. Whether agy
-// takes context back from this hook isn't recorded, so it prints nothing:
-// the guard's deny carries the explanation.
+// only the first is the submission; a subagent's carries none. agy's
+// docs for 1.6.1 say this hook can hand the model a message (`injectSteps`),
+// but nobody has captured one, so it prints nothing: the guard's deny carries
+// the explanation.
 fn antigravity_note_prompt(payload: &serde_json::Value) {
     if payload.get("invocationNum").and_then(|v| v.as_i64()) != Some(0) {
         return;
@@ -802,7 +803,7 @@ fn antigravity_answer(decision: &str, reason: &str) -> i32 {
 fn opencode_after_hook(payload: &serde_json::Value, started: std::time::Instant) -> i32 {
     let tool = str_field(payload, "tool_name");
     let advisory = if matches!(tool.as_str(), "Edit" | "Write" | "apply_patch") {
-        crate::guard_policy::opencode_addressed_turn_advisory(payload)
+        crate::guard_policy::cwd_addressed_turn_advisory("opencode-rs", payload)
     } else {
         None
     };
@@ -1474,7 +1475,7 @@ fn authority_menu_hook(
     {
         crate::guard_policy::addressed_turn_advisory(payload)
     } else if provider == "codex-rs" && matches!(tool.as_str(), "apply_patch" | "Edit" | "Write") {
-        crate::guard_policy::codex_addressed_turn_advisory(payload)
+        crate::guard_policy::cwd_addressed_turn_advisory(provider, payload)
     } else {
         None
     };
@@ -2109,9 +2110,12 @@ mod guard_mode_tests {
         )
         .unwrap();
         let advise = |tool: &str, input: serde_json::Value| {
-            crate::guard_policy::opencode_addressed_turn_advisory(&opencode_policy_payload(
-                &serde_json::json!({ "tool": tool, "cwd": root.to_string_lossy(), "input": input }),
-            ))
+            crate::guard_policy::cwd_addressed_turn_advisory(
+                "opencode-rs",
+                &opencode_policy_payload(
+                    &serde_json::json!({ "tool": tool, "cwd": root.to_string_lossy(), "input": input }),
+                ),
+            )
         };
         let at = |name: &str| root.join(name).to_string_lossy().into_owned();
         assert_eq!(

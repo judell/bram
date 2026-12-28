@@ -3542,22 +3542,16 @@ pub(crate) fn addressed_turn_advisory(payload: &Value) -> Option<String> {
     addressed_advisory_for(&project_root, "claude-rs", &[rel])
 }
 
-pub(crate) fn codex_addressed_turn_advisory(payload: &Value) -> Option<String> {
-    let ti = payload.get("tool_input")?;
-    let cwd = payload.get("cwd").and_then(|v| v.as_str()).unwrap_or("");
-    let project_root = find_project_root(cwd)?;
-    let rels: Vec<String> = patch_targets(ti)
-        .iter()
-        .filter_map(|t| codex_normalize_target(&project_root, Path::new(cwd), t))
-        .collect();
-    addressed_advisory_for(&project_root, "codex-rs", &rels)
-}
-
-// opencode-edit-advisory: an OpenCode edit as `opencode_policy_payload`
-// (guard.rs) translates it, `edit` / `write` to Claude's Edit / Write and
-// `patch` to Codex's apply_patch, so each takes its own target reading. The
-// plugin sends the project root as `cwd`.
-pub(crate) fn opencode_addressed_turn_advisory(payload: &Value) -> Option<String> {
+// The same for Codex and OpenCode, whose hooks name the project in `cwd`.
+// OpenCode's edits arrive as `opencode_policy_payload` (guard.rs) translates
+// them: `edit` / `write` to Claude's Edit / Write, `patch` to apply_patch.
+//
+// Antigravity gets no note yet. By its 1.6.1 hook docs (bundled with the CLI,
+// agy-customizations/docs/hooks.md) PostToolUse can only replace a tool's
+// result, not add to it; a note would have to be kept until the next
+// PreInvocation and sent as an `injectSteps` system message, which nobody has
+// captured.
+pub(crate) fn cwd_addressed_turn_advisory(provider: &str, payload: &Value) -> Option<String> {
     let ti = payload.get("tool_input")?;
     let cwd = payload.get("cwd")?.as_str()?;
     let project_root = find_project_root(cwd)?;
@@ -3574,7 +3568,7 @@ pub(crate) fn opencode_addressed_turn_advisory(payload: &Value) -> Option<String
             .collect(),
         _ => return None,
     };
-    addressed_advisory_for(&project_root, "opencode-rs", &rels)
+    addressed_advisory_for(&project_root, provider, &rels)
 }
 
 // The shared check: which of these targets the addressed items don't cover.

@@ -7998,21 +7998,16 @@ var __bramSetupRanAgents = [
   { key: "antigravity", label: "Antigravity", test: function (p) { return p.indexOf("/.agents/") >= 0; } },
   { key: "bram", label: "Bram itself", test: function (p) { return p.indexOf("/.bram/") >= 0; } },
 ];
-window.__bramSetupRanGroups = function (wrote) {
-  var paths = (Array.isArray(wrote) ? wrote : []).map(function (p) { return String(p).replace(/\\/g, "/"); });
-  // The project root is the longest directory prefix the paths share.
-  var root = "";
-  if (paths.length) {
-    var parts = paths[0].split("/");
-    for (var i = parts.length - 1; i > 0; i--) {
-      var cand = parts.slice(0, i).join("/") + "/";
-      if (paths.every(function (p) { return p.indexOf(cand) === 0; })) { root = cand; break; }
-    }
-  }
+window.__bramSetupRanGroups = function (wrote, projectRoot) {
+  var slashed = function (p) { return String(p || "").replace(/\\/g, "/"); };
+  var paths = (Array.isArray(wrote) ? wrote : []).map(slashed);
+  // Setup also writes Codex's hooks into the home folder; that one keeps its
+  // whole path. An entry can be a sentence with a path in it.
+  var root = projectRoot ? slashed(projectRoot).replace(/\/$/, "") + "/" : "";
   var groups = __bramSetupRanAgents.map(function (a) { return { key: a.key, label: a.label, files: [] }; });
   var other = { key: "other", label: "Other", files: [] };
   paths.forEach(function (p) {
-    var rel = root ? p.slice(root.length) : p;
+    var rel = root ? p.split(root).join("") : p;
     var lower = "/" + p.toLowerCase();
     for (var j = 0; j < __bramSetupRanAgents.length; j++) {
       if (__bramSetupRanAgents[j].test(lower)) { groups[j].files.push(rel); return; }
@@ -8049,12 +8044,12 @@ window.__bramSetupRanDetailMarkdown = function (status) {
   var last = s.lastSetup || {};
   var wrote = Array.isArray(last.wrote) ? last.wrote : [];
   var lines = [
-    "Setup wrote **" + wrote.length + (wrote.length === 1 ? " file" : " files") + "** into this project when you chose Workflow: " +
+    "Setup wrote **" + wrote.length + (wrote.length === 1 ? " file" : " files") + "** when you chose Workflow, in this project unless a full path is shown: " +
     "the working conventions and reference notes each agent reads, each agent's hooks and settings so Bram's Worklist gate applies to it, " +
     "and Bram's own state folder. Each agent reads only its own; the rest are inert to it. Nothing is committed until you say so.",
     "",
   ];
-  window.__bramSetupRanGroups(wrote).forEach(function (g) {
+  window.__bramSetupRanGroups(wrote, s.projectRoot).forEach(function (g) {
     lines.push("**" + g.label + "** (" + g.files.length + ")");
     lines.push("");
     g.files.forEach(function (f) { lines.push("- `" + f + "`"); });

@@ -361,6 +361,19 @@ test("after a Workflow choice every agent's banner names its button", () => {
   same(says("antigravity", wrote, "run"), "Setup complete. Restart Bram to load the updated rules.");
 });
 
+test("what Setup wrote is shown from the project's root, the home config in full", () => {
+  const w = loadHelpers();
+  const shown = (projectRoot, wrote) => {
+    const md = w.__bramSetupRanDetailMarkdown({ projectRoot, lastSetup: { wrote } });
+    return [...md.matchAll(/^- `(.*)`$/gm)].map((m) => m[1]);
+  };
+  same(
+    shown("/Users/x/code/app", ["/Users/x/code/app/CLAUDE.md", "/Users/x/.codex/config.toml", "deleted stale Antigravity rule /Users/x/code/app/.agents/rules/a.md"]),
+    ["CLAUDE.md", "/Users/x/.codex/config.toml", "deleted stale Antigravity rule .agents/rules/a.md"],
+  );
+  same(shown("C:\\code\\app", ["C:\\code\\app\\.claude\\settings.json"]), [".claude/settings.json"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

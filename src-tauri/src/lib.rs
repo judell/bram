@@ -38924,6 +38924,26 @@ fn opencode_session_jsonl(
                     }
                 }
             }
+            // A child's result, handed back to its parent, in the shape Claude
+            // records another agent's message (st_peer_note_turn).
+            "synthetic" if d["metadata"]["source"] == "subagent" => {
+                let text = d["text"].as_str().unwrap_or("");
+                let body = text
+                    .strip_prefix("<background-result ")
+                    .and_then(|rest| rest.split_once('>'))
+                    .and_then(|(_, rest)| rest.rsplit_once("</background-result>"))
+                    .map_or(text, |(body, _)| body.trim());
+                lines.push(serde_json::json!({
+                    "type": "attachment", "uuid": id, "sessionId": sid, "timestamp": timestamp,
+                    "attachment": {
+                        "type": "queued_command",
+                        "origin": {
+                            "kind": "peer", "handback": true, "handbackReportText": body,
+                            "from": d["metadata"]["childID"], "name": d["metadata"]["agent"],
+                        },
+                    },
+                }));
+            }
             // As Claude writes a compaction: the boundary, then the summary.
             "compaction" if d["status"] == "completed" => {
                 lines.push(serde_json::json!({
@@ -41579,6 +41599,12 @@ mod opencode_export_tests {
             ),
             ("m7", "mystery", 7, r#"{"time":{"created":1}}"#),
             (
+                "m9",
+                "synthetic",
+                9,
+                r#"{"metadata":{"source":"subagent","childID":"ses_child","agent":"General","state":"completed"},"time":{"created":1797735731591},"text":"<background-result kind=\"subagent\" sessionID=\"ses_child\" state=\"completed\" description=\"Create child.txt\">\nCreated `child.txt`.\n</background-result>","description":"Create child.txt"}"#,
+            ),
+            (
                 "m8",
                 "compaction",
                 8,
@@ -41617,6 +41643,7 @@ mod opencode_export_tests {
                 "user",
                 "system",
                 "user",
+                "attachment",
                 "custom-title"
             ]
         );
@@ -41629,7 +41656,7 @@ mod opencode_export_tests {
         assert_eq!(result["tool_use_id"], "call_1");
         assert_eq!(result["is_error"], true);
         assert_eq!(lines[3]["message"]["stop_reason"], "end_turn");
-        assert_eq!(lines[7]["customTitle"], "Notes test");
+        assert_eq!(lines[8]["customTitle"], "Notes test");
         // And the Transcript's parser reads it as turns.
         let turns = st_parse_lines_to_turns(&text);
         let roles: Vec<&str> = turns.iter().filter_map(|t| t["role"].as_str()).collect();
@@ -41637,7 +41664,14 @@ mod opencode_export_tests {
             roles.contains(&"user") && roles.contains(&"assistant"),
             "roles: {roles:?}"
         );
-        let compacted = turns.last().unwrap();
+        let report = turns.last().unwrap();
+        assert_eq!(report["role"], "system");
+        assert_eq!(report["from"], "ses_child");
+        assert_eq!(
+            report["text"],
+            "Report from subagent (General): Created `child.txt`."
+        );
+        let compacted = &turns[turns.len() - 2];
         assert_eq!(compacted["compactSummary"], true);
         assert_eq!(compacted["compactTrigger"], "auto");
         assert_eq!(compacted["text"], "Objective\n- Review the item");

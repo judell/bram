@@ -53204,10 +53204,30 @@ fn st_project_files_named(
                 }
             }
         }
+        // Codex's custom tools send text: a patch, or a script holding a patch
+        // or commands. Anything else only names files.
         other => {
-            let mut ts = Vec::new();
-            st_collect_file_tokens_from_value(other, &mut ts);
-            tokens.extend(ts.into_iter().map(|t| (t, "named")));
+            if let (Some(text), "apply_patch" | "exec") = (other.as_str(), name) {
+                let patch = if text.trim_start().starts_with("*** Begin Patch") {
+                    Some(text.to_string())
+                } else {
+                    exec_wrapped_apply_patch(text)
+                };
+                for line in patch.iter().flat_map(|patch| patch.lines()) {
+                    let headers = ["*** Add File: ", "*** Update File: ", "*** Move to: "];
+                    if let Some(path) = headers.iter().find_map(|h| line.strip_prefix(h)) {
+                        tokens.push((path.trim().to_string(), "wrote"));
+                    }
+                }
+                for cmd in st_codex_exec_cmds(text) {
+                    st_collect_command_tokens(&cmd, &mut tokens);
+                }
+            }
+            if tokens.is_empty() {
+                let mut ts = Vec::new();
+                st_collect_file_tokens_from_value(other, &mut ts);
+                tokens.extend(ts.into_iter().map(|t| (t, "named")));
+            }
         }
     }
     if tokens.is_empty() {
@@ -130213,6 +130233,33 @@ mod st_project_files_tests {
         let got = st_project_files_named("", &v, None, &root);
         let repo: Vec<&str> = got.iter().map(|f| f.repo_path.as_str()).collect();
         assert_eq!(repo, vec!["scripts/x.py", "figures/a.png"]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn st_project_files_codex_patches_and_scripts_say_wrote_and_ran() {
+        let root = temp_root("codex");
+        for name in ["a.js", "b.js", "s.py"] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        let vias = |tool: &str, text: &str| -> Vec<(String, String)> {
+            st_project_files_named(tool, &serde_json::json!(text), None, &root)
+                .into_iter()
+                .map(|f| (f.repo_path, f.via))
+                .collect()
+        };
+        let row = |path: &str, via: &str| (path.to_string(), via.to_string());
+        let patch = "*** Begin Patch\n*** Update File: a.js\n@@\n-x\n+see b.js\n*** End Patch";
+        assert_eq!(vias("apply_patch", patch), [row("a.js", "wrote")]);
+        let wrapped = format!(
+            "await tools.apply_patch({});",
+            serde_json::to_string(patch).unwrap()
+        );
+        assert_eq!(vias("apply_patch", &wrapped), [row("a.js", "wrote")]);
+        assert_eq!(
+            vias("exec", r#"await tools.exec_command({cmd:"python s.py"});"#),
+            [row("s.py", "ran")]
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 

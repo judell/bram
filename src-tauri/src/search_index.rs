@@ -8,7 +8,7 @@
 //! prior art's `quick_search_fts(id, source_type, all_text)` gating index
 //! (jonudell/xmlui-mastodon) to the #230 common schema.
 
-use crate::redact_sensitive_text;
+use crate::{redact_display_json, redact_display_text, redact_sensitive_text};
 use rusqlite::types::Value;
 use rusqlite::{
     params, params_from_iter, Connection, OptionalExtension, Result, Transaction,
@@ -44,6 +44,9 @@ use rusqlite::{
 /// gated on mtime and size): without a bump, rows already stored keep their
 /// old values.
 const SCHEMA_VERSION: i64 = 15;
+
+/// The row that keeps the issue poll's memory (`IssuePollState`).
+pub const ISSUE_POLL_KIND: &str = "issue-poll-state";
 
 /// A row to index. `content` is the searchable text; `file` is the source
 /// file's absolute path (the reindex key); the rest are the #230 common-schema
@@ -589,7 +592,11 @@ pub fn needs_index(conn: &Connection, path: &str, mtime: i64, size: i64) -> Resu
 /// `IndexRow` construction sites is deliberate: call sites multiply and one
 /// will eventually forget, which is exactly how the trace path and this path
 /// came to disagree. `intent` is covered too; it is derived from the same
-/// source text and is equally retrievable.
+/// source text and is equally retrievable. So are `source` and `extra`, which
+/// every search hit carries: a history or issue row's `extra` holds the same
+/// text as its `content`. Those two keep commit SHAs, which their links need.
+/// Only the issue poll's own memory is stored as given: its ETag must go back
+/// to the forge exactly, and no search returns it.
 ///
 /// Returns the number of spans masked, so a scan can report it.
 ///
@@ -600,7 +607,13 @@ pub fn needs_index(conn: &Connection, path: &str, mtime: i64, size: i64) -> Resu
 pub fn index_doc(conn: &Connection, row: &IndexRow, mtime: i64, size: i64) -> Result<usize> {
     let (safe_content, content_hits) = redact_sensitive_text(&row.content);
     let (safe_intent, intent_hits) = redact_sensitive_text(&row.intent);
-    let redacted = content_hits + intent_hits;
+    let (safe_source, source_hits) = redact_display_text(&row.source);
+    let (safe_extra, extra_hits) = if row.kind == ISSUE_POLL_KIND {
+        (row.extra.clone(), 0)
+    } else {
+        redact_display_json(&row.extra)
+    };
+    let redacted = content_hits + intent_hits + source_hits + extra_hits;
     // IMMEDIATE because this reads before it writes: a deferred transaction
     // fails at once, without the busy timeout, when another connection is
     // writing.
@@ -620,13 +633,13 @@ pub fn index_doc(conn: &Connection, row: &IndexRow, mtime: i64, size: i64) -> Re
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             row.kind,
-            row.source,
+            safe_source,
             row.date,
             row.link,
             safe_content,
             safe_intent,
             row.file,
-            row.extra
+            safe_extra
         ],
     )?;
     let new_rowid = tx.last_insert_rowid();
@@ -1089,6 +1102,42 @@ mod tests {
         // above cannot pass merely because indexing failed.
         let ok = query(&conn, "ordinary prose", 5, &[]).unwrap();
         assert!(!ok.is_empty(), "the document must still be indexed");
+    }
+
+    // `extra` and `source` go out with every hit, so what `content` hides must
+    // not come back beside it; a commit SHA in them is what links open.
+    #[test]
+    fn a_hits_extra_and_source_are_masked_but_keep_commit_shas() {
+        let conn = open_in_memory().unwrap();
+        let secret = &format!("ghp_{}", "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8");
+        let sha = "0a663cb6f1e2d3c4b5a697887766554433221100";
+        let url = format!("https://github.com/judell/bram/commit/{sha}");
+        let mut r = row(
+            "worklist-history",
+            "history:1",
+            &format!("rotate {secret}"),
+            "rotate the key",
+        );
+        r.extra = serde_json::json!({
+            "commitSha": sha,
+            "phases": [{ "body": format!("he said \"TOKEN=hunter2value\" and {secret}"),
+                         "commitUrl": url }],
+        })
+        .to_string();
+        index_doc(&conn, &r, 1, 1).unwrap();
+        let read = || query(&conn, "rotate", 5, &[]).unwrap().remove(0);
+        let hit = read();
+        assert!(!hit.source.contains(secret), "{}", hit.source);
+        assert!(!hit.extra.contains(secret), "{}", hit.extra);
+        assert!(!hit.extra.contains("hunter2value"), "{}", hit.extra);
+        let extra: serde_json::Value = serde_json::from_str(&hit.extra).expect("still JSON");
+        assert_eq!(extra["commitSha"], sha);
+        assert_eq!(extra["phases"][0]["commitUrl"], url);
+
+        // A cached list is read back, changed and stored again.
+        r.extra = hit.extra.clone();
+        index_doc(&conn, &r, 2, 1).unwrap();
+        assert_eq!(read().extra, hit.extra);
     }
 
     fn seed(conn: &Connection) {

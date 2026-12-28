@@ -104,7 +104,8 @@ different provider. Search-first is seeded guidance, so agents are actively told
 to query it.
 
 The rule is therefore about the *sink*, not the caller. `search_index::index_doc`
-redacts `content` and `intent` at the single insert, so every bucket — session,
+redacts `content`, `intent`, `source` and `extra` at the single insert (the
+last two keep commit SHAs, which links need), so every bucket — session,
 commit, issue, worklist-history — inherits it and a new `IndexRow` construction
 site cannot forget. Redacting at the four-and-growing call sites would fix
 today's callers and none of tomorrow's, which is precisely how the trace path

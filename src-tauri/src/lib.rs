@@ -4564,6 +4564,51 @@ fn private_key_span(bytes: &[u8], start: usize, header_end: usize) -> (usize, us
 // Authorization values, and secret-shaped assignment values. The explicit Tool
 // Descriptions opt-in remains the primary boundary for external processing.
 pub(crate) fn redact_sensitive_text(data: &str) -> (String, usize) {
+    redact_text(data, false)
+}
+
+// Text that people and links read back (an index row's title and structured
+// detail): the same masking, but a 40-digit commit SHA stays. The scanner's
+// entropy rules take one for a secret, and masking it breaks commit links.
+pub(crate) fn redact_display_text(data: &str) -> (String, usize) {
+    redact_text(data, true)
+}
+
+// Mask a JSON document's string values one by one. Masking the serialized text
+// instead could run past a closing quote and leave it unparseable. Text that
+// isn't JSON is masked as text.
+pub(crate) fn redact_display_json(json: &str) -> (String, usize) {
+    fn walk(value: &mut serde_json::Value) -> usize {
+        match value {
+            serde_json::Value::String(s) => {
+                let (safe, hits) = redact_display_text(s);
+                if hits > 0 {
+                    *s = safe;
+                }
+                hits
+            }
+            serde_json::Value::Array(items) => items.iter_mut().map(walk).sum(),
+            serde_json::Value::Object(map) => map.values_mut().map(walk).sum(),
+            _ => 0,
+        }
+    }
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(json) else {
+        return redact_display_text(json);
+    };
+    match walk(&mut value) {
+        0 => (json.to_string(), 0),
+        hits => (value.to_string(), hits),
+    }
+}
+
+// Whether an entropy finding is (or is a URL path around) a git object name.
+fn holds_git_sha(found: &[u8]) -> bool {
+    found
+        .split(|b| !b.is_ascii_hexdigit())
+        .any(|run| run.len() == 40)
+}
+
+fn redact_text(data: &str, keep_git_shas: bool) -> (String, usize) {
     let bytes = data.as_bytes();
     if bytes.is_empty() {
         return (String::new(), 0);
@@ -4573,6 +4618,16 @@ pub(crate) fn redact_sensitive_text(data: &str) -> (String, usize) {
     for finding in bram_secret_scanner().scan_bytes(bytes) {
         let start = finding.byte_offset.min(bytes.len());
         let end = start.saturating_add(finding.matched_len).min(bytes.len());
+        if keep_git_shas
+            && matches!(
+                finding.detect_secrets_type,
+                loomweave_scanner::DetectSecretsRule::HexHighEntropyString
+                    | loomweave_scanner::DetectSecretsRule::Base64HighEntropyString
+            )
+            && holds_git_sha(&bytes[start..end])
+        {
+            continue;
+        }
         if finding.detect_secrets_type == loomweave_scanner::DetectSecretsRule::PrivateKey {
             let (block_start, block_end) = private_key_span(bytes, start, end);
             add_secret_span(&mut spans, block_start, block_end);
@@ -4634,6 +4689,10 @@ pub(crate) fn redact_sensitive_text(data: &str) -> (String, usize) {
             .filter(|b| matches!(b, b'"' | b'\''));
         if quote.is_some() {
             value_start += 1;
+        }
+        // Text masked before (a row read from the index and stored again).
+        if bytes[value_start..].starts_with(BRAM_REDACTED.as_bytes()) {
+            continue;
         }
         let mut end = value_start;
         while end < bytes.len() {
@@ -19432,7 +19491,7 @@ fn refresh_issue_now<R: tauri::Runtime>(app: &AppHandle<R>, number: u64) -> Resu
     let extra = String::from_utf8(build_enriched_issue(app, number).unwrap_or_default())
         .unwrap_or_default();
     let row = issue_index_row(number, token, &issue, extra);
-    search_index::index_doc(&conn, &row, token, 0).map_err(|e| e.to_string())?;
+    search_index::index_doc(&conn, &row, token, ISSUE_ROW_SCHEMA).map_err(|e| e.to_string())?;
 
     // Splice into the cached list so the tab reflects it without a full
     // rebuild (which would re-fetch the whole list from the forge — the very
@@ -19651,7 +19710,7 @@ fn read_issue_poll_state(conn: &rusqlite::Connection) -> IssuePollState {
 fn write_issue_poll_state(conn: &rusqlite::Connection, state: &IssuePollState) {
     put_cached_extra(
         conn,
-        "issue-poll-state",
+        search_index::ISSUE_POLL_KIND,
         "issues:poll",
         &serde_json::to_string(state).unwrap_or_default(),
     );
@@ -19684,6 +19743,11 @@ fn issue_poll_next_since(current_since_s: i64, changed: &[(u64, i64)]) -> i64 {
 
 static ISSUES_RECONCILED_THIS_PROCESS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+// Goes in the index's `size` slot for an issue row, like
+// `HISTORY_GROUP_SCHEMA`: bump it when what an issue row stores changes, and
+// every issue is indexed again once (1: credentials masked in `extra`).
+const ISSUE_ROW_SCHEMA: i64 = 1;
 
 // One issue's search row, from `issue_view`-shaped detail. `extra` empty means
 // the enriched payload is built when the issue is first opened (gh_issue_view
@@ -19883,7 +19947,7 @@ fn run_issue_since_pass<R: tauri::Runtime>(
     let mut failure: Option<String> = None;
     for (number, token) in &answer.changed {
         let key = format!("issue:{}", number);
-        if !search_index::needs_index(conn, &key, *token, 0).unwrap_or(true) {
+        if !search_index::needs_index(conn, &key, *token, ISSUE_ROW_SCHEMA).unwrap_or(true) {
             skipped += 1;
             continue;
         }
@@ -19895,7 +19959,8 @@ fn run_issue_since_pass<R: tauri::Runtime>(
             }
         };
         let row = issue_index_row(*number, *token, &issue, String::new());
-        redacted += search_index::index_doc(conn, &row, *token, 0).map_err(|e| e.to_string())?;
+        redacted += search_index::index_doc(conn, &row, *token, ISSUE_ROW_SCHEMA)
+            .map_err(|e| e.to_string())?;
         indexed += 1;
         fetched.push(issue);
     }
@@ -43172,7 +43237,7 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
     for (number, token) in probe {
         seen += 1;
         let key = format!("issue:{}", number);
-        if !search_index::needs_index(&conn, &key, token, 0).unwrap_or(true) {
+        if !search_index::needs_index(&conn, &key, token, ISSUE_ROW_SCHEMA).unwrap_or(true) {
             skipped += 1;
             continue;
         }
@@ -43272,7 +43337,8 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
                 .unwrap_or_default()
         };
         let row = issue_index_row(number, token, &issue, extra);
-        redacted += search_index::index_doc(&conn, &row, token, 0).map_err(|e| e.to_string())?;
+        redacted += search_index::index_doc(&conn, &row, token, ISSUE_ROW_SCHEMA)
+            .map_err(|e| e.to_string())?;
         indexed += 1;
         done += 1;
         if collect_for_splice {
@@ -43478,8 +43544,8 @@ static HISTORY_LAST_MAXMTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::
 ///
 /// **Bump this whenever `WorklistHistoryGroup`'s serialized shape changes**, or
 /// what fills it does (3: `commitSha` for GitLab and for projects with no
-/// remote).
-const HISTORY_GROUP_SCHEMA: i64 = 3;
+/// remote; 4: credentials masked in the stored group).
+const HISTORY_GROUP_SCHEMA: i64 = 4;
 
 fn run_history_index_pass<R: tauri::Runtime>(
     app: &AppHandle<R>,

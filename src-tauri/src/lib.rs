@@ -54915,6 +54915,8 @@ fn st_session_record_model(r: &serde_json::Value) -> Option<&str> {
                 .and_then(|v| v.as_str())
         })
         .or_else(|| r.get("model").and_then(|v| v.as_str()))
+        // Claude's own API-error record, which no model wrote.
+        .filter(|m| *m != "<synthetic>")
 }
 
 // Model the MAIN session is currently running on. Prefer the tail so
@@ -55283,6 +55285,42 @@ struct SubagentSpine {
     session_path: Option<PathBuf>,
     agents: Vec<SubagentState>,
     scan: ParentScan,
+    main_model: MainModel,
+}
+
+// The main session's model as last reported to the pane (#535), and the
+// session file's time and size when it was read.
+#[derive(Default)]
+struct MainModel {
+    seen: Option<(PathBuf, std::time::SystemTime, u64)>,
+    model: String,
+}
+
+impl MainModel {
+    // The (old, new) pair when the model moved. `read` runs only when the
+    // file did. No model found keeps the held one, unless the session is new.
+    fn moved(
+        &mut self,
+        path: &Path,
+        mtime: std::time::SystemTime,
+        len: u64,
+        read: impl FnOnce() -> String,
+    ) -> Option<(String, String)> {
+        let key = (path.to_path_buf(), mtime, len);
+        if self.seen.as_ref() == Some(&key) {
+            return None;
+        }
+        if self.seen.as_ref().is_some_and(|(p, ..)| p != path) {
+            self.model.clear();
+        }
+        self.seen = Some(key);
+        let model = read();
+        if model.is_empty() || model == self.model {
+            return None;
+        }
+        let old = std::mem::replace(&mut self.model, model.clone());
+        Some((old, model))
+    }
 }
 
 #[derive(Default)]
@@ -55669,9 +55707,25 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
                 .iter()
                 .any(|o| o.agent_id == r.agent_id && o.updated_at_ms != r.updated_at_ms)
         });
+    // Every provider's footer model comes from main_session_model, so its
+    // change is signalled here for all of them (#535).
+    let model_moved = session_path.as_deref().and_then(|p| {
+        let meta = std::fs::metadata(p).ok()?;
+        spine
+            .main_model
+            .moved(p, meta.modified().ok()?, meta.len(), || {
+                main_session_model(app, p)
+            })
+    });
     spine.session_path = session_path;
     spine.agents = rows;
     drop(spine);
+    if let Some((from, to)) = &model_moved {
+        app.trace(
+            "subagents",
+            &format!("op=main-model from={from} to={to} source={source}"),
+        );
+    }
     if content_moved {
         emit_replayable_signal(app, "subagents-changed");
     }
@@ -55682,7 +55736,7 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
     if !evidence.is_empty() {
         delegated_settle_deferrals(app, evidence);
     }
-    if transitions.is_empty() && !session_changed {
+    if transitions.is_empty() && !session_changed && model_moved.is_none() {
         return false;
     }
     emit_replayable_signal(app, "subagent-state-changed");
@@ -55729,7 +55783,10 @@ fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod subagent_spine_tests {
-    use super::{st_spine_apply, st_spine_reason, ParentScan, SubagentState, WorkflowJournal};
+    use super::{
+        st_last_session_model, st_spine_apply, st_spine_reason, MainModel, ParentScan,
+        SubagentState, WorkflowJournal,
+    };
 
     const NOW: i64 = 10_000_000_000;
 
@@ -55744,6 +55801,40 @@ mod subagent_spine_tests {
             updated_at_ms: NOW - 1_000,
             ..Default::default()
         }
+    }
+
+    // #535: a model switch moves no subagent row, so it signals on its own.
+    #[test]
+    fn a_changed_main_model_signals_once() {
+        let path = std::env::temp_dir().join(format!("bram-main-model-{}", uuid::Uuid::new_v4()));
+        let other = std::path::Path::new("/other.jsonl");
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let rec = |m: &str| format!("{{\"message\":{{\"model\":\"{m}\"}}}}\n");
+        let mut held = MainModel::default();
+        let mut text = String::new();
+        let mut append = |held: &mut MainModel, model: &str| {
+            text.push_str(&rec(model));
+            std::fs::write(&path, &text).unwrap();
+            held.moved(&path, at, text.len() as u64, || {
+                st_last_session_model(&path)
+            })
+        };
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(append(&mut held, "opus"), pair("", "opus"));
+        assert_eq!(append(&mut held, "opus"), None);
+        assert_eq!(append(&mut held, "fable"), pair("opus", "fable"));
+        // Claude's API-error record names no real model.
+        assert_eq!(append(&mut held, "<synthetic>"), None);
+        assert_eq!(held.model, "fable");
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            held.moved(&path, at, len, || panic!("an unchanged file is not read")),
+            None
+        );
+        // Another session starts over, even on the same model.
+        assert_eq!(held.moved(other, at, 1, String::new), None);
+        assert_eq!(held.model, "");
+        let _ = std::fs::remove_file(&path);
     }
 
     // The wire shape /__agents served before the spine, plus the stamps.

@@ -7245,8 +7245,6 @@ fn pty_menu_same_identity_for_option_carry(new_menu: &PtyMenu, prev_menu: &PtyMe
         && new_menu.tool_call_signature == prev_menu.tool_call_signature
 }
 
-const PENDING_TOOL: &str = "<pending>";
-
 fn pty_tail_cell() -> &'static Mutex<Vec<u8>> {
     PTY_TAIL.get_or_init(|| Mutex::new(Vec::with_capacity(8192)))
 }
@@ -16916,16 +16914,14 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
         // title heartbeat stops.
         if detected.is_none() && codex_action_required_title {
             if let Some(prev) = prev_menu.as_ref() {
-                if prev.tool != PENDING_TOOL {
-                    if bram_trace_enabled() {
-                        append_bram_trace_line(
-                            app,
-                            "pty-menu",
-                            &format!("state=held tool={} reason=codex-action-title", prev.tool),
-                        );
-                    }
-                    detected = Some(prev.clone());
+                if bram_trace_enabled() {
+                    append_bram_trace_line(
+                        app,
+                        "pty-menu",
+                        &format!("state=held tool={} reason=codex-action-title", prev.tool),
+                    );
                 }
+                detected = Some(prev.clone());
             }
         }
 
@@ -16936,40 +16932,14 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
         // dismiss (user input, turn end, JSONL resolution). See
         // menu-pending-outcome-anchored.
 
-        // Don't downgrade a known menu to pending. If detection returned
-        // a pending menu but the previous cycle had a definitive tool
-        // name, this is just the rolling buffer drifting the header out
-        // of the captured `text` window — the on-screen menu hasn't
-        // changed. Carry the previous tool forward. Refs #77
-        // tighten-pty-menu-emit-cadence.
-        if let (Some(d), Some(p)) = (detected.as_mut(), prev_menu.as_ref()) {
-            if d.tool == PENDING_TOOL && p.tool != PENDING_TOOL {
-                d.tool = p.tool.clone();
-            }
-        }
-
-        // Symmetric: don't downgrade a known menu's options to a
-        // smaller parsed count for the same signed tool call. Same rolling-
-        // buffer drift cause as the tool-name carry-forward above —
-        // a later menu-detect cycle anchors on `❯1.` but the
-        // 200-byte `text` window no longer contains all option lines,
-        // so the parser returns []. Without this guard the
-        // iframe sees options=0, pendingMenu.options.length === 0
-        // evaluates true, and the panel falls back to the hardcoded
-        // 3-button HStack instead of the #169 dynamic vertical
-        // layout. Empirically observed on the 02:56:09Z Write menu
-        // test for #170. The #187 Codex shape showed the same class
-        // as options=3 followed by a degraded redraw with options=2.
+        // Don't downgrade a known menu's options to a smaller parsed
+        // count for the same signed tool call: the #187 Codex shape
+        // showed options=3 followed by a degraded redraw with options=2.
         // Different Bash commands have different signatures, so this
         // does not preserve stale options across a genuinely new menu.
         // Refs #170, #187.
         if let (Some(d), Some(p)) = (detected.as_mut(), prev_menu.as_ref()) {
-            let zero_option_downgrade_same_tool =
-                d.options.is_empty() && !p.options.is_empty() && d.tool == p.tool;
-            let nonzero_option_downgrade_same_signature = !d.options.is_empty()
-                && d.options.len() < p.options.len()
-                && pty_menu_same_identity_for_option_carry(d, p);
-            if zero_option_downgrade_same_tool || nonzero_option_downgrade_same_signature {
+            if d.options.len() < p.options.len() && pty_menu_same_identity_for_option_carry(d, p) {
                 if bram_trace_enabled() {
                     append_bram_trace_line(
                         app,
@@ -16988,12 +16958,8 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
 
         // Hold: grid/pattern loss no longer dismisses a live menu
         // (menu-pending-outcome-anchored). Arm on None-detection with a
-        // real prev menu; release when the menu is re-detected.
-        let hold_for_grid_loss = detected.is_none()
-            && prev_menu
-                .as_ref()
-                .map(|p| p.tool != PENDING_TOOL)
-                .unwrap_or(false);
+        // prev menu; release when the menu is re-detected.
+        let hold_for_grid_loss = detected.is_none() && prev_menu.is_some();
         // When re-detecting a menu while hold is armed, release and
         // record elapsed hold time for the trace.
         let mut held_released_ms: Option<u128> = None;
@@ -17006,12 +16972,8 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
         }
 
         let state_changed = prev_menu.as_ref() != detected.as_ref();
-        // First-cycle pending: store the state so the next detect cycle
-        // can see we've already waited one, but suppress the `shown`
-        // emit and trace until the tool name resolves. Refs #77.
-        let detected_is_pending = matches!(detected.as_ref(), Some(d) if d.tool == PENDING_TOOL);
         // Suppress change-emit during grid-loss hold: the menu is still live.
-        let should_emit_change = state_changed && !detected_is_pending && !hold_for_grid_loss;
+        let should_emit_change = state_changed && !hold_for_grid_loss;
 
         match (&prev_menu, &detected) {
             (None, Some(nm)) => eprintln!("[pty-menu] None -> Some(tool={})", nm.tool),
@@ -17031,7 +16993,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
             // Explicit user dismissals get their own trace from
             // pty_menu_clear with reason=user-input. The
             // (None, Some(prev)) arm is dead here: hold_for_grid_loss is
-            // always true when detected is None and prev.tool != PENDING,
+            // always true when detected is None and prev is Some,
             // so should_emit_change is always false for that case.
             match (&detected, &prev_menu) {
                 (Some(nm), _) => append_bram_trace_line(
@@ -17170,7 +17132,7 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                 // (200ms, 800ms) and emits an updated payload when the
                 // signature arrives. Refs #170.
                 if let Some(m) = menu.as_ref() {
-                    let needs_signature = m.tool != PENDING_TOOL && m.tool_call_signature.is_none();
+                    let needs_signature = m.tool_call_signature.is_none();
                     // Write produces a `Write(<path>)` signature via PTY-scrape,
                     // so the signature-missing branch above does not fire — but
                     // the markdown content lives only in JSONL `input.content`,
@@ -17271,15 +17233,10 @@ fn maybe_resolved_clear_held_menu<R: tauri::Runtime>(app: &AppHandle<R>) -> bool
         .map(|g| matches!(*g, Some(i) if i.elapsed() > std::time::Duration::from_secs(5)))
         .unwrap_or(false);
     if held_old_enough {
-        let held_menu_sig: Option<String> = pty_menu_cell().lock().ok().and_then(|menu| {
-            menu.as_ref().and_then(|m| {
-                if m.tool != PENDING_TOOL {
-                    m.tool_call_signature.clone()
-                } else {
-                    None
-                }
-            })
-        });
+        let held_menu_sig: Option<String> = pty_menu_cell()
+            .lock()
+            .ok()
+            .and_then(|menu| menu.as_ref().and_then(|m| m.tool_call_signature.clone()));
         if let Some(menu_sig) = held_menu_sig {
             let lookup = lookup_pending_tool_call(app);
             if let Some(ref lookup_sig) = lookup.signature {
@@ -17314,7 +17271,7 @@ fn try_signature_recheck_on_jsonl_change<R: tauri::Runtime>(app: &AppHandle<R>) 
     let needs_lookup = {
         if let Ok(menu) = pty_menu_cell().lock() {
             menu.as_ref()
-                .map(|m| m.tool != PENDING_TOOL && m.tool_call_signature.is_none())
+                .map(|m| m.tool_call_signature.is_none())
                 .unwrap_or(false)
         } else {
             false
@@ -17329,7 +17286,7 @@ fn try_signature_recheck_on_jsonl_change<R: tauri::Runtime>(app: &AppHandle<R>) 
             let mut updated_chars: usize = 0;
             if let Ok(mut menu) = pty_menu_cell().lock() {
                 if let Some(m) = menu.as_mut() {
-                    if m.tool != PENDING_TOOL && m.tool_call_signature.is_none() {
+                    if m.tool_call_signature.is_none() {
                         updated_tool = Some(m.tool.clone());
                         updated_chars = lookup
                             .signature
@@ -17909,71 +17866,6 @@ fn pty_menu_clear<R: tauri::Runtime>(app: &AppHandle<R>, input: &str) {
                 }
             }
         }
-        // Pending menus never emitted `state=shown` to subscribers
-        // (their tool name hadn't resolved yet). Don't emit the matching
-        // `state=dismissed` trace and don't add a re-detection
-        // suppression entry — there's no concrete tool name to suppress
-        // against, and the iframe was never told about the menu so it
-        // has nothing to clear. Refs #77 tighten-pty-menu-emit-cadence.
-        if tool == PENDING_TOOL {
-            eprintln!("[pty-menu] cleared by user input (pending menu — shown emit was deferred)");
-            let resolved = prompt_resolved(app, "answered", "pending-menu");
-            // instrument-menu-answer-latency (observe-only)
-            let disp_source = resolved.as_ref().map(|o| o.source).unwrap_or("none");
-            let shown_age_ms = resolved
-                .as_ref()
-                .map(|o| unix_now_ms() - o.shown_at_ms)
-                .unwrap_or(-1);
-            let resolved_id = resolved.and_then(|o| o.tool_use_id);
-            let pending_lookup = lookup_pending_tool_call(app);
-            let looked_id = pending_lookup.tool_use_id.clone();
-            if bram_trace_enabled() {
-                let now = unix_now_ms();
-                let last_sup = LAST_SUPERSEDE_MS.load(std::sync::atomic::Ordering::Relaxed);
-                let supersede_age_ms = if last_sup > 0 { now - last_sup } else { -1 };
-                let id_source = if resolved_id.is_some() {
-                    "resolved"
-                } else if looked_id.is_some() {
-                    "pending-call"
-                } else {
-                    "none"
-                };
-                append_bram_trace_line(
-                    app,
-                    "prompt-lifecycle",
-                    &format!(
-                        "op=answer-at-click tool=pending id_source={} call_present={} lookup_reason={} displayed_source={} shown_age_ms={} supersede_age_ms={}",
-                        id_source,
-                        pending_lookup.signature.is_some(),
-                        pending_lookup.reason,
-                        disp_source,
-                        shown_age_ms,
-                        supersede_age_ms,
-                    ),
-                );
-            }
-            if let Some(label) = chosen_label.as_deref() {
-                let id = resolved_id.or_else(|| looked_id.clone());
-                match id {
-                    Some(id) => record_menu_answer(app, &id, label, "click"),
-                    // Pending menus have no tool name; the stash binds by
-                    // signature alone (and misses, traced, without one).
-                    None => stash_pending_menu_answer(
-                        app,
-                        "",
-                        label,
-                        signature.as_deref(),
-                        "no-tool-use-id",
-                    ),
-                }
-            }
-            clear_grid_menu_sighting();
-            if clears_inflight {
-                clear_active_sentinel_with_reason(app, "pty-menu-pending-user-reject");
-                invalidate_worklist_authorization(app, "pty-menu-pending-user-reject");
-            }
-            return;
-        }
         eprintln!(
             "[pty-menu] cleared by user input (tool={}, fingerprint-suppressing for 10s)",
             tool
@@ -18210,19 +18102,7 @@ fn pty_menu_clear<R: tauri::Runtime>(app: &AppHandle<R>, input: &str) {
 // detect cycle.
 fn pty_menu_clear_for_outcome<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
     let cleared_tool: Option<String> = match pty_menu_cell().lock() {
-        Ok(mut menu) => {
-            let tool = menu.as_ref().and_then(|m| {
-                if m.tool != PENDING_TOOL {
-                    Some(m.tool.clone())
-                } else {
-                    None
-                }
-            });
-            if tool.is_some() {
-                *menu = None;
-            }
-            tool
-        }
+        Ok(mut menu) => menu.take().map(|m| m.tool),
         Err(_) => None,
     };
     if let Ok(mut held) = pty_menu_held_cell().lock() {

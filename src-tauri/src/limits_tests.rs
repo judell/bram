@@ -804,11 +804,6 @@ fn only_a_pane_sent_model_switch_skips_the_menu_reject() {
         sent,
         sent + 5_000
     ));
-    assert!(model_switch_skips_invalidation(
-        "pty-menu-pending-user-reject",
-        sent,
-        sent + 5_000
-    ));
     // No switch sent, a stale one, or a reason other than a menu close.
     assert!(!model_switch_skips_invalidation(
         "pty-menu-user-reject",

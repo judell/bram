@@ -9532,21 +9532,6 @@ window.__bramHistoryCommitUrl = function (group) {
   return "";
 };
 
-// issue-277 A2: the group-level twin of __bramHistoryCommitUrl for the
-// host's local SHA classification. "orphaned" means the recorded commit is
-// no longer an ancestor of HEAD (rebase rewrote it) and its forge link
-// would never heal — the detail header says so instead of linking.
-window.__bramHistoryCommitStatus = function (group) {
-  var phases = (group && group.phases) || [];
-  for (var i = phases.length - 1; i >= 0; i--) {
-    var phase = phases[i] || {};
-    var summary = (phase.summary || "").toLowerCase();
-    var st = typeof phase.commitStatus === "string" ? phase.commitStatus : "";
-    if (st && (summary.indexOf("committed") >= 0 || summary.indexOf("cleared") >= 0)) return st;
-  }
-  return "";
-};
-
 window.__bramHistoryItemFieldMarkdown = function (group, field) {
   var item = window.__bramHistoryCurrentItem(group);
   var value = item && typeof item[field] === "string" ? item[field].trim() : "";
@@ -17100,7 +17085,6 @@ window.__bramHistoryBlockRows = function (g, openPath, openPreview) {
     commitContextLabel: g.commitContextLabel,
     detailsRestoredLabel: g.detailsRestoredLabel,
     commitUrl: commitUrl,
-    commitStatus: window.__bramHistoryCommitStatus(g) || "",
   }];
   if (before) rows.push({ id: "before", kind: "before", body: before });
   if (after) rows.push({ id: "after", kind: "after", body: after });

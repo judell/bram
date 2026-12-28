@@ -45862,7 +45862,7 @@ static HISTORY_LAST_MAXMTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::
 /// `COMMIT_DIFF_SCHEMA` above, and the same remedy.
 ///
 /// **Bump this whenever `WorklistHistoryGroup`'s serialized shape changes.**
-const HISTORY_GROUP_SCHEMA: i64 = 1;
+const HISTORY_GROUP_SCHEMA: i64 = 2;
 
 fn run_history_index_pass<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -45897,8 +45897,8 @@ fn run_history_index_pass<R: tauri::Runtime>(
     // Index one row per item-id GROUP (matching the History tab) instead of one
     // per snapshot file — so each row's source is a single clean id, not a
     // per-snapshot comma-list, and the expander's title-lookup resolves for
-    // multi-item snapshots too. resolve_commit_urls=false skips gh.
-    let groups = recent_worklist_history_groups(app, usize::MAX, false);
+    // multi-item snapshots too.
+    let groups = recent_worklist_history_groups(app);
     let seen = groups.len();
     let (mut indexed, mut skipped) = (0usize, 0usize);
     let mut redacted = 0usize;
@@ -45934,10 +45934,6 @@ fn run_history_index_pass<R: tauri::Runtime>(
             }
             if !p.body.is_empty() {
                 content.push_str(&p.body);
-                content.push('\n');
-            }
-            if !p.full_changelog.is_empty() {
-                content.push_str(&p.full_changelog);
                 content.push('\n');
             }
         }
@@ -76243,7 +76239,6 @@ static LAST_WORKLIST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 static LAST_WORKLIST_EFFECTIVE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 const HISTORY_DIFF_MAX_LINES: usize = 80;
 const HISTORY_DIFF_MAX_BYTES: usize = 4 * 1024;
-const WORKLIST_HISTORY_DEFAULT_LIMIT: usize = 120;
 
 fn last_worklist_cell() -> &'static Mutex<Option<String>> {
     LAST_WORKLIST.get_or_init(|| Mutex::new(None))
@@ -99885,11 +99880,6 @@ fn generate_worklist_changelog<R: tauri::Runtime>(
     emit_removed_section(&mut out, "Items cleared", &cleared, None);
     emit_removed_section(&mut out, "Items dropped", &dropped, None);
 
-    // Trailing-newline padding kept from the legacy bottom of the function.
-    {
-        out.push('\n');
-    }
-
     Some(out)
 }
 
@@ -100129,17 +100119,8 @@ struct WorklistHistoryPhase {
     iso: String,
     kind: String,
     summary: String,
-    summary_label: String,
-    full_changelog: String,
-    changelog: String,
     diff: String,
     commit_url: String,
-    // issue-277 A2: local classification of the recorded SHA. "" = no
-    // commit or not checked; "ok" = ancestor of HEAD; "orphaned" = the
-    // commit no longer exists in this history (a rebase rewrote it, or
-    // the hash never resolved) — its forge link will never heal, unlike
-    // an unpushed commit's, which 404s only until the next push.
-    commit_status: String,
     // Markdown body for kind:"feedback" phases (the user's iterate note,
     // woven in chronologically). Empty for transition/snapshot phases.
     body: String,
@@ -100153,7 +100134,6 @@ struct WorklistHistoryGroup {
     ids: Vec<String>,
     phases: Vec<WorklistHistoryPhase>,
     latest_ts: i64,
-    latest_iso: String,
     phase_count: usize,
     subtitle: String,
     kind: String,
@@ -100235,72 +100215,6 @@ fn worklist_history_commit_url(changelog: &str) -> String {
         .unwrap_or_default()
 }
 
-fn parse_github_commit_url(url: &str) -> Option<(String, String)> {
-    let rest = url
-        .trim()
-        .trim_end_matches('/')
-        .strip_prefix("https://github.com/")?;
-    let parts: Vec<&str> = rest.split('/').collect();
-    if parts.len() != 4 || parts[2] != "commit" {
-        return None;
-    }
-    let repo_slug = format!("{}/{}", parts[0], parts[1]);
-    let sha = parts[3];
-    if repo_slug == "/" || sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
-        return None;
-    }
-    Some((repo_slug, sha.to_string()))
-}
-
-fn visible_worklist_history_commit_url<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    raw_url: &str,
-    repo_slug: Option<&str>,
-) -> String {
-    let Some((url_repo_slug, sha)) = parse_github_commit_url(raw_url) else {
-        return String::new();
-    };
-    if let Some(expected) = repo_slug {
-        if expected != url_repo_slug {
-            return String::new();
-        }
-    }
-    match gh_commit_visible(app, &url_repo_slug, &sha) {
-        Ok(true) => raw_url.trim().to_string(),
-        Ok(false) => String::new(),
-        Err(e) => {
-            eprintln!(
-                "[worklist-history] commit visibility check failed for {}: {}",
-                sha, e
-            );
-            String::new()
-        }
-    }
-}
-
-// issue-277 A2: classify the recorded SHA against the local repository.
-// Local and instant (one git spawn), unlike the gh visibility probe, and it
-// answers a different question: visibility says "is it on origin yet",
-// ancestry says "can it EVER be" — a rebase-orphaned SHA fails ancestry
-// forever while an unpushed one passes and heals on push.
-fn worklist_history_commit_status<R: tauri::Runtime>(app: &AppHandle<R>, raw_url: &str) -> String {
-    let Some((_slug, sha)) = parse_github_commit_url(raw_url) else {
-        return String::new();
-    };
-    let Some(root) = project_root(Some(app)) else {
-        return String::new();
-    };
-    match hidden_command("git")
-        .current_dir(&root)
-        .args(["merge-base", "--is-ancestor", &sha, "HEAD"])
-        .status()
-    {
-        Ok(st) if st.success() => String::from("ok"),
-        Ok(_) => String::from("orphaned"),
-        Err(_) => String::new(),
-    }
-}
-
 fn worklist_history_changelog_items(
     changelog: &str,
     doc: &serde_json::Value,
@@ -100322,33 +100236,11 @@ fn worklist_history_changelog_items(
         }
         let rest = &line[3..];
         if let Some(end) = rest.find('`') {
-            let after = &rest[end + 1..];
-            let looks_like_item = after.starts_with(" (was ")
-                || after.starts_with(" (proposed")
-                || after.starts_with(" (applied")
-                || after.starts_with(" (committed")
-                || after.starts_with(" (dropped")
-                || after.starts_with(" (feedback")
-                || after.starts_with(": proposed")
-                || after.starts_with(": applied")
-                || after.starts_with(": committed")
-                || after.starts_with(": dropped");
-            if looks_like_item {
-                let id = rest[..end].to_string();
-                let kind = if !section_kind.is_empty() {
-                    section_kind.clone()
-                } else if after.contains("committed") {
-                    String::from("committed")
-                } else if after.contains("applied") {
-                    String::from("applied")
-                } else if after.contains("dropped") {
-                    String::from("dropped")
-                } else if after.contains("proposed") {
-                    String::from("proposed")
-                } else {
-                    String::from("changed")
-                };
-                items.push(WorklistHistoryChangelogItem { id, kind });
+            if !section_kind.is_empty() {
+                items.push(WorklistHistoryChangelogItem {
+                    id: rest[..end].to_string(),
+                    kind: section_kind.clone(),
+                });
             }
         }
     }
@@ -102430,8 +102322,6 @@ fn feedback_history_by_item<R: tauri::Runtime>(
 
 fn recent_worklist_history_groups<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    limit: usize,
-    resolve_commit_urls: bool,
 ) -> Vec<WorklistHistoryGroup> {
     let Some(dir) = worklist_history_dir(app) else {
         return Vec::new();
@@ -102449,23 +102339,11 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
             }
         }
     }
-    let fast_limited = limit > 0 && limit < WORKLIST_HISTORY_DEFAULT_LIMIT;
-    // Per-group commit-visibility checks shell out to `gh api` (one network
-    // round-trip each), so skip them on the fast-limited first page AND
-    // whenever the caller opts out (search, where ~120 gh calls per keystroke
-    // cost ~28s and the result cards/modal don't need a visibility-verified
-    // URL — the raw URL still links).
-    let skip_commit_resolution = fast_limited || !resolve_commit_urls;
     json_files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut groups: Vec<WorklistHistoryGroup> = Vec::new();
     let mut by_id: HashMap<String, usize> = HashMap::new();
     let mut last_state: HashMap<String, serde_json::Value> = HashMap::new();
-    let repo_slug = if skip_commit_resolution {
-        None
-    } else {
-        repo_owner_name(app)
-    };
 
     for (ts, json_path) in json_files {
         let raw = std::fs::read_to_string(&json_path).unwrap_or_default();
@@ -102473,21 +102351,7 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
         let md_path = json_path.with_extension("md");
         let changelog = std::fs::read_to_string(&md_path).unwrap_or_default();
         let summary = worklist_history_summary(&changelog);
-        let raw_commit_url = worklist_history_commit_url(&changelog);
-        let commit_status = if skip_commit_resolution {
-            String::new()
-        } else {
-            worklist_history_commit_status(app, &raw_commit_url)
-        };
-        let commit_url = if skip_commit_resolution {
-            raw_commit_url.trim().to_string()
-        } else if commit_status == "orphaned" {
-            // A dead link is worse than no link; the pane renders the
-            // orphaned note from commit_status instead.
-            String::new()
-        } else {
-            visible_worklist_history_commit_url(app, &raw_commit_url, repo_slug.as_deref())
-        };
+        let commit_url = worklist_history_commit_url(&changelog);
         let changelog_items = worklist_history_changelog_items(&changelog, &doc);
         let ids: Vec<String> = changelog_items.iter().map(|item| item.id.clone()).collect();
         let iso = format_iso_utc(ts);
@@ -102517,16 +102381,8 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
                     iso: iso.clone(),
                     kind: changelog_item.kind.clone(),
                     summary: summary.clone(),
-                    summary_label: format!(
-                        "{} · {}",
-                        iso.chars().take(16).collect::<String>(),
-                        summary
-                    ),
-                    full_changelog: String::new(),
-                    changelog: String::new(),
                     diff: cap_history_diff(&diff),
                     commit_url: commit_url.clone(),
-                    commit_status: commit_status.clone(),
                     body: String::new(),
                 };
                 let group_idx = match by_id.get(&id).copied() {
@@ -102540,7 +102396,6 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
                             ids: vec![id.clone()],
                             phases: Vec::new(),
                             latest_ts: 0,
-                            latest_iso: String::new(),
                             phase_count: 0,
                             subtitle: String::new(),
                             kind: String::from("item"),
@@ -102566,7 +102421,6 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
                     group.phases.push(phase);
                     if group.latest_ts == 0 || ts > group.latest_ts {
                         group.latest_ts = ts;
-                        group.latest_iso = iso.clone();
                         group.current_item = display_item;
                         group.prose_phase_summary = summary.clone();
                         group.details_restored_label = restored_label;
@@ -102593,16 +102447,8 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
                 iso: iso.clone(),
                 kind: String::from("snapshot"),
                 summary: summary.clone(),
-                summary_label: format!(
-                    "{} · {}",
-                    iso.chars().take(16).collect::<String>(),
-                    summary
-                ),
-                full_changelog: String::new(),
-                changelog: String::new(),
                 diff: String::from("No single item diff is available for this snapshot."),
                 commit_url,
-                commit_status,
                 body: String::new(),
             };
             groups.push(WorklistHistoryGroup {
@@ -102615,7 +102461,6 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
                 ids,
                 phases: vec![phase],
                 latest_ts: ts,
-                latest_iso: iso,
                 phase_count: 0,
                 subtitle: String::new(),
                 kind: String::from("snapshot"),
@@ -102648,12 +102493,8 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
                 iso: iso.clone(),
                 kind: String::from("feedback"),
                 summary: String::from("feedback"),
-                summary_label: format!("{} · feedback", iso.chars().take(16).collect::<String>()),
-                full_changelog: String::new(),
-                changelog: String::new(),
                 diff: String::new(),
                 commit_url: String::new(),
-                commit_status: String::new(),
                 body: body.clone(),
             });
         }
@@ -102676,11 +102517,10 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
             .map(|p| p.commit_url.trim().to_string())
             .unwrap_or_default();
         // history-file-links-local-at-commit: the client needs the SHA, not
-        // per-file forge URLs. `626e73d` emitted blob URLs, but the route the
-        // History tab uses skips the commit-visibility check for cost
-        // (`skip_commit_resolution`), so those links 404 for every unpushed
-        // commit -- most of a working session. Files now open locally via
-        // `git show <sha>:<path>`, which is correct unpushed, offline, and on
+        // per-file forge URLs. `626e73d` emitted blob URLs, but nothing here
+        // checks that a commit is on the forge (a network call per group), so
+        // those links 404 for every unpushed commit -- most of a working session.
+        // Files now open locally via `git show <sha>:<path>`, which is correct unpushed, offline, and on
         // private repos; the Commit row remains the one forge destination.
         if !committed_url.is_empty() {
             if let Some((_base, sha)) = adapter.parse_commit_url(&committed_url) {
@@ -102689,7 +102529,6 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
         }
         if let Some(phase) = group.phases.last() {
             group.latest_ts = phase.ts;
-            group.latest_iso = phase.iso.clone();
         }
         if group.phase_count > 1 {
             let first = group
@@ -102712,18 +102551,14 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
         }
     }
     groups.sort_by(|a, b| b.latest_ts.cmp(&a.latest_ts));
-    if limit > 0 && groups.len() > limit {
-        groups.truncate(limit);
-    }
     groups
 }
 
 #[cfg(test)]
 mod worklist_history_tests {
     use super::{
-        history_compact_range, parse_github_commit_url, resolve_worklist_doc_drafts,
-        worklist_history_changelog_items, worklist_history_commit_url, worklist_history_item_diff,
-        worklist_history_restored_label,
+        history_compact_range, resolve_worklist_doc_drafts, worklist_history_changelog_items,
+        worklist_history_commit_url, worklist_history_item_diff, worklist_history_restored_label,
     };
     use serde_json::json;
 
@@ -102761,26 +102596,6 @@ mod worklist_history_tests {
         assert_eq!(
             worklist_history_commit_url(changelog),
             "https://github.com/judell/bram/commit/abc123"
-        );
-    }
-
-    #[test]
-    fn github_commit_url_parser_requires_commit_url_shape() {
-        assert_eq!(
-            parse_github_commit_url("https://github.com/judell/bram/commit/abc123"),
-            Some(("judell/bram".to_string(), "abc123".to_string()))
-        );
-        assert_eq!(
-            parse_github_commit_url("https://github.com/judell/bram/pull/1"),
-            None
-        );
-        assert_eq!(
-            parse_github_commit_url("https://example.com/judell/bram/commit/abc123"),
-            None
-        );
-        assert_eq!(
-            parse_github_commit_url("https://github.com/judell/bram/commit/not-a-sha"),
-            None
         );
     }
 
@@ -103245,7 +103060,7 @@ fn route_request<R: tauri::Runtime>(
 
     // Reverse-chron worklist-history browse for the History tab, served from the
     // FTS index (indexed ORDER BY date). The file-scanning
-    // /__worklist-history/list is O(files) and hit 131s at limit 200; this is a
+    // /__worklist-history/list was O(files) and hit 131s at limit 200; this is a
     // cheap indexed read at any depth. Each row carries its full group in
     // `extra`, so the expander needs no re-fetch. Freshness lags the live file
     // by up to one indexer pass — fine for a browse.
@@ -105917,22 +105732,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "text/plain; charset=utf-8", diff.into_bytes());
     }
 
-    // /__worklist-history/list — reverse-chronological list of snapshots
-    // grouped by logical worklist item, with per-phase item-state diffs.
-    if path == "__worklist-history/list" {
-        let mut limit = WORKLIST_HISTORY_DEFAULT_LIMIT;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("limit=") {
-                limit = percent_decode(v)
-                    .parse::<usize>()
-                    .unwrap_or(WORKLIST_HISTORY_DEFAULT_LIMIT);
-            }
-        }
-        let entries = recent_worklist_history_groups(app, limit, true);
-        let body = serde_json::to_vec(&entries).unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
-    }
-
     // /__worklist-history/changelog?ts=<unix_ms> — raw .md body
     if path == "__worklist-history/changelog" {
         let mut ts = String::new();
@@ -106004,32 +105803,6 @@ fn route_request<R: tauri::Runtime>(
         };
         let body = serde_json::to_vec(&worklist_board_at(app, ts)).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
-    }
-
-    // /__worklist-history/snapshot?ts=<unix_ms> — raw .json snapshot
-    if path == "__worklist-history/snapshot" {
-        let mut ts = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("ts=") {
-                ts = percent_decode(v);
-                break;
-            }
-        }
-        // L2 (docs/security.md): `ts` is a caller string joined into a
-        // filename — percent-decoded, so `..%2F` walked out of the history
-        // dir and read any `.json` on disk. A snapshot stamp is unix
-        // milliseconds; digits are the whole legitimate alphabet.
-        if ts.is_empty() || !ts.bytes().all(|b| b.is_ascii_digit()) {
-            return (400, "text/plain; charset=utf-8", b"bad ts".to_vec());
-        }
-        let Some(dir) = worklist_history_dir(app) else {
-            return (404, "text/plain; charset=utf-8", Vec::new());
-        };
-        let p = dir.join(format!("{}.json", ts));
-        return match std::fs::read(&p) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(_) => (404, "text/plain; charset=utf-8", Vec::new()),
-        };
     }
 
     // judell/bram#469: `/__bram/<rel>` serves Bram's state folder.
@@ -129658,9 +129431,8 @@ pub fn run() {
                 // Debounce worklist-changed emits: notify-rs produces ~6
                 // events per atomic rename + modify of worklist.json
                 // (and worklist-history snapshots), and the iframe's
-                // worklist-changed listener triggers /__worklist and
-                // /__worklist-history/list refetches per event. A 200ms
-                // debounce coalesces the cascade into one emit per
+                // worklist-changed listener refetches /__worklist per
+                // event. A 200ms debounce coalesces the cascade into one emit per
                 // logical change. Refs #85.
                 let worklist_debounce = Duration::from_millis(200);
                 let mut pending_worklist_since: Option<Instant> = None;

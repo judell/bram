@@ -120,8 +120,6 @@ editing it.
   API** (`glab api /todos`), an unbuilt follow-up — the adapter gains a
   read-only `notifications`/`todos` capability with the GitHub arm first.
 - No search-hit highlighting on GitLab.
-- Worklist-history commit-URL resolution (`parse_github_commit_url`)
-  remains GitHub-shaped; GitLab history rows show the raw URL.
 - **Out of scope by design**: the release/install/update pipeline
   (GitHub Actions workflow, release bodies, install scripts, the
   `/__app-info` update check). Those concern where *Bram itself* is

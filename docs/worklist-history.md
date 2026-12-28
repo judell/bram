@@ -104,12 +104,7 @@ The right-pane loopback server (`lib.rs::route_request`) exposes:
 | Route | Returns |
 |-------|---------|
 | `/__worklist` | `worklist.json` augmented with a `diff` field on each `applied` item (the `git diff -- <file>` output) |
-| `/__worklist-history/list` | reverse-chronological item groups with compact subtitles, phase diffs, latest frozen item prose, and fate/provenance fields for the History card |
 | `/__worklist-history/changelog?ts=<ms>` | raw `.md` body for one snapshot |
-| `/__worklist-history/snapshot?ts=<ms>` | raw `.json` body for one snapshot |
-
-The list endpoint embeds the changelog text directly, so the UI
-doesn't need a second fetch per row.
 
 ## Changelog format
 
@@ -134,7 +129,7 @@ keep this honest end-to-end:
 ## UI
 
 `app/tools/components/History.xmlui` reads
-`/__worklist-history/list` and renders item cards. Each card is meant
+`/__history-index` and renders item cards. Each card is meant
 to tell the story without opening a raw diff: latest prose preview,
 whether the prose came from the proposal or apply phase, current fate
 (active, committed, or dropped), and a compact date range for grouped

@@ -46266,7 +46266,8 @@ fn handle_safekeeping_copy<R: tauri::Runtime>(
 fn uninstall_outside_records<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     out.extend(worklist_state_db_path(app));
-    out.extend(pending_advance_state_path(app).ok());
+    // Older builds cached pending Worklist advances here.
+    out.extend(project_cache_path(app, "worklist-advance-pending", ".json").ok());
     out.extend(last_active_session_path(app).ok());
     out.extend(active_agent_hint_path(app).ok());
     if let Ok(cache) = app.path().app_cache_dir() {
@@ -56617,9 +56618,7 @@ const SEND_LEDGER_CAP: usize = 50;
 // generous while the ledger soaked and false-strand risk was uncharacterized
 // (issue #372 ask 1's self-scheduled sweep, a040828, is what made this
 // soak observable at all). That characterization now exists (#372 ask 3):
-// `scripts/notification-boundary-census.py` is the precedent for deriving a
-// constant like this from the rotated trace archives rather than guessing,
-// and this bound was derived the same way.
+// the bound comes from the rotated trace archives.
 //
 // 341 `settled_after_ms` measurements were pulled from
 // `resources/bram-traces/bram-trace-*.log.gz` over 2026-08-29..2026-09-14,
@@ -57220,11 +57219,9 @@ fn send_ledger_payload_in_tail_detail(preview: &str, sent: &str) -> (bool, &'sta
 // route handler so it is a pure, unit-testable function. `payloadInTail` /
 // `payloadInTailBasis` are computed live on every call rather than only at
 // strand-verdict time — this is observation only, it does not touch strand
-// logic — and it is what makes the predicate samplable over time from
-// outside: scripts/send-ledger-settle-probe.py polls this route to measure
-// how long after injection the predicate first flips true, a question the
-// rotated trace archives can never answer (they only ever recorded this
-// value at the 60s/120s verdict, never at T+200ms).
+// logic. Polling this route can reveal how soon after injection the
+// predicate first becomes true. Archived traces only recorded its value
+// at the 60s/120s verdict.
 fn send_ledger_entry_to_json(e: &SendLedgerEntry) -> serde_json::Value {
     let (payload_in_tail, payload_in_tail_basis) =
         send_ledger_payload_in_tail_detail(&e.preview, &e.payload);
@@ -70979,7 +70976,7 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned("bram-port.lock", File),
         // Written by scripts/build.sh, in the source repo only.
         owned("build-log.jsonl", File),
-        // Written by scripts/codex-permission-capture.py.
+        // Legacy output of the retired Codex permission capture script.
         owned("codex-permission-hook-capture.jsonl", File),
         // Startup forensics dumps; nothing writes them today.
         owned("startup-traces", Dir),
@@ -90576,127 +90573,6 @@ fn write_worklist_authorization_record<R: tauri::Runtime>(
     Ok(record)
 }
 
-// Write `begunAtMs` onto each named item in worklist.json, once. Never
-// cleared while the item lives; pruned with it. Existing stamps are left
-// alone -- the first approval is when work began, and a later re-approval
-// (an iterate, a second gate) must not move the timestamp.
-// reconcile-dropped-advance, phase 1 (observe only).
-//
-// Applying an approved item is two agent-driven steps -- edit the files, then
-// `mutate op:"advance"` -- and nothing reconciles them. If the turn ends
-// between, the item sits `proposed` with its work on disk indefinitely: no
-// detector notices, nothing ages out or retries, and the only signal is a
-// person reading a row and thinking the button looks wrong. That happened at
-// least three times on 2026-08-22, twice from mid-apply interrupts and once
-// from an agent that resumed and dropped the outstanding advance.
-//
-// The state is cheap to recognise -- `proposed`, begun, and carrying changes --
-// but "mid-apply right now" and "abandoned" are the SAME observation in a
-// single sample. They differ only in what happens next, which is why this
-// ships as an observer rather than a fix. `op=pending` is rate-limited per
-// item and carries the discriminators; `op=cleared` fires when an item leaves
-// the state, so the soak is a grep rather than an inference:
-//
-//   short age + live claim + recent change   -> mid-apply, expect a clear
-//   long age + no claim + stale change       -> a dropped advance
-//
-// Graduation (from the item's draft, falsifiable against the soak): every fire
-// that is genuinely mid-apply resolves within one turn, and fires that persist
-// past a turn boundary correspond to a real dropped advance. Phase 2 -- surface
-// or reconcile -- is deliberately undecided until that data exists, because
-// auto-advancing work that is merely INCOMPLETE would assert a completeness
-// nobody checked.
-//
-// The map is persisted to the app cache dir and hydrated on first use, so a
-// restart does not break the pairing: an item advanced while Bram was down
-// still emits `op=cleared` on the next observation, and `pending_ms` keeps
-// counting from the original sighting. Entries that outlived a process carry
-// `carried=true` on both ops, because their `pending_ms` includes downtime and
-// the "resolved within one turn" reading does not apply to them as written.
-#[derive(Clone, Copy)]
-struct PendingAdvanceEntry {
-    first_seen_ms: i64,
-    last_emit_ms: i64,
-    // True when this entry was loaded from a previous process. Its
-    // `pending_ms` then spans downtime, so the soak's "resolved within one
-    // turn" reading does not apply to it unmodified.
-    carried: bool,
-}
-
-fn pending_advance_state_cell(
-) -> &'static Mutex<std::collections::HashMap<String, PendingAdvanceEntry>> {
-    // id -> PendingAdvanceEntry
-    static CELL: OnceLock<Mutex<std::collections::HashMap<String, PendingAdvanceEntry>>> =
-        OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-fn pending_advance_state_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    project_cache_path(app, "worklist-advance-pending", ".json")
-}
-
-fn load_pending_advance_state<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> std::collections::HashMap<String, PendingAdvanceEntry> {
-    let mut out = std::collections::HashMap::new();
-    let Ok(path) = pending_advance_state_path(app) else {
-        return out;
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return out;
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return out;
-    };
-    let Some(map) = doc.as_object() else {
-        return out;
-    };
-    for (id, rec) in map {
-        let first_seen_ms = rec.get("firstSeenMs").and_then(|v| v.as_i64()).unwrap_or(0);
-        if first_seen_ms <= 0 {
-            continue;
-        }
-        out.insert(
-            id.clone(),
-            PendingAdvanceEntry {
-                first_seen_ms,
-                last_emit_ms: rec.get("lastEmitMs").and_then(|v| v.as_i64()).unwrap_or(0),
-                carried: true,
-            },
-        );
-    }
-    out
-}
-
-fn save_pending_advance_state<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    tracked: &std::collections::HashMap<String, PendingAdvanceEntry>,
-) {
-    let Ok(path) = pending_advance_state_path(app) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let mut doc = serde_json::Map::new();
-    for (id, entry) in tracked {
-        doc.insert(
-            id.clone(),
-            serde_json::json!({
-                "firstSeenMs": entry.first_seen_ms,
-                "lastEmitMs": entry.last_emit_ms,
-            }),
-        );
-    }
-    if let Ok(text) = serde_json::to_string(&serde_json::Value::Object(doc)) {
-        let _ = std::fs::write(&path, text);
-    }
-}
-
-const PENDING_ADVANCE_EMIT_INTERVAL_MS: i64 = 60_000;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalFileGithubLink {
     github_url: String,
@@ -91179,130 +91055,10 @@ fn local_file_preview_in_dir(
     })
 }
 
-fn observe_pending_advances<R: tauri::Runtime>(app: &AppHandle<R>, doc: &serde_json::Value) {
-    if !bram_trace_enabled() {
-        return;
-    }
-    let now_ms = unix_now_ms();
-    let claimed: std::collections::HashSet<String> = inflight_claim_ids_and_claimed_at(app)
-        .map(|(ids, _)| ids.into_iter().collect())
-        .unwrap_or_default();
-
-    let mut in_state: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Some(items) = doc.get("items").and_then(|v| v.as_array()) {
-        for item in items {
-            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if worklist_item_status(item) != "proposed" {
-                continue;
-            }
-            // Durable begun (1b74dc3). Before that stamp this check would have
-            // keyed on a displaceable authorization and silently stopped
-            // noticing as soon as another item was approved.
-            let Some(begun_at_ms) = item.get("begunAtMs").and_then(|v| v.as_i64()) else {
-                continue;
-            };
-            let summary = item.get("changeSummary");
-            let changed = summary
-                .and_then(|s| s.get("changed"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if changed <= 0 {
-                continue;
-            }
-            let total = summary
-                .and_then(|s| s.get("total"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let last_change_ms = summary
-                .and_then(|s| s.get("lastChangeMs"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let last_change_ago = if last_change_ms > 0 {
-                now_ms - last_change_ms
-            } else {
-                -1
-            };
-            in_state.insert(
-                id.to_string(),
-                format!(
-                    "age_ms={} claim={} files_changed={} files_total={} last_change_ago_ms={}",
-                    now_ms - begun_at_ms,
-                    if claimed.contains(id) { "live" } else { "none" },
-                    changed,
-                    total,
-                    last_change_ago
-                ),
-            );
-        }
-    }
-
-    let Ok(mut tracked) = pending_advance_state_cell().lock() else {
-        return;
-    };
-    // Hydrate once per process. Without this a restart between an `op=pending`
-    // emit and the advance drops the `op=cleared` half -- and "fired pending,
-    // never cleared" is exactly the dropped-advance signature, so every
-    // relaunch mid-apply would mint a permanent false positive in the log.
-    static HYDRATED: OnceLock<()> = OnceLock::new();
-    if HYDRATED.set(()).is_ok() {
-        for (id, entry) in load_pending_advance_state(app) {
-            tracked.entry(id).or_insert(entry);
-        }
-    }
-    let mut dirty = false;
-    // Left the state: advanced, pruned, or its changes went away.
-    let gone: Vec<String> = tracked
-        .keys()
-        .filter(|id| !in_state.contains_key(*id))
-        .cloned()
-        .collect();
-    for id in gone {
-        if let Some(entry) = tracked.remove(&id) {
-            dirty = true;
-            append_bram_trace_line(
-                app,
-                "worklist-advance",
-                &format!(
-                    "op=cleared item={} pending_ms={} carried={}",
-                    id,
-                    now_ms - entry.first_seen_ms,
-                    entry.carried
-                ),
-            );
-        }
-    }
-    for (id, fields) in in_state {
-        let entry = tracked.entry(id.clone()).or_insert_with(|| {
-            dirty = true;
-            PendingAdvanceEntry {
-                first_seen_ms: now_ms,
-                last_emit_ms: 0,
-                carried: false,
-            }
-        });
-        if now_ms - entry.last_emit_ms < PENDING_ADVANCE_EMIT_INTERVAL_MS {
-            continue;
-        }
-        entry.last_emit_ms = now_ms;
-        dirty = true;
-        let pending_ms = now_ms - entry.first_seen_ms;
-        let carried = entry.carried;
-        append_bram_trace_line(
-            app,
-            "worklist-advance",
-            &format!(
-                "op=pending item={} pending_ms={} carried={} {}",
-                id, pending_ms, carried, fields
-            ),
-        );
-    }
-    if dirty {
-        save_pending_advance_state(app, &tracked);
-    }
-}
-
+// Write `begunAtMs` onto each named item in worklist.json, once. Never
+// cleared while the item lives; pruned with it. Existing stamps are left
+// alone -- the first approval is when work began, and a later re-approval
+// (an iterate, a second gate) must not move the timestamp.
 fn stamp_worklist_items_begun<R: tauri::Runtime>(app: &AppHandle<R>, ids: &[String]) {
     if ids.is_empty() {
         return;
@@ -97884,7 +97640,6 @@ fn route_request<R: tauri::Runtime>(
                 serde_json::Value::Array(claimed_ids),
             );
         }
-        observe_pending_advances(app, &doc);
         observe_state_mirror_divergence(app, &doc);
         // issue-413: the agent's recommended next steps, while they still
         // apply to this board.

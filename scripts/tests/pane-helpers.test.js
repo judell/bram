@@ -130,6 +130,16 @@ test("a pending delete or rename reads the same for every agent", () => {
   }
 });
 
+test("Release asks first while a subagent runs, whoever named the hold", () => {
+  const { w } = withHost();
+  const asks = (agentId, agents) =>
+    w.__bramDelegatedReleaseClick({ delegated: [{ agentId, ids: ["item"] }] }, ["item"], { agents });
+  same(asks("child1", [{ agentId: "child1", state: "running" }]), ["child1"]); // Claude, OpenCode
+  same(asks("child1", [{ agentId: "other", state: "running" }]), []);
+  same(asks("dispatch-1", [{ agentId: "rollout-9", state: "running" }]), ["dispatch-1"]); // Codex, Antigravity
+  same(asks("dispatch-1", [{ agentId: "rollout-9", state: "finished" }]), []);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

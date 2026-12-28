@@ -5054,13 +5054,17 @@ window.__bramDelegatedRelease = function (claim, sel) {
 // selection's bindings that the roster (/__agents) reports as running. An
 // agent the roster doesn't list, or lists as waiting or finished, isn't
 // counted: that is the stop-never-arrived case Release exists for.
+// Codex and Antigravity holds are named by the host's assignment id
+// ("dispatch-…"), which no roster row carries, so for those any running
+// subagent counts: it may be the one writing.
 window.__bramDelegatedRunningIds = function (claim, sel, roster) {
   var agents = (roster && roster.agents) || [];
   var out = [];
   window.__bramDelegatedBindingsFor(claim, sel).forEach(function (b) {
+    var assignment = String(b.agentId).indexOf("dispatch-") === 0;
     for (var i = 0; i < agents.length; i++) {
       var a = agents[i];
-      if (a && a.agentId === b.agentId && __bramAgentState(a) === "running" &&
+      if (a && (assignment || a.agentId === b.agentId) && __bramAgentState(a) === "running" &&
           out.indexOf(b.agentId) === -1) {
         out.push(b.agentId);
       }

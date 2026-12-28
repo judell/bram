@@ -20869,7 +20869,7 @@ window.__bramTipsRegistry = [
     url: 'https://blog.jonudell.net/2026/07/16/talking-to-claude-code-and-codex/',
     text: 'Tip: Use voice input to converse more easily with agents.' },
   { id: 'agent-switch', priority: 90,
-    text: "Tip: Switch agents to have Claude Code review Codex's work, or vice versa." },
+    text: "Tip: Switch agents to have one review another's work." },
   { id: 'worklist-scope-issue', priority: 100,
     text: "Tip: If a Worklist item's scope gets out of hand, tell the agent to file an issue, then drop the item. You can resurrect it later from the issue and Worklist history." },
   { id: 'paste-screenshot', priority: 110,

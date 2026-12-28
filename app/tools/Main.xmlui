@@ -695,7 +695,7 @@
     <!-- Transcript first: it is home (Jon, 2026-11-22). -->
     <NavLink label="Transcript" to="/transcript" tooltip="The current agent session, turn by turn" />
     <NavLink label="Worklist" to="/worklist2" tooltip="Proposed and in-progress changes: start, commit or drop them" />
-    <NavLink label="Sessions" to="/sessions" tooltip="Every Claude and Codex session in this project: switch, rename, pair" />
+    <NavLink label="Sessions" to="/sessions" tooltip="Every agent session in this project: switch, rename, pair" />
     <NavLink label="Issues" to="/issues" tooltip="This repo&apos;s open issues" />
     <NavLink label="Commits" to="/commits" tooltip="Recent commits, and pushing them" />
     <NavLink label="Queue" to="/queue" tooltip="Notes you&apos;re holding to send the agent when it&apos;s free" />

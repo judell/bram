@@ -153,7 +153,7 @@ function statusSignalDescription(signal) {
     'Stale clicks': 'Counts rejected stale clicks. These happen when Worklist content changed after the user clicked Start or Commit, so the agent must not apply that payload.',
     'Interrupts': 'Shows recent interruption or silence-clear events. These explain why an agent cycle stopped, a spinner cleared, or an active turn ended unexpectedly.',
     'Inspector exports': 'Reports recent Inspector trace availability. Traces give agents exact UI evidence when markup alone does not explain a bug.',
-    'session': 'Number of indexed session transcripts (Claude + Codex) in the full-text search index.',
+    'session': 'Number of indexed session transcripts, from every agent, in the full-text search index.',
     'commit': 'Number of indexed git commits in the full-text search index.',
     'issue': 'Number of indexed forge issues in the full-text search index.',
     'worklist-history': 'Number of indexed worklist-history entries in the full-text search index.',

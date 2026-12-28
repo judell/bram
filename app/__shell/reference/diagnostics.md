@@ -378,7 +378,7 @@ skill; edit `app/skills/<name>/SKILL.md` in the Bram source.
 
 ## Search-first: parameters and reading results
 
-Bram indexes the project's history (Claude and Codex session
+Bram indexes the project's history (every agent's session
 transcripts, commits with diffs, issues, worklist-history) in SQLite
 FTS5, served at `GET /__search`. **The drill:** before diagnosing a
 reported bug, proposing a worklist item, filing an issue, or asserting

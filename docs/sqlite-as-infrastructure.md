@@ -60,12 +60,12 @@ issue #230. Its four logical `type` values are:
 
 | Search type | Canonical input | Document key examples | Refresh signal |
 |---|---|---|---|
-| `session` | Claude and Codex transcript files | absolute session path | transcript discovery, filesystem events, targeted intent refresh |
+| `session` | Claude and Codex transcript files, and Bram's exports of OpenCode and Antigravity sessions | absolute session path | transcript discovery, filesystem events, targeted intent refresh |
 | `commit` | Git commit metadata and bounded patch text | `commit:<sha>` | Git-state events and startup reconciliation |
 | `issue` | Forge issue data | `issue:<number>` | periodic forge refresh and issue activity |
 | `worklist-history` | committed/dropped Worklist history JSON and Markdown | `history:<timestamp>` | Worklist-history filesystem changes |
 
-Claude and Codex are separate scan streams but one logical session bucket.
+Each agent is a separate scan stream but one logical session bucket.
 `SessionIntents` appears as an internal refresh request in the indexer; it
 updates supplemental intent text for session rows and is not a fifth search
 type.

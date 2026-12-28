@@ -497,7 +497,7 @@
       <VStack gap="$space-3" padding="$space-2">
         <Markdown content="Searches Bram's local full-text index of this project's history:
 
-- **Sessions** — Claude and Codex transcripts
+- **Sessions** — every agent's transcripts
 - **Commits** — the git log, message and patch
 - **Issues** — the project forge
 - **History** — worklist history (proposals, approvals, commits)" />

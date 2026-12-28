@@ -19680,9 +19680,11 @@ fn refresh_issue_now<R: tauri::Runtime>(app: &AppHandle<R>, number: u64) -> Resu
         .get("updatedAt")
         .and_then(|v| v.as_str())
         .and_then(parse_iso_to_epoch)
-        .unwrap_or_else(unix_now_ms);
-    let extra = String::from_utf8(build_enriched_issue(app, number).unwrap_or_default())
-        .unwrap_or_default();
+        // Seconds, like the forge's own time: the index keeps the newest.
+        .unwrap_or_else(|| unix_now_ms() / 1000);
+    // From the issue just fetched. A second fetch could fail, and its `{}`
+    // would be stored as the issue's detail.
+    let extra = String::from_utf8(build_enriched_issue_from(issue.clone())?).unwrap_or_default();
     let row = issue_index_row(number, token, &issue, extra);
     search_index::index_doc(&conn, &row, token, ISSUE_ROW_SCHEMA).map_err(|e| e.to_string())?;
 

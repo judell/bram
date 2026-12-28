@@ -26275,6 +26275,10 @@ fn windows_turn_composer_clear(provider: Option<SessionProvider>) -> &'static st
         // Captured with Codex 0.165.0 under ConPTY, 2026-10-28 (#455):
         // ESC + Ctrl-U inserts a literal 'u'; Ctrl-U alone clears the input.
         Some(SessionProvider::Codex) => "\x15",
+        // Antigravity's box is emptied by Ctrl-U and left alone by Esc
+        // (stale_terminal_input_clear_for_provider, captured on macOS). The
+        // two sent together haven't been captured under ConPTY.
+        Some(SessionProvider::Antigravity) => COMPOSER_CLEAR,
         _ => COMPOSER_CLEAR,
     }
 }
@@ -89320,6 +89324,7 @@ mod session_turn_tests {
             None,
             Some(super::SessionProvider::Claude),
             Some(super::SessionProvider::Opencode),
+            Some(super::SessionProvider::Antigravity),
         ] {
             assert_eq!(
                 super::windows_turn_composer_clear(provider),

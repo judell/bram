@@ -20989,7 +20989,12 @@ impl ForgeAdapter for GitLabForge {
     }
 
     fn parse_commit_url(&self, url: &str) -> Option<(String, String)> {
-        let (base, sha) = url.trim().split_once("/-/commit/")?;
+        // Older history files hold GitHub's shape, which GitLab
+        // redirects.
+        let url = url.trim();
+        let (base, sha) = url
+            .split_once("/-/commit/")
+            .or_else(|| url.split_once("/commit/"))?;
         let sha = sha.split(['/', '#', '?']).next().unwrap_or("");
         if base.is_empty() || sha.is_empty() {
             return None;
@@ -21440,13 +21445,8 @@ fn remote_to_html(remote: &str) -> String {
 }
 
 fn current_head_commit_url<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
-    let html_base = forge_html_base(app)?;
     let sha = git_run(app, &["rev-parse", "HEAD"]).ok()?;
-    let sha = sha.trim();
-    if sha.is_empty() {
-        return None;
-    }
-    Some(format!("{}/commit/{}", html_base, sha))
+    commit_url_for_sha(app, sha.trim())
 }
 
 /// issue-202: never ship a multi-megabyte or generated-artifact diff to the
@@ -43476,8 +43476,10 @@ static HISTORY_LAST_MAXMTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::
 /// as plain text and the feature looked broken. Same class as
 /// `COMMIT_DIFF_SCHEMA` above, and the same remedy.
 ///
-/// **Bump this whenever `WorklistHistoryGroup`'s serialized shape changes.**
-const HISTORY_GROUP_SCHEMA: i64 = 2;
+/// **Bump this whenever `WorklistHistoryGroup`'s serialized shape changes**, or
+/// what fills it does (3: `commitSha` for GitLab and for projects with no
+/// remote).
+const HISTORY_GROUP_SCHEMA: i64 = 3;
 
 fn run_history_index_pass<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -93834,6 +93836,16 @@ fn worklist_history_summary(changelog: &str) -> String {
         })
 }
 
+// The commit a changelog's **Commit:** line names: a forge URL, or the SHA in
+// backticks when the project has no remote.
+fn history_commit_sha(adapter: &dyn ForgeAdapter, cited: &str) -> Option<String> {
+    if let Some((_base, sha)) = adapter.parse_commit_url(cited) {
+        return Some(sha);
+    }
+    let bare = cited.trim().trim_matches('`');
+    (bare.len() >= 7 && bare.chars().all(|c| c.is_ascii_hexdigit())).then(|| bare.to_string())
+}
+
 fn worklist_history_commit_url(changelog: &str) -> String {
     changelog
         .lines()
@@ -95979,10 +95991,8 @@ fn recent_worklist_history_groups<R: tauri::Runtime>(
         // those links 404 for every unpushed commit -- most of a working session.
         // Files now open locally via `git show <sha>:<path>`, which is correct unpushed, offline, and on
         // private repos; the Commit row remains the one forge destination.
-        if !committed_url.is_empty() {
-            if let Some((_base, sha)) = adapter.parse_commit_url(&committed_url) {
-                group.commit_sha = sha;
-            }
+        if let Some(sha) = history_commit_sha(adapter, &committed_url) {
+            group.commit_sha = sha;
         }
         if let Some(phase) = group.phases.last() {
             group.latest_ts = phase.ts;
@@ -96037,6 +96047,31 @@ mod worklist_history_tests {
             changelog_item_line(&json!({"id": "z"}), "proposed"),
             "- `z` (proposed)\n"
         );
+    }
+
+    #[test]
+    fn commit_line_yields_its_sha_on_every_forge() {
+        use super::{history_commit_sha, ForgeAdapter, GitHubForge, GitLabForge};
+        let sha = "9d3bee23f8eec12477cd410aa3d8960c0297a23a";
+        let forges: [(&dyn ForgeAdapter, &str); 2] = [
+            (&GitHubForge, "https://github.com/o/r"),
+            (&GitLabForge, "https://gitlab.com/o/r"),
+        ];
+        for (forge, base) in forges {
+            for cited in [
+                forge.commit_url(base, sha),
+                format!("{base}/commit/{sha}"),
+                format!("`{sha}`"),
+            ] {
+                assert_eq!(
+                    history_commit_sha(forge, &cited).as_deref(),
+                    Some(sha),
+                    "{cited}"
+                );
+            }
+            assert_eq!(history_commit_sha(forge, ""), None);
+            assert_eq!(history_commit_sha(forge, "not a commit"), None);
+        }
     }
 
     #[test]
@@ -106787,7 +106822,7 @@ fn commit_url_for_sha<R: tauri::Runtime>(app: &AppHandle<R>, sha: &str) -> Optio
     if sha.is_empty() {
         return None;
     }
-    Some(format!("{}/commit/{}", html_base, sha))
+    Some(forge_adapter(app).commit_url(&html_base, sha))
 }
 
 // Ids cleared as landed, with their landing commit, handed to the history

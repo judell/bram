@@ -104861,6 +104861,10 @@ struct WorktreeEntry {
     path: String,
     state: WorktreeState,
     staged: bool,
+    /// The old name of a rename. The pane sends only `path`, so the commit
+    /// looks the old one up here to record its removal.
+    #[serde(skip)]
+    renamed_from: Option<String>,
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -104913,6 +104917,7 @@ fn parse_worktree_entry(xy: &str, path: &str) -> WorktreeEntry {
         path: path.replace('\\', "/"),
         state,
         staged,
+        renamed_from: None,
     }
 }
 
@@ -104926,20 +104931,30 @@ fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeEntry> {
             continue;
         }
         let (xy, path) = (&f[..2], &f[3..]);
-        if xy.starts_with('R') || xy.starts_with('C') {
-            let _old = fields.next();
+        let mut entry = parse_worktree_entry(xy, path);
+        // Either column can say so: ` R` is a rename staged with `add -N`.
+        if xy.contains('R') || xy.contains('C') {
+            let old = fields.next().map(|p| p.replace('\\', "/"));
+            if xy.contains('R') {
+                entry.renamed_from = old;
+            }
         }
-        out.push(parse_worktree_entry(xy, path));
+        out.push(entry);
     }
     out
 }
 
-fn git_worktree_status(root: &Path) -> Result<WorktreeStatus, String> {
-    let porcelain = git_in(
+fn git_worktree_entries(root: &Path) -> Result<Vec<WorktreeEntry>, String> {
+    git_in(
         root,
         None,
         &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )?;
+    )
+    .map(|raw| parse_worktree_porcelain(&raw))
+}
+
+fn git_worktree_status(root: &Path) -> Result<WorktreeStatus, String> {
+    let entries = git_worktree_entries(root)?;
     let raw = git_in(root, None, &["status"]).unwrap_or_default();
     let branch = git_in(root, None, &["symbolic-ref", "--short", "-q", "HEAD"])
         .or_else(|_| git_in(root, None, &["rev-parse", "--short", "HEAD"]))
@@ -104953,7 +104968,7 @@ fn git_worktree_status(root: &Path) -> Result<WorktreeStatus, String> {
         .collect();
     Ok(WorktreeStatus {
         branch,
-        entries: parse_worktree_porcelain(&porcelain),
+        entries,
         raw,
         tracked,
     })
@@ -105006,10 +105021,16 @@ fn git_tab_commit(
     message: &str,
 ) -> Result<(String, String), String> {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let clean: Vec<String> = paths
+    let mut clean: Vec<String> = paths
         .iter()
         .map(|p| git_tab_clean_path(p))
         .collect::<Result<_, _>>()?;
+    let renamed_from: Vec<String> = git_worktree_entries(root)?
+        .into_iter()
+        .filter(|e| clean.contains(&e.path))
+        .filter_map(|e| e.renamed_from)
+        .filter(|old| !clean.contains(old))
+        .collect();
     let rel = git_in(
         root,
         None,
@@ -105043,6 +105064,14 @@ fn git_tab_commit(
         let mut add: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
         add.extend(clean.iter().map(|s| s.as_str()));
         git_in(root, Some(&idx), &add)?;
+        if !renamed_from.is_empty() {
+            // From the index only: a new file under the old name is not part
+            // of the rename.
+            let mut rm: Vec<&str> = vec!["update-index", "--force-remove", "--"];
+            rm.extend(renamed_from.iter().map(|s| s.as_str()));
+            git_in(root, Some(&idx), &rm)?;
+        }
+        clean.extend(renamed_from);
         let tree = git_in(root, Some(&idx), &["write-tree"])?
             .trim()
             .to_string();
@@ -105319,6 +105348,37 @@ mod git_tab_tests {
     }
 
     #[test]
+    fn commit_of_a_rename_removes_the_old_name() {
+        let dir = temp_repo("rename");
+        std::fs::write(dir.join("base.txt"), "one\ntwo\nthree\nfour\n").unwrap();
+        g(&dir, &["commit", "-qam", "longer"]);
+        g(&dir, &["mv", "base.txt", "new.txt"]);
+        // A new file under the old name stays out of the commit.
+        std::fs::write(dir.join("base.txt"), "something else\n").unwrap();
+        let entries = git_worktree_status(&dir).unwrap().entries;
+        assert_eq!(entries[0].path, "new.txt");
+        assert_eq!(entries[0].state, WorktreeState::Renamed);
+        git_tab_commit(&dir, &["new.txt".to_string()], "Rename").unwrap();
+        let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert_eq!(tree, "new.txt\n");
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "?? base.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_of_a_file_moved_into_a_folder_of_its_own_name() {
+        let dir = temp_repo("rename-dir");
+        g(&dir, &["mv", "base.txt", "tmp"]);
+        std::fs::create_dir(dir.join("base.txt")).unwrap();
+        g(&dir, &["mv", "tmp", "base.txt/inner"]);
+        git_tab_commit(&dir, &["base.txt/inner".to_string()], "Move").unwrap();
+        let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
+        assert_eq!(tree, "base.txt/inner\n");
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn first_commit_in_a_new_repository() {
         let dir = temp_repo("unborn");
         g(&dir, &["update-ref", "-d", "HEAD"]);
@@ -105349,6 +105409,7 @@ mod git_tab_tests {
             path: "a.py".into(),
             state: WorktreeState::StagedModified,
             staged: true,
+            renamed_from: None,
         };
         assert_eq!(
             serde_json::to_string(&e).unwrap(),

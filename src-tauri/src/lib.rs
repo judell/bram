@@ -40162,11 +40162,7 @@ fn antigravity_export_path_for_project<R: tauri::Runtime>(
     id: &str,
     root: &Path,
 ) -> Option<PathBuf> {
-    let source_dir = antigravity_data_dir()?
-        .join("brain")
-        .join(id)
-        .join(".system_generated")
-        .join("logs");
+    let source_dir = antigravity_conversation_dir(id)?.join("logs");
     let regular = source_dir.join("transcript.jsonl");
     let full = source_dir.join("transcript_full.jsonl");
     // `transcript_full.jsonl` holds untruncated records and native JSON tool
@@ -74045,7 +74041,6 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
     app: &AppHandle<R>,
     root: &Path,
 ) -> (u16, &'static str, Vec<u8>) {
-    const JSON: &str = "application/json; charset=utf-8";
     let now = unix_now_ms();
     let retry = state_dir_retry(root, now, startup_rollback_failed());
     let obstacle = retry.obstacle.map_or("none", StateHoldObstacle::as_str);
@@ -74068,12 +74063,9 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
     let offered = retry.offer;
     if !offered && held.is_none() {
         trace(409);
-        return (
+        return json_reply(
             409,
-            JSON,
-            serde_json::json!({ "ok": false, "obstacle": retry.obstacle })
-                .to_string()
-                .into_bytes(),
+            serde_json::json!({ "ok": false, "obstacle": retry.obstacle }),
         );
     }
     // A mixed hold's button is "Move Bram's files": record the answer even
@@ -74094,13 +74086,7 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
         eprintln!("[state-migrate] {}", line);
         if let Err(e) = marked {
             trace(409);
-            return (
-                409,
-                JSON,
-                serde_json::json!({ "ok": false, "error": e })
-                    .to_string()
-                    .into_bytes(),
-            );
+            return json_reply(409, serde_json::json!({ "ok": false, "error": e }));
         }
     }
     // uninstall-quit-and-hold-fixes: the banner's "Finish removing it". The
@@ -74124,54 +74110,32 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
         eprintln!("[state-migrate] {}", line);
         if let Err(e) = finished {
             trace(409);
-            return (
-                409,
-                JSON,
-                serde_json::json!({ "ok": false, "error": e })
-                    .to_string()
-                    .into_bytes(),
-            );
+            return json_reply(409, serde_json::json!({ "ok": false, "error": e }));
         }
     }
     let record_move = (offered && needs_choice) || held == Some(StateHoldObstacle::Mixed);
     if record_move {
         if let Err(e) = write_state_move_decision(root, "move", now) {
             trace(500);
-            return (
-                500,
-                JSON,
-                serde_json::json!({ "ok": false, "error": e })
-                    .to_string()
-                    .into_bytes(),
-            );
+            return json_reply(500, serde_json::json!({ "ok": false, "error": e }));
         }
     }
     let target = std::env::current_exe().ok().filter(|p| p.exists());
     let Some(target) = target else {
         trace(409);
-        return (
+        return json_reply(
             409,
-            JSON,
-            br#"{"ok":false,"error":"no relaunch target"}"#.to_vec(),
+            serde_json::json!({ "ok": false, "error": "no relaunch target" }),
         );
     };
     // Traced before relaunching: the process exits shortly after the spawn.
     trace(200);
     match relaunch_self(app, &target) {
-        Ok(_) => (
+        Ok(_) => json_reply(
             200,
-            JSON,
-            serde_json::json!({ "ok": true, "relaunching": true, "choiceRecorded": record_move })
-                .to_string()
-                .into_bytes(),
+            serde_json::json!({ "ok": true, "relaunching": true, "choiceRecorded": record_move }),
         ),
-        Err(e) => (
-            500,
-            JSON,
-            serde_json::json!({ "ok": false, "error": e })
-                .to_string()
-                .into_bytes(),
-        ),
+        Err(e) => json_reply(500, serde_json::json!({ "ok": false, "error": e })),
     }
 }
 
@@ -108691,6 +108655,41 @@ fn landed_seen_cell() -> &'static Mutex<HashSet<String>> {
     LANDED_SEEN.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+// Writes the board as its next version.
+fn write_next_worklist_version(path: &Path, wl: &mut serde_json::Value) -> std::io::Result<()> {
+    // Bump the optimistic-concurrency version field so a parallel direct
+    // Write/Edit by an agent built on the pre-mutate snapshot is rejected
+    // by the worklist-guard hook. The hook expects new_version ==
+    // disk_version + 1; by incrementing here, the disk version advances
+    // and any agent claim still pointing at the old version becomes stale.
+    let next = worklist_version_from_doc(wl) + 1;
+    if let Some(obj) = wl.as_object_mut() {
+        obj.insert("version".to_string(), serde_json::Value::from(next));
+    }
+    let on_disk = format!("{}\n", serde_json::to_string_pretty(wl).unwrap_or_default());
+    // Claim this write BEFORE it lands so the worklist watcher recognizes
+    // it as self-originated: handle_worklist_change short-circuits when
+    // prior_str == current_str, so it never reaches maybe_enforce_worklist_policy.
+    // Setting the cache after the write would leave a window where the watcher
+    // fires first, reads the pruned content as an unauthorized removal (the drop
+    // auth was just consumed, so read_active_worklist_authorization returns None),
+    // and reverts it — the false-success-drop race. Matches the claim that
+    // run_enhance already performs after its writes.
+    let prior_cache = match last_worklist_cell().lock() {
+        Ok(mut guard) => guard.replace(on_disk.clone()),
+        Err(_) => None,
+    };
+    let written = std::fs::write(path, &on_disk);
+    if written.is_err() {
+        // The failed write never reached disk; restore the prior snapshot so
+        // the watcher doesn't diff against content that was never written.
+        if let Ok(mut guard) = last_worklist_cell().lock() {
+            *guard = prior_cache;
+        }
+    }
+    written
+}
+
 // POST /__worklist/clear-landed {ids}: prune the rows the host can verify
 // have landed. No Drop authorization, because the host re-verifies each id
 // at call time and prunes nothing else; the pane's "Clear them" button and an
@@ -108794,31 +108793,15 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
                 .unwrap_or(true)
         })
         .collect();
-    let prior_version = worklist_version_from_doc(&wl);
     if let Some(obj) = wl.as_object_mut() {
         obj.insert("items".to_string(), serde_json::Value::Array(remaining));
-        obj.insert(
-            "version".to_string(),
-            serde_json::Value::from(prior_version + 1),
-        );
     }
     if let Ok(mut map) = landed_clears_cell().lock() {
         for (id, sha) in &cleared {
             map.insert(id.clone(), sha.clone());
         }
     }
-    let on_disk = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&wl).unwrap_or_default()
-    );
-    let prior_cache = match last_worklist_cell().lock() {
-        Ok(mut guard) => guard.replace(on_disk.clone()),
-        Err(_) => None,
-    };
-    if let Err(e) = std::fs::write(&wl_path, &on_disk) {
-        if let Ok(mut guard) = last_worklist_cell().lock() {
-            *guard = prior_cache;
-        }
+    if let Err(e) = write_next_worklist_version(&wl_path, &mut wl) {
         return json_error(500, format!("write failed: {}", e));
     }
     prune_claim_intervals(app);
@@ -108931,23 +108914,8 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
         .collect();
     if let Some(obj) = wl.as_object_mut() {
         obj.insert("items".to_string(), serde_json::Value::Array(reordered));
-        obj.insert(
-            "version".to_string(),
-            serde_json::Value::from(prior_version + 1),
-        );
     }
-    let on_disk = format!(
-        "{}\n",
-        serde_json::to_string_pretty(&wl).unwrap_or_default()
-    );
-    let prior_cache = match last_worklist_cell().lock() {
-        Ok(mut guard) => guard.replace(on_disk.clone()),
-        Err(_) => None,
-    };
-    if let Err(e) = std::fs::write(&wl_path, &on_disk) {
-        if let Ok(mut guard) = last_worklist_cell().lock() {
-            *guard = prior_cache;
-        }
+    if let Err(e) = write_next_worklist_version(&wl_path, &mut wl) {
         return json_error(500, format!("write failed: {}", e));
     }
     append_bram_trace_line(
@@ -109121,20 +109089,6 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     }
     let affected = apply_worklist_mutation(items, op, &ids, new_status);
 
-    // Bump the optimistic-concurrency version field so a parallel direct
-    // Write/Edit by an agent built on the pre-mutate snapshot is rejected
-    // by the worklist-guard hook. The hook expects new_version ==
-    // disk_version + 1; by incrementing here, the disk version advances
-    // and any agent claim still pointing at the old version becomes stale.
-    let prior_version = worklist_version_from_doc(&wl);
-    if let Some(obj) = wl.as_object_mut() {
-        obj.insert(
-            "version".to_string(),
-            serde_json::Value::from(prior_version + 1),
-        );
-    }
-    let new_text = serde_json::to_string_pretty(&wl).unwrap_or_default();
-    let on_disk = format!("{}\n", new_text);
     // issue-433: record the drop before the write lands, so the watcher's
     // changelog sees it whatever happens to the auth record meanwhile. Covers
     // the pane's host-direct Drop, which delegates here.
@@ -109144,24 +109098,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
         // cancels the phases waiting on it.
         worklist_plan_on_dropped(app, &affected);
     }
-    // Claim this write BEFORE it lands so the worklist watcher recognizes
-    // it as self-originated: handle_worklist_change short-circuits when
-    // prior_str == current_str, so it never reaches maybe_enforce_worklist_policy.
-    // Setting the cache after the write would leave a window where the watcher
-    // fires first, reads the pruned content as an unauthorized removal (the drop
-    // auth was just consumed, so read_active_worklist_authorization returns None),
-    // and reverts it — the false-success-drop race. Matches the claim that
-    // run_enhance already performs after its writes.
-    let prior_cache = match last_worklist_cell().lock() {
-        Ok(mut guard) => guard.replace(on_disk.clone()),
-        Err(_) => None,
-    };
-    if let Err(e) = std::fs::write(&wl_path, &on_disk) {
-        // The failed write never reached disk; restore the prior snapshot so
-        // the watcher doesn't diff against content that was never written.
-        if let Ok(mut guard) = last_worklist_cell().lock() {
-            *guard = prior_cache;
-        }
+    if let Err(e) = write_next_worklist_version(&wl_path, &mut wl) {
         return json_error(500, format!("write failed: {}", e));
     }
 
@@ -116838,18 +116775,8 @@ fn antigravity_in_flight_tool_for_project(root: &Path) -> Option<PendingToolCall
         .ok()
         .and_then(|g| g.clone());
     let id = resolve_antigravity_live_session_id(live.as_deref(), &rows)?;
-    let logs = antigravity_data_dir()?
-        .join("brain")
-        .join(id)
-        .join(".system_generated")
-        .join("logs");
-    let full = logs.join("transcript_full.jsonl");
-    let regular = logs.join("transcript.jsonl");
-    let source = match (regular.metadata().ok(), full.metadata().ok()) {
-        (_, Some(b)) if b.len() > 0 => full,
-        (Some(_), _) => regular,
-        _ => return None,
-    };
+    let logs = antigravity_conversation_dir(&id)?.join("logs");
+    let (source, _) = antigravity_source_transcript_file_and_len(&logs)?;
     let modified = std::fs::metadata(&source).ok()?.modified().ok()?;
     if modified.elapsed().ok()?.as_millis() > ANTIGRAVITY_IN_FLIGHT_MAX_AGE_MS {
         return None;
@@ -118509,12 +118436,7 @@ fn start_antigravity_turn_watch<R: tauri::Runtime>(app: &AppHandle<R>) {
         let Some(root) = project_root(Some(&app)).and_then(|p| p.canonicalize().ok()) else {
             return;
         };
-        let Some(logs_dir) = antigravity_data_dir().map(|d| {
-            d.join("brain")
-                .join(&sid)
-                .join(".system_generated")
-                .join("logs")
-        }) else {
+        let Some(logs_dir) = antigravity_conversation_dir(&sid).map(|d| d.join("logs")) else {
             return;
         };
         if !logs_dir.is_dir() {

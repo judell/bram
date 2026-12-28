@@ -23607,9 +23607,7 @@ fn run_startup_autostart(
                     resync_transcript_to_session(app, launch_provider, session_id);
                 } else {
                     set_named_session(launch_provider, None);
-                    if launch_provider == SessionProvider::Antigravity {
-                        clear_antigravity_live_session(app, "autostart");
-                    }
+                    clear_live_session(app, launch_provider, "autostart");
                 }
                 schedule_agent_switch_refresh(app.clone(), provider, "autostart");
             }),
@@ -27667,6 +27665,8 @@ fn switch_agent(
     if target_provider == SessionProvider::Opencode {
         if let Some(id) = target_sid.as_deref() {
             mark_opencode_session_current(&app, id, "switch");
+        } else {
+            clear_live_session(&app, target_provider, "switch");
         }
     }
     // session-groups: the same for Codex, whose current session is its reload
@@ -27687,7 +27687,7 @@ fn switch_agent(
         if let Some(id) = partner.as_deref().or(latest_target.as_deref()) {
             mark_antigravity_session_current(&app, id, "switch");
         } else {
-            clear_antigravity_live_session(&app, "switch");
+            clear_live_session(&app, target_provider, "switch");
         }
     }
     set_named_session(
@@ -30361,12 +30361,11 @@ fn reload_agent_session(
     if session_provider == SessionProvider::Opencode && session_exists {
         mark_opencode_session_current(&app, &session, "reload");
     }
-    if session_provider == SessionProvider::Antigravity {
-        if session_exists {
-            mark_antigravity_session_current(&app, &session, "reload");
-        } else {
-            clear_antigravity_live_session(&app, "reload-fresh");
-        }
+    if session_provider == SessionProvider::Antigravity && session_exists {
+        mark_antigravity_session_current(&app, &session, "reload");
+    }
+    if !session_exists {
+        clear_live_session(&app, session_provider, "reload-fresh");
     }
     set_named_session(session_provider, session_exists.then_some(session.as_str()));
     let generation = begin_agent_launch();
@@ -30470,9 +30469,7 @@ fn start_agent_fresh(
     pty_write_internal(&app, &state, "\x03", "agent-fresh-interrupt-1")?;
     std::thread::sleep(std::time::Duration::from_millis(AGENT_INTERRUPT_GAP_MS));
     pty_write_internal(&app, &state, "\x03", "agent-fresh-interrupt-2")?;
-    if session_provider == SessionProvider::Antigravity {
-        clear_antigravity_live_session(&app, "start-fresh");
-    }
+    clear_live_session(&app, session_provider, "start-fresh");
     set_named_session(session_provider, None);
     launch_agent_command(AgentLaunch {
         app: app.clone(),
@@ -31489,11 +31486,6 @@ fn create_new_session(
         .filter(|p| *p != new_provider)
         .zip(pair_with_session.filter(|s| !s.is_empty()));
     let pair_known_sid = session_id.clone();
-    let pair_baseline = if pair_with.is_some() && pair_known_sid.is_none() {
-        live_session_id(&app, new_provider)
-    } else {
-        None
-    };
     // provider-session-digest-for-codex: the new partner has no history, so
     // its brief points at the latest turns of the session it was created for.
     if let Some((p, id)) = pair_with.as_ref() {
@@ -31514,10 +31506,15 @@ fn create_new_session(
     // The outgoing session's name would outrank the new session's file, as
     // start_agent_fresh knows. The reserved Claude id isn't named here:
     // pending_row_started reads a name as the CLI's own report.
-    if new_provider == SessionProvider::Antigravity {
-        clear_antigravity_live_session(&app, "new-session");
-    }
+    clear_live_session(&app, new_provider, "new-session");
     set_named_session(new_provider, None);
+    // Read after the clear: with the old session's record gone the live one is
+    // the newest, which must not look like the new session arriving.
+    let pair_baseline = if pair_with.is_some() && pair_known_sid.is_none() {
+        live_session_id(&app, new_provider)
+    } else {
+        None
+    };
     // Codex does not create a rollout file until the first real user turn.
     // Refresh now so /__sessions/list can expose the queued title as the
     // provisional current row while the launch waits on the prompt.
@@ -41879,19 +41876,29 @@ fn handle_agent_session<R: tauri::Runtime>(
     (200, JSON, b"{\"ok\":true,\"changed\":true}".to_vec())
 }
 
-fn clear_antigravity_live_session<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
-    let prev = antigravity_live_session_cell()
-        .lock()
-        .ok()
-        .and_then(|mut g| g.take());
+// A launch that names no session ends the record of the one before it. Claude's
+// and Codex's record is the named session (set_named_session).
+fn clear_live_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider: SessionProvider,
+    reason: &str,
+) {
+    let cell = match provider {
+        SessionProvider::Opencode => opencode_live_session_cell(),
+        SessionProvider::Antigravity => antigravity_live_session_cell(),
+        SessionProvider::Claude | SessionProvider::Codex => return,
+    };
+    let prev = cell.lock().ok().and_then(|mut g| g.take());
     if let Some(prev) = prev {
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
                 "agent-switch",
                 &format!(
-                    "op=antigravity-live-session-clear session={} reason={}",
-                    prev, reason
+                    "op=live-session-clear provider={} session={} reason={}",
+                    session_provider_label(provider),
+                    prev,
+                    reason
                 ),
             );
         }

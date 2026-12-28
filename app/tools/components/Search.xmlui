@@ -195,7 +195,7 @@
   <ChangeListener
     listenTo="{(dateFilter ? dateFilter[0] + '-' + dateFilter[1] : 'none') + '|' + query.trim()}"
     debounceWaitInMs="250"
-    onDidChange="() => { window.__bramScrollMainToTop(); window.__bramIframeTrace('search-date', {op: 'pin-top', via: 'filter-or-query'}) }" />
+    onDidChange="() => window.__bramIframeTrace('search-date', {op: 'pin-top', via: 'filter-or-query', found: window.__bramScrollMainToTop()})" />
 
   <!-- Slider endpoint labels: show the live drag position when there is one,
        else the applied filter, else the full domain. Precomputed here so the

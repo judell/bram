@@ -1360,7 +1360,7 @@
       <Page height="*" minHeight="0" url="/worklist"><Worklist /></Page>
       <Page height="*" minHeight="0" url="/worklist2"><Worklist /></Page>
       <Page height="*" minHeight="0" url="/transcript"><Transcript agentId="{transcriptAgentId}" worklistOpen="{worklistOpen}" onOpenWorklist="worklistOpen = window.__bramSetWorklistPaneOpen(true, 'orient')" /></Page>
-      <Page height="*" minHeight="0" url="/search"><VStack height="*" overflowY="auto"><Search /></VStack></Page>
+      <Page height="*" minHeight="0" url="/search"><VStack height="*" overflowY="auto" automationId="search-body"><Search /></VStack></Page>
       <Page height="*" minHeight="0" url="/queue"><AgentMessageQueue /></Page>
       <Page height="*" minHeight="0" url="/status"><Status /></Page>
       <Page height="*" minHeight="0" url="/accounting"><Accounting /></Page>

@@ -20397,19 +20397,17 @@ document.addEventListener("click", function (e) {
 // querySelectorAll("*") sweep + per-element scrollHeight reads (each a forced
 // layout) + smooth-scroll on every scrollable ran per debounced keystroke —
 // observed 1.8s long-tasks per settle on #/search, ending in WebKit recycling
-// the frozen page. This targets the App's one real scroll container directly
-// and sets scrollTop instantly: O(1) lookup, no layout sweep, no animation
-// queue. scrollAllToTop remains for its click-driven callers.
+// the frozen page. This sets scrollTop on the tab's own scroller directly
+// (PinnedHeader's body, or Search's column in Main.xmlui; the App itself never
+// scrolls): O(1) lookup, no layout sweep, no animation queue. The footer's
+// Worklist pane comes later in the document. scrollAllToTop remains for its
+// click-driven callers.
 window.__bramScrollMainToTop = function () {
   try {
-    var main = document.querySelector('[class*="mainContentArea"]');
-    if (main) {
-      main.scrollTop = 0;
-      return true;
-    }
-    var root = document.scrollingElement || document.documentElement;
-    if (root) root.scrollTop = 0;
-    return false;
+    var body = document.querySelector('[data-automation-id="pinned-body"], [data-automation-id="search-body"]');
+    if (!body) return false;
+    body.scrollTop = 0;
+    return true;
   } catch (e) {
     return false;
   }

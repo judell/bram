@@ -46,7 +46,7 @@
        lineage): NOT List.scrollToTop — its outside-scroll startMargin goes
        stale when content appears above the list after mount and the pin
        lands short (useStartMargin, ListReact.tsx; upstream candidate).
-       window.__bramScrollMainToTop pins the App scroller itself. It used to be
+       window.__bramScrollMainToTop pins the tab's own scroller. It used to be
        debounced 250 ms past virtua's re-anchor (undebounced pins fired 1-16ms
        after the data recompute and the re-anchor dragged the page back —
        2026-08-15 trace). That re-anchor was List's useShift reading any
@@ -54,7 +54,7 @@
        List vendored, a wholesale change no longer shifts, so the pin fires
        immediately and has nothing to fight. -->
   <ChangeListener listenTo="{$props.pinKey || ''}"
-    onDidChange="() => { window.__bramScrollMainToTop(); window.__bramIframeTrace('search-date', {op: 'pin-top', via: $props.pinVia || 'result-list'}) }" />
+    onDidChange="() => window.__bramIframeTrace('search-date', {op: 'pin-top', via: $props.pinVia || 'result-list', found: window.__bramScrollMainToTop()})" />
 
   <!-- Virtualized List in outside-scroll mode against the whole-page App
        scroller (~10 rows in the DOM regardless of result count;

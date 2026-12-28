@@ -5242,20 +5242,6 @@ fn file_fingerprint(path: &Path) -> String {
     }
 }
 
-// True when the normalized turn submission begins with one of the
-// structured-intent prefixes recognized by `parse_worklist_authorization_message`
-// (`approved:`, `drop:`) or by chat-side convention (`iterate:`, `talk:`).
-// Used by `[pty-out]` diagnostics only; approved/drop authority is recorded
-// through the host-owned `record_worklist_action_authorization` command.
-fn is_structured_intent_prefix(data: &str) -> bool {
-    let n = normalize_turn_submission(data);
-    let s = n.as_str();
-    s.starts_with("approved:")
-        || s.starts_with("drop:")
-        || s.starts_with("iterate:")
-        || s.starts_with("talk:")
-}
-
 // Trace a host → iframe Tauri emit with no payload. Spec fields:
 // kind=<event name>, payload_size=0, correlation_id=<empty for now>.
 // Place a call immediately above each unit-payload `emit` site.
@@ -24966,10 +24952,9 @@ fn pty_write_internal<R: tauri::Runtime>(
             app,
             "pty-out",
             &format!(
-                "bytes={} preview={} is_structured={} caller_hint={}",
+                "bytes={} preview={} caller_hint={}",
                 data.len(),
                 bram_trace_preview(data, 80),
-                is_structured_intent_prefix(data),
                 caller_hint,
             ),
         );
@@ -97080,81 +97065,13 @@ fn worklist_description(doc: &serde_json::Value) -> String {
         .to_string()
 }
 
-fn normalize_turn_submission(data: &str) -> String {
-    // toTurn in app/main.js sends `\x15\x1b[200~<text>\x1b[201~\r` — the
-    // leading \x15 (NAK, Ctrl-U) clears any pre-existing input line before
-    // the bracketed-paste payload arrives. After stripping the bracketed-
-    // paste markers, trim any remaining C0 control characters (NAK, CR,
-    // LF, etc.) so the structured-line prefix check finds `approved:` /
-    // `drop:` at offset 0 instead of `\x15approved:`.
-    data.replace("\u{1b}[200~", "")
-        .replace("\u{1b}[201~", "")
-        .trim_matches(|c: char| c.is_control())
-        .trim()
-        .to_string()
-}
-
-// Pure parser of an `approved:` / `drop:` turn line. Returns the kind
-// and the list of (id, optional feedback) requests. Feedback is None for
-// the legacy `{ids: [...]}` drop shape, which carries ids only; the
-// modern `{items: [{id, feedback?}, ...]}` shape always carries a feedback
-// key (possibly empty), which is how the build step tells the two apart.
+// A click's parsed payload: the kind, and each item's (id, feedback). Feedback
+// is empty when the user typed none.
 #[derive(Debug, PartialEq)]
 struct ParsedWorklistAuthorization {
     kind: String,
-    requests: Vec<(String, Option<String>)>,
+    requests: Vec<(String, String)>,
     commit_too: bool,
-}
-
-#[cfg(test)]
-fn parse_worklist_authorization_message(text: &str) -> Option<ParsedWorklistAuthorization> {
-    let trimmed = text.trim();
-    for (prefix, kind) in [("approved:", "approved"), ("drop:", "drop")] {
-        let Some(rest) = trimmed.strip_prefix(prefix) else {
-            continue;
-        };
-        let value = serde_json::from_str::<serde_json::Value>(rest.trim()).ok()?;
-        let mut requests: Vec<(String, Option<String>)> = Vec::new();
-        let mut commit_too = false;
-        // Preferred shape (per-item, plus legacy approve which carried
-        // top-level feedback): {items: [{id, feedback?}, ...]}.
-        if let Some(items) = value.get("items").and_then(|v| v.as_array()) {
-            for item in items {
-                let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                    continue;
-                };
-                // Default to Some("") for the items[] shape so a found item
-                // still gets its body embedded even when feedback is omitted.
-                let feedback = item
-                    .get("feedback")
-                    .and_then(|v| v.as_str())
-                    .map(str::to_string)
-                    .or(Some(String::new()));
-                requests.push((id.to_string(), feedback));
-                if kind == "approved"
-                    && item.get("gate").and_then(|v| v.as_str()) == Some("apply-and-commit")
-                {
-                    commit_too = true;
-                }
-            }
-        }
-        // Legacy drop shape: {ids: [...]} — accept if items[] wasn't present.
-        if requests.is_empty() {
-            if let Some(ids) = value.get("ids").and_then(|v| v.as_array()) {
-                for v in ids {
-                    if let Some(id) = v.as_str() {
-                        requests.push((id.to_string(), None));
-                    }
-                }
-            }
-        }
-        return Some(ParsedWorklistAuthorization {
-            kind: kind.to_string(),
-            requests,
-            commit_too,
-        });
-    }
-    None
 }
 
 fn parse_worklist_authorization_payload(
@@ -97171,7 +97088,7 @@ fn parse_worklist_authorization_payload(
         .get("items")
         .and_then(|v| v.as_array())
         .ok_or("missing items")?;
-    let requests: Vec<(String, Option<String>)> = items
+    let requests: Vec<(String, String)> = items
         .iter()
         .filter_map(|item| {
             let id = item.get("id").and_then(|v| v.as_str())?;
@@ -97180,7 +97097,7 @@ fn parse_worklist_authorization_payload(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            Some((id.to_string(), Some(feedback)))
+            Some((id.to_string(), feedback))
         })
         .collect();
     if requests.is_empty() {
@@ -97208,29 +97125,25 @@ fn build_worklist_authorization_record(
     let mut ids: Vec<String> = Vec::with_capacity(parsed.requests.len());
     let mut items: Vec<serde_json::Value> = Vec::new();
 
-    for (id, supplied_feedback) in &parsed.requests {
+    for (id, feedback) in &parsed.requests {
         ids.push(id.clone());
-        // Embed the resolved body for items[]-shape requests (feedback is
-        // Some, possibly "") that exist on disk. Legacy {ids:[...]} drops
-        // (feedback None) carry ids only. There is no longer any content-hash
-        // comparison: Bram never has concurrent worklist writers, so the old
-        // optimistic-concurrency / rejected_stale guard never fired.
-        if let Some(feedback) = supplied_feedback {
-            let found = on_disk_items.iter().find(|it| {
-                it.get("id")
-                    .and_then(|v| v.as_str())
-                    .map_or(false, |x| x == id)
-            });
-            if let Some(item) = found {
-                let mut enriched = resolve_worklist_item_draft(drafts_dir, item);
-                if let Some(obj) = enriched.as_object_mut() {
-                    obj.insert(
-                        "feedback".to_string(),
-                        serde_json::Value::String(feedback.clone()),
-                    );
-                }
-                items.push(enriched);
+        // Embed the resolved body of each request that exists on disk. There is
+        // no content-hash comparison: Bram never has concurrent worklist
+        // writers, so the old optimistic-concurrency guard never fired.
+        let found = on_disk_items.iter().find(|it| {
+            it.get("id")
+                .and_then(|v| v.as_str())
+                .map_or(false, |x| x == id)
+        });
+        if let Some(item) = found {
+            let mut enriched = resolve_worklist_item_draft(drafts_dir, item);
+            if let Some(obj) = enriched.as_object_mut() {
+                obj.insert(
+                    "feedback".to_string(),
+                    serde_json::Value::String(feedback.clone()),
+                );
             }
+            items.push(enriched);
         }
     }
 
@@ -116525,10 +116438,10 @@ mod worklist_authorization_tests {
         apply_worklist_mutation, build_worklist_authorization_record, changelog_removal_bucket,
         classify_worklist_removals, draft_markdown_path, enqueue_pending_worklist_push_mirror_path,
         ensure_no_unrelated_staged_files, ensure_worklist_commit_authorized, feedback_draft_path,
-        inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_message,
-        parse_worklist_authorization_payload, read_pending_worklist_push_mirrors,
-        resource_relative_path, retire_worklist_authorization_record, split_diff_by_file,
-        staged_path_covered_by, staged_paths_left_behind, turn_text_has_direct_edit_opt_out,
+        inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_payload,
+        read_pending_worklist_push_mirrors, resource_relative_path,
+        retire_worklist_authorization_record, split_diff_by_file, staged_path_covered_by,
+        staged_paths_left_behind, turn_text_has_direct_edit_opt_out,
         validate_post_commit_prune_status, validate_worklist_advance_status,
         validate_worklist_mutate_authorization, work_ended_applies, worklist_auth_feedback_for_ids,
         worklist_commit_add_args, worklist_commit_consumed_retry_message,
@@ -116596,10 +116509,11 @@ mod worklist_authorization_tests {
         });
         // No hash in the payload — the agent's approve button now sends
         // {id, feedback} only.
-        let msg =
-            r#"approved: {"items":[{"id":"doc-update","feedback":"tighten scope"}]}"#.to_string();
-
-        let parsed = parse_worklist_authorization_message(&msg).expect("approval parses");
+        let parsed = parse_worklist_authorization_payload(&json!({
+            "kind": "approved",
+            "items": [{"id": "doc-update", "feedback": "tighten scope"}]
+        }))
+        .expect("approval parses");
         let record =
             build_worklist_authorization_record(parsed, &[item], Some(&dir), 123, "test-source");
 
@@ -116623,20 +116537,24 @@ mod worklist_authorization_tests {
 
     #[test]
     fn apply_and_commit_gate_sets_commit_too() {
-        let with_gate = parse_worklist_authorization_message(
-            r#"approved: {"items":[{"id":"x","gate":"apply-and-commit"}]}"#,
-        )
+        let with_gate = parse_worklist_authorization_payload(&json!({
+            "kind": "approved",
+            "items": [{"id": "x", "gate": "apply-and-commit"}]
+        }))
         .expect("approval parses");
         assert!(with_gate.commit_too);
 
-        let without_gate =
-            parse_worklist_authorization_message(r#"approved: {"items":[{"id":"x"}]}"#)
-                .expect("approval parses");
+        let without_gate = parse_worklist_authorization_payload(&json!({
+            "kind": "approved",
+            "items": [{"id": "x"}]
+        }))
+        .expect("approval parses");
         assert!(!without_gate.commit_too);
 
-        let drop_with_gate = parse_worklist_authorization_message(
-            r#"drop: {"items":[{"id":"x","gate":"apply-and-commit"}]}"#,
-        )
+        let drop_with_gate = parse_worklist_authorization_payload(&json!({
+            "kind": "drop",
+            "items": [{"id": "x", "gate": "apply-and-commit"}]
+        }))
         .expect("drop parses");
         assert!(!drop_with_gate.commit_too);
     }
@@ -116672,7 +116590,7 @@ mod worklist_authorization_tests {
     fn build_record_carries_commit_too() {
         let parsed = ParsedWorklistAuthorization {
             kind: "approved".to_string(),
-            requests: vec![("x".to_string(), Some(String::new()))],
+            requests: vec![("x".to_string(), String::new())],
             commit_too: true,
         };
         let record = build_worklist_authorization_record(parsed, &[], None, 123, "test");
@@ -116684,8 +116602,8 @@ mod worklist_authorization_tests {
         let parsed = ParsedWorklistAuthorization {
             kind: "approved".to_string(),
             requests: vec![
-                ("a".to_string(), Some("first".to_string())),
-                ("b".to_string(), Some("second".to_string())),
+                ("a".to_string(), "first".to_string()),
+                ("b".to_string(), "second".to_string()),
             ],
             commit_too: false,
         };
@@ -116762,34 +116680,16 @@ mod worklist_authorization_tests {
     fn approval_record_omits_body_for_unknown_id_but_keeps_it_in_ids() {
         // An approved id that isn't on disk is no longer a hard "rejected_stale"
         // failure — it simply gets no embedded body while staying in `ids`.
-        let parsed = parse_worklist_authorization_message(
-            r#"approved: {"items":[{"id":"ghost","feedback":""}]}"#,
-        )
+        let parsed = parse_worklist_authorization_payload(&json!({
+            "kind": "approved",
+            "items": [{"id": "ghost", "feedback": ""}]
+        }))
         .expect("approval parses");
 
         let record = build_worklist_authorization_record(parsed, &[], None, 123, "test");
 
         assert_eq!(record.kind, "approved");
         assert_eq!(record.ids, ids(&["ghost"]));
-        assert!(record.items.is_empty());
-    }
-
-    #[test]
-    fn legacy_drop_payload_has_ids_but_no_verified_items() {
-        let item = json!({
-            "id": "old-drop",
-            "status": "proposed",
-            "file": "docs/a.md",
-            "before": "old",
-            "after": "new"
-        });
-        let parsed = parse_worklist_authorization_message(r#"drop: {"ids":["old-drop"]}"#)
-            .expect("drop parses");
-
-        let record = build_worklist_authorization_record(parsed, &[item], None, 123, "test");
-
-        assert_eq!(record.kind, "drop");
-        assert_eq!(record.ids, ids(&["old-drop"]));
         assert!(record.items.is_empty());
     }
 
@@ -116806,7 +116706,7 @@ mod worklist_authorization_tests {
         assert_eq!(parsed.kind, "approved");
         assert_eq!(
             parsed.requests,
-            vec![("security-h2".to_string(), Some("ship it".to_string()))]
+            vec![("security-h2".to_string(), "ship it".to_string())]
         );
     }
 
@@ -116874,7 +116774,7 @@ mod worklist_authorization_tests {
     fn issue308_authorization_consumes_exactly_once() {
         let parsed = ParsedWorklistAuthorization {
             kind: "approved".to_string(),
-            requests: vec![("a".to_string(), None)],
+            requests: vec![("a".to_string(), String::new())],
             commit_too: false,
         };
         let on_disk = vec![json!({"id":"a"})];

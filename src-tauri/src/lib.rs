@@ -49856,53 +49856,44 @@ fn pending_tool_call_diff<R: tauri::Runtime>(
     call: &PendingToolCall,
     app: &AppHandle<R>,
 ) -> Option<String> {
-    use similar::TextDiff;
     if call.name != "Edit" && call.name != "MultiEdit" {
         return None;
     }
     let input = &call.input;
     let field = |name: &str| input.get(name).and_then(|v| v.as_str()).unwrap_or("");
-    let old_string = field("old_string");
-    let new_string = field("new_string");
-    if old_string.is_empty() && new_string.is_empty() {
-        return None;
+    let root = project_root(Some(app));
+    let display_path = diff_display_path(field("file_path"), root.as_deref());
+    let diff = edit_strings_diff(field("old_string"), field("new_string"), &display_path);
+    (!diff.is_empty()).then_some(diff)
+}
+
+// Display path: relativize absolute paths to the project root if
+// possible (matches git's `a/<rel> b/<rel>` convention used elsewhere
+// in Bram's diff surface). If the path isn't under the project root,
+// strip the leading `/` so we don't end up with `a//Users/...`.
+fn diff_display_path(file_path: &str, root: Option<&Path>) -> String {
+    root.and_then(|root| Path::new(file_path).strip_prefix(root).ok())
+        .map(|rel| rel.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_path.trim_start_matches('/').to_string())
+}
+
+// The `a/<path>` and `b/<path>` header names, or bare `a` and `b`.
+fn diff_headers(display_path: &str) -> (String, String) {
+    if display_path.is_empty() {
+        return ("a".to_string(), "b".to_string());
     }
-    // Display path: relativize absolute paths to the project root if
-    // possible (matches git's `a/<rel> b/<rel>` convention used elsewhere
-    // in Bram's diff surface). If the path isn't under the project root,
-    // strip the leading `/` so we don't end up with `a//Users/...`.
-    let file_path = field("file_path");
-    let display_path = if file_path.is_empty() {
-        String::new()
-    } else if let Some(root) = project_root(Some(app)) {
-        match std::path::Path::new(file_path).strip_prefix(&root) {
-            Ok(rel) => rel.to_string_lossy().into_owned(),
-            Err(_) => file_path.trim_start_matches('/').to_string(),
-        }
-    } else {
-        file_path.trim_start_matches('/').to_string()
-    };
-    let header_old = if display_path.is_empty() {
-        "a".to_string()
-    } else {
-        format!("a/{}", display_path)
-    };
-    let header_new = if display_path.is_empty() {
-        "b".to_string()
-    } else {
-        format!("b/{}", display_path)
-    };
-    let diff_text = TextDiff::from_lines(old_string, new_string)
+    (format!("a/{}", display_path), format!("b/{}", display_path))
+}
+
+// An edit's unified diff; empty when nothing changes.
+fn edit_strings_diff(old_string: &str, new_string: &str, display_path: &str) -> String {
+    let (header_old, header_new) = diff_headers(display_path);
+    similar::TextDiff::from_lines(old_string, new_string)
         .unified_diff()
         .context_radius(3)
         .missing_newline_hint(false)
         .header(&header_old, &header_new)
-        .to_string();
-    if diff_text.is_empty() {
-        None
-    } else {
-        Some(diff_text)
-    }
+        .to_string()
 }
 
 fn patch_paths(patch: &str) -> Vec<String> {
@@ -50293,7 +50284,6 @@ fn build_batch_rollup_diff<R: tauri::Runtime>(
     app: &AppHandle<R>,
     cluster: &[PendingToolCall],
 ) -> Option<String> {
-    use similar::TextDiff;
     let file_calls: Vec<&PendingToolCall> = cluster
         .iter()
         .filter(|c| {
@@ -50330,22 +50320,8 @@ fn build_batch_rollup_diff<R: tauri::Runtime>(
         let Some(final_content) = apply_edit_calls(&original, calls) else {
             continue;
         };
-        let display_path = match &root {
-            Some(r) => match std::path::Path::new(path).strip_prefix(r) {
-                Ok(rel) => rel.to_string_lossy().into_owned(),
-                Err(_) => path.trim_start_matches('/').to_string(),
-            },
-            None => path.trim_start_matches('/').to_string(),
-        };
-        let diff_text = TextDiff::from_lines(original.as_str(), final_content.as_str())
-            .unified_diff()
-            .context_radius(3)
-            .missing_newline_hint(false)
-            .header(
-                &format!("a/{}", display_path),
-                &format!("b/{}", display_path),
-            )
-            .to_string();
+        let display_path = diff_display_path(path, root.as_deref());
+        let diff_text = edit_strings_diff(&original, &final_content, &display_path);
         if !diff_text.is_empty() {
             sections.push(diff_text);
         }
@@ -52281,35 +52257,16 @@ mod tool_command_markdown_tests {
 }
 
 fn st_edit_tool_diff(name: &str, input: &serde_json::Value) -> String {
-    use similar::TextDiff;
     if name != "Edit" && name != "MultiEdit" {
         return String::new();
     }
-    let display_path = input
+    let file_path = input
         .get("file_path")
         .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim_start_matches('/');
-    let header_old = if display_path.is_empty() {
-        "a".to_string()
-    } else {
-        format!("a/{}", display_path)
-    };
-    let header_new = if display_path.is_empty() {
-        "b".to_string()
-    } else {
-        format!("b/{}", display_path)
-    };
+        .unwrap_or("");
+    let display_path = diff_display_path(file_path, None);
     let diff_one = |old_string: &str, new_string: &str| -> String {
-        if old_string.is_empty() && new_string.is_empty() {
-            return String::new();
-        }
-        TextDiff::from_lines(old_string, new_string)
-            .unified_diff()
-            .context_radius(3)
-            .missing_newline_hint(false)
-            .header(&header_old, &header_new)
-            .to_string()
+        edit_strings_diff(old_string, new_string, &display_path)
     };
     if name == "Edit" {
         return diff_one(
@@ -115587,39 +115544,11 @@ fn antigravity_tool_call_diff(
     use similar::TextDiff;
     let field = |k: &str| call.input.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let file_path = field("file_path");
-    let display_path = if file_path.is_empty() {
-        String::new()
-    } else if let Some(root) = project_root {
-        match Path::new(file_path).strip_prefix(root) {
-            Ok(rel) => rel.to_string_lossy().into_owned(),
-            Err(_) => file_path.trim_start_matches('/').to_string(),
-        }
-    } else {
-        file_path.trim_start_matches('/').to_string()
-    };
-    let header_old_rel = if display_path.is_empty() {
-        "a".to_string()
-    } else {
-        format!("a/{display_path}")
-    };
-    let header_new_rel = if display_path.is_empty() {
-        "b".to_string()
-    } else {
-        format!("b/{display_path}")
-    };
+    let display_path = diff_display_path(file_path, project_root);
+    let (header_old_rel, header_new_rel) = diff_headers(&display_path);
     match call.name.as_str() {
         "Edit" => {
-            let old_string = field("old_string");
-            let new_string = field("new_string");
-            if old_string.is_empty() && new_string.is_empty() {
-                return None;
-            }
-            let diff = TextDiff::from_lines(old_string, new_string)
-                .unified_diff()
-                .context_radius(3)
-                .missing_newline_hint(false)
-                .header(&header_old_rel, &header_new_rel)
-                .to_string();
+            let diff = edit_strings_diff(field("old_string"), field("new_string"), &display_path);
             (!diff.is_empty()).then_some(diff)
         }
         "Write" => {

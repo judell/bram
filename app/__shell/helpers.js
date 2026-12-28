@@ -8423,11 +8423,11 @@ window.__bramBuildBatchApprovePayload = function (items, feedback, selectedIds, 
   });
 };
 
+// The host reads each item's gate from this record, not from the turn line:
+// Start's shared-file refusal and a plan phase's early start both need it.
 window.__bramBuildBatchApproveItems = function (items, feedback, selectedIds, oneShot, closeMap) {
   return __bramBatchTargets(items, selectedIds).map(function (i) {
-    return oneShot
-      ? { id: i.id, feedback: __bramBatchFeedbackWithCloses(feedback, i, closeMap), gate: "apply-and-commit" }
-      : { id: i.id, feedback: __bramBatchFeedbackWithCloses(feedback, i, closeMap) };
+    return { id: i.id, feedback: __bramBatchFeedbackWithCloses(feedback, i, closeMap), gate: oneShot ? "apply-and-commit" : window.__bramItemGate(i) };
   });
 };
 

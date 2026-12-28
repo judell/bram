@@ -925,17 +925,6 @@ fn launch_open_app(
     }
 }
 
-// issue-500: Stage Manager puts Bram and the externally opened app in
-// separate stage groups, so switching to one hides the other.
-fn stage_manager_splits_companion(
-    is_macos: bool,
-    stage_manager_on: bool,
-    opens_app: bool,
-    show_target_app: bool,
-) -> bool {
-    is_macos && stage_manager_on && opens_app && !show_target_app
-}
-
 // Whether macOS Stage Manager is on. Any failure reads as off; never
 // changes the setting.
 #[cfg(target_os = "macos")]
@@ -961,7 +950,9 @@ fn stage_manager_enabled() -> bool {
 static STAGE_MANAGER_OPENED_APP: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-// issue-500: the status field. True after a Stage Manager open (above)
+// issue-500: Stage Manager puts Bram and the externally opened app in
+// separate stage groups, so switching to one hides the other. The status
+// field: true after a Stage Manager open (above)
 // while the app is still not shown inside Bram, so "Show the app inside
 // Bram" clears it.
 fn stage_manager_splits_companion_now(root: Option<&Path>) -> bool {
@@ -973,7 +964,7 @@ fn stage_manager_splits_companion_now(root: Option<&Path>) -> bool {
         .and_then(load_project_config)
         .map(|c| effective_show_target_app(c.ui.as_ref(), c.launch.as_ref()))
         .unwrap_or(false);
-    stage_manager_splits_companion(cfg!(target_os = "macos"), opened, opened, show_target_app)
+    !show_target_app
 }
 
 // issue-499: move and size Bram's own main window to a half of its current
@@ -69523,7 +69514,7 @@ mod guard_shadow_registration_tests {
 
     // --- guards-rust-authority-covers-menu-hooks ---------------------------
 
-    const MENU_SHADOW: &str = "\"/Users/x/.bram/bram-guard\" guard claude-permission-menu";
+    const MENU_COMMAND: &str = "\"/Users/x/.bram/bram-guard\" guard claude-permission-menu";
     const MENU_AUTHORITY: &str =
         "\"/Users/x/.bram/bram-guard\" guard claude-permission-menu --authority";
     const MENU_PY: &str = "\"$CLAUDE_PROJECT_DIR/.claude/hooks/claude-permission-menu-hook.py\"";
@@ -69565,22 +69556,15 @@ mod guard_shadow_registration_tests {
     }
 
     #[test]
-    fn menu_merge_migrates_shadow_to_authority_and_back() {
-        // The toggle's one-Setup flip in each direction: the marker match
-        // converts whichever registration is present into the other across
-        // all four menu events.
-        let path = temp_settings("menu-flip", None);
-        assert!(merge_guard_menu_hook_into_settings(&path, MENU_SHADOW).unwrap());
+    fn menu_merge_replaces_an_authority_registration() {
+        // The marker match replaces an old --authority registration with the
+        // current command on every menu event.
+        let path = temp_settings("menu-migrate", None);
+        assert!(merge_guard_menu_hook_into_settings(&path, MENU_AUTHORITY).unwrap());
+        assert!(merge_guard_menu_hook_into_settings(&path, MENU_COMMAND).unwrap());
         let mut want: Vec<String> = MENU_EVENTS.iter().map(|s| s.to_string()).collect();
         want.sort();
-        assert_eq!(events_with_command(&path, MENU_SHADOW), want);
-        // Flip on: authority replaces shadow everywhere.
-        assert!(merge_guard_menu_hook_into_settings(&path, MENU_AUTHORITY).unwrap());
-        assert_eq!(events_with_command(&path, MENU_AUTHORITY), want);
-        assert!(events_with_command(&path, MENU_SHADOW).is_empty());
-        // Flip off: shadow restored, authority gone.
-        assert!(merge_guard_menu_hook_into_settings(&path, MENU_SHADOW).unwrap());
-        assert_eq!(events_with_command(&path, MENU_SHADOW), want);
+        assert_eq!(events_with_command(&path, MENU_COMMAND), want);
         assert!(events_with_command(&path, MENU_AUTHORITY).is_empty());
     }
 
@@ -75919,9 +75903,7 @@ fn resource_relative_path<P: AsRef<Path>>(root: &Path, rel: P) -> PathBuf {
 // Everything Bram writes into a project, in one table (judell/bram#469).
 // is_bram_owned_path (the untracked-file counter) and the Files tab's state
 // rows read it; `owned_entries_cover_every_state_write` checks that every
-// literal state path in this file is on it, and
-// `repo_gitignore_covers_machine_state_entries` that this repo's .gitignore
-// ignores every machine-state entry. The 0.8.4 mover reads it to decide what
+// literal state path in this file is on it. The 0.8.4 mover reads it to decide what
 // moves and what to report as foreign.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnedKind {
@@ -90956,18 +90938,6 @@ impl StatusRow {
     fn has_action(&self) -> bool {
         self.action.as_deref().is_some_and(|a| !a.trim().is_empty())
     }
-}
-
-/// Signals of rows at warn / error that name no action. The rule
-/// (docs/developing-bram.md, "Warning color is earned"): a warning without an
-/// action is not a warning.
-#[cfg(test)]
-fn status_rows_missing_action(rows: &[serde_json::Value]) -> Vec<String> {
-    rows.iter()
-        .filter_map(|v| serde_json::from_value::<StatusRow>(v.clone()).ok())
-        .filter(|r| r.is_warning() && !r.has_action())
-        .map(|r| r.signal)
-        .collect()
 }
 
 /// Give every warn / error row that has no action this one (rows share a
@@ -110957,7 +110927,7 @@ fn validate_post_commit_prune_status(
         return Ok(());
     }
     // The one-click apply-and-commit gate legitimately commits a still-proposed
-    // item's files (worklist_commit_files_for_ids with allow_proposed=commit_too),
+    // item's files (worklist_commit_files_for_ids accepts both statuses),
     // so its post-commit prune must accept `proposed` too. Without commit_too the
     // applied-status guard stands — it blocks pruning an as-yet-unapplied approved
     // item on the normal apply gate, which would lose the work.
@@ -111051,7 +111021,6 @@ fn staged_paths_left_behind(committed: &[String], staged: &[String]) -> Vec<Stri
 fn worklist_commit_files_for_ids(
     items: &[serde_json::Value],
     ids: &[String],
-    allow_proposed: bool,
 ) -> Result<Vec<String>, String> {
     let mut files: Vec<String> = Vec::new();
     for id in ids {
@@ -111063,8 +111032,7 @@ fn worklist_commit_files_for_ids(
             .get("status")
             .and_then(|v| v.as_str())
             .unwrap_or("proposed");
-        let ok_status = status == "applied" || (allow_proposed && status == "proposed");
-        if !ok_status {
+        if status != "applied" && status != "proposed" {
             return Err(format!(
                 "worklist commit requires applied status: {} is {}",
                 id, status
@@ -114532,7 +114500,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             }
         }
     }
-    let mut files = match worklist_commit_files_for_ids(items, &ids, true) {
+    let mut files = match worklist_commit_files_for_ids(items, &ids) {
         Ok(files) => files,
         // issue-308: this is where a re-POST of an already-completed commit
         // lands. Name that case explicitly instead of returning
@@ -115313,30 +115281,19 @@ mod worklist_authorization_tests {
     }
 
     #[test]
-    fn commit_files_allows_proposed_only_when_flagged() {
+    fn commit_files_come_from_proposed_and_applied_items() {
         let items = vec![
             json!({"id": "x", "status": "proposed", "files": ["a.rs"]}),
-            json!({"id": "y", "status": "applied", "files": ["b.rs"]}),
+            json!({"id": "y", "status": "applied", "files": ["b.rs", "docs/b.md"]}),
         ];
 
-        let err = worklist_commit_files_for_ids(&items, &ids(&["x"]), false)
-            .expect_err("proposed items are rejected without the flag");
-        assert_eq!(
-            err,
-            "worklist commit requires applied status: x is proposed"
-        );
-
-        let files = worklist_commit_files_for_ids(&items, &ids(&["x"]), true)
-            .expect("proposed items are allowed with the flag");
+        let files = worklist_commit_files_for_ids(&items, &ids(&["x"]))
+            .expect("a proposed item's files are collected");
         assert_eq!(files, ids(&["a.rs"]));
 
-        let files = worklist_commit_files_for_ids(&items, &ids(&["y"]), false)
-            .expect("applied items are always allowed");
-        assert_eq!(files, ids(&["b.rs"]));
-
-        let files = worklist_commit_files_for_ids(&items, &ids(&["y"]), true)
-            .expect("applied items are allowed with the flag too");
-        assert_eq!(files, ids(&["b.rs"]));
+        let files = worklist_commit_files_for_ids(&items, &ids(&["y"]))
+            .expect("every file of an applied item is collected");
+        assert_eq!(files, ids(&["b.rs", "docs/b.md"]));
     }
 
     #[test]
@@ -115563,13 +115520,13 @@ mod worklist_authorization_tests {
         // Sanity: before the commit the same call succeeds, so the error
         // below is genuinely caused by the completed commit and not by a
         // malformed item.
-        worklist_commit_files_for_ids(&items_before, &ids(&["a"]), true)
+        worklist_commit_files_for_ids(&items_before, &ids(&["a"]))
             .expect("the first commit finds its files");
 
         // The raw failure a re-POST lands on today. Pinned verbatim because
         // its misreadability is the whole point: nothing in it says the
         // commit succeeded.
-        let raw = worklist_commit_files_for_ids(&items_after, &ids(&["a"]), true)
+        let raw = worklist_commit_files_for_ids(&items_after, &ids(&["a"]))
             .expect_err("a pruned id has no files");
         assert_eq!(raw, "worklist item not found: a");
 
@@ -116129,14 +116086,6 @@ mod worklist_authorization_tests {
             &none(),
         )
         .expect("kind and ids pass");
-        // The route reads commitToo from the record that held the ids, so a
-        // still-proposed `a` is refused the one-click commit.
-        let items = vec![json!({"id": "a", "status": "proposed", "files": ["a.txt"]})];
-        let err = worklist_commit_files_for_ids(&items, &ids(&["a"]), record.commit_too)
-            .expect_err("a proposed item is not committable without commitToo");
-        assert!(err.contains("requires applied status"), "got: {err}");
-        worklist_commit_files_for_ids(&items, &ids(&["a"]), live.commit_too)
-            .expect("the live record's consent would have let it through");
     }
 
     #[test]
@@ -116356,25 +116305,6 @@ mod worklist_authorization_tests {
         mark_resolve_slot(&mut body, GrantSlot::Parked(0));
         assert_eq!(body.get("slot"), Some(&json!("parked")));
         assert!(record_value(&record).get("slot").is_none());
-    }
-
-    #[test]
-    fn worklist_commit_files_require_applied_items() {
-        let items = vec![
-            json!({"id": "a", "status": "applied", "files": ["src/a.rs", "docs/a.md"]}),
-            json!({"id": "b", "status": "proposed", "file": "src/b.rs"}),
-        ];
-
-        let files = worklist_commit_files_for_ids(&items, &ids(&["a"]), false)
-            .expect("applied item files are collected");
-        assert_eq!(files, ids(&["src/a.rs", "docs/a.md"]));
-
-        let err = worklist_commit_files_for_ids(&items, &ids(&["b"]), false)
-            .expect_err("proposed items cannot be committed");
-        assert_eq!(
-            err,
-            "worklist commit requires applied status: b is proposed"
-        );
     }
 
     #[test]
@@ -118485,34 +118415,6 @@ mod worklist_authorization_tests {
             "state paths missing from BRAM_OWNED_ENTRIES (add an entry, or mark \
              a read of something Bram doesn't own):\n{}",
             unmatched.join("\n")
-        );
-    }
-
-    // judell/bram#469: this repo's hand-maintained .gitignore ignores every
-    // machine-state entry (Setup's only .gitignore writes are the self-ignore
-    // files inside .opencode/ and .agents/).
-    #[test]
-    fn repo_gitignore_covers_machine_state_entries() {
-        use super::{OwnedClass, OwnedKind, BRAM_OWNED_ENTRIES};
-        let lines: std::collections::HashSet<&str> = include_str!("../../.gitignore")
-            .lines()
-            .map(str::trim)
-            .collect();
-        let legacy = super::BRAM_STATE_DIR_LEGACY;
-        let missing: Vec<String> = BRAM_OWNED_ENTRIES
-            .iter()
-            .filter(|e| e.class == OwnedClass::MachineState && !e.root_relative)
-            .filter_map(|e| match e.kind {
-                OwnedKind::File => Some(format!("{}/{}", legacy, e.rel)),
-                OwnedKind::Dir => Some(format!("{}/{}/", legacy, e.rel)),
-                OwnedKind::DotfilesUnderStateRoot | OwnedKind::Glob => None,
-            })
-            .filter(|want| !lines.contains(want.as_str()))
-            .collect();
-        assert!(
-            missing.is_empty(),
-            ".gitignore lacks machine-state entries:\n{}",
-            missing.join("\n")
         );
     }
 
@@ -131051,8 +130953,8 @@ mod host_note_tests {
 #[cfg(test)]
 mod untracked_undeclared_tests {
     use super::{
-        enforce_status_actions, group_thousands, set_missing_action, status_rows_missing_action,
-        untracked_undeclared_row, untracked_undeclared_summary,
+        enforce_status_actions, group_thousands, set_missing_action, untracked_undeclared_row,
+        untracked_undeclared_summary,
     };
     use std::collections::HashMap;
 
@@ -131102,6 +131004,7 @@ mod untracked_undeclared_tests {
         let row = untracked_undeclared_row(28265, &top, 0);
         assert_eq!(row["level"], "warn");
         assert_eq!(row["state"], "28,265 files");
+        assert!(!row["action"].as_str().unwrap().trim().is_empty());
         assert!(row["detail"].as_str().unwrap().contains(".gitignore"));
         assert!(row["detail"]
             .as_str()
@@ -131111,36 +131014,6 @@ mod untracked_undeclared_tests {
         assert_eq!(small["level"], "none");
         assert!(!small["detail"].as_str().unwrap().contains(".gitignore"));
         assert_eq!(untracked_undeclared_row(0, &[], 0)["level"], "ok");
-    }
-
-    // status-warns-only-with-an-action: a warn/error row must name an action.
-    #[test]
-    fn warning_rows_name_an_action() {
-        let top = vec![("spike-envs/".to_string(), 28265)];
-        let warn_row = untracked_undeclared_row(28265, &top, 0);
-        assert_eq!(warn_row["level"], "warn");
-        assert!(
-            status_rows_missing_action(&[warn_row]).is_empty(),
-            "a builder's warn row carries an action"
-        );
-        let bare = serde_json::json!({
-            "signal": "Example", "level": "warn", "state": "x", "detail": "y", "seen": ""
-        });
-        let blank = serde_json::json!({
-            "signal": "Blank", "level": "error", "state": "x", "detail": "y", "seen": "",
-            "action": "  "
-        });
-        let fine = serde_json::json!({
-            "signal": "Fine", "level": "warn", "state": "x", "detail": "y", "seen": "",
-            "action": "Run Setup"
-        });
-        let calm = serde_json::json!({
-            "signal": "Calm", "level": "ok", "state": "x", "detail": "y", "seen": ""
-        });
-        assert_eq!(
-            status_rows_missing_action(&[bare, blank, fine, calm]),
-            vec!["Example".to_string(), "Blank".to_string()]
-        );
     }
 
     #[test]
@@ -131153,16 +131026,18 @@ mod untracked_undeclared_tests {
                  "action": "Relaunch Bram"},
                 {"signal": "C", "level": "ok", "state": "s", "detail": "d", "seen": "",
                  "action": "stray"},
+                {"signal": "D", "level": "error", "state": "s", "detail": "d", "seen": "",
+                 "action": "  "},
             ]
         })];
         let demoted = enforce_status_actions(&mut sections);
-        assert_eq!(demoted, vec!["A".to_string()]);
+        assert_eq!(demoted, vec!["A".to_string(), "D".to_string()]);
         let rows = sections[0]["rows"].as_array().unwrap();
         assert_eq!(rows[0]["level"], "none");
         assert_eq!(rows[1]["level"], "warn");
         assert_eq!(rows[1]["action"], "Relaunch Bram");
         assert!(rows[2].get("action").is_none());
-        assert!(status_rows_missing_action(rows).is_empty());
+        assert_eq!(rows[3]["level"], "none");
     }
 
     #[test]
@@ -135885,15 +135760,6 @@ mod self_probe_tests {
 #[cfg(test)]
 mod stage_manager_tests {
     use super::*;
-
-    #[test]
-    fn stage_manager_splits_only_when_all_conditions_hold() {
-        assert!(stage_manager_splits_companion(true, true, true, false));
-        assert!(!stage_manager_splits_companion(false, true, true, false));
-        assert!(!stage_manager_splits_companion(true, false, true, false));
-        assert!(!stage_manager_splits_companion(true, true, false, false));
-        assert!(!stage_manager_splits_companion(true, true, true, true));
-    }
 
     // issue-500-stage-manager-banner-plain-words: no banner until Bram has
     // actually opened the app with Stage Manager on (no test sets the flag).

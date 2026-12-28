@@ -71571,8 +71571,11 @@ fn state_dir_root_settings(root: &Path) -> serde_json::Value {
         .is_ok_and(|s| s.success());
     serde_json::json!({
         "tracked": tracked,
-        // tracked-bram-json-cleanup-offered: the tracked file differs from HEAD.
-        "dirty": tracked && root_settings_signature(root).is_some(),
+        // tracked-bram-json-cleanup-offered: the tracked file differs from
+        // HEAD in personal keys.
+        "dirty": tracked
+            && root_settings_signature(root).is_some()
+            && root_settings_drift(root) != SettingsDrift::TeamOnly,
     })
 }
 
@@ -71615,14 +71618,66 @@ fn head_settings_personal_keys(root: &Path) -> Option<Vec<String>> {
     )
 }
 
+// What a .bram.json that differs from HEAD differs in. A team-only edit is the
+// repo's work in progress (settings-fold-keeps-team-keys), so nobody is asked
+// to undo it. Unreadable on either side: Unknown, and the agent looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsDrift {
+    TeamOnly,
+    PersonalOnly,
+    Both,
+    Unknown,
+}
+
+fn root_settings_drift(root: &Path) -> SettingsDrift {
+    type Settings = serde_json::Map<String, serde_json::Value>;
+    // (team, personal) keys.
+    let split = |bytes: Vec<u8>| -> Option<(Settings, Settings)> {
+        let all: Settings = serde_json::from_slice(&bytes).ok()?;
+        Some(
+            all.into_iter()
+                .partition(|(k, _)| TEAM_SETTINGS_KEYS.contains(&k.as_str())),
+        )
+    };
+    let head = git_output_in_dir(root, &["show", "HEAD:.bram.json"]).and_then(split);
+    let work = std::fs::read(root.join(".bram.json")).ok().and_then(split);
+    let (Some(head), Some(work)) = (head, work) else {
+        return SettingsDrift::Unknown;
+    };
+    match (head.0 != work.0, head.1 != work.1) {
+        (_, false) => SettingsDrift::TeamOnly,
+        (false, true) => SettingsDrift::PersonalOnly,
+        (true, true) => SettingsDrift::Both,
+    }
+}
+
 // (recipe for the trace, note text).
-fn settings_note_text(head_personal: Option<&[String]>) -> (&'static str, String) {
+fn settings_note_text(
+    head_personal: Option<&[String]>,
+    drift: SettingsDrift,
+) -> (&'static str, String) {
+    let team = TEAM_SETTINGS_KEYS
+        .iter()
+        .map(|k| format!("`{k}`"))
+        .collect::<Vec<_>>()
+        .join(", ");
     match head_personal {
+        // Restoring would throw away the team edit beside the personal keys.
+        Some([]) if drift == SettingsDrift::Both => (
+            "keep-team",
+            format!(
+                "{} Propose a worklist item that moves the personal keys (not the team settings \
+{team}) from .bram.json into .bram/settings.json, keeping their values. The team settings also \
+differ from HEAD: leave them in .bram.json as they are, and commit them with this item only if \
+the user wants them committed now.",
+                SETTINGS_NOTE_HEAD
+            ),
+        ),
         Some([]) => (
             "restore",
             format!(
                 "{} Propose a worklist item that copies the personal keys (not the team settings \
-`server`, `launch` and `greeting`) into .bram/settings.json, keeping their values, and restores .bram.json to \
+{team}) into .bram/settings.json, keeping their values, and restores .bram.json to \
 HEAD. This leaves nothing to commit (.bram/ ignores itself), so say so when proposing, and \
 when the files are in place recommend Drop.",
                 SETTINGS_NOTE_HEAD
@@ -71634,7 +71689,7 @@ when the files are in place recommend Drop.",
                 "{} HEAD's .bram.json itself holds personal keys ({}), so restoring it would \
 keep them tracked. Propose a worklist item that copies every personal key from the working file \
 into .bram/settings.json, keeping their values, then removes them from .bram.json: delete the \
-file if only personal keys remain, else keep just the team settings (`server`, `launch`, `greeting`). That is a \
+file if only personal keys remain, else keep just the team settings ({team}). That is a \
 real commit. Its message should tell other clones to copy their own .bram.json keys into their \
 .bram/settings.json before pulling it.",
                 SETTINGS_NOTE_HEAD,
@@ -71645,7 +71700,7 @@ real commit. Its message should tell other clones to copy their own .bram.json k
             "unknown",
             format!(
                 "{} Propose a worklist item that copies the personal keys (not the team settings \
-`server`, `launch` and `greeting`) into .bram/settings.json, keeping their values, and takes them out of the \
+{team}) into .bram/settings.json, keeping their values, and takes them out of the \
 tracked .bram.json: restore it to HEAD if HEAD holds only team settings (nothing to commit; \
 recommend Drop), otherwise remove them in a commit.",
                 SETTINGS_NOTE_HEAD
@@ -71786,6 +71841,10 @@ fn state_settings_note<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> St
     let Some(sig) = root_settings_signature(root) else {
         return "op=settings-note skipped reason=clean-or-untracked".to_string();
     };
+    let drift = root_settings_drift(root);
+    if drift == SettingsDrift::TeamOnly {
+        return "op=settings-note skipped reason=team-only".to_string();
+    }
     let marker = root.join(BRAM_STATE_DIR_NEW).join(SETTINGS_NOTE_REL);
     if std::fs::read_to_string(&marker)
         .ok()
@@ -71796,7 +71855,7 @@ fn state_settings_note<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> St
         return "op=settings-note skipped reason=already-asked".to_string();
     }
     let head_personal = head_settings_personal_keys(root);
-    let (recipe, text) = settings_note_text(head_personal.as_deref());
+    let (recipe, text) = settings_note_text(head_personal.as_deref(), drift);
     queue_host_note(app, SETTINGS_NOTE_KIND, text);
     let _ = std::fs::write(&marker, format!("{}\n", sig));
     format!("op=settings-note queued recipe={}", recipe)
@@ -98891,6 +98950,8 @@ mod spa_fallback_tests {
 
 #[cfg(test)]
 mod state_url_tests {
+    use super::SettingsDrift::*;
+
     #[test]
     fn root_settings_signature_only_for_a_dirty_tracked_file() {
         let root = std::env::temp_dir().join(format!("bram-settings-sig-{}", std::process::id()));
@@ -98912,6 +98973,25 @@ mod state_url_tests {
         .unwrap();
         let sig = super::root_settings_signature(&root).unwrap();
         assert_eq!(sig.split(' ').count(), 2);
+        // A team edit in progress is no reason to ask for a restore, alone or
+        // beside a personal key; the Status line keys on `dirty`.
+        let dirty = |text: &str| {
+            std::fs::write(root.join(".bram.json"), text).unwrap();
+            (
+                super::root_settings_drift(&root),
+                super::state_dir_root_settings(&root)["dirty"] == true,
+            )
+        };
+        assert_eq!(
+            dirty(r#"{"server":{"port":8080},"prompts":{},"messages":{}}"#),
+            (TeamOnly, false)
+        );
+        assert_eq!(
+            dirty(r#"{"server":{"port":8080},"ui":{}}"#),
+            (PersonalOnly, true)
+        );
+        assert_eq!(dirty(r#"{"launch":{},"ui":{}}"#), (Both, true));
+        assert_eq!(dirty("{oops"), (Unknown, true));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -99061,15 +99141,19 @@ mod state_url_tests {
 
     #[test]
     fn settings_note_recipe_follows_heads_keys() {
-        let (r, t) = super::settings_note_text(Some(&[]));
+        let (r, t) = super::settings_note_text(Some(&[]), Both);
+        assert_eq!(r, "keep-team");
+        assert!(!t.contains("restores"));
+        assert!(t.contains("leave them in .bram.json") && t.contains("`messages`"));
+        let (r, t) = super::settings_note_text(Some(&[]), PersonalOnly);
         assert_eq!(r, "restore");
         assert!(t.contains("restores .bram.json to HEAD") && t.contains("recommend Drop"));
         let keys = vec!["shell".to_string(), "ui".to_string()];
-        let (r, t) = super::settings_note_text(Some(&keys));
+        let (r, t) = super::settings_note_text(Some(&keys), PersonalOnly);
         assert_eq!(r, "remove");
         assert!(t.contains("(shell, ui)") && t.contains("real commit"));
         assert!(!t.contains("recommend Drop"));
-        let (r, _) = super::settings_note_text(None);
+        let (r, _) = super::settings_note_text(None, Unknown);
         assert_eq!(r, "unknown");
     }
 

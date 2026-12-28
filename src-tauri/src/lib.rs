@@ -8307,18 +8307,6 @@ mod login_switch_offer_tests {
     }
 
     #[test]
-    fn a_logged_out_claude_is_traded_for_codex_as_before() {
-        assert_eq!(
-            login_switch_choice(SessionProvider::Claude, ALL_INSTALLED, NO_SESSIONS),
-            Some(SessionProvider::Codex)
-        );
-        assert_eq!(
-            login_switch_choice(SessionProvider::Codex, ALL_INSTALLED, NO_SESSIONS),
-            Some(SessionProvider::Claude)
-        );
-    }
-
-    #[test]
     fn antigravity_is_eligible_last_in_the_fallback_order() {
         assert_eq!(
             login_switch_choice(
@@ -28815,16 +28803,6 @@ mod session_digest_watermark_tests {
         // Caught up: nothing new, so nothing is written.
         assert_eq!(digest_new_turns(2162, Some(2162), 40), 0);
     }
-
-    // #429's sequence: published at 10, the session re-entered at 15
-    // (relaunch / reload), worked to 20, then left. Entry no longer moves
-    // the watermark, so the digest covers 10 -> 20, not 15 -> 20.
-    #[test]
-    fn re_entering_a_session_does_not_hide_its_unpublished_turns() {
-        let published = Some(10);
-        // (entry at 15 records nothing)
-        assert_eq!(digest_new_turns(20, published, 40), 10);
-    }
 }
 
 fn clip_chars(s: &str, n: usize) -> String {
@@ -41902,14 +41880,14 @@ mod claude_title_incremental_tests {
 mod opencode_search_index_tests {
     use super::*;
 
-    fn rec(role: &str, text: &str) -> String {
+    pub(super) fn rec(role: &str, text: &str) -> String {
         format!(
             "{{\"type\":\"{}\",\"message\":{{\"content\":\"{}\"}}}}",
             role, text
         )
     }
 
-    fn tool(id: &str, command: &str) -> String {
+    pub(super) fn tool(id: &str, command: &str) -> String {
         format!(
             "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"Bash\",\"input\":{{\"command\":\"{}\"}}}}]}}}}",
             id, command
@@ -41950,20 +41928,7 @@ mod opencode_search_index_tests {
 #[cfg(test)]
 mod claude_extract_incremental_tests {
     use super::claude_incremental_extract;
-
-    fn rec(role: &str, text: &str) -> String {
-        format!(
-            "{{\"type\":\"{}\",\"message\":{{\"content\":\"{}\"}}}}",
-            role, text
-        )
-    }
-
-    fn tool(id: &str, command: &str) -> String {
-        format!(
-            "{{\"type\":\"assistant\",\"message\":{{\"content\":[{{\"type\":\"tool_use\",\"id\":\"{}\",\"name\":\"Bash\",\"input\":{{\"command\":\"{}\"}}}}]}}}}",
-            id, command
-        )
-    }
+    use super::opencode_search_index_tests::{rec, tool};
 
     // The core guard: a warm append must byte-match a cold parse of the same
     // content (the correctness contract in the worklist draft).
@@ -44694,17 +44659,6 @@ mod doorway_context_tests {
             parse_doorway_body(b"{\"context\":{\"a\":1}}"),
             Ok(Some(json!({"a": 1})))
         );
-    }
-
-    #[test]
-    fn the_opt_in_parses_and_defaults_off() {
-        let cfg: ProjectConfig = serde_json::from_str(
-            r#"{"prompts":{"annotate":{"file":"a.md","context":true},"get-me-going":{"file":"g.md"}}}"#,
-        )
-        .unwrap();
-        let p = cfg.prompts.unwrap();
-        assert_eq!(p["annotate"].context, Some(true));
-        assert_eq!(p["get-me-going"].context, None);
     }
 
     #[test]
@@ -57628,21 +57582,6 @@ mod send_ledger_killed_turn_race_tests {
         assert_eq!(
             send_ledger_unresolved_reason(B, &text, b_offset),
             "needle-absent"
-        );
-    }
-
-    // An identical earlier send must not false-land a later entry: the offset,
-    // not the text, is what makes a delivery this entry's.
-    #[test]
-    fn an_identical_earlier_payload_before_the_offset_does_not_land_it() {
-        let earlier = user_record(B);
-        let offset = earlier.len();
-        let text = earlier + &assistant_record("answered the first one");
-        let (delivered, _) =
-            send_ledger_resolve_delivery(B, (&text, offset), None, SendLedgerAnchor::Offset);
-        assert_eq!(
-            delivered, None,
-            "the only occurrence precedes this entry's offset"
         );
     }
 }

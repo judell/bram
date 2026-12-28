@@ -239,7 +239,7 @@
        (null for freestyle); raise the Setup-complete banner for it. -->
   <ChangeListener
     listenTo="{runEnhanceSetupAct.value &amp;&amp; runEnhanceSetupAct.value.tick}"
-    onDidChange="() => { if (window.__bramModeRanOk(runEnhanceSetupAct.value) &amp;&amp; !setupCompleteProvider) setupCompleteProvider = (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || 'setup'; }" />
+    onDidChange="() => { if (window.__bramModeRanOk(runEnhanceSetupAct.value) &amp;&amp; !setupCompleteProvider &amp;&amp; enhanceStatus.value &amp;&amp; enhanceStatus.value.providerNeedsSetup) setupCompleteProvider = enhanceStatus.value.activeProvider || 'setup'; }" />
   <!-- freestyle-mode-pane: a mode choice lands on the Transcript, where the
        next step shows (the freestyle note, the First commit offer); staying
        on the Worklist tab after choosing Freestyle told the user only how
@@ -247,9 +247,12 @@
   <ChangeListener
     listenTo="{runEnhanceSetupAct.value &amp;&amp; runEnhanceSetupAct.value.tick}"
     onDidChange="() => { if (window.__bramModeChoiceLanded(runEnhanceSetupAct.value) &amp;&amp; $pathname !== '/transcript') navigate('/transcript'); }" />
+  <!-- setupCompleteProvider hides the Setup banner only until the status says
+       Setup is no longer needed; cleared then, the banner can come back if
+       Setup's files go missing or stale later. -->
   <ChangeListener
     listenTo="{enhanceStatus.value &amp;&amp; enhanceStatus.value.providerNeedsSetup}"
-    onDidChange="(c) => { if (c.newValue) { if ($pathname !== '/') navigate('/'); window.scrollAllToTop(); } }" />
+    onDidChange="(c) => { if (c.newValue) { if ($pathname !== '/') navigate('/'); window.scrollAllToTop(); } else { setupCompleteProvider = ''; } }" />
   <!-- turn-complete-beep: soft audio cue when the agent finishes a turn OR
        a permission menu appears, gated on the per-user localStorage
        preference (default off). -->

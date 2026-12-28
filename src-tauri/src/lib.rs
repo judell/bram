@@ -23615,15 +23615,19 @@ fn clear_pending_startup_agent_choice(app: &AppHandle, reason: &str) {
     emit_startup_agent_choice(app, false, None);
 }
 
+fn parse_agent_provider(provider: &str) -> Result<SessionProvider, String> {
+    let requested = provider.trim().to_ascii_lowercase();
+    SessionProvider::from_str(&requested)
+        .ok_or_else(|| format!("unknown agent provider: {}", requested))
+}
+
 // The pane's agent card: save the answer as `shell.agent`, then run the
 // autostart that was held for it, greeting and all. A failed save still
 // launches; the error comes back for the pane to show.
 #[tauri::command]
 fn choose_startup_agent(app: AppHandle, provider: String) -> Result<(), String> {
     held_command_refusal("choose_startup_agent")?;
-    let requested = provider.trim().to_ascii_lowercase();
-    let chosen = SessionProvider::from_str(&requested)
-        .ok_or_else(|| format!("unknown agent provider: {}", requested))?;
+    let chosen = parse_agent_provider(&provider)?;
     let pending = take_pending_startup_autostart()
         .ok_or_else(|| "No launch is waiting for an agent choice.".to_string())?;
     let label = session_provider_label(chosen);
@@ -27176,13 +27180,8 @@ fn switch_agent(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     held_command_refusal("switch_agent")?;
-    let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => "codex",
-        "claude" | "claud" => "claude",
-        "opencode" => "opencode",
-        "antigravity" => "antigravity",
-        other => return Err(format!("unknown agent provider: {}", other)),
-    };
+    let target_provider = parse_agent_provider(&provider)?;
+    let provider_key = session_provider_label(target_provider);
     refuse_agent_typing_if_policy_none(&app, "switch")?;
     cancel_agent_boot_hold(&app, "provider-switch");
     clear_pending_startup_agent_choice(&app, "switch");
@@ -27202,8 +27201,9 @@ fn switch_agent(
     //
     // This is a precondition, not a policy change: "return to that agent" stays
     // the intent wherever there is an agent to return to.
-    let has_session = SessionProvider::from_str(provider_key)
-        .and_then(|p| latest_session_path_for_provider(&app, p).ok().flatten())
+    let has_session = latest_session_path_for_provider(&app, target_provider)
+        .ok()
+        .flatten()
         .is_some();
     let pending = read_pending_session_title(&app, SessionProvider::Codex);
     let pending_target = if provider_key == "codex" {
@@ -27220,8 +27220,6 @@ fn switch_agent(
     // provider-session-counterparts: the session being left, and its partner
     // on the target side. A partner whose file is gone is skipped, and the
     // switch falls back to today's order.
-    let target_provider =
-        SessionProvider::from_str(provider_key).unwrap_or(SessionProvider::Claude);
     // fresh-partner-empty-digest-leaves-session-pending: a New session with no
     // message yet has no file, so the latest file is the session before it.
     // Demo 2026-10-29 00:33Z: leaving an empty "test-session" resumed the
@@ -27611,8 +27609,6 @@ fn switch_agent(
     // swallowed it and stranded the session at bare PowerShell. The shared
     // launch routine gates on the shell's prompt, confirms the agent came up,
     // and on timeout types nothing.
-    let session_provider =
-        SessionProvider::from_str(provider_key).unwrap_or(SessionProvider::Claude);
     launch_agent_command(AgentLaunch {
         app: app.clone(),
         generation,
@@ -27746,14 +27742,14 @@ fn switch_agent(
             // until a manual reload. Clearing the new provider's tail cursor
             // makes schedule_agent_switch_refresh's emit a full reset,
             // mirroring resync_transcript_to_session on the reload path.
-            let crossing = current_provider(app) != Some(session_provider);
+            let crossing = current_provider(app) != Some(target_provider);
             schedule_agent_switch_refresh(app.clone(), provider_key, "switch");
             if crossing {
                 // Flip the active-provider hint now, then reload the agent
                 // pane once the new agent settles, so the sessions list,
                 // banner, agent name and verb all switch instead of staying
                 // stale on the prior provider.
-                set_current_provider(app, session_provider, "switch");
+                set_current_provider(app, target_provider, "switch");
                 schedule_cross_provider_status_reset(app.clone());
             }
         }),
@@ -30005,16 +30001,9 @@ fn reload_agent_session(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     held_command_refusal("reload_agent_session")?;
-    let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => "codex",
-        "claude" | "claud" => "claude",
-        "opencode" => "opencode",
-        "antigravity" => "antigravity",
-        other => return Err(format!("unknown agent provider: {}", other)),
-    };
+    let session_provider = parse_agent_provider(&provider)?;
+    let provider_key = session_provider_label(session_provider);
     refuse_agent_typing_if_policy_none(&app, "session-reload")?;
-    let session_provider =
-        SessionProvider::from_str(provider_key).unwrap_or(SessionProvider::Claude);
     clear_pending_session_title_for_resume(&app, session_provider, &session, "session-reload");
     cancel_agent_boot_hold(&app, "session-reload");
     // provider-session-counterparts: an explicit resume always wins over a
@@ -30146,13 +30135,8 @@ fn start_agent_fresh(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     held_command_refusal("start_agent_fresh")?;
-    let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => "codex",
-        "claude" | "claud" => "claude",
-        "opencode" => "opencode",
-        "antigravity" => "antigravity",
-        other => return Err(format!("unknown agent provider: {}", other)),
-    };
+    let session_provider = parse_agent_provider(&provider)?;
+    let provider_key = session_provider_label(session_provider);
     refuse_agent_typing_if_policy_none(&app, "start-fresh")?;
     cancel_agent_boot_hold(&app, "start-fresh");
     clear_pending_startup_agent_choice(&app, "start-fresh");
@@ -30179,8 +30163,6 @@ fn start_agent_fresh(
     pty_write_internal(&app, &state, "\x03", "agent-fresh-interrupt-1")?;
     std::thread::sleep(std::time::Duration::from_millis(AGENT_INTERRUPT_GAP_MS));
     pty_write_internal(&app, &state, "\x03", "agent-fresh-interrupt-2")?;
-    let session_provider =
-        SessionProvider::from_str(provider_key).unwrap_or(SessionProvider::Claude);
     if session_provider == SessionProvider::Antigravity {
         clear_antigravity_live_session(&app, "start-fresh");
     }
@@ -31153,13 +31135,8 @@ fn create_new_session(
     state: State<'_, AppState>,
 ) -> Result<(), String> {
     held_command_refusal("create_new_session")?;
-    let provider_key = match provider.trim().to_ascii_lowercase().as_str() {
-        "codex" => "codex",
-        "claude" | "claud" => "claude",
-        "opencode" => "opencode",
-        "antigravity" => "antigravity",
-        other => return Err(format!("unknown agent provider: {}", other)),
-    };
+    let new_provider = parse_agent_provider(&provider)?;
+    let provider_key = session_provider_label(new_provider);
     refuse_agent_typing_if_policy_none(&app, "new-session")?;
     let trimmed = title.trim().to_string();
     if trimmed.is_empty() {
@@ -31197,7 +31174,6 @@ fn create_new_session(
     // command itself on shell-prompt evidence in a spawned waiter below.
     // provider-session-pair-offer: Create from the pane's pair offer pairs
     // the new session with the session it was offered for (another provider's).
-    let new_provider = SessionProvider::from_str(provider_key).unwrap_or(SessionProvider::Claude);
     let pair_with: Option<(SessionProvider, String)> = pair_with_provider
         .as_deref()
         .and_then(SessionProvider::from_str)

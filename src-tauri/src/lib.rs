@@ -41208,6 +41208,55 @@ fn worklist_state_apply<R: tauri::Runtime>(
     }
 }
 
+// The metadata fields of one worklist.json item that the state db mirrors.
+struct StateMirrorRow {
+    id: String,
+    status: String,
+    begun_at_ms: Option<i64>,
+    files_json: String,
+    closes_issues_json: String,
+}
+
+impl StateMirrorRow {
+    fn snapshot(&self) -> worklist_state::WorklistItemSnapshot<'_> {
+        worklist_state::WorklistItemSnapshot {
+            id: &self.id,
+            status: &self.status,
+            begun_at_ms: self.begun_at_ms,
+            files_json: &self.files_json,
+            closes_issues_json: &self.closes_issues_json,
+        }
+    }
+}
+
+fn state_mirror_rows(items: &[serde_json::Value]) -> Vec<StateMirrorRow> {
+    items
+        .iter()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(|v| v.as_str())?.to_string();
+            let status = item
+                .get("status")
+                .and_then(|v| v.as_str())
+                .unwrap_or("proposed")
+                .to_string();
+            let begun_at_ms = item.get("begunAtMs").and_then(|v| v.as_i64());
+            let files_json = serde_json::to_string(&worklist_item_files(item))
+                .unwrap_or_else(|_| "[]".to_string());
+            let closes_issues_json = item
+                .get("closesIssues")
+                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
+                .unwrap_or_else(|| "[]".to_string());
+            Some(StateMirrorRow {
+                id,
+                status,
+                begun_at_ms,
+                files_json,
+                closes_issues_json,
+            })
+        })
+        .collect()
+}
+
 // state-mirror-items-shadow: mirror the current contents of worklist.json
 // into the items table. Unlike auth_records/claims (one mirror_* call per
 // host-side write), items is a full-file re-sync — agents author and
@@ -41239,50 +41288,9 @@ fn worklist_state_mirror_items<R: tauri::Runtime>(app: &AppHandle<R>, source: &s
         return;
     };
 
-    struct Extracted {
-        id: String,
-        status: String,
-        begun_at_ms: Option<i64>,
-        files_json: String,
-        closes_issues_json: String,
-    }
-    let extracted: Vec<Extracted> = items
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id").and_then(|v| v.as_str())?.to_string();
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("proposed")
-                .to_string();
-            let begun_at_ms = item.get("begunAtMs").and_then(|v| v.as_i64());
-            let files_json = serde_json::to_string(&worklist_item_files(item))
-                .unwrap_or_else(|_| "[]".to_string());
-            let closes_issues_json = item
-                .get("closesIssues")
-                .map(|v| serde_json::to_string(v).unwrap_or_else(|_| "[]".to_string()))
-                .unwrap_or_else(|| "[]".to_string());
-            Some(Extracted {
-                id,
-                status,
-                begun_at_ms,
-                files_json,
-                closes_issues_json,
-            })
-        })
-        .collect();
-
+    let rows = state_mirror_rows(items);
+    let snapshots: Vec<_> = rows.iter().map(StateMirrorRow::snapshot).collect();
     let now_ms = unix_now_ms();
-    let snapshots: Vec<worklist_state::WorklistItemSnapshot> = extracted
-        .iter()
-        .map(|e| worklist_state::WorklistItemSnapshot {
-            id: &e.id,
-            status: &e.status,
-            begun_at_ms: e.begun_at_ms,
-            files_json: &e.files_json,
-            closes_issues_json: &e.closes_issues_json,
-        })
-        .collect();
 
     // worklist_state_apply's closure returns rusqlite::Result<()>, so it
     // can't hand the counts back directly — stash them via a Cell the
@@ -41372,103 +41380,34 @@ fn observe_state_mirror_divergence<R: tauri::Runtime>(app: &AppHandle<R>, doc: &
         return;
     };
 
-    // Items snapshot: same extraction `worklist_state_mirror_items` uses,
+    // Items snapshot: the extraction `worklist_state_mirror_items` uses,
     // read from the already-built response doc rather than re-reading the
     // file, so what we compare is exactly what a concurrent mirror sync
     // would have been told to write.
-    let items_val = doc
+    let rows = doc
         .get("items")
         .and_then(|v| v.as_array())
-        .cloned()
+        .map(|items| state_mirror_rows(items))
         .unwrap_or_default();
-    struct Extracted {
-        id: String,
-        status: String,
-        begun_at_ms: Option<i64>,
-        files_json: String,
-    }
-    let extracted: Vec<Extracted> = items_val
-        .iter()
-        .filter_map(|item| {
-            let id = item.get("id").and_then(|v| v.as_str())?.to_string();
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("proposed")
-                .to_string();
-            let begun_at_ms = item.get("begunAtMs").and_then(|v| v.as_i64());
-            let files_json = serde_json::to_string(&worklist_item_files(item))
-                .unwrap_or_else(|_| "[]".to_string());
-            Some(Extracted {
-                id,
-                status,
-                begun_at_ms,
-                files_json,
-            })
-        })
-        .collect();
-    let item_snapshots: Vec<worklist_state::WorklistItemSnapshot> = extracted
-        .iter()
-        .map(|e| worklist_state::WorklistItemSnapshot {
-            id: &e.id,
-            status: &e.status,
-            begun_at_ms: e.begun_at_ms,
-            files_json: &e.files_json,
-            closes_issues_json: "[]",
-        })
-        .collect();
+    let item_snapshots: Vec<_> = rows.iter().map(StateMirrorRow::snapshot).collect();
 
     // Claim snapshot: .inflight-claim.json absent (or unparsable) = none.
-    let claim_raw: Option<serde_json::Value> = inflight_claim_file(app)
-        .and_then(|p| std::fs::read_to_string(&p).ok())
-        .and_then(|s| serde_json::from_str(&s).ok());
-    let claim_kind: Option<String> = claim_raw
-        .as_ref()
-        .and_then(|v| v.get("kind"))
-        .and_then(|v| v.as_str())
-        .map(String::from);
-    let claim_ids: Vec<String> = claim_raw
-        .as_ref()
-        .and_then(|v| v.get("ids"))
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let claim_snapshot = claim_kind
-        .as_ref()
-        .map(|k| worklist_state::FileClaimSnapshot {
-            kind: k.as_str(),
-            ids: &claim_ids,
-        });
+    let claim = read_inflight_claim(app).filter(|c| !c.kind.is_empty());
+    let claim_snapshot = claim.as_ref().map(|c| worklist_state::FileClaimSnapshot {
+        kind: &c.kind,
+        ids: &c.ids,
+    });
 
     // Auth snapshot: .worklist-authorization.json absent = skip the auth
     // comparison entirely (nothing to key a db row lookup on).
-    let auth_raw: Option<serde_json::Value> = worklist_auth_file(app)
+    let auth: Option<WorklistAuthorizationRecord> = worklist_auth_file(app)
         .and_then(|p| std::fs::read_to_string(&p).ok())
         .and_then(|s| serde_json::from_str(&s).ok());
-    let auth_ids: Vec<String> = auth_raw
-        .as_ref()
-        .and_then(|v| v.get("ids"))
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
-    let auth_snapshot = auth_raw.as_ref().and_then(|v| {
-        let issued_at_ms = v.get("issuedAtMs").and_then(|v| v.as_i64())?;
-        let kind = v.get("kind").and_then(|v| v.as_str())?;
-        let consumed = v.get("consumedAtMs").and_then(|v| v.as_i64()).is_some();
-        Some(worklist_state::FileAuthSnapshot {
-            issued_at_ms,
-            kind,
-            ids: &auth_ids,
-            consumed,
-        })
+    let auth_snapshot = auth.as_ref().map(|a| worklist_state::FileAuthSnapshot {
+        issued_at_ms: a.issued_at_ms,
+        kind: &a.kind,
+        ids: &a.ids,
+        consumed: a.consumed_at_ms.is_some(),
     });
 
     let snapshot = worklist_state::FileStateSnapshot {

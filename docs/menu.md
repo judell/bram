@@ -161,7 +161,7 @@ and each choice answers with its digit, which OpenCode takes at once whichever
 row is highlighted. The digits are absolute, but the labels come from the
 payload, so the card shows only if the form drawn asks the card's question
 with the card's choices, in order, each as "`<n>. <label>`" over its
-description (`opencode_form_on_screen`, opencode-card-keys-from-screen).
+description (`opencode_form_check`, opencode-card-keys-from-screen).
 Otherwise there's no card (`reason=choices-differ`). Free text ("Type your own answer") stays in the terminal,
 and the card says so: Claude's card types free text through pane code that is
 AskUserQuestion's own. A form with several questions, a multi-select, or an

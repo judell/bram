@@ -49385,53 +49385,40 @@ fn st_strip_read_screenshot_prefix(text: &str) -> &str {
 // instead of being dropped as bookkeeping.
 fn st_strip_image_markers(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    loop {
-        let Some(start) = rest.find(IMAGE_MARKER_PREFIX) else {
-            out.push_str(rest);
-            break;
-        };
-        let after_start = &rest[start..];
-        let path_start = &after_start[IMAGE_MARKER_PREFIX.len()..];
-        if !image_marker_path_recognized(path_start.as_bytes()) {
-            // Bracketed text doesn't look like a Unix or Windows absolute
-            // path; emit through `[` and resume scanning.
-            out.push_str(&rest[..start + 1]);
-            rest = &rest[start + 1..];
-            continue;
-        }
-        // Find the end of the bracketed marker (next ']').
-        let Some(close) = after_start.find(']') else {
-            out.push_str(rest);
-            break;
-        };
-        // The iframe's regex matches `[Image: source: <path>.(png|jpg|jpeg|gif|webp)]`
-        // plus the leading `\n*`. We try the bracket-only match and
-        // verify it's an image extension; if not, treat as literal text.
-        let marker = &after_start[..=close];
-        let dot = marker.rfind('.');
-        let ext_ok = dot
-            .map(|d| {
-                let ext = &marker[d + 1..marker.len() - 1].to_ascii_lowercase();
-                matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "gif" | "webp")
-            })
-            .unwrap_or(false);
-        if !ext_ok {
-            // Not an image marker — emit through start+1 to skip past
-            // the `[` and continue scanning.
-            out.push_str(&rest[..start + 1]);
-            rest = &rest[start + 1..];
-            continue;
-        }
-        // Strip preceding newlines (any number).
-        let mut prefix_end = start;
-        while prefix_end > 0 && rest.as_bytes()[prefix_end - 1] == b'\n' {
-            prefix_end -= 1;
-        }
-        out.push_str(&rest[..prefix_end]);
-        rest = &rest[start + close + 1..];
+    let mut pos = 0;
+    for (start, end, _) in st_image_markers(text) {
+        // Newlines before a marker go with it.
+        out.push_str(text[pos..start].trim_end_matches('\n'));
+        pos = end;
     }
+    out.push_str(&text[pos..]);
     out
+}
+
+// Each `[Image: source: <path>]` marker naming an image by an absolute Unix or
+// Windows path: (start, end, path). Any other bracketed text is literal.
+fn st_image_markers(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut markers = Vec::new();
+    let mut pos = 0;
+    while let Some(found) = text[pos..].find(IMAGE_MARKER_PREFIX) {
+        let start = pos + found;
+        let path_start = start + IMAGE_MARKER_PREFIX.len();
+        pos = start + 1;
+        if !image_marker_path_recognized(&text.as_bytes()[path_start..]) {
+            continue;
+        }
+        let Some(len) = text[path_start..].find(']') else {
+            break;
+        };
+        let path = &text[path_start..path_start + len];
+        let lower = path.to_ascii_lowercase();
+        let extensions = [".png", ".jpg", ".jpeg", ".gif", ".webp"];
+        if extensions.iter().any(|ext| lower.ends_with(ext)) {
+            pos = path_start + len + 1;
+            markers.push((start, pos, path));
+        }
+    }
+    markers
 }
 
 // Full display strip: image markers, then the "Read this screenshot: @…"
@@ -49444,31 +49431,8 @@ fn st_strip_image_paths(text: &str) -> String {
 }
 
 fn st_extract_image_paths(text: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    let mut rest = text;
-    while let Some(start) = rest.find(IMAGE_MARKER_PREFIX) {
-        let after = &rest[start..];
-        let path_start = &after[IMAGE_MARKER_PREFIX.len()..];
-        if !image_marker_path_recognized(path_start.as_bytes()) {
-            rest = &rest[start + 1..];
-            continue;
-        }
-        let Some(close) = after.find(']') else { break };
-        let marker = &after[..=close];
-        // Strip prefix "[Image: source: " and suffix "]" to get the path.
-        let path = &marker[IMAGE_MARKER_PREFIX.len()..marker.len() - 1];
-        let lower_path = path.to_ascii_lowercase();
-        if lower_path.ends_with(".png")
-            || lower_path.ends_with(".jpg")
-            || lower_path.ends_with(".jpeg")
-            || lower_path.ends_with(".gif")
-            || lower_path.ends_with(".webp")
-        {
-            paths.push(path.to_string());
-        }
-        rest = &rest[start + close + 1..];
-    }
-    paths
+    let markers = st_image_markers(text).into_iter();
+    markers.map(|(_, _, path)| path.to_string()).collect()
 }
 
 fn st_codex_content_image(c: &serde_json::Value) -> Option<String> {

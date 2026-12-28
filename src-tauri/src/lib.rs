@@ -51639,22 +51639,7 @@ fn st_tool_summary(name: &str, input: &serde_json::Value) -> String {
         // claude-tool-input-summaries: carry the input in the row summary
         // instead of the bare tool name (the row header already names the
         // tool). Parallels the Codex-side filesystem./xmlui. arms.
-        "WebFetch" => {
-            let url = get_str("url");
-            if url.is_empty() {
-                name.to_string()
-            } else {
-                st_clip_80(url)
-            }
-        }
-        "WebSearch" | "ToolSearch" => {
-            let q = get_str("query");
-            if q.is_empty() {
-                name.to_string()
-            } else {
-                st_clip_80(q)
-            }
-        }
+        // WebFetch, WebSearch and ToolSearch take the generic arm below.
         "Skill" => {
             let skill = get_str("skill");
             let args = get_str("args");

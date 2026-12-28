@@ -409,6 +409,23 @@ fn a_provider_without_a_reader_gets_the_unsupported_stack_whatever_the_file_hold
 }
 
 #[test]
+fn an_instruction_path_keeps_its_spaces_and_drive() {
+    let root = "/Users/x/My Project";
+    let text = "<system-reminder>\nContents of /Users/x/My Project/CLAUDE.md (project instructions, checked into the codebase):\n\nRules\n\nContents of C:\\Users\\x\\MEMORY.md:\n\nNotes\n</system-reminder>";
+    let blocks = reminder_blocks(text, None, 1, 0, Some(root));
+    let paths: Vec<_> = blocks.iter().map(|b| b.on_disk.as_deref()).collect();
+    assert_eq!(
+        paths,
+        [
+            Some("/Users/x/My Project/CLAUDE.md"),
+            Some("C:\\Users\\x\\MEMORY.md")
+        ]
+    );
+    assert_eq!(blocks[0].label, "CLAUDE.md");
+    assert_eq!(blocks[1].kind, BlockKind::Memory);
+}
+
+#[test]
 fn codex_rollout_preserves_text_and_record_identity() {
     let text = r#"{"type":"session_meta","payload":{"id":"abc","base_instructions":{"text":"base"}}}
 {"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"  rules\n"}]}}

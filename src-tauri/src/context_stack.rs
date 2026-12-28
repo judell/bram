@@ -1421,10 +1421,14 @@ fn reminder_blocks(
         let seg_start = if n == 0 { 0 } else { start };
         let segment = &text[seg_start..end];
         let header = &text[start..end];
-        let path: String = header[marker.len()..]
-            .split(|c: char| c == ' ' || c == ':' || c == '\n')
-            .next()
-            .unwrap_or("")
+        // "<path> (<description>):" or "<path>:"; the path may hold spaces and
+        // a drive's colon.
+        let line = header[marker.len()..].lines().next().unwrap_or("").trim();
+        let line = line.strip_suffix(':').unwrap_or(line);
+        let path = line
+            .strip_suffix(')')
+            .and_then(|l| l.rsplit_once(" ("))
+            .map_or(line, |(path, _)| path)
             .to_string();
         let kind = if is_memory_path(&path) {
             BlockKind::Memory

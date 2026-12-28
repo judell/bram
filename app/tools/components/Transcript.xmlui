@@ -720,7 +720,7 @@
       onDidChange="() => youStepSeq > 0 ? (atBottom = false) : null" />
     <ChangeListener
       listenTo="{youOnly}"
-      onDidChange="() => window.__bramYouOnlyRestore(events, allEvents, transcriptList, $props.agentId)" />
+      onDidChange="() => window.__bramYouOnlyRestore(youOnly, allEvents, transcriptList, $props.agentId)" />
     <!-- Opening the Worklist pane (now in the App Footer, passed in as
          $props.worklistOpen) shrinks the transcript; land it on the newest
          turn, the message most likely to name the rows to act on. Same

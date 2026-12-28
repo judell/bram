@@ -550,6 +550,18 @@ test("find counts a repeated or overlapping term as often as it is marked", () =
   same([plan.total, plan.countMatches], [1, true]);
 });
 
+test("turning off 'only my messages' returns to the row it was on", () => {
+  const w = loadHelpers();
+  const all = Array.from({ length: 40 }, (_, i) => ({ kind: i % 10 ? "text" : "user" }));
+  const to = (youOnly) => {
+    let row;
+    w.__bramYouAnchor = 35;
+    w.__bramYouOnlyRestore(youOnly, all, { scrollToIndex: (i) => (row = i) }, "");
+    return row;
+  };
+  same([to(true), to(false)], [3, 35]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

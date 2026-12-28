@@ -15367,12 +15367,12 @@ window.__bramYouOnlySet = function (on, shown, all, agentId) {
 // After the toggle re-renders the List: scroll to the recorded spot. Turning
 // on lands on your last message at or above it; turning off lands on the row
 // itself.
-window.__bramYouOnlyRestore = function (shown, all, list, agentId) {
+window.__bramYouOnlyRestore = function (youOnly, all, list, agentId) {
   var a = window.__bramYouAnchor;
   window.__bramYouAnchor = -1;
   if (typeof a !== "number" || a < 0 || !list) return;
   var target = a;
-  if (shown !== all) {
+  if (youOnly) {
     var count = 0;
     for (var i = 0; i <= a && i < all.length; i++) if (all[i] && all[i].kind === "user") count++;
     target = Math.max(0, count - 1);

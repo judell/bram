@@ -234,6 +234,25 @@ fn read(root: &Path, rel: &str) -> Option<String> {
     std::fs::read_to_string(root.join(rel)).ok()
 }
 
+/// A file that may hold Bram's text. One that's there and can't be read (no
+/// permission, not UTF-8) is reported as kept, so nobody takes silence for
+/// "nothing of Bram's here".
+fn read_or_keep(ctx: &mut Ctx, rel: &str) -> Option<String> {
+    use std::io::ErrorKind::{NotADirectory, NotFound};
+    match std::fs::read_to_string(ctx.root.join(rel)) {
+        Ok(text) => Some(text),
+        Err(e) if matches!(e.kind(), NotFound | NotADirectory) => None,
+        Err(e) => {
+            ctx.step(
+                rel,
+                StepKind::Keep,
+                &format!("can't be read ({e}), so it's left as it is: take out anything of Bram's by hand"),
+            );
+            None
+        }
+    }
+}
+
 fn is_bram_hook(cmd: &str) -> bool {
     BRAM_HOOK_NEEDLES.iter().any(|n| cmd.contains(n))
 }
@@ -344,7 +363,7 @@ fn json_doc(
     edit: impl Fn(&mut Value) -> bool,
     empty: impl Fn(&Value) -> bool,
 ) {
-    let Some(text) = read(ctx.root, rel) else {
+    let Some(text) = read_or_keep(ctx, rel) else {
         return;
     };
     let Ok(mut v) = serde_json::from_str::<Value>(&text) else {
@@ -367,7 +386,7 @@ fn json_doc(
 }
 
 fn marked_file(ctx: &mut Ctx, rel: &str, marker: &str, what: &str) {
-    if read(ctx.root, rel).is_some_and(|t| t.contains(marker)) {
+    if read_or_keep(ctx, rel).is_some_and(|t| t.contains(marker)) {
         ctx.remove(rel, what);
     }
 }
@@ -509,7 +528,7 @@ fn plan_repo_files(ctx: &mut Ctx) {
         ),
     ];
     for rel in ["CLAUDE.md", crate::ENHANCE_CODEX_AGENTS_REL] {
-        let Some(text) = read(root, rel) else {
+        let Some(text) = read_or_keep(ctx, rel) else {
             continue;
         };
         match strip_blocks(&text, &pairs) {
@@ -1136,6 +1155,10 @@ mod tests {
         (s, root)
     }
 
+    fn step_kind(plan: &Plan, rel: &str) -> Option<StepKind> {
+        plan.steps.iter().find(|s| s.path == rel).map(|s| s.kind)
+    }
+
     #[test]
     fn a_board_that_cannot_be_read_refuses() {
         let (_s, root) = scratch_repo();
@@ -1155,5 +1178,22 @@ mod tests {
         // A claim that exists and can't be read as text.
         std::fs::write(state.join(crate::INFLIGHT_CLAIM_REL), [0xff, 0xfe]).unwrap();
         assert_eq!(refused(run(&root, &state, &[], None, false)), 1);
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_reported_and_kept() {
+        let (_s, root) = scratch_repo();
+        let mut latin1 = b"caf\xe9\n".to_vec();
+        latin1.extend_from_slice(b"<!-- bram:start -->\n@x\n<!-- bram:end -->\n");
+        std::fs::write(root.join("CLAUDE.md"), latin1).unwrap();
+        write(&root, ".claude/x", "");
+        std::fs::write(root.join(".claude/settings.json"), [0xff, 0xfe]).unwrap();
+        let plan = run(&root, &root.join(".bram"), &[], None, false);
+        assert_eq!(step_kind(&plan, "CLAUDE.md"), Some(StepKind::Keep));
+        assert_eq!(
+            step_kind(&plan, ".claude/settings.json"),
+            Some(StepKind::Keep)
+        );
+        assert_eq!(step_kind(&plan, "AGENTS.md"), None, "absent is silent");
     }
 }

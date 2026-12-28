@@ -73,6 +73,7 @@ static PENDING: Mutex<Option<Pending>> = Mutex::new(None);
 static LAST_REPORT: Mutex<Option<Plan>> = Mutex::new(None);
 
 struct Pending {
+    root: PathBuf,
     state_dir: PathBuf,
     /// Bram's records of this repo kept outside it, under its app folders.
     outside: Vec<PathBuf>,
@@ -733,6 +734,7 @@ pub(crate) fn run(
         forget_folder_mode(root, &mut ctx.errors);
         if let Ok(mut p) = PENDING.lock() {
             *p = Some(Pending {
+                root: root.to_path_buf(),
                 state_dir: state_dir.to_path_buf(),
                 outside: outside.to_vec(),
                 safekeeping_to: safekeeping_to.map(str::to_string),
@@ -803,11 +805,16 @@ pub(crate) fn finish_at_exit() -> Option<String> {
     let pending = PENDING.lock().ok()?.take()?;
     STATE_RETIRED.store(true, Ordering::SeqCst);
     let dir = &pending.state_dir;
+    let claims = claim_refs(dir);
     let mut report =
         match delete_state_dir(dir, crate::unix_now_ms(), pending.safekeeping_to.as_deref()) {
             Ok(retried) => format!("state folder {}: deleted retried={retried}", dir.display()),
             Err((e, note)) => format!("state folder {}: {e} note={note}", dir.display()),
         };
+    report.push_str(&format!(
+        " claim_refs_deleted={}",
+        remove_claim_refs(&pending.root, &claims)
+    ));
     let (gone, failed) = remove_outside(&pending.outside);
     report.push_str(&format!(" outside_deleted={gone}"));
     for f in failed {
@@ -825,6 +832,28 @@ pub(crate) fn finish_at_exit() -> Option<String> {
         }
     }
     Some(report)
+}
+
+/// The `refs/bram/claims/*` this project's record names. Only those: linked
+/// worktrees share the repo's refs, and `refs/bram/safety/*` are the user's.
+fn claim_refs(state_dir: &Path) -> Vec<String> {
+    let doc: Value = std::fs::read_to_string(state_dir.join(crate::CLAIM_INTERVALS_REL))
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .unwrap_or_default();
+    let intervals = doc["intervals"].as_array().into_iter().flatten();
+    intervals
+        .filter_map(|i| i["ref"].as_str())
+        .filter(|r| r.starts_with("refs/bram/claims/"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// Delete `refs` from the repo; how many went.
+fn remove_claim_refs(root: &Path, refs: &[String]) -> usize {
+    refs.iter()
+        .filter(|r| crate::git_output_in_dir(root, &["update-ref", "-d", r]).is_some())
+        .count()
 }
 
 /// Delete the state folder, once more after `RETRY_PAUSE` if the first walk
@@ -1091,6 +1120,33 @@ mod tests {
         UNINSTALLED.store(false, Ordering::SeqCst);
         let _ = PENDING.lock().unwrap().take();
         let _ = LAST_REPORT.lock().unwrap().take();
+    }
+
+    #[test]
+    fn the_claim_refs_this_project_made_go_and_other_refs_stay() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        let state = s.0.join(".bram");
+        write(
+            &s.0,
+            ".bram/.claim-intervals.json",
+            r#"{"intervals":[{"ref":"refs/bram/claims/1"},{"ref":"refs/heads/mine"}]}"#,
+        );
+        let git = |args: &[&str]| crate::git_stdout_in_dir(&s.0, args).unwrap();
+        git(&["init", "-q"]);
+        let tree = git(&["write-tree"]);
+        // 2 is another worktree's: refs are shared, its record isn't here.
+        let kept = [
+            "refs/bram/claims/2",
+            "refs/bram/safety/mine",
+            "refs/heads-up/mine",
+        ];
+        for name in ["refs/bram/claims/1"].iter().chain(&kept) {
+            git(&["update-ref", name, tree.trim()]);
+        }
+        assert_eq!(remove_claim_refs(&s.0, &claim_refs(&state)), 1);
+        let left = git(&["for-each-ref", "--format=%(refname)"]);
+        assert_eq!(left.lines().collect::<Vec<_>>(), kept);
     }
 
     #[test]

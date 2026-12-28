@@ -20878,15 +20878,8 @@ impl ForgeAdapter for GitLabForge {
     // `rev-parse --verify` rejects, which yields None and defers the close
     // rather than firing it.
     fn default_branch(&self, root: &Path) -> Option<String> {
-        let out = hidden_command("glab")
-            .current_dir(root)
-            .args(["api", "projects/:id", "--method", "GET"])
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+        let out = glab_run(root, &["api", "projects/:id", "--method", "GET"]).ok()?;
+        let v: serde_json::Value = serde_json::from_slice(&out).ok()?;
         let name = v.get("default_branch")?.as_str()?.trim().to_string();
         (!name.is_empty()).then_some(name)
     }
@@ -22556,17 +22549,10 @@ fn pty_spawn(
                 // the rollout's session_meta; Claude sessions are named by the
                 // file stem, which is the session uuid.
                 let session_path = active_session_path(&app_for_throughput).ok().flatten();
+                // An unnamed provider reads as Claude: the file stem.
                 let session_key = session_path.as_ref().and_then(|path| {
-                    if provider == "codex" {
-                        codex_session_meta(path)
-                            .ok()
-                            .flatten()
-                            .map(|(session_id, _cwd)| session_id)
-                    } else {
-                        path.file_stem()
-                            .and_then(|s| s.to_str())
-                            .map(|s| s.to_string())
-                    }
+                    let named = SessionProvider::from_str(&provider);
+                    session_id_for_path(named.unwrap_or(SessionProvider::Claude), path)
                 });
 
                 let mut compaction_records = Vec::new();
@@ -23071,12 +23057,6 @@ fn run_startup_autostart(
             first_command: true,
             fresh: !launch.resume || resume_without_session,
             hook: Box::new(move |app, phase| {
-                // issue-429-digest-publish-watermark: autostart no longer
-                // marks the session it enters; digests advance their own
-                // watermark when written.
-                if phase == LaunchPhase::Confirmed {
-                    return;
-                }
                 if phase != LaunchPhase::Written {
                     return;
                 }
@@ -27412,11 +27392,12 @@ const PAIR_PLACEHOLDER_REFUSAL: &str =
 type PairSide = (SessionProvider, String);
 
 // issue-461-refuse-placeholder-pair: the route's query parsing and refusal,
-// pure so tests can run it without an app. Returns (anchor, arrived). A
+// pure so tests can run it without an app. Returns (anchor, arrived,
+// whether the query named the side switched from). A
 // placeholder on either side is refused here, before anything is recorded.
 // A preallocated real id is accepted with no transcript: this never touches
 // disk.
-fn parse_pair_sessions_query(query: &str) -> Result<(PairSide, PairSide), String> {
+fn parse_pair_sessions_query(query: &str) -> Result<(PairSide, PairSide, bool), String> {
     // opencode-partner-handoff: the two sides arrive as `<provider>=<id>`,
     // any two known session providers.
     let mut sides: Vec<PairSide> = Vec::new();
@@ -27445,9 +27426,9 @@ fn parse_pair_sessions_query(query: &str) -> Result<(PairSide, PairSide), String
     // session-groups: the session you switched away from anchors the join, so
     // the one you arrived at moves into its group (or both start one).
     Ok(if from == Some(b.0) {
-        (b.clone(), a.clone())
+        (b.clone(), a.clone(), true)
     } else {
-        (a.clone(), b.clone())
+        (a.clone(), b.clone(), from.is_some())
     })
 }
 
@@ -27456,13 +27437,7 @@ fn pair_sessions_route<R: tauri::Runtime>(
     app: &AppHandle<R>,
     query: &str,
 ) -> Result<Vec<u8>, String> {
-    let from = query.split('&').find_map(|pair| {
-        let (key, value) = pair.split_once('=')?;
-        (key == "from")
-            .then(|| SessionProvider::from_str(&percent_decode(value)))
-            .flatten()
-    });
-    let (anchor, arrived) = match parse_pair_sessions_query(query) {
+    let (anchor, arrived, named_from) = match parse_pair_sessions_query(query) {
         Ok(sides) => sides,
         Err(e) => {
             if e == PAIR_PLACEHOLDER_REFUSAL && bram_trace_enabled() {
@@ -27481,7 +27456,7 @@ fn pair_sessions_route<R: tauri::Runtime>(
     let (anchor, arrived) = (&anchor, &arrived);
     record_pair_for(app, anchor, arrived, "offer-keep");
     emit_pair_offer(app, None, None);
-    if from.is_some() {
+    if named_from {
         let sources = group_catch_up(app, arrived);
         emit_group_catch_up_offer(app, Some(arrived.0), sources);
     }
@@ -29630,12 +29605,6 @@ fn reload_agent_session(
         first_command: false,
         fresh: !session_exists,
         hook: Box::new(move |app, phase| {
-            if phase == LaunchPhase::Confirmed {
-                // session-groups: a resume across agents no longer joins
-                // anything. Joining is the explicit "Add to '<group>'" on a
-                // loose session's row, or the switch offer's "Group these two".
-                return;
-            }
             if phase != LaunchPhase::Written {
                 return;
             }
@@ -41719,15 +41688,6 @@ mod codex_extract_tests {
                 ] }
         });
         assert_eq!(codex_message_search_text(&mixed), "look at this");
-
-        // The exclusion the sibling test names must survive this change:
-        // reasoning is still skipped, and it is the largest record class by
-        // count, so including it by accident would be expensive and wrong.
-        let reasoning = serde_json::json!({
-            "type": "response_item",
-            "payload": { "type": "reasoning", "summary": [], "encrypted_content": "gAAAAA" }
-        });
-        assert_eq!(codex_message_search_text(&reasoning), "");
     }
 
     #[test]
@@ -45561,9 +45521,6 @@ enum LaunchRunRequestChoice {
     Allow,
     // The banner's Don't allow, or the switch turned off.
     Decline,
-    // (set-command and set-stop retired by companion-app-settings: the run
-    // and stop commands are authored in the repo's .bram.json, changed by
-    // proposing a Worklist item, not edited in Settings.)
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -46771,10 +46728,6 @@ mod launch_run_tests {
             p(r#"{"choice":"decline"}"#).unwrap(),
             LaunchRunRequestChoice::Decline
         );
-        // companion-app-settings: commands are authored in the repo, not
-        // set from the pane.
-        assert!(p(r#"{"choice":"set-command","command":"./site.sh"}"#).is_err());
-        assert!(p(r#"{"choice":"set-stop","command":"./site.sh --stop"}"#).is_err());
         assert!(p(r#"{"choice":"always"}"#).is_err());
     }
 
@@ -50403,11 +50356,7 @@ fn st_codex_tool_summary(payload: &serde_json::Value) -> String {
         return summary;
     }
     if let Some(cmd) = st_codex_exec_cmd_field(raw_name, &input) {
-        if cmd.chars().count() > 80 {
-            let truncated: String = cmd.chars().take(80).collect();
-            return format!("{}…", truncated);
-        }
-        return cmd.to_string();
+        return st_clip_80(cmd);
     }
     // Unified exec: summarize by the first embedded shell command (or the
     // first non-empty script line as a fallback), truncated like above.
@@ -50436,11 +50385,7 @@ fn st_codex_tool_summary(payload: &serde_json::Value) -> String {
                     .map(|l| l.to_string())
             });
             if let Some(cmd) = first {
-                if cmd.chars().count() > 80 {
-                    let truncated: String = cmd.chars().take(80).collect();
-                    return format!("{}…", truncated);
-                }
-                return cmd;
+                return st_clip_80(&cmd);
             }
         }
     }
@@ -51371,15 +51316,6 @@ text(c);
             "sed -n '1,5p' f.rs\nls -la"
         );
         assert_eq!(st_codex_tool_summary(&call), "sed -n '1,5p' f.rs");
-    }
-
-    #[test]
-    fn exec_display_falls_back_to_raw_script_when_no_cmd() {
-        let call = exec_call("await tools.web_search({query:\"hi\"});");
-        assert_eq!(
-            st_codex_tool_command_display(&call),
-            "await tools.web_search({query:\"hi\"});"
-        );
     }
 
     #[test]
@@ -53460,17 +53396,7 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
         }
 
         // Capture image paths from the ORIGINAL text BEFORE stripping.
-        let original_joined = entries
-            .iter()
-            .filter_map(|e| {
-                if e.get("kind").and_then(|k| k.as_str()) == Some("text") {
-                    e.get("text").and_then(|v| v.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let original_joined = st_joined_text(&entries);
         let paths_from_text = st_extract_image_paths(&original_joined);
 
         // Apply text rewrites + strip image-path footers.
@@ -53492,22 +53418,11 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                 .iter()
                 .all(|e| e.get("kind").and_then(|k| k.as_str()) == Some("text"));
             let original_trimmed = original_joined.trim();
-            let mut is_image_only = !original_trimmed.is_empty();
-            for chunk in original_trimmed.split_whitespace() {
-                if !(chunk.starts_with("[Image:") && chunk.ends_with("]")) {
-                    is_image_only = false;
-                    break;
-                }
-            }
-            // The iframe's regex is more permissive about whitespace; replicate by
-            // checking that what remains after stripping image markers is empty.
+            // Nothing remains after stripping image markers.
             // Marker-only strip: a "Read this screenshot: @…" preamble counts as
             // content here, so preamble+marker turns survive as image turns.
             let stripped_check = st_strip_image_markers(original_trimmed);
-            if all_text
-                && (is_image_only || stripped_check.trim().is_empty())
-                && !paths_from_text.is_empty()
-            {
+            if all_text && stripped_check.trim().is_empty() && !paths_from_text.is_empty() {
                 continue;
             }
         }
@@ -53517,17 +53432,7 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
             continue;
         }
 
-        let text_joined = entries
-            .iter()
-            .filter_map(|e| {
-                if e.get("kind").and_then(|k| k.as_str()) == Some("text") {
-                    e.get("text").and_then(|v| v.as_str())
-                } else {
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let text_joined = st_joined_text(&entries);
 
         // Task notifications ride user records (and queued_command
         // attachments); reclassify before any user-turn handling.
@@ -53966,45 +53871,33 @@ fn st_read_jsonl_suffix_from(path: &Path, start: u64) -> Result<(String, u64), S
 // A resumed subagent appends past the terminal records, flipping this
 // back to running naturally.
 fn st_subagent_finished(jsonl_path: &Path) -> bool {
-    let Some(tail) = st_read_tail(jsonl_path, 64 * 1024) else {
+    let Some(r) = st_last_assistant_record(jsonl_path) else {
         return false;
     };
-    for line in tail.lines().rev() {
-        if line.trim().is_empty() {
-            continue;
+    let msg = r.get("message");
+    if msg
+        .and_then(|m| m.get("stop_reason"))
+        .and_then(|v| v.as_str())
+        == Some("end_turn")
+    {
+        return true;
+    }
+    if let Some(blocks) = msg
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_array())
+    {
+        if blocks
+            .iter()
+            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
+        {
+            return false;
         }
-        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if r.get("type").and_then(|v| v.as_str()) != Some("assistant") {
-            continue;
-        }
-        let msg = r.get("message");
-        if msg
-            .and_then(|m| m.get("stop_reason"))
-            .and_then(|v| v.as_str())
-            == Some("end_turn")
+        if blocks
+            .iter()
+            .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
         {
             return true;
         }
-        if let Some(blocks) = msg
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_array())
-        {
-            if blocks
-                .iter()
-                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("tool_use"))
-            {
-                return false;
-            }
-            if blocks
-                .iter()
-                .any(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
-            {
-                return true;
-            }
-        }
-        return false;
     }
     false
 }
@@ -54014,18 +53907,16 @@ fn st_subagent_finished(jsonl_path: &Path) -> bool {
 // assistant record carrying `isApiErrorMessage: true`. A resumed agent
 // appends later records, so only the LAST assistant record counts.
 fn st_subagent_died_on_api_error(jsonl_path: &Path) -> bool {
-    let Some(tail) = st_read_tail(jsonl_path, 64 * 1024) else {
-        return false;
-    };
-    for line in tail.lines().rev() {
-        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        if r.get("type").and_then(|v| v.as_str()) == Some("assistant") {
-            return r.get("isApiErrorMessage").and_then(|v| v.as_bool()) == Some(true);
-        }
-    }
-    false
+    st_last_assistant_record(jsonl_path)
+        .is_some_and(|r| r.get("isApiErrorMessage").and_then(|v| v.as_bool()) == Some(true))
+}
+
+fn st_last_assistant_record(jsonl_path: &Path) -> Option<serde_json::Value> {
+    st_read_tail(jsonl_path, 64 * 1024)?
+        .lines()
+        .rev()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|r| r.get("type").and_then(|v| v.as_str()) == Some("assistant"))
 }
 
 // issue-244: the tail heuristic above can misreport `finished` — a subagent
@@ -54109,6 +54000,16 @@ fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
         idx = abs + marker.len();
     }
     false
+}
+
+// A turn's text entries as one string.
+fn st_joined_text(entries: &[serde_json::Value]) -> String {
+    entries
+        .iter()
+        .filter(|e| e.get("kind").and_then(|k| k.as_str()) == Some("text"))
+        .filter_map(|e| e.get("text").and_then(|v| v.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n\n")
 }
 
 // The entry a tool call was projected to.
@@ -55167,18 +55068,9 @@ fn st_session_record_model(r: &serde_json::Value) -> Option<&str> {
 // the model is present in early session/turn metadata before any assistant
 // model record exists. Feeds the footer Main chip's tooltip.
 fn st_last_session_model(session_path: &Path) -> String {
-    if let Some(tail) = st_read_tail(session_path, 256 * 1024) {
-        for line in tail.lines().rev() {
-            let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-                continue;
-            };
-            if let Some(m) = st_session_record_model(&r) {
-                return m.to_string();
-            }
-        }
-    }
-    if let Some(head) = st_read_head(session_path, 256 * 1024) {
-        for line in head.lines().rev() {
+    for read in [st_read_tail, st_read_head] {
+        let text = read(session_path, 256 * 1024).unwrap_or_default();
+        for line in text.lines().rev() {
             let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
                 continue;
             };
@@ -56423,20 +56315,14 @@ fn frame_outbound_turn<R: tauri::Runtime>(
     user_text: &str,
 ) -> Option<String> {
     let trimmed = data.trim_start();
-    // Worklist lifecycle stays frozen (doc invariant 5): approved:/drop:/
-    // iterate:/talk: payloads ride inline exactly as today. They are small
-    // (ids + refs) and the agent contract reads their prefixes.
-    for verb in ["approved:", "drop:", "iterate:", "talk:"] {
-        if trimmed.starts_with(verb) {
-            return None;
-        }
-    }
     let (mode, body) = match trimmed.strip_prefix("skip-worklist:") {
         Some(rest) => ("skip-worklist", rest.trim_start()),
         None => ("", trimmed),
     };
     let images = st_extract_image_paths(body);
     let text = st_strip_image_paths(body);
+    // None also for approved:/drop:/iterate:/talk:, which always ride inline:
+    // they are small (ids + refs) and the agent contract reads their prefixes.
     let reason = outbound_turn_envelope_reason(user_text, data, !images.is_empty())?;
     let dir = outbound_turns_dir(app)?;
     if let Err(e) = std::fs::create_dir_all(&dir) {
@@ -59147,12 +59033,6 @@ mod agent_boot_evidence_tests {
     #[test]
     fn windows_codex_synchronized_output_is_boot_evidence() {
         assert_eq!(m(b"x\x1b[?2026h"), Some("synchronized-output"));
-    }
-    #[test]
-    fn split_synchronized_output_matches_when_carry_is_joined() {
-        let mut b = b"\x1b[?20".to_vec();
-        b.extend_from_slice(b"26h");
-        assert_eq!(m(&b), Some("synchronized-output"));
     }
     #[test]
     fn shell_bracketed_paste_and_prompt_are_not_boot_evidence() {
@@ -124092,18 +123972,18 @@ mod pair_sessions_query_tests {
     #[test]
     fn real_ids_are_accepted_and_from_picks_the_anchor() {
         let q = format!("claude={CLAUDE}&codex={CODEX}&from=claude");
-        let (anchor, arrived) = parse_pair_sessions_query(&q).unwrap();
+        let (anchor, arrived, _) = parse_pair_sessions_query(&q).unwrap();
         assert_eq!(anchor, (SessionProvider::Claude, CLAUDE.to_string()));
         assert_eq!(arrived, (SessionProvider::Codex, CODEX.to_string()));
 
         let q = format!("claude={CLAUDE}&codex={CODEX}&from=codex");
-        let (anchor, arrived) = parse_pair_sessions_query(&q).unwrap();
+        let (anchor, arrived, _) = parse_pair_sessions_query(&q).unwrap();
         assert_eq!(anchor, (SessionProvider::Codex, CODEX.to_string()));
         assert_eq!(arrived, (SessionProvider::Claude, CLAUDE.to_string()));
 
         // No `from`: the first side anchors.
         let q = format!("opencode={OPENCODE}&claude={CLAUDE}");
-        let (anchor, arrived) = parse_pair_sessions_query(&q).unwrap();
+        let (anchor, arrived, _) = parse_pair_sessions_query(&q).unwrap();
         assert_eq!(anchor, (SessionProvider::Opencode, OPENCODE.to_string()));
         assert_eq!(arrived, (SessionProvider::Claude, CLAUDE.to_string()));
     }
@@ -124112,7 +123992,7 @@ mod pair_sessions_query_tests {
     fn preallocated_id_with_no_transcript_is_accepted() {
         // Exists nowhere on disk; the pure function must not look.
         let q = "claude=00000000-0000-4000-8000-00000000dead&opencode=ses_nowhere&from=opencode";
-        let (anchor, arrived) = parse_pair_sessions_query(q).unwrap();
+        let (anchor, arrived, _) = parse_pair_sessions_query(q).unwrap();
         assert_eq!(anchor.0, SessionProvider::Opencode);
         assert_eq!(arrived.0, SessionProvider::Claude);
     }

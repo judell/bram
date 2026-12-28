@@ -18125,12 +18125,6 @@ mod single_esc_soft_end_tests {
     }
 }
 
-fn compare_versions(current: &str, latest: &str) -> bool {
-    let parse =
-        |s: &str| -> Vec<u32> { s.split('.').filter_map(|x| x.parse::<u32>().ok()).collect() };
-    parse(latest) > parse(current)
-}
-
 fn fetch_app_info() -> AppInfo {
     let current = first_nonempty_env(&["BRAM_FAKE_CURRENT", "XMLUI_DESKTOP_FAKE_CURRENT"])
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
@@ -18185,7 +18179,7 @@ fn fetch_app_info() -> AppInfo {
         };
     }
     let release_url = v.get("html_url").and_then(|x| x.as_str()).map(String::from);
-    let has_update = compare_versions(&current, &latest_str);
+    let has_update = version_is_older(&current, &latest_str);
     AppInfo {
         current,
         latest: Some(latest_str),
@@ -46598,21 +46592,13 @@ fn trace_git_toplevel_above_root<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(root) = project_root(Some(app)) else {
         return;
     };
-    let toplevel = hidden_command("git")
-        .args(["rev-parse", "--show-toplevel"])
-        .current_dir(&root)
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|t| !t.is_empty() && Path::new(t) != root.as_path());
-    if let Some(t) = toplevel {
+    if let Some(t) = git_toplevel_of(&root).filter(|t| *t != root) {
         append_bram_trace_line(
             app,
             "startup",
             &format!(
                 "op=git-toplevel-above-root toplevel={} root={}",
-                t,
+                t.display(),
                 root.display()
             ),
         );
@@ -67933,20 +67919,12 @@ fn codex_hook_toml_block(guard_link: Option<&Path>) -> Option<String> {
     // Python-less machine (#247). No link, no block (run_enhance errors out
     // on the Claude side before this can strand a project guardless).
     let link = guard_link?;
-    let l = link.display().to_string();
-    #[cfg(windows)]
-    let (command_line, menu_command_line) = {
-        let q = l.replace('"', "\\\"");
-        (
-            format!("& \"{}\" guard codex-worklist", q),
-            format!("& \"{}\" guard codex-permission-menu", q),
-        )
-    };
-    #[cfg(not(windows))]
-    let (command_line, menu_command_line) = (
-        format!("\"{}\" guard codex-worklist", l),
-        format!("\"{}\" guard codex-permission-menu", l),
-    );
+    // Codex runs hooks through PowerShell on Windows, which needs its call
+    // operator before a quoted path.
+    let call = if cfg!(windows) { "& " } else { "" };
+    let command = |hook: &str| format!("{call}{}", guard::guard_hook_command(link, hook));
+    let command_line = command("codex-worklist");
+    let menu_command_line = command("codex-permission-menu");
     Some(format!(
         "{start}\n\
          [[hooks.PreToolUse]]\n\
@@ -68755,13 +68733,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         .as_deref()
         .map(|c| version_is_older(running_version, c))
         .unwrap_or(false);
-    let active_provider_json = match active_provider {
-        Some(SessionProvider::Claude) => json!("claude"),
-        Some(SessionProvider::Codex) => json!("codex"),
-        Some(SessionProvider::Opencode) => json!("opencode"),
-        Some(SessionProvider::Antigravity) => json!("antigravity"),
-        None => serde_json::Value::Null,
-    };
     // Mis-launch signals. Bram manages whatever directory it is started from,
     // and every downstream symptom of a wrong directory (cold index, no
     // sessions, no history) describes a consequence rather than the cause. The
@@ -68794,16 +68765,9 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // Weaker corroborating hint, deliberately not its own warning: subproject
     // layouts make "cwd is not the git toplevel" legitimately common, and a
     // warning that fires on normal setups trains the dismiss reflex.
-    let git_toplevel = root.as_ref().and_then(|p| {
-        hidden_command("git")
-            .args(["rev-parse", "--show-toplevel"])
-            .current_dir(p)
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-            .filter(|t| !t.is_empty() && Path::new(t) != p.as_path())
-    });
+    let git_toplevel = root
+        .as_ref()
+        .and_then(|p| git_toplevel_of(p).filter(|t| t != p));
     // issue-294: surface a stray home-directory scaffold at startup, not
     // only when Setup runs. Same family as nestedUnder — a mis-launch
     // artifact named at the cause rather than its downstream symptoms.
@@ -68833,7 +68797,7 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         // repo's root); anything else drives the pane's banner.
         "projectFolder": project_folder_status(root.as_deref()),
         "gitToplevel": git_toplevel,
-        "activeProvider": active_provider_json,
+        "activeProvider": active_provider,
         "coreInstalled": core_installed,
         "claudeNeedsSetup": claude_needs_setup,
         "codexNeedsSetup": codex_needs_setup,
@@ -68983,8 +68947,7 @@ fn write_template_if_changed(
 // cover anything. The refusal keys on root == home (canonicalized), not
 // on "no .git": Bram legitimately supports non-git projects.
 fn path_is_home_dir(root: &Path, home: &Path) -> bool {
-    let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
-    canon(root) == canon(home)
+    same_dir(root, home)
 }
 
 // issue-353: launching Bram with the project root AT the home directory
@@ -69428,21 +69391,17 @@ fn handle_mode_choice<R: tauri::Runtime>(
     now_ms: i64,
 ) -> (u16, &'static str, Vec<u8>) {
     const JSON: &str = "application/json; charset=utf-8";
+    let fail = |status: u16, error: String| {
+        let body = serde_json::json!({ "error": error });
+        (status, JSON, body.to_string().into_bytes())
+    };
     let parsed = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
     let Some(mode) = parsed["mode"].as_str().and_then(FolderMode::parse) else {
-        return (
-            400,
-            JSON,
-            b"{\"error\":\"mode must be workflow or freestyle\"}".to_vec(),
-        );
+        return fail(400, "mode must be workflow or freestyle".to_string());
     };
     let force = parsed["force"].as_bool().unwrap_or(false);
     let Some(path) = folder_modes_path() else {
-        return (
-            500,
-            JSON,
-            b"{\"error\":\"no home directory for the mode record\"}".to_vec(),
-        );
+        return fail(500, "no home directory for the mode record".to_string());
     };
     let key = folder_mode_key(root);
     if let Some(existing) = read_folder_modes(&path).folders.get(&key) {
@@ -69503,23 +69462,11 @@ fn handle_mode_choice<R: tauri::Runtime>(
                         "mode",
                         &format!("op=git-init-failed error={}", err),
                     );
-                    return (
-                        500,
-                        JSON,
-                        serde_json::json!({ "error": format!("git init failed: {}", err) })
-                            .to_string()
-                            .into_bytes(),
-                    );
+                    return fail(500, format!("git init failed: {}", err));
                 }
                 Err(e) => {
                     append_bram_trace_line(app, "mode", &format!("op=git-init-failed error={}", e));
-                    return (
-                        500,
-                        JSON,
-                        serde_json::json!({ "error": format!("git init failed: {}", e) })
-                            .to_string()
-                            .into_bytes(),
-                    );
+                    return fail(500, format!("git init failed: {}", e));
                 }
             }
         }
@@ -69531,13 +69478,7 @@ fn handle_mode_choice<R: tauri::Runtime>(
             }
             Err(e) => {
                 append_bram_trace_line(app, "mode", &format!("op=setup-failed error={}", e));
-                return (
-                    500,
-                    JSON,
-                    serde_json::json!({ "error": format!("Setup failed: {}", e) })
-                        .to_string()
-                        .into_bytes(),
-                );
+                return fail(500, format!("Setup failed: {}", e));
             }
         }
     }
@@ -69548,13 +69489,7 @@ fn handle_mode_choice<R: tauri::Runtime>(
     };
     if let Err(e) = write_folder_mode(&path, &key, record) {
         append_bram_trace_line(app, "mode", &format!("op=record-failed error={}", e));
-        return (
-            500,
-            JSON,
-            serde_json::json!({ "error": format!("couldn't write the mode record: {}", e) })
-                .to_string()
-                .into_bytes(),
-        );
+        return fail(500, format!("couldn't write the mode record: {}", e));
     }
     append_bram_trace_line(
         app,
@@ -70801,30 +70736,6 @@ mod self_ignore_tests {
         assert_eq!(
             seed_self_ignore(dir.path(), ".opencode", false, &[]),
             SelfIgnoreOutcome::Written
-        );
-    }
-
-    #[test]
-    fn outcome_names() {
-        let names: Vec<&str> = [
-            SelfIgnoreOutcome::Written,
-            SelfIgnoreOutcome::AlreadyPresent,
-            SelfIgnoreOutcome::TrackedSkip,
-            SelfIgnoreOutcome::SourceRepoSkip,
-            SelfIgnoreOutcome::Error,
-        ]
-        .iter()
-        .map(|o| o.as_str())
-        .collect();
-        assert_eq!(
-            names,
-            [
-                "written",
-                "already-present",
-                "tracked-skip",
-                "source-repo-skip",
-                "error"
-            ]
         );
     }
 }

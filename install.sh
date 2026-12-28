@@ -3,7 +3,7 @@
 # install.sh — bootstrap installer for Bram.
 #
 # Usage:
-#   curl -fsSL https://github.com/judell/bram/releases/latest/download/install.sh | sh
+#   curl -fsSL https://github.com/judell/bram/releases/latest/download/install.sh | bash
 #
 # What it does:
 #   1. Detects platform (uname -s/-m).

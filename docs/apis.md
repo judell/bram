@@ -63,10 +63,10 @@ These surfaces use several transports:
   `http://127.0.0.1:18080`.
 
 The target app iframe URL is provisioned via the IPC command
-`get_right_pane_url`, which returns the `tauri://localhost/__project/...`
+`get_right_pane_url`, which returns the `bramapp://localhost/__project/...`
 form. The scheme handler routes `/__project/*` to the project's HTTP server or
-serves files directly. The loopback port is not exposed to the iframes; they see
-the `tauri://` origin. The agent itself cannot call IPC because it has no Tauri
+serves files directly. The loopback port is not exposed to the iframes; the
+target pane sees the `bramapp://` origin, isolated from the shell's. The agent itself cannot call IPC because it has no Tauri
 runtime.
 
 When a route or command is added or removed, update this catalog. Code is

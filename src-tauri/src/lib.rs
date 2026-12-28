@@ -315,13 +315,12 @@ struct ActiveProjectState(Mutex<PathBuf>);
 // serving /__tools/index.html, /__shell/*, embedded assets, git/issues
 // endpoints, etc.).
 //
-// `right_pane` is now always `tauri://localhost/__project/index.html`
-// regardless of project configuration. The tauri:// scheme handler in
-// `handle_tauri_scheme` intercepts paths under `/__project/*` and
-// proxies them to `right_pane_upstream` (loopback default, or external
-// dev server when `.bram.json` (or legacy `.xmlui-desktop.json`) declares one). Net effect: the
-// right-pane iframe is same-origin with the shell, while the actual
-// bytes still come from the upstream.
+// `right_pane` is always a `/__project/` URL on TARGET_ORIGIN, whatever the
+// project configuration. `handle_target_scheme` proxies it to
+// `right_pane_upstream` (loopback default, or external dev server when
+// `.bram.json` (or legacy `.xmlui-desktop.json`) declares one), so the pane's
+// origin is isolated from the shell's. The one exception is the
+// `__project/__error` page, which loads from the shell origin.
 //
 // `right_pane_upstream` is the proxy target (always ends with `/`).
 //
@@ -69260,7 +69259,7 @@ fn merge_worklist_guard_into_settings(
 // `command` (with `matcher`). Migrates a stale entry that carries `marker` in
 // its command but a different command string (platform move / path rename).
 // Returns true if it changed anything. Shared by the permission-menu-hook
-// registration, which spans two event arrays.
+// registration, which spans several event arrays.
 fn merge_command_hook_into_event(
     hooks_obj: &mut serde_json::Map<String, serde_json::Value>,
     event: &str,
@@ -69315,20 +69314,13 @@ fn merge_command_hook_into_event(
     migrated
 }
 
-// bram-guard menu registration: the reentrant Rust menu hook rides the same
-// four event arrays as the Python menu hook, under its own marker so
-// migration/currency logic treats the two registrations independently. Born
-// as the shadow merge (bram-guard-reentrant-menu-hooks phase 1); since
-// guards-rust-authority-covers-menu-hooks it registers whichever command
-// the toggle calls for — the observe-only shadow, or the POSTing
-// `--authority` form — and the marker migration converts either into the
-// other, which is what makes the toggle a one-Setup flip in both
-// directions. Shadow-mode registration stays deliberately OUTSIDE the
-// needs-setup calculus; authority-mode registration is load-bearing and the
-// status checks key on it (flag-aware expected command).
+// bram-guard menu registration: one command on every event the menu hook
+// handles, under its own marker, so migration/currency logic treats it apart
+// from the worklist guard's registration. The marker match also replaces an
+// old `--authority` registration with the current command.
 fn merge_guard_menu_hook_into_settings(
     settings_path: &Path,
-    shadow_command: &str,
+    command: &str,
 ) -> Result<bool, String> {
     let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
     let mut value: serde_json::Value = if existing.trim().is_empty() {
@@ -69353,8 +69345,8 @@ fn merge_guard_menu_hook_into_settings(
         ));
     };
     // Marker is the subcommand, not the binary name: two bram-guard hooks
-    // can share an event array (menu shadow on PreToolUse/AskUserQuestion,
-    // worklist shadow on the guard matchers), and a binary-name marker
+    // can share an event array (the menu hook on PreToolUse/AskUserQuestion,
+    // the worklist guard on its matchers), and a binary-name marker
     // would make each merge evict the other.
     let marker = "guard claude-permission-menu";
     let mut changed = false;
@@ -69371,7 +69363,7 @@ fn merge_guard_menu_hook_into_settings(
         ("SubagentStart", ".*"),
         ("SubagentStop", ".*"),
     ] {
-        changed |= merge_command_hook_into_event(hooks_obj, event, matcher, shadow_command, marker);
+        changed |= merge_command_hook_into_event(hooks_obj, event, matcher, command, marker);
     }
     if !changed {
         return Ok(false);
@@ -100242,50 +100234,44 @@ fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
     let patch_id = project_root(Some(app)).and_then(|root| git_commit_patch_id(&root, commit_sha));
     let mut enqueued: Vec<u64> = Vec::new();
     for (issue, comment) in close_selections_for_ids(auth, committed_ids) {
-        {
-            // Hoisted above the record (issue-380): it used to be computed
-            // only for the audit line below, so the queue record -- the thing
-            // the pane actually reads -- never carried the one fact a deferred
-            // close needs to name.
-            let branch = git_current_branch(app).unwrap_or_default();
-            let record = PendingIssueClose {
-                issue,
-                commit_sha: commit_sha.to_string(),
-                comment,
-                patch_id: patch_id.clone(),
-                created_at_ms: unix_now_ms(),
-                branch: (!branch.is_empty()).then(|| branch.clone()),
-                // issue-390: derived by the flush, not at enqueue.
-                merge_branches: Vec::new(),
-                last_reason: None,
-            };
-            if let Err(e) = enqueue_pending_issue_close_path(&path, record) {
-                eprintln!("[issue-close-queue] enqueue #{} failed: {}", issue, e);
-            } else {
-                enqueued.push(issue);
-                // The audit ledger caught the 2026-08-24 clobber while the
-                // trace was blind to it: the queue's writes belong in the
-                // same grep as its flushes.
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
-                        app,
-                        "issue-close-queue",
-                        &format!("op=enqueued issue={} sha={}", issue, commit_sha),
-                    );
-                }
-                // issue-257: the ledger carried only authorization and commit
-                // records, so "did Bram close this, when, against what?" was
-                // unanswerable once the opt-in trace rotated away.
-                append_audit_record(
+        let branch = git_current_branch(app).unwrap_or_default();
+        let record = PendingIssueClose {
+            issue,
+            commit_sha: commit_sha.to_string(),
+            comment,
+            patch_id: patch_id.clone(),
+            created_at_ms: unix_now_ms(),
+            branch: (!branch.is_empty()).then(|| branch.clone()),
+            // issue-390: derived by the flush, not at enqueue.
+            merge_branches: Vec::new(),
+            last_reason: None,
+        };
+        if let Err(e) = enqueue_pending_issue_close_path(&path, record) {
+            eprintln!("[issue-close-queue] enqueue #{} failed: {}", issue, e);
+        } else {
+            enqueued.push(issue);
+            // The audit ledger caught the 2026-08-24 clobber while the
+            // trace was blind to it: the queue's writes belong in the
+            // same grep as its flushes.
+            if bram_trace_enabled() {
+                append_bram_trace_line(
                     app,
-                    serde_json::json!({
-                        "kind": "issue-close-enqueued",
-                        "issue": issue,
-                        "commit": commit_sha,
-                        "branch": branch,
-                    }),
+                    "issue-close-queue",
+                    &format!("op=enqueued issue={} sha={}", issue, commit_sha),
                 );
             }
+            // issue-257: the ledger carried only authorization and commit
+            // records, so "did Bram close this, when, against what?" was
+            // unanswerable once the opt-in trace rotated away.
+            append_audit_record(
+                app,
+                serde_json::json!({
+                    "kind": "issue-close-enqueued",
+                    "issue": issue,
+                    "commit": commit_sha,
+                    "branch": branch,
+                }),
+            );
         }
     }
     enqueued
@@ -126315,13 +126301,10 @@ const TARGET_ORIGIN: &str = "bramapp://localhost";
 // tauri-2.11.0/src/manager/webview.rs:267). With our handler in place:
 //
 //   - `tauri://localhost/__project/*` is proxied to the upstream URL in
-//     PaneUrlsState.right_pane_upstream (the loopback HTTP server by
-//     default, or an external project dev server when project config
-//     declares one). The iframe's origin stays `tauri://localhost`, same
-//     as the shell — same-origin policy then permits direct cross-frame
-//     JS access. This is the whole point: shell and target can share
-//     window globals (e.g., _xsLogs) without a postMessage bridge, and
-//     the target reaches window.__TAURI__ directly.
+//     PaneUrlsState.right_pane_upstream. The target pane itself loads from
+//     TARGET_ORIGIN (handle_target_scheme), isolated from the shell; the one
+//     page still loaded this way is `__project/__error`, shown when the
+//     project's port is in use but unresponsive.
 //
 //   - All other paths fall back to xd's own app/ tree via serve_app_file
 //     (on-disk preferred, embedded fallback). Replicates Tauri's default
@@ -127932,9 +127915,8 @@ pub fn run() {
                 .and_then(load_project_config);
             let default_right_pane = format!("{}/index.html", internal_origin);
             let internal_base = format!("{}/", internal_origin);
-            // `right_pane` is the URL the iframe loads. With the
-            // tauri:// scheme proxy, it's always a same-origin URL
-            // under /__project/. `right_pane_upstream` is the bare
+            // `right_pane` is the URL the iframe loads, always under
+            // /__project/ on TARGET_ORIGIN. `right_pane_upstream` is the bare
             // origin (http://host:port/) the scheme handler proxies
             // to; the configured `cfg.path` (including any query)
             // gets spliced into the iframe URL so the browser's own

@@ -3638,11 +3638,10 @@ fn retain_queue_drafts(
     incoming: &serde_json::Value,
 ) -> Result<(), String> {
     let mut drafts = std::collections::BTreeMap::new();
-    // Preserve legacy saved entries too. The pane's removed entries carry
-    // final edits made inside the debounce window; current entries win last.
+    // The pane's removed entries carry final edits made inside the debounce
+    // window; current entries win last.
     for entries in [
         previous["entries"].as_array(),
-        previous["retainedEntries"].as_array(),
         incoming["retainedEntries"].as_array(),
         incoming["entries"].as_array(),
     ]
@@ -3753,10 +3752,6 @@ fn story_queue_drafts(
     state: &Path,
     lines: &[serde_json::Value],
 ) -> serde_json::Map<String, serde_json::Value> {
-    let active = std::fs::read(state.join(".bram-queue.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .unwrap_or_default();
     let mut drafts = serde_json::Map::new();
     for line in lines {
         if line["cat"] != "iframe" {
@@ -3783,13 +3778,7 @@ fn story_queue_drafts(
             .ok()
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .filter(|entry| entry["id"].as_str() == Some(id));
-        // Existing unsent messages predate draft retention until next save.
-        let entry = active["entries"]
-            .as_array()
-            .and_then(|entries| entries.iter().find(|e| e["id"].as_str() == Some(id)))
-            .cloned()
-            .or(saved);
-        if let Some(entry) = entry {
+        if let Some(entry) = saved {
             drafts.insert(id.to_string(), entry);
         }
     }
@@ -3809,11 +3798,6 @@ mod queue_draft_tests {
         let original = json!({"entries":[{"id":"q-one", "text":"Before sending.", "sendMode":"iterate", "targetItemId":"item-one", "images":["/tmp/image.png"]}], "version":12});
         let line =
             json!({"cat":"iframe", "text":"subkind=queue {\"op\":\"add\",\"id\":\"q-one\"}"});
-        std::fs::write(state.join(".bram-queue.json"), original.to_string()).unwrap();
-        assert_eq!(
-            story_queue_drafts(&state, &[line.clone()])["q-one"],
-            original["entries"][0]
-        );
         // An old pane sends no retainedEntries; its previously saved message
         // must still be retained when that pane removes it from the queue.
         let empty = json!({"entries":[], "version":13});
@@ -3856,12 +3840,8 @@ mod queue_draft_tests {
     }
 
     #[test]
-    fn queue_draft_upgrade_retains_old_hosts_extra_payload_and_rejects_paths() {
-        let state =
-            std::env::temp_dir().join(format!("bram-queue-upgrade-{}", uuid::Uuid::new_v4()));
-        let old_host = json!({"entries":[], "retainedEntries":[{"id":"q-removed", "text":"Saved by an older host."}]});
-        retain_queue_drafts(&state, &old_host, &json!({"entries":[]})).unwrap();
-        assert!(queue_draft_path(&state, "q-removed").unwrap().is_file());
+    fn queue_drafts_reject_path_shaped_ids() {
+        let state = std::env::temp_dir().join(format!("bram-queue-paths-{}", uuid::Uuid::new_v4()));
         for bad in [
             "../outside",
             "q-../../outside",
@@ -3875,7 +3855,6 @@ mod queue_draft_tests {
                 retain_queue_drafts(&state, &json!({}), &json!({"entries":[{"id":bad}]})).is_err()
             );
         }
-        std::fs::remove_dir_all(state).unwrap();
     }
 }
 
@@ -45598,10 +45577,8 @@ const FOLDER_STARTUP_GREETING_NEW_REPO: &str = "Hello, this is Bram. This reposi
 // the user's to commit yet, so the First commit offer waits for something
 // (first-commit-offer-waits-for-user-content, Jon 2026-11-24).
 const FOLDER_STARTUP_GREETING_NEW_REPO_ONLY_BRAM: &str = "Hello, this is Bram. This repository is brand new and holds only the files Setup wrote. Add something of your own, or tell me what to build, and once there's something of yours here I'll offer its first commit through the Worklist.";
-// Schemas 1 and 2 meant "written to the PTY" and "landed as a provider user
-// turn" respectively. Neither represents the intended feature. Schema 3 is
-// written only after Bram has serialized the greeting into its own UI
-// projection, where it cannot become provider input or a session title.
+// The marker is written only after Bram has serialized the greeting into its
+// own UI projection, where it cannot become provider input or a session title.
 const REPO_STARTUP_GREETING_MARKER_SCHEMA: u64 = 3;
 static REPO_STARTUP_GREETING_VISIBLE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
@@ -46289,9 +46266,8 @@ fn repo_startup_greeting_marker_path(cache_dir: &Path, project_root: &Path) -> P
 
 // Decide whether this repo still needs its startup greeting. The marker lives
 // in the app cache, not the project, so merely looking around does not dirty an
-// unfamiliar checkout. A marker without deliveredAtMs is an interrupted old
-// claim (including the first field-test build) and retries instead of silently
-// consuming the greeting.
+// unfamiliar checkout. A marker that does not record a projection
+// (projectedAtMs) retries instead of silently consuming the greeting.
 fn claim_repo_startup_greeting(
     marker: &Path,
     already_managed: bool,
@@ -46306,9 +46282,6 @@ fn claim_repo_startup_greeting(
         }
         Err(e) => return Err(e.to_string()),
     };
-    // PTY-era schemas 1 and 2 cannot prove that Bram itself presented the
-    // greeting. Retry them so the first build with UI-owned delivery repairs
-    // repos that were marked seen by the semantically-wrong provider turn.
     let delivered = serde_json::from_str::<serde_json::Value>(&text)
         .ok()
         .map(|body| {
@@ -61817,17 +61790,11 @@ mod repo_startup_greeting_tests {
             claim_repo_startup_greeting(&marker, false).unwrap(),
             RepoStartupGreetingClaim::ProjectRetry
         );
-        std::fs::write(&marker, "{\"schema\":1,\"deliveredAtMs\":150}\n").unwrap();
-        assert_eq!(
-            claim_repo_startup_greeting(&marker, false).unwrap(),
-            RepoStartupGreetingClaim::ProjectRetry,
-            "legacy PTY-write markers do not prove UI projection"
-        );
         std::fs::write(&marker, "{\"schema\":2,\"deliveredAtMs\":175}\n").unwrap();
         assert_eq!(
             claim_repo_startup_greeting(&marker, false).unwrap(),
             RepoStartupGreetingClaim::ProjectRetry,
-            "provider-landed markers do not prove UI projection"
+            "a marker of another schema does not prove UI projection"
         );
         persist_repo_startup_greeting_projected(&marker, 200).unwrap();
         let body: serde_json::Value =

@@ -67555,21 +67555,35 @@ fn folder_mode_key(root: &Path) -> String {
 }
 
 fn read_folder_modes(path: &Path) -> FolderModes {
-    std::fs::read(path)
-        .ok()
-        .and_then(|b| serde_json::from_slice::<FolderModes>(&b).ok())
-        .unwrap_or_default()
+    try_read_folder_modes(path).unwrap_or_default()
+}
+
+// For a caller about to write the file back: only a missing file is empty.
+// One that can't be read still holds every other folder's choice.
+fn try_read_folder_modes(path: &Path) -> Result<FolderModes, String> {
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(FolderModes::default()),
+        Err(e) => return Err(format!("can't read {}: {}", path.display(), e)),
+    };
+    serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "{} is damaged ({}). Repair or delete it, then try again",
+            path.display(),
+            e
+        )
+    })
 }
 
 fn write_folder_mode(path: &Path, key: &str, record: FolderModeRecord) -> Result<(), String> {
-    let mut modes = read_folder_modes(path);
+    let mut modes = try_read_folder_modes(path)?;
     modes.folders.insert(key.to_string(), record);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
     let mut text = serde_json::to_string_pretty(&modes).map_err(|e| e.to_string())?;
     text.push('\n');
-    std::fs::write(path, text).map_err(|e| e.to_string())
+    atomic_write_text(path, &text)
 }
 
 // The record wins; without one, a folder that already carries Bram's marker
@@ -67726,7 +67740,15 @@ fn handle_mode_choice<R: tauri::Runtime>(
         return fail(500, "no home directory for the mode record".to_string());
     };
     let key = folder_mode_key(root);
-    if let Some(existing) = read_folder_modes(&path).folders.get(&key) {
+    // Before `git init` and Setup: the choice couldn't be recorded after them.
+    let recorded = match try_read_folder_modes(&path) {
+        Ok(modes) => modes,
+        Err(e) => {
+            append_bram_trace_line(app, "mode", &format!("op=record-unreadable error={}", e));
+            return fail(500, e);
+        }
+    };
+    if let Some(existing) = recorded.folders.get(&key) {
         // Freestyle to workflow is the designed upgrade (the Worklist tab's
         // Switch to workflow), so it needs no force. A repeat of the same
         // mode, or workflow back to freestyle (#466's uninstall path, not
@@ -67923,6 +67945,31 @@ mod folder_mode_tests {
         assert!(read_folder_modes(&path).folders.is_empty());
         std::fs::write(&path, b"{not json").unwrap();
         assert!(read_folder_modes(&path).folders.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Writing one folder's choice over a file that can't be read would drop
+    // every other folder's.
+    #[test]
+    fn a_broken_record_is_never_written_over() {
+        let dir = super::test_scratch("folder-modes-write-broken");
+        let path = dir.join("folders.json");
+        let record = || FolderModeRecord {
+            mode: FolderMode::Freestyle,
+            chosen_at_ms: 1,
+            created_repo: false,
+        };
+        for broken in [
+            &b"{\"folders\": {\"/Users/me/a\": {\"mo"[..],
+            &b"\xff\xfe"[..],
+        ] {
+            std::fs::write(&path, broken).unwrap();
+            assert!(write_folder_mode(&path, "/Users/me/b", record()).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), broken);
+        }
+        std::fs::remove_file(&path).unwrap();
+        write_folder_mode(&path, "/Users/me/b", record()).unwrap();
+        assert_eq!(read_folder_modes(&path).folders.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

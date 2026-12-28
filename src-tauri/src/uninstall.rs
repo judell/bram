@@ -769,7 +769,13 @@ pub(crate) fn forget_folder_mode(root: &Path, errors: &mut Vec<String>) {
     let Some(path) = crate::folder_modes_path() else {
         return;
     };
-    let mut modes = crate::read_folder_modes(&path);
+    let mut modes = match crate::try_read_folder_modes(&path) {
+        Ok(modes) => modes,
+        Err(e) => {
+            errors.push(e);
+            return;
+        }
+    };
     if modes
         .folders
         .remove(&crate::folder_mode_key(root))
@@ -780,7 +786,7 @@ pub(crate) fn forget_folder_mode(root: &Path, errors: &mut Vec<String>) {
     let text = serde_json::to_string_pretty(&modes).map(|t| t + "\n");
     if let Err(e) = text
         .map_err(|e| e.to_string())
-        .and_then(|t| std::fs::write(&path, t).map_err(|e| e.to_string()))
+        .and_then(|t| crate::atomic_write_text(&path, &t))
     {
         errors.push(format!("~/.bram/folders.json: {e}"));
     }

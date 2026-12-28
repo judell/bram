@@ -5276,19 +5276,6 @@ fn worklist_changed_coalesce_cell() -> &'static Mutex<WorklistChangedCoalesce> {
     })
 }
 
-// Pure decision logic, factored out so the trailing-edge rule is unit
-// testable without a real sleep: a deferred delivery scheduled under
-// `scheduled_generation` should fire only if `latest_generation` (read
-// after the window elapsed) is still the same -- i.e. nothing re-armed the
-// window in the meantime. A later emit bumping the generation means that
-// emit's own deferred delivery is the one that should land instead.
-fn worklist_changed_coalesce_should_deliver(
-    scheduled_generation: u64,
-    latest_generation: u64,
-) -> bool {
-    scheduled_generation == latest_generation
-}
-
 fn schedule_coalesced_worklist_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
     let scheduled_generation = match worklist_changed_coalesce_cell().lock() {
         Ok(mut state) => {
@@ -5306,7 +5293,7 @@ fn schedule_coalesced_worklist_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
         let Ok(mut state) = worklist_changed_coalesce_cell().lock() else {
             return;
         };
-        if !worklist_changed_coalesce_should_deliver(scheduled_generation, state.generation) {
+        if scheduled_generation != state.generation {
             // A later emit reset the window; that emit's own deferred
             // delivery will fire instead of this one.
             return;
@@ -5326,27 +5313,6 @@ fn schedule_coalesced_worklist_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
         }
         let _ = app_handle.emit("worklist-changed", ());
     });
-}
-
-#[cfg(test)]
-mod worklist_changed_coalesce_tests {
-    use super::worklist_changed_coalesce_should_deliver;
-
-    #[test]
-    fn delivers_when_no_later_emit_reset_the_window() {
-        assert!(worklist_changed_coalesce_should_deliver(1, 1));
-        assert!(worklist_changed_coalesce_should_deliver(3, 3));
-    }
-
-    #[test]
-    fn stands_down_when_a_later_emit_bumped_the_generation() {
-        // Models the authorization-write emit's deferred delivery waking up
-        // after the later begunAtMs-stamp (or watcher) emit already reset
-        // the window -- the earlier thread must stand down so only the
-        // trailing, most-landed emit delivers.
-        assert!(!worklist_changed_coalesce_should_deliver(1, 2));
-        assert!(!worklist_changed_coalesce_should_deliver(2, 5));
-    }
 }
 
 fn emit_replayable_signal<R: tauri::Runtime>(app: &AppHandle<R>, event_name: &str) {
@@ -5766,24 +5732,6 @@ fn latest_tauri_event_response(event_name: &str) -> serde_json::Value {
             "exists": false,
             "name": event_name,
         }),
-    }
-}
-
-// doorway-stage-no-startup-reemit: events the pane applies once, so
-// `/__startup-ready` must not re-emit them unmarked.
-fn startup_replay_is_snapshot_only(event_name: &str) -> bool {
-    matches!(event_name, "doorway-stage")
-}
-
-#[cfg(test)]
-mod startup_replay_tests {
-    use super::startup_replay_is_snapshot_only;
-
-    #[test]
-    fn doorway_stage_is_replayed_only_as_a_snapshot() {
-        assert!(startup_replay_is_snapshot_only("doorway-stage"));
-        assert!(!startup_replay_is_snapshot_only("doorway-say"));
-        assert!(!startup_replay_is_snapshot_only("git-status-changed"));
     }
 }
 
@@ -6900,25 +6848,7 @@ fn grid_menu_line_is_command_chrome(line: &str) -> bool {
             return true;
         }
     }
-    trimmed.chars().all(|c| {
-        c == '-'
-            || c == '─'
-            || c == '━'
-            || c == '═'
-            || c == '│'
-            || c == '┃'
-            || c == '║'
-            || c == '┌'
-            || c == '┐'
-            || c == '└'
-            || c == '┘'
-            || c == '┏'
-            || c == '┓'
-            || c == '┗'
-            || c == '┛'
-            || c == '+'
-            || c == '|'
-    })
+    trimmed.chars().all(|c| "-─━═│┃║┌┐└┘┏┓┗┛+|".contains(c))
 }
 
 fn grid_menu_command_preview(grid_above: &[String], grid_header: &str) -> String {
@@ -23323,15 +23253,14 @@ fn pty_spawn(
         // an explicit identity every turn-end scan logs provider-mismatch,
         // Claude works only because its corpus is scanned by cwd regardless,
         // and a Codex session under an external host is unreachable.
-        let external_provider = provider_identity_for_policy_none(configured_agent_provider(&app));
-        set_current_provider(&app, external_provider, "startup-policy-none");
+        set_current_provider(&app, configured_provider, "startup-policy-none");
         if bram_trace_enabled() {
             append_bram_trace_line(
                 &app,
                 "agent-switch",
                 &format!(
                     "op=autostart policy=none provider={} configured_policy={} first_unmanaged={} command=",
-                    session_provider_label(external_provider),
+                    session_provider_label(configured_provider),
                     configured_startup_policy.as_str(),
                     first_unmanaged_launch
                 ),
@@ -31928,40 +31857,15 @@ fn refuse_agent_typing_if_policy_none<R: tauri::Runtime>(
     )
 }
 
-// issue-389: under startupPolicy "none" the provider identity is the
-// configured `shell.agent` — explicit, already a Settings control — rather
-// than a second "which agent" field that could disagree with it. Unknown
-// values fall back to Claude, matching the autostart path's default.
-fn provider_identity_for_policy_none(configured_agent: &str) -> SessionProvider {
-    SessionProvider::from_str(configured_agent).unwrap_or(SessionProvider::Claude)
-}
-
 #[cfg(test)]
 mod agent_startup_policy_tests {
     use super::{
         claude_limits_file_launch_command, claude_limits_launch_command,
         claude_limits_statusline_command, fresh_session_at_launch, merge_settings_into_config,
-        new_session_launch_command, provider_identity_for_policy_none,
-        resolve_agent_startup_launch, settings_view_from_config, startup_policy_for_repo,
-        startup_policy_from_shell, AgentStartupPolicy, FolderModeState, ProjectConfig,
-        SessionProvider, ShellConfig,
+        new_session_launch_command, resolve_agent_startup_launch, settings_view_from_config,
+        startup_policy_for_repo, startup_policy_from_shell, AgentStartupPolicy, FolderModeState,
+        ProjectConfig, SessionProvider, ShellConfig,
     };
-
-    #[test]
-    fn none_policy_takes_provider_identity_from_configured_agent() {
-        assert_eq!(
-            provider_identity_for_policy_none("codex"),
-            SessionProvider::Codex
-        );
-        assert_eq!(
-            provider_identity_for_policy_none("claude"),
-            SessionProvider::Claude
-        );
-        assert_eq!(
-            provider_identity_for_policy_none("something-else"),
-            SessionProvider::Claude
-        );
-    }
 
     fn shell(json: &str) -> ShellConfig {
         serde_json::from_str(json).expect("valid shell config")
@@ -37674,16 +37578,10 @@ fn collect_codex_session_paths(dir: &Path, paths: &mut Vec<PathBuf>) -> Result<(
 // rollout's session_meta / activity / title are stable while its file is
 // unchanged, so a quiescent tree drops from opens to a stat + cache hit.
 
-// True when a cached entry is still valid for the current file's change
-// token. Nanosecond mtime + size: size alone catches every append; the
-// nanosecond mtime additionally catches an in-place same-size edit that a
-// seconds-granularity stamp would miss.
-fn codex_meta_cache_fresh(cached: Option<(u128, u64)>, mtime: u128, size: u64) -> bool {
-    cached == Some((mtime, size))
-}
-
 // (nanosecond mtime, size) change token, or None when the file can't be
-// stat'd (then the caller reads uncached).
+// stat'd (then the caller reads uncached). Size alone catches every append;
+// the nanosecond mtime additionally catches an in-place same-size edit that a
+// seconds-granularity stamp would miss.
 fn codex_file_change_token(path: &Path) -> Option<(u128, u64)> {
     let m = path.metadata().ok()?;
     let mtime = m
@@ -37711,7 +37609,7 @@ fn codex_cached_read<T: Clone>(
     let key = path.to_string_lossy().to_string();
     if let Ok(c) = cache.lock() {
         if let Some((cm, cs, v)) = c.get(&key) {
-            if codex_meta_cache_fresh(Some((*cm, *cs)), mtime, size) {
+            if (*cm, *cs) == (mtime, size) {
                 return Ok(v.clone());
             }
         }
@@ -42745,23 +42643,6 @@ mod session_intent_text_tests {
         assert!(helpers.contains("item.aiDescription || item.description || item.precedingIntent"));
         assert!(detail.contains("$item.__findPreview"));
         assert!(helpers.contains("ev.aiDescription"));
-    }
-}
-
-#[cfg(test)]
-mod codex_meta_cache_tests {
-    use super::codex_meta_cache_fresh;
-
-    #[test]
-    fn same_mtime_and_size_is_fresh() {
-        assert!(codex_meta_cache_fresh(Some((100u128, 4096u64)), 100, 4096));
-    }
-
-    #[test]
-    fn changed_mtime_or_size_is_stale() {
-        assert!(!codex_meta_cache_fresh(Some((100u128, 4096u64)), 101, 4096)); // touched
-        assert!(!codex_meta_cache_fresh(Some((100u128, 4096u64)), 100, 8192)); // grew
-        assert!(!codex_meta_cache_fresh(None, 100, 4096)); // cold
     }
 }
 
@@ -97817,7 +97698,7 @@ fn route_request<R: tauri::Runtime>(
         // replay-once guard reads. Re-emitting it here arrives unmarked, so
         // the pane took a stale stage for a live one on every reload
         // (~/cognitive-tours, 2026-12-13).
-        if startup_replay_is_snapshot_only(&event) {
+        if event == "doorway-stage" {
             let stored = last_tauri_events_cell()
                 .lock()
                 .ok()

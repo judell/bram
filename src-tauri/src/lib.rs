@@ -70203,9 +70203,10 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // names, before merging the current commands into the local file.
     let settings_path = proj.join(ENHANCE_SETTINGS_REL);
     let hook_settings_path = claude_hook_settings_path(&proj);
-    prune_hook_commands_containing(&settings_path, "worklist-guard.py")?;
-    prune_hook_commands_containing(&settings_path, "permission-menu-hook.py")?;
-    merge_claude_curl_allowlist_into_settings(&settings_path)?;
+    let mut settings_changed = prune_hook_commands_containing(&settings_path, "worklist-guard.py")?;
+    settings_changed |= prune_hook_commands_containing(&settings_path, "permission-menu-hook.py")?;
+    settings_changed |= merge_claude_curl_allowlist_into_settings(&settings_path)?;
+    let mut hook_settings_changed = false;
     // The deciding registrations. Registration strings dropped the
     // transitional `--authority` token (the guard accepts and ignores it, so
     // pre-rewrite session snapshots keep working): the new worklist command
@@ -70216,14 +70217,17 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     match guard::ensure_bram_guard_link() {
         Some(link) => {
             let worklist_command = guard::guard_hook_command(&link, "claude-worklist");
-            merge_worklist_guard_into_settings(&hook_settings_path, &worklist_command)?;
-            prune_hook_commands_containing(
+            hook_settings_changed |=
+                merge_worklist_guard_into_settings(&hook_settings_path, &worklist_command)?;
+            hook_settings_changed |= prune_hook_commands_containing(
                 &hook_settings_path,
                 "guard claude-worklist --authority",
             )?;
             let menu_command = guard::guard_hook_command(&link, "claude-permission-menu");
-            merge_guard_menu_hook_into_settings(&hook_settings_path, &menu_command)?;
-            prune_hook_commands_containing(&hook_settings_path, "permission-menu-hook.py")?;
+            hook_settings_changed |=
+                merge_guard_menu_hook_into_settings(&hook_settings_path, &menu_command)?;
+            hook_settings_changed |=
+                prune_hook_commands_containing(&hook_settings_path, "permission-menu-hook.py")?;
         }
         None => {
             return Err(
@@ -70232,8 +70236,12 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             );
         }
     }
-    wrote.push(settings_path.display().to_string());
-    wrote.push(hook_settings_path.display().to_string());
+    if settings_changed {
+        wrote.push(settings_path.display().to_string());
+    }
+    if hook_settings_changed {
+        wrote.push(hook_settings_path.display().to_string());
+    }
 
     // CLAUDE.md marker block — skipped on the source repo.
     let claude_md_path = proj.join("CLAUDE.md");
@@ -99540,8 +99548,8 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
-    // Enhance status / action: tells the agent tools banner whether the
-    // current project has the conventions sidecar + CLAUDE.md import.
+    // Enhance status / action: tells the agent tools banner whether what
+    // Setup installs for the current project and agent is in place.
     if path == "__enhance/status" {
         return match enhance_status(app) {
             Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
@@ -99555,10 +99563,7 @@ fn route_request<R: tauri::Runtime>(
         let force = matches!(query_param(query, "force").as_deref(), Some("true" | "1"));
         return match run_enhance(app, force) {
             Ok(bytes) => {
-                eprintln!(
-                    "[http /__enhance/run] force={} wrote sidecar + updated CLAUDE.md",
-                    force
-                );
+                eprintln!("[http /__enhance/run] force={} finished", force);
                 emit_replayable_signal(app, "enhance-status-changed");
                 (200, "application/json; charset=utf-8", bytes)
             }

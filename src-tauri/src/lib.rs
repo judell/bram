@@ -36713,14 +36713,22 @@ struct SessionsDirLookup {
     tried: Vec<PathBuf>,
 }
 
-fn active_agent_hint_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+// This project's own entry in one of Bram's app-cache folders.
+fn project_cache_path<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    folder: &str,
+    suffix: &str,
+) -> Result<PathBuf, String> {
     let root = project_root(Some(app)).ok_or("could not resolve project root")?;
     let abs = strip_unc_prefix(root.canonicalize().map_err(|e| e.to_string())?);
-    let encoded = encode_path_for_filename(&abs);
     let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
     Ok(cache_dir
-        .join("current-agent")
-        .join(format!("{}.json", encoded)))
+        .join(folder)
+        .join(format!("{}{}", encode_path_for_filename(&abs), suffix)))
+}
+
+fn active_agent_hint_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
+    project_cache_path(app, "current-agent", ".json")
 }
 
 fn current_provider<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<SessionProvider> {
@@ -36739,13 +36747,7 @@ struct LastActiveSessionRecord {
 }
 
 fn last_active_session_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    let root = project_root(Some(app)).ok_or("could not resolve project root")?;
-    let abs = strip_unc_prefix(root.canonicalize().map_err(|e| e.to_string())?);
-    let encoded = encode_path_for_filename(&abs);
-    let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    Ok(cache_dir
-        .join("last-active-session")
-        .join(format!("{}.json", encoded)))
+    project_cache_path(app, "last-active-session", ".json")
 }
 
 fn read_last_active_session<R: tauri::Runtime>(
@@ -38214,12 +38216,7 @@ fn is_opencode_export_path(path: &std::path::Path, export_dir: &std::path::Path)
 }
 
 fn opencode_export_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    let root = project_root(Some(app)).ok_or("could not resolve project root")?;
-    let abs = strip_unc_prefix(root.canonicalize().map_err(|e| e.to_string())?);
-    let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    Ok(cache_dir
-        .join(OPENCODE_EXPORT_DIR)
-        .join(encode_path_for_filename(&abs)))
+    project_cache_path(app, OPENCODE_EXPORT_DIR, "")
 }
 
 // opencode-replies-from-session-part: exports written before the reader knew
@@ -39698,12 +39695,7 @@ fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
 }
 
 fn antigravity_export_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    let root = project_root(Some(app)).ok_or("could not resolve project root")?;
-    let abs = strip_unc_prefix(root.canonicalize().map_err(|e| e.to_string())?);
-    let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    Ok(cache_dir
-        .join(ANTIGRAVITY_EXPORT_DIR)
-        .join(encode_path_for_filename(&abs)))
+    project_cache_path(app, ANTIGRAVITY_EXPORT_DIR, "")
 }
 
 fn format_unknown_antigravity_types(unknown: &[String]) -> String {
@@ -91804,13 +91796,7 @@ fn pending_advance_state_cell(
 }
 
 fn pending_advance_state_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    let root = project_root(Some(app)).ok_or("could not resolve project root")?;
-    let abs = strip_unc_prefix(root.canonicalize().map_err(|e| e.to_string())?);
-    let encoded = encode_path_for_filename(&abs);
-    let cache_dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
-    Ok(cache_dir
-        .join("worklist-advance-pending")
-        .join(format!("{}.json", encoded)))
+    project_cache_path(app, "worklist-advance-pending", ".json")
 }
 
 fn load_pending_advance_state<R: tauri::Runtime>(

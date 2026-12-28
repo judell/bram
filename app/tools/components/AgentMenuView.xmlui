@@ -87,7 +87,7 @@
 
     <!-- content (Write body etc.): capped Markdown; overflow to modal -->
     <VStack
-      when="{menuPreviewOpen &amp;&amp; $props.menu.toolCallContent}"
+      when="{menuPreviewOpen &amp;&amp; !$props.menu.toolCallDiff &amp;&amp; $props.menu.toolCallContent}"
       gap="$space-1"
       padding="$space-2"
       borderRadius="$borderRadius"

@@ -12679,9 +12679,10 @@ fn attach_hook_edit_diff<R: tauri::Runtime>(
         guard.iter().map(|(_, c)| c.clone()).collect()
     };
     let diff = if cluster.len() > 1 {
-        build_batch_rollup_diff(app, &cluster).or_else(|| pending_tool_call_diff(&call, app))
+        build_batch_rollup_diff(app, &cluster)
+            .or_else(|| pending_tool_call_diff(&call, project_root(Some(app)).as_deref()))
     } else {
-        pending_tool_call_diff(&call, app)
+        pending_tool_call_diff(&call, project_root(Some(app)).as_deref())
     };
     if menu.tool == "Write" && menu.tool_call_content.is_none() {
         menu.tool_call_content = call
@@ -50159,19 +50160,13 @@ fn one_line_json(value: &serde_json::Value, cap: usize) -> String {
 // rules match the rest of the app's diff surface — the prior hand-rolled
 // "first differing line" preview made shared-prefix Edits look like
 // no-ops. Refs #170.
-fn pending_tool_call_diff<R: tauri::Runtime>(
-    call: &PendingToolCall,
-    app: &AppHandle<R>,
-) -> Option<String> {
-    if call.name != "Edit" && call.name != "MultiEdit" {
+fn pending_tool_call_diff(call: &PendingToolCall, root: Option<&Path>) -> Option<String> {
+    // A new file keeps the card's content preview.
+    let path = call.input.get("file_path").and_then(|v| v.as_str());
+    if call.name == "Write" && !path.is_some_and(|p| Path::new(p).is_file()) {
         return None;
     }
-    let input = &call.input;
-    let field = |name: &str| input.get(name).and_then(|v| v.as_str()).unwrap_or("");
-    let root = project_root(Some(app));
-    let display_path = diff_display_path(field("file_path"), root.as_deref());
-    let diff = edit_strings_diff(field("old_string"), field("new_string"), &display_path);
-    (!diff.is_empty()).then_some(diff)
+    tool_call_diff(call, root)
 }
 
 // Display path: relativize absolute paths to the project root if
@@ -50773,7 +50768,7 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
                 // The signature stays the oldest call's either way, so
                 // menu identity and the fence fingerprint are unchanged.
                 diff: build_batch_rollup_diff(app, &cluster)
-                    .or_else(|| pending_tool_call_diff(&call, app)),
+                    .or_else(|| pending_tool_call_diff(&call, project_root(Some(app)).as_deref())),
                 content: write_content(&call),
                 reason: "found",
                 tail_bytes,
@@ -50790,7 +50785,7 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
                 return PendingToolCallLookup {
                     signature: Some(format_pending_tool_call(&call)),
                     tool_use_id: Some(call.id.clone()),
-                    diff: pending_tool_call_diff(&call, app),
+                    diff: pending_tool_call_diff(&call, project_root(Some(app)).as_deref()),
                     content: write_content(&call),
                     // menu-identity-labels-primary: ≥2 live subagents means
                     // this call is one guess among several — flows into
@@ -117839,7 +117834,7 @@ fn antigravity_mcp_subject_and_reason(prefix: &str) -> (Option<String>, Option<S
 // Past this the transcript isn't the live session's.
 const ANTIGRAVITY_IN_FLIGHT_MAX_AGE_MS: u128 = 300_000;
 // Larger files get a path and no diff: this runs on the PTY reader thread.
-const ANTIGRAVITY_MAX_DIFF_FILE_BYTES: u64 = 512 * 1024;
+const MAX_DIFF_FILE_BYTES: u64 = 512 * 1024;
 
 // What a file dialog was enriched with, computed once per dialog. The key is
 // the dialog's unenriched text. It's cleared when the menu clears, because two
@@ -117932,10 +117927,8 @@ fn antigravity_subject_matches_path(subject: &str, file_path: &str) -> bool {
     file_path == s || file_path.starts_with(s) || file_path.ends_with(s)
 }
 
-fn antigravity_tool_call_diff(
-    call: &PendingToolCall,
-    project_root: Option<&Path>,
-) -> Option<String> {
+// A pending edit's diff, or a write's against the file on disk.
+fn tool_call_diff(call: &PendingToolCall, project_root: Option<&Path>) -> Option<String> {
     use similar::TextDiff;
     let field = |k: &str| call.input.get(k).and_then(|v| v.as_str()).unwrap_or("");
     let file_path = field("file_path");
@@ -117953,13 +117946,15 @@ fn antigravity_tool_call_diff(
                 .get("append")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if std::fs::metadata(file_path).is_ok_and(|m| m.len() > ANTIGRAVITY_MAX_DIFF_FILE_BYTES)
-            {
+            if std::fs::metadata(file_path).is_ok_and(|m| m.len() > MAX_DIFF_FILE_BYTES) {
                 return None;
             }
-            let existing = (!file_path.is_empty())
-                .then(|| std::fs::read_to_string(file_path).ok())
-                .flatten();
+            let existing = match std::fs::read_to_string(file_path) {
+                Ok(text) => Some(text),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                // Not text, or unreadable: no diff rather than "a new file".
+                Err(_) => return None,
+            };
             let (old_text, new_text, h_old): (String, String, &str) = match (append, existing) {
                 (true, Some(ex)) => {
                     let combined = format!("{ex}{content}");
@@ -118019,7 +118014,7 @@ fn antigravity_enrich_permission_menu(
     }
     menu.text = format!("{title}\n{file_path}");
     menu.tool_call_signature = Some(format_pending_tool_call(call));
-    menu.tool_call_diff = antigravity_tool_call_diff(call, project_root);
+    menu.tool_call_diff = tool_call_diff(call, project_root);
     true
 }
 
@@ -118747,11 +118742,11 @@ mod antigravity_permission_menu_tests {
 
     #[test]
     fn a_write_over_a_large_file_gets_no_diff() {
-        use super::{antigravity_tool_call_diff, PendingToolCall, ANTIGRAVITY_MAX_DIFF_FILE_BYTES};
+        use super::{tool_call_diff, PendingToolCall, MAX_DIFF_FILE_BYTES};
         let dir = std::env::temp_dir().join(format!("bram-agy-big-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let big = dir.join("big.txt");
-        std::fs::write(&big, "x\n".repeat(ANTIGRAVITY_MAX_DIFF_FILE_BYTES as usize)).unwrap();
+        std::fs::write(&big, "x\n".repeat(MAX_DIFF_FILE_BYTES as usize)).unwrap();
         let small = dir.join("small.txt");
         std::fs::write(&small, "old\n").unwrap();
         let call = |path: &std::path::Path| PendingToolCall {
@@ -118759,10 +118754,17 @@ mod antigravity_permission_menu_tests {
             input: serde_json::json!({ "file_path": path, "content": "new\n" }),
             id: String::new(),
         };
-        assert_eq!(antigravity_tool_call_diff(&call(&big), None), None);
-        assert!(antigravity_tool_call_diff(&call(&small), None)
+        assert_eq!(tool_call_diff(&call(&big), None), None);
+        assert!(tool_call_diff(&call(&small), None)
             .unwrap()
             .contains("+new"));
+        let binary = dir.join("binary");
+        std::fs::write(&binary, [0xff, 0xfe, 0x00]).unwrap();
+        assert_eq!(tool_call_diff(&call(&binary), None), None);
+        // Claude's card: a diff over an existing file, the content of a new one.
+        let claude = |path| super::pending_tool_call_diff(&call(path), None);
+        assert!(claude(&small).unwrap().contains("-old"));
+        assert_eq!(claude(&dir.join("new.txt")), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

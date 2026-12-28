@@ -86179,6 +86179,82 @@ mod codex_config_missing_tests {
     }
 }
 
+// The rows for OpenCode's plugin and Antigravity's hook group, in the Hooks
+// and Agent Coordination sections. Callers show them only where Setup installs
+// them (opencode_plugin_wanted, antigravity_hooks_wanted).
+fn opencode_plugin_row(
+    signal: &str,
+    plugin: OpencodePluginState,
+    seen: String,
+) -> serde_json::Value {
+    let (level, state, detail) = match plugin {
+        OpencodePluginState::Current => ("ok", "current", "Bram's OpenCode plugin matches the bundle"),
+        OpencodePluginState::Custom => (
+            "none",
+            "custom",
+            "Your own plugin has this name, and Setup keeps it, so Bram doesn't check OpenCode's edits.",
+        ),
+        OpencodePluginState::Missing => ("warn", "missing", "Bram's OpenCode plugin isn't installed."),
+        OpencodePluginState::Stale => ("warn", "stale", "Bram's OpenCode plugin is out of date."),
+    };
+    serde_json::json!({
+        "signal": signal, "level": level, "state": state, "detail": detail, "seen": seen,
+    })
+}
+
+fn antigravity_hooks_row(
+    signal: &str,
+    hooks: AntigravityHooksState,
+    seen: String,
+) -> serde_json::Value {
+    let (level, detail) = match hooks {
+        AntigravityHooksState::Current => ("ok", "Bram's hook group matches the current command"),
+        AntigravityHooksState::Missing => ("warn", "Bram's hook group isn't installed."),
+        AntigravityHooksState::Stale => ("warn", "Bram's hook group is out of date."),
+        AntigravityHooksState::Unparseable => (
+            "warn",
+            "The file isn't a JSON object, so Setup leaves it alone and Bram's guard isn't registered.",
+        ),
+    };
+    let mut row = serde_json::json!({
+        "signal": signal, "level": level, "state": hooks.as_str(), "detail": detail, "seen": seen,
+    });
+    if hooks == AntigravityHooksState::Unparseable {
+        row["action"] = serde_json::json!("Correct .agents/hooks.json, then run Setup");
+    }
+    row
+}
+
+#[cfg(test)]
+mod agent_hook_row_tests {
+    use super::*;
+
+    // "Run Setup" goes only on a row Setup can clear.
+    #[test]
+    fn only_what_setup_can_fix_asks_for_setup() {
+        let oc = |s| opencode_plugin_row("p", s, String::new());
+        let agy = |s| antigravity_hooks_row("h", s, String::new());
+        let mut rows = vec![
+            oc(OpencodePluginState::Missing),
+            oc(OpencodePluginState::Stale),
+            agy(AntigravityHooksState::Missing),
+            agy(AntigravityHooksState::Stale),
+            oc(OpencodePluginState::Current),
+            oc(OpencodePluginState::Custom),
+            agy(AntigravityHooksState::Current),
+            agy(AntigravityHooksState::Unparseable),
+        ];
+        set_missing_action(&mut rows, "Run Setup");
+        let actions: Vec<_> = rows.iter().map(|r| r["action"].as_str()).collect();
+        assert_eq!(actions[..4], [Some("Run Setup"); 4]);
+        assert_eq!(actions[4..7], [None; 3]);
+        assert_eq!(
+            actions[7],
+            Some("Correct .agents/hooks.json, then run Setup")
+        );
+    }
+}
+
 // One row per Setup-managed file. Each row shows expected (bundle / marker
 // format) vs actual (disk state) so the Status tab can surface stale or
 // legacy state without requiring a synthetic verification dance. Mirrors the
@@ -86409,6 +86485,64 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
                 }
             }
         }
+    }
+
+    // --- OpenCode: the guard plugin and the instructions entry ---
+    if opencode_plugin_wanted(app, &proj) {
+        let path = proj.join(ENHANCE_OPENCODE_PLUGIN_REL);
+        rows.push(opencode_plugin_row(
+            ENHANCE_OPENCODE_PLUGIN_REL,
+            opencode_plugin_state(app, &proj),
+            file_modified_iso(&path),
+        ));
+        let path = proj.join(ENHANCE_OPENCODE_CONFIG_REL);
+        // A config Setup can't edit also answers true; that is no known good.
+        let listed = std::fs::read_to_string(&path).is_ok_and(|text| {
+            opencode_instruction_paths(is_source_repo)
+                .iter()
+                .all(|p| text.contains(p))
+        });
+        let (level, state, detail) = if !opencode_instructions_current(&proj, is_source_repo) {
+            (
+                "warn",
+                "missing",
+                "OpenCode isn't told to load Bram's conventions.",
+            )
+        } else if listed {
+            ("ok", "current", "Lists Bram's conventions")
+        } else {
+            (
+                "none",
+                "not-editable",
+                "Setup can't edit this file, so it doesn't list Bram's conventions.",
+            )
+        };
+        rows.push(json!({
+            "signal": format!("{ENHANCE_OPENCODE_CONFIG_REL} (instructions)"),
+            "level": level, "state": state, "detail": detail, "seen": file_modified_iso(&path),
+        }));
+    }
+
+    // --- Antigravity: the hook group and the conventions as rules ---
+    if antigravity_hooks_wanted(app, &proj) {
+        rows.push(antigravity_hooks_row(
+            ENHANCE_ANTIGRAVITY_HOOKS_REL,
+            antigravity_hooks_state(&proj),
+            file_modified_iso(&proj.join(ENHANCE_ANTIGRAVITY_HOOKS_REL)),
+        ));
+        let current = seeded_conventions_bytes(app)
+            .is_some_and(|bytes| antigravity_rules_current(&proj, &bytes));
+        rows.push(json!({
+            "signal": format!("{ENHANCE_ANTIGRAVITY_RULES_DIR_REL} (Bram's rules)"),
+            "level": if current { "ok" } else { "warn" },
+            "state": if current { "current" } else { "stale" },
+            "detail": if current {
+                "Bram's rule files match the conventions"
+            } else {
+                "Bram's rule files are missing or out of date."
+            },
+            "seen": file_modified_iso(&antigravity_rule_path(&proj, 1)),
+        }));
     }
 
     // Every remaining warning here is a Setup-managed file that Setup
@@ -86740,6 +86874,22 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
             })
         },
     ];
+    if let Some(proj) = project_root_path.as_deref() {
+        if opencode_plugin_wanted(app, proj) {
+            hooks_rows.push(opencode_plugin_row(
+                "OpenCode plugin",
+                opencode_plugin_state(app, proj),
+                file_modified_iso(&proj.join(ENHANCE_OPENCODE_PLUGIN_REL)),
+            ));
+        }
+        if antigravity_hooks_wanted(app, proj) {
+            hooks_rows.push(antigravity_hooks_row(
+                "Antigravity hooks",
+                antigravity_hooks_state(proj),
+                file_modified_iso(&proj.join(ENHANCE_ANTIGRAVITY_HOOKS_REL)),
+            ));
+        }
+    }
     set_missing_action(&mut hooks_rows, "Run Setup");
     let applied_items: Vec<&serde_json::Value> = items
         .iter()

@@ -75255,10 +75255,8 @@ fn untracked_declared_paths(root: &std::path::Path, declared: &[String]) -> Vec<
 }
 
 // issue-273-membership-engine-observe: the HEAD-diff MEMBERSHIP engine
-// (docs/attribution-model.md §4). It began observe-only beside the
-// claim-interval replay; it is now the only ownership model. The pane reads
-// it (7d19f27), the gate routes by it (8c0d7d5), and the replay is deleted
-// (issue-425-retire-replay).
+// (docs/attribution-model.md §4), the only ownership model: the pane reads it
+// and the gate routes by it.
 //
 // Universe: the current `git diff HEAD` restricted to live BEGUN items'
 // declared paths, plus untracked non-ignored files under those paths
@@ -75273,17 +75271,16 @@ fn untracked_declared_paths(root: &std::path::Path, declared: &[String]) -> Vec<
 // is a linear history of boundary trees, and each line that differs from HEAD
 // is credited to the step that last wrote it (a removed HEAD line, to the step
 // that last removed it). A step's holders — the ids of the record before it
-// that are begun and declare the path — take its lines, so a holder that wrote nothing earns nothing. Credit is positional:
-// a line's origin is the step that wrote that position, never a content
-// match, so there is no placement ambiguity (the lib.rs positional-not-content
-// discipline, see the warning above `parse_attr_diff`; `ambiguous` stays
-// (0, 0)). Everything in the universe credited to no holder is UNOWNED — by
+// that are begun and declare the path — take its lines, so a holder that wrote
+// nothing earns nothing. Credit is positional: a line's origin is the step
+// that wrote that position, never a content match, so there is no placement
+// ambiguity (`ambiguous` stays (0, 0)). Everything in the universe credited to no holder is UNOWNED — by
 // subtraction, not by error term. Conservation (§6 criterion 1): per path,
 // single + joint + ambiguous + unowned must sum to the path's `git diff
 // HEAD` counts; a breach traces `op=membership-conservation-broken` — a
 // TRIPWIRE whose provenance check is the deliberate-violation unit test
 // `conservation_breach_reports_deliberate_violation`, per the
-// soak-vs-tripwire rule in docs/developing-bram.md.
+// soak-vs-tripwire rule in app/__shell/reference/diagnostics.md.
 
 // Unowned by SUBTRACTION — the conservation law's defining move (§4: "not by
 // error term"). Returns the unowned bucket plus whether the subtraction had
@@ -75301,13 +75298,6 @@ fn membership_unowned(
     (unowned, clamped)
 }
 
-// The conservation TRIPWIRE's pure checker (§6 criterion 1): per path,
-// single + joint + ambiguous + unowned line counts must sum to the path's
-// `git diff HEAD` counts. Returns Some((expected, got)) as summed totals on
-// divergence, None when conservation holds. Pure so its provenance check is
-// a deliberate-violation unit test rather than a wait for fires — a
-// tripwire's zero and a dead instrument's zero are identical in a grep
-// (docs/developing-bram.md, soak-vs-tripwire).
 // membership-conservation-breach-is-diagnosable: the breach line's
 // `contributors=` field — each candidate's added-line contribution to this
 // path, largest first, so the over-claimer is named on sight.
@@ -75396,6 +75386,13 @@ mod membership_breach_diagnosis_tests {
     }
 }
 
+// The conservation TRIPWIRE's pure checker (§6 criterion 1): per path,
+// single + joint + ambiguous + unowned line counts must sum to the path's
+// `git diff HEAD` counts. Returns Some((expected, got)) as summed totals on
+// divergence, None when conservation holds. Pure so its provenance check is
+// a deliberate-violation unit test rather than a wait for fires — a
+// tripwire's zero and a dead instrument's zero are identical in a grep
+// (app/__shell/reference/diagnostics.md, soak-vs-tripwire).
 fn membership_conservation_breach(
     universe: (usize, usize),
     single: (usize, usize),
@@ -75424,25 +75421,9 @@ struct MembershipPathBuckets {
     joint: (usize, usize),
     ambiguous: (usize, usize),
     owners: std::collections::BTreeSet<String>,
-    // membership-attributes-deletions: each candidate's own (added, removed)
-    // contribution to this path, keyed the way the conservation-breach note
-    // already named a candidate — the item id for a single-owner candidate,
-    // or its joint members joined by "+". This is the shape
-    // `totals_by_path` (the replay) needs — path → item → (added, removed)
-    // — and it retires `contributors` (formerly a second, added-only,
-    // differently-shaped Vec of the same fact): the conservation-breach
-    // trace note is now a VIEW over this map (added axis only), not a
-    // separate field to keep in sync. A single-owner entry's key is
-    // directly comparable to the replay's `totals_by_path[path]` entry
-    // (docs/attribution-model.md §4, "Per-item counts match the replay
-    // where both are right"); a joint entry has no replay counterpart
-    // (joint sets are display-only there) and is compared to nothing.
-    // Keyed by the MEMBER LIST, not by a joined string. An earlier shape used
-    // `members.join("+")`, which destroyed the list at construction and made
-    // "ids contain no `+`" a load-bearing, unvalidated convention for anyone
-    // who needed the members back — including this engine's own serializer,
-    // which had to split the key to recover them. Keying by the list removes
-    // the convention rather than relocating it (review, 2026-09-23).
+    // Each candidate's own (added, removed) contribution to this path, keyed
+    // by its member list; several members are a joint take. A list, not a
+    // joined string, so nothing depends on ids containing no `+`.
     per_item: std::collections::BTreeMap<Vec<String>, (usize, usize)>,
     // membership-precomputed-off-the-render-path: this path's `git diff
     // HEAD` line counts (added, removed) — the conservation check's
@@ -75453,8 +75434,7 @@ struct MembershipPathBuckets {
     universe: (usize, usize),
     // issue-425-retire-replay: which present-file lines each owner wrote, as
     // (startLine, endLine, members), 1-based and inclusive; one member is a
-    // single owner, several a joint one. Unowned lines have no run. The same
-    // contract the replay's `attribution_runs_for_path` serves the pane.
+    // single owner, several a joint one. Unowned lines have no run.
     runs: Vec<(usize, usize, Vec<String>)>,
     // The same for removed lines, numbered by their position in HEAD's
     // version of the file.
@@ -76534,8 +76514,8 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
     let universe_list: Vec<String> = universe.keys().cloned().collect();
     let seeded = membership_seed_now_index(&root, &idx_now, &idx_list, &universe_list, &spawns);
     if let Err(stderr) = seeded {
-        // Fail open, like capture_claim_tree: an observe-only engine must be
-        // incapable of blocking a board serve. The cost line still lands so
+        // Fail open, like capture_claim_tree: this must not block a board
+        // serve (the commit gate refuses on None). The cost line still lands so
         // the absence of partition traces is attributable.
         cleanup();
         trace_fail(app, spawns.get(), started, "seed-failed", Some(&stderr));
@@ -76752,14 +76732,9 @@ static MEMBERSHIP_PRECOMPUTE_PENDING: std::sync::atomic::AtomicBool =
 // Runs the expensive probe loop on a background thread, filling the memo
 // for the next serve to read. Called after the events that invalidate the
 // state key (worklist-changed, git-status-changed), once at startup, and by
-// a board serve that found no fresh partition (`membership_partition`; the
-// serve queues this and returns, it never computes inline). Concurrent
-// triggers collapse to one run: a
-// trigger arriving while one is already in flight is dropped rather than
-// queued. That is safe: either the in-flight run already covers the state
-// that would have driven the dropped trigger, or it doesn't and the NEXT
-// trigger (another event fires) will — and in the meantime the board serve
-// degrades no worse than to the previous partition it already tolerates.
+// a board serve that found no fresh partition (`membership_partition_keyed`; the
+// serve queues this and returns, it never computes inline). Triggers during a
+// run coalesce into one more pass (MEMBERSHIP_PRECOMPUTE_PENDING).
 fn membership_precompute<R: tauri::Runtime>(app: &AppHandle<R>) {
     if MEMBERSHIP_PRECOMPUTE_INFLIGHT
         .compare_exchange(
@@ -76883,7 +76858,7 @@ fn membership_payload_json(
 // The conservation check, split out of the old membership_engine_observe
 // along the seam membership-precomputed-off-the-render-path found: it is
 // arithmetic over a partition already in hand, so it stays on the serve,
-// called right after `membership_partition`. (The divergence comparison
+// called right after `membership_partition_keyed`. (The divergence comparison
 // against the replay went with the replay, issue-425-retire-replay.)
 //
 // `fresh` gates the conservation check — this is the load-bearing rule.
@@ -76891,7 +76866,7 @@ fn membership_payload_json(
 // computed from. Running it against a STALE partition would compare last
 // state's buckets to THIS state's universe and report a breach that never
 // happened: the exact false alarm this project has spent weeks counting
-// honestly (docs/developing-bram.md, soak-vs-tripwire). So the check runs
+// honestly (app/__shell/reference/diagnostics.md, soak-vs-tripwire). So the check runs
 // fresh-only; a stale serve skips it and traces the skip — "did not run"
 // must never look like "ran and found nothing".
 fn membership_report<R: tauri::Runtime>(
@@ -78901,14 +78876,8 @@ fn inflight_claim_ids_and_claimed_at<R: tauri::Runtime>(
     read_inflight_claim(app).map(|c| (c.ids, c.claimed_at))
 }
 
-// rethink-activity-indicators: the current claim's kind, consulted by the
-// SOFT clear paths (jsonl-turn-end, pty-silence). An approved claim spans
-// a multi-turn apply — receipt from the rung-8 cycle (2026-08-20): claim
-// written 20:16:22, soft-cleared at 20:17:13 on an intermediate assistant
-// turn end, while the apply ran until the 20:19 commit — so soft detectors
-// must not clear it. Hard paths (mutate advance/prune, worklist-commit,
-// iterate-end, explicit PTY interrupts, startup stale-claim cleanup)
-// clear regardless of kind.
+// The current claim's kind, for trace lines only: every clear path clears a
+// claim whatever its kind.
 fn inflight_claim_kind<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
     read_inflight_claim(app)
         .map(|c| c.kind)
@@ -79120,29 +79089,12 @@ enum ClaimShrink {
 }
 
 // Retire NAMED ids from the inflight claim, clearing it only when nothing is
-// left. This is deliberately NOT what clear_inflight_claim_sentinel does.
+// left. Only callers that know exactly which ids they resolved may shrink; the
+// blunt clears (turn-end detectors, cancel paths, startup cleanup) keep
+// clear_inflight_claim_sentinel's all-or-nothing rule.
 //
-// That function refuses any clear not fully covering the claim, and the refusal
-// is defensive rather than accidental: `op=clear-partial` was added as a
-// COLLISION observer for concurrent subagent delegation, where a clear covering
-// part of a live claim meant something had gone wrong. Refusing those is right.
-//
-// What was wrong is that a lifecycle route resolving specific ids -- mutate
-// advance/prune, and worklist-commit which delegates to it -- was
-// indistinguishable from that accident. A claim over [a, b] could not retire as
-// its items resolved: resolving `a` was refused as partial, and resolving `b`
-// afterwards was ALSO refused, because the claim still listed `a`. The claim
-// never retired on its own and only an explicit /__worklist/end naming both ids
-// cleared it. That forecloses starting two unentangled items in one click and
-// committing them separately -- every item after the first leaves a spinner up.
-//
-// Only callers that know exactly which ids they resolved may shrink. The blunt
-// clears (turn-end detectors, cancel paths, startup cleanup, the drop policy
-// validator) do not, and keep the all-or-nothing rule.
-//
-// `op=clear-shrink` is a distinct op on purpose. If shrinking were traced as
-// `clear-partial`, that line would stop meaning "collision" and start meaning
-// "collision OR normal progress" -- an instrument quietly losing its edge.
+// `op=clear-shrink` is a distinct op on purpose: `op=clear-partial` observes
+// a COLLISION, and normal progress traced under it would hide one.
 //
 // Ids a live subagent binding holds are retained here too (see
 // retire_claim_locked), so advancing a bound id leaves it claimed.
@@ -81399,8 +81351,6 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
         }
         return;
     }
-    // Soft path: approved claims outlive turns — see inflight_claim_kind
-    // (the rung-8 receipt: cleared 51s into a multi-turn apply).
     // separate-authorization-from-claim: the claim is EXECUTION state, so the
     // turn ending is its natural terminus — including for `approved`, which
     // used to be preserved here (`op=skip-clear reason=approved-claim-live`).
@@ -89772,20 +89722,13 @@ fn worklist_items(doc: &serde_json::Value) -> Vec<serde_json::Value> {
 }
 
 // ---------------------------------------------------------------------------
-// "Needs You" inbox — the ownership engine (docs/needs-you-inbox.md, #338).
+// "Needs You" inbox — the ownership engine (docs/history/needs-you-inbox.md,
+// #338), served at `GET /__needs-you`.
 //
-// The whole surface derives from one rule: an item is in the user's lane when
-// the last move was not theirs and it is theirs to make next. `owner_state_lane`
-// is that rule as a pure function; every lane — and, later, the ping — projects
-// from it, never hand-assigned per source. This is the engine slice only:
-// host-side, exposed as data at `GET /__needs-you`; the pane surface and the
-// ping are separate later items.
-//
-// v1 covers the ground-truth LOCAL sources (worklist, commits, queued closes),
-// which Bram already computes reliably. Full issue/PR whose-court triage
-// (reviews requested, checks, merge state) needs the forge adapter's PR data
-// and lands in a later slice — per Requirement 0 we render only what we can
-// verify, and mark everything else rather than assert it.
+// An item is in the user's lane when the last move was not theirs and it is
+// theirs to make next: `owner_state_lane` for the local sources (worklist,
+// commits, queued closes); the forge sources below assign theirs. Only what
+// can be verified is rendered (Requirement 0).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum NeedsYouLane {
     NeedsYouNow,
@@ -89822,16 +89765,11 @@ fn needs_you_lane_key(lane: NeedsYouLane) -> &'static str {
 }
 
 // issue-338 v2: forge-activity source. GitHub's notifications feed (gh api
-// /notifications, participating threads) is the efficient nominator of "someone
-// acted on a thread you're in"; the notification `reason` is the whose-court
-// answer, and the Requirement-0 verification (is the latest comment yours?)
-// both self-clears replied threads and is the seam a future Dismiss keys on.
-// First-cut bounds, stated honestly: unread + participating (so reading a
-// thread on GitHub without replying clears it — the clear-on-reply-only
-// refinement needs all=true + the Dismiss item); GitHub only (GitLab todos are
-// a follow-up); tier-1 link to the Issues tab (the exact comment is a
-// follow-up). Cached 30s so the inbox's event-driven refetch can't turn into a
-// notifications-API storm (#323).
+// /notifications, participating threads) nominates "someone acted on a thread
+// you're in"; checking whose the latest comment is self-clears threads the
+// user replied to. GitHub only. A background refresher fills this cache, so
+// the inbox's event-driven refetch can't turn into a notifications-API storm
+// (#323).
 static NEEDS_YOU_FORGE_LOGIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 static FORGE_AWAITING_CACHE: std::sync::Mutex<Option<Vec<(NeedsYouLane, serde_json::Value)>>> =
     std::sync::Mutex::new(None);
@@ -94594,12 +94532,6 @@ fn maybe_enforce_worklist_policy<R: tauri::Runtime>(
             // clear local submitting state. Same outcome as the
             // Claude path; symmetric across agents.
             //
-            // Harmless when invoked via the Claude path too — by the
-            // time the policy validator runs after /mutate, the
-            // sentinel has already been cleared, so write+clear here
-            // is a small redundant pair of events. No state
-            // divergence.
-            //
             // delegated-work-action-gates: with a claim live (a subagent's
             // hold, or the drop claim itself), retire the dropped ids from it
             // instead; overwriting it would drop the bound ids it carries.
@@ -94664,19 +94596,6 @@ fn maybe_enforce_worklist_policy<R: tauri::Runtime>(
     false
 }
 
-// Computes the diff between two worklist snapshots and renders it as a
-// markdown changelog. Returns None when no meaningful change is detected
-// (no items proposed/advanced/renamed/pruned and description unchanged),
-// so the caller can suppress trivial snapshots.
-// Classify each diffed worklist change by the lifecycle phase it represents:
-//   proposed:  new id introduced (status="proposed" or unset)
-//   applied:   existing id transitioned status (was proposed, now applied)
-//   committed: id removed AND auth record says kind="approved" for that id
-//   dropped:   id removed AND auth record says kind="drop" for that id
-// The 'renamed' and 'pruned' buckets from earlier versions were removed:
-// rename_from was retired in 67eff19, and unauthorized prunes are already
-// blocked by maybe_enforce_worklist_policy before they can reach the watcher,
-// so every removal flows through either the approved or drop channel.
 // Which history section a removed item belongs to: "cleared", "dropped",
 // "committed", or None (skip). Pure, so the order is unit-testable. In order:
 //   1. Cleared as landed (issue-406) → cleared, whatever its status.
@@ -94717,6 +94636,8 @@ fn changelog_removal_bucket(
     None
 }
 
+// The diff between two worklist snapshots as a markdown changelog. None when
+// nothing meaningful changed, so the caller can suppress trivial snapshots.
 fn generate_worklist_changelog<R: tauri::Runtime>(
     app: &AppHandle<R>,
     prior: &serde_json::Value,
@@ -94734,9 +94655,7 @@ fn generate_worklist_changelog<R: tauri::Runtime>(
         .filter_map(|i| worklist_item_id(i).map(|id| (id, i)))
         .collect();
 
-    // Read the auth record once so we can classify removals as committed,
-    // dropped, or pruned. Failure to load returns None → all removals fall
-    // back to the 'pruned' bucket.
+    // Read the auth record once; changelog_removal_bucket classifies by it.
     let auth: Option<WorklistAuthorizationRecord> = worklist_auth_file(app)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|raw| serde_json::from_str(&raw).ok());
@@ -98881,9 +98800,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body);
     }
 
-    // Host-derived turn timeline. Mirrors the iframe sessionTurns(jsonlText)
-    // helper that walked the full JSONL on every fanout. Returns the same
-    // [{role, text, entries[], images[]}] shape Transcript renders against.
     // Send-ledger snapshot (esc/resend redesign phase 3): drives the
     // passive banner. Pure read; no state transitions happen here.
     if path == "__send-ledger" {
@@ -98947,10 +98863,6 @@ fn route_request<R: tauri::Runtime>(
             }
         };
     }
-
-    // Full input + result for a single
-    // tool by id. Mirrors getToolDetail(jsonlText, toolId). Returns
-    // {input, result} or null.
 
     if let Some(rest) = path.strip_prefix("__sessions/") {
         let provider = query_param(query, "provider")
@@ -99165,7 +99077,8 @@ fn route_request<R: tauri::Runtime>(
         return handle_worklist_will_commit(app, &ids);
     }
 
-    // per item with change activity (changedFiles / changeSummary, rung 1)
+    // The board: every item with its draft prose resolved, plus, per item,
+    // change activity (changedFiles / changeSummary, rung 1)
     // and a `diff` field whenever the item's files carry uncommitted
     // changes (rung 2: evidence follows disk state, not status — TO APPLY
     // rows with work on disk show their diff too).
@@ -119397,13 +119310,7 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         trace_route_entry(app, &method, path, &traced_query, &route_correlation_id);
     }
 
-    // issue-113-h6: the request Origin drives the CORS response. The agent
-    // pane's cross-origin fetches to the loopback send NO Origin (confirmed by
-    // soak: real pane traffic was 100% `(none)`), so those responses are not
-    // CORS-restricted; the old `*` was load-bearing only for a genuinely
-    // cross-origin browser caller (an attacker page). ACAO is now echoed only
-    // for the shell origin at the response builder below, via
-    // cors_allowed_origin.
+    // issue-113-h6: drives the CORS response; see cors_allowed_origin.
     let request_origin: Option<String> = request
         .headers()
         .iter()
@@ -119826,13 +119733,6 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             )
             .unwrap(),
         );
-    // issue-113-h6: replace the wildcard ACAO (root cause #2). Echo the
-    // header only for the shell origin (the agent-pane webview); omit it for
-    // any other Origin and for no-Origin callers (the pane's own fetches and
-    // curl, which need no CORS grant — their responses are not
-    // CORS-restricted). A cross-origin browser page therefore cannot read the
-    // response, and the target pane's `bramapp://localhost` origin is excluded
-    // by not equalling SHELL_ORIGIN.
     if let Some(allowed) = cors_allowed_origin(request_origin.as_deref()) {
         response.add_header(
             tiny_http::Header::from_bytes(&b"Access-Control-Allow-Origin"[..], allowed.as_bytes())

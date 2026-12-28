@@ -73272,8 +73272,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     }
 
     // Empty worklist.json — created here so setup is the single on-ramp for
-    // worklist-driven coordination. init_worklist_file and /__worklist/init
-    // remain available but the UI no longer surfaces a manual init button.
+    // worklist-driven coordination.
     if let Some(worklist_path) = worklist_file(app) {
         if !worklist_path.exists() {
             std::fs::write(&worklist_path, empty_worklist_json())
@@ -93620,22 +93619,6 @@ mod app_root_resolution_tests {
     }
 }
 
-fn init_worklist_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
-    let path = worklist_file(app).ok_or("could not resolve project root")?;
-    let parent = path
-        .parent()
-        .ok_or_else(|| format!("could not resolve parent for {}", path.display()))?;
-    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    if !path.exists() {
-        std::fs::write(&path, empty_worklist_json())
-            .map_err(|e| format!("write {}: {}", path.display(), e))?;
-        if let Ok(mut guard) = last_worklist_cell().lock() {
-            *guard = Some(empty_worklist_json().to_string());
-        }
-    }
-    serde_json::to_vec(&worklist_doc(app)).map_err(|e| e.to_string())
-}
-
 fn unix_now_ms() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
     SystemTime::now()
@@ -104525,13 +104508,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body);
     }
 
-    if path == "__worklist/init" {
-        return match init_worklist_file(app) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => (500, "text/plain; charset=utf-8", e.into_bytes()),
-        };
-    }
-
     if path == "__worklist-config" {
         let config = project_root(Some(app)).and_then(|root| load_project_config(&root));
         let enabled = project_config_batch_commit_actions(config.clone());
@@ -113481,7 +113457,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     // fires first, reads the pruned content as an unauthorized removal (the drop
     // auth was just consumed, so read_active_worklist_authorization returns None),
     // and reverts it — the false-success-drop race. Matches the claim that
-    // init_worklist_file / run_enhance already perform after their writes.
+    // run_enhance already performs after its writes.
     let prior_cache = match last_worklist_cell().lock() {
         Ok(mut guard) => guard.replace(on_disk.clone()),
         Err(_) => None,
@@ -116906,7 +116882,7 @@ mod worklist_authorization_tests {
             assert_eq!(held_write_refusal("POST", path, held), held, "{path}");
             assert_eq!(held_write_refusal("POST", path, None), None, "{path}");
         }
-        for path in ["__worklist/resolve", "__worklist/init", "__enhance/run"] {
+        for path in ["__worklist/resolve", "__enhance/run"] {
             assert_eq!(held_write_refusal("GET", path, held), held, "{path}");
         }
         for path in HELD_ALLOWED_PATHS {
@@ -125478,7 +125454,6 @@ const STATE_CHANGING_GET_PATHS: &[&str] = &[
     "__issue/comment",    // forge write
     "__enhance/run",      // runs Setup (writes files, hooks)
     "__restart-server",   // restarts the spawned project server
-    "__worklist/init",    // creates worklist.json
     "__worklist/resolve", // consumes the recorded approval
     "__startup-ready",    // emits startup events
 ];

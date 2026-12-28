@@ -103,7 +103,7 @@ The right-pane loopback server (`lib.rs::route_request`) exposes:
 
 | Route | Returns |
 |-------|---------|
-| `/__worklist` | `worklist.json` augmented with a `diff` field on each `applied` item (the `git diff -- <file>` output) |
+| `/__worklist` | `worklist.json` augmented with `diffByFile` on each begun or `applied` item (one record per changed file, its patch in `patch`) |
 | `/__worklist-history/changelog?ts=<ms>` | raw `.md` body for one snapshot |
 
 ## Changelog format

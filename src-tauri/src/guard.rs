@@ -976,7 +976,6 @@ fn authority_worklist_hook(
             if let Some(port) = find_port_upward(&root) {
                 let body = serde_json::json!({
                     "provider": provider.trim_end_matches("-rs"),
-                    "source": "bram-guard-opt-out",
                     "turnKey": turn_key,
                 });
                 post_json_fail_silent(port, "/__audit/direct-edit", &body.to_string());

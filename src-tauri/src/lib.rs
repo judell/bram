@@ -76370,14 +76370,9 @@ fn state_dir_plan_core(root: &Path, now_ms: i64) -> StateDirPlan {
     }
 }
 
-// The root `.bram.json`, for the dry run: whether it exists, is tracked, and
-// which top-level keys it holds, so an agent can spot a tracked file full of
-// personal keys at acceptance (#469 0.8.4). Read-only.
+// The root `.bram.json`, for the dry run: whether it is tracked, and whether
+// it differs from HEAD. Read-only.
 fn state_dir_root_settings(root: &Path) -> serde_json::Value {
-    let keys: Option<Vec<String>> = std::fs::read(root.join(".bram.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .and_then(|v| v.as_object().map(|m| m.keys().cloned().collect()));
     let tracked = hidden_command("git")
         .current_dir(root)
         .args(["ls-files", "--error-unmatch", "--", ".bram.json"])
@@ -76386,9 +76381,7 @@ fn state_dir_root_settings(root: &Path) -> serde_json::Value {
         .status()
         .is_ok_and(|s| s.success());
     serde_json::json!({
-        "exists": root.join(".bram.json").is_file(),
         "tracked": tracked,
-        "keys": keys.unwrap_or_default(),
         // tracked-bram-json-cleanup-offered: the tracked file differs from HEAD.
         "dirty": tracked && root_settings_signature(root).is_some(),
     })
@@ -87642,8 +87635,7 @@ fn handle_agent_subagent<R: tauri::Runtime>(
 }
 
 // POST /__agent/subagent/release — the row's Release control: `{agentIds:[…]}`
-// (the selection's agents, released in one transaction), `{agentId}` or
-// `{all:true}`. Pane-called, so it carries no token; like the other pane POST
+// (the selection's agents, released in one transaction). Pane-called, so it carries no token; like the other pane POST
 // routes it is protected by the common loopback gate (loopback_gate_refusal:
 // loopback Host, no foreign Origin). Traced reason=manual.
 fn handle_agent_subagent_release<R: tauri::Runtime>(
@@ -87654,28 +87646,14 @@ fn handle_agent_subagent_release<R: tauri::Runtime>(
     let Ok(req) = serde_json::from_slice::<serde_json::Value>(body) else {
         return (400, JSON, b"{\"error\":\"invalid JSON\"}".to_vec());
     };
-    let released = if req.get("all").and_then(|v| v.as_bool()) == Some(true) {
-        delegated_release(app, ReleaseScope::All, "manual")
-    } else {
-        let mut agents = worklist_json_ids(&req, "agentIds");
-        agents.extend(
-            req.get("agentId")
-                .and_then(|v| v.as_str())
-                .map(String::from),
-        );
-        let agents: Vec<String> = agents
-            .iter()
-            .map(|a| normalize_delegated_agent_id(a))
-            .collect();
-        if agents.is_empty() || !agents.iter().all(|a| delegated_agent_id_is_safe(a)) {
-            return (
-                400,
-                JSON,
-                b"{\"error\":\"agentIds, agentId or all:true required\"}".to_vec(),
-            );
-        }
-        delegated_release(app, ReleaseScope::Agents(&agents), "manual")
-    };
+    let agents: Vec<String> = worklist_json_ids(&req, "agentIds")
+        .iter()
+        .map(|a| normalize_delegated_agent_id(a))
+        .collect();
+    if agents.is_empty() || !agents.iter().all(|a| delegated_agent_id_is_safe(a)) {
+        return (400, JSON, b"{\"error\":\"agentIds required\"}".to_vec());
+    }
+    let released = delegated_release(app, ReleaseScope::Agents(&agents), "manual");
     (
         200,
         JSON,
@@ -89010,26 +88988,6 @@ fn worklist_commit_cell() -> &'static Mutex<()> {
     CELL.get_or_init(|| Mutex::new(()))
 }
 
-// Per-item content hash exposed via /__worklist. The UI reads it and
-// propagates it verbatim into the `approved:` / `drop:` payload, so the
-// PTY watcher can recompute the same fingerprint from the on-disk file
-// and detect mid-flight drift without ever shipping full item content
-// back into the conversation context.
-//
-// Canonicalization: serde_json is built WITHOUT the preserve_order
-// feature in this crate, so its Map is BTreeMap-backed and
-// `to_string` emits keys in sorted order at every depth. That gives
-// us a deterministic byte sequence on both sides of the channel
-// without needing a separate canonicalizer.
-fn canonical_item_hash(item: &serde_json::Value) -> String {
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let canonical = serde_json::to_string(item).unwrap_or_default();
-    let mut hasher = DefaultHasher::new();
-    canonical.hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
-}
-
 fn parse_worklist_draft(raw: &str) -> Option<(String, String)> {
     enum Section {
         Before,
@@ -89250,16 +89208,10 @@ fn worklist_doc<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
         if !obj.contains_key("items") {
             obj.insert("items".to_string(), serde_json::Value::Array(Vec::new()));
         }
-        // Resolve draft-file prose before hashing so metadata-only worklist
-        // items retain the same hash semantics as inline before/after items.
         if let Some(items) = obj.get_mut("items").and_then(|v| v.as_array_mut()) {
             let drafts_dir = worklist_drafts_dir(app);
             for item in items {
                 *item = resolve_worklist_item_draft(drafts_dir.as_deref(), item);
-                let hash = canonical_item_hash(item);
-                if let Some(item_obj) = item.as_object_mut() {
-                    item_obj.insert("hash".to_string(), serde_json::Value::String(hash));
-                }
             }
         }
         doc
@@ -93554,10 +93506,7 @@ mod session_turn_tests {
 
 #[cfg(test)]
 mod worklist_doc_tests {
-    use super::{
-        base_worklist_doc_from_parsed, canonical_item_hash, parse_worklist_draft,
-        resolve_worklist_item_draft,
-    };
+    use super::{base_worklist_doc_from_parsed, parse_worklist_draft, resolve_worklist_item_draft};
     use serde_json::json;
     use std::fs;
 
@@ -93679,15 +93628,6 @@ mod worklist_doc_tests {
             "files": ["docs/a.md"],
         });
         let resolved = resolve_worklist_item_draft(Some(&dir), &item);
-        let resolved_equivalent = json!({
-            "id": "draft-item",
-            "status": "proposed",
-            "files": ["docs/a.md"],
-            "before": "metadata only",
-            "after": "resolved prose",
-            "citations": [],
-            "_citationsMissing": true,
-        });
 
         assert_eq!(
             resolved.get("before").and_then(|v| v.as_str()),
@@ -93697,10 +93637,6 @@ mod worklist_doc_tests {
         assert_eq!(
             resolved.get("_citationsMissing").and_then(|v| v.as_bool()),
             Some(true)
-        );
-        assert_eq!(
-            canonical_item_hash(&resolved),
-            canonical_item_hash(&resolved_equivalent)
         );
 
         let _ = fs::remove_dir_all(&dir);
@@ -93910,9 +93846,8 @@ fn needs_you_lane_key(lane: NeedsYouLane) -> &'static str {
 // follow-up). Cached 30s so the inbox's event-driven refetch can't turn into a
 // notifications-API storm (#323).
 static NEEDS_YOU_FORGE_LOGIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-static FORGE_AWAITING_CACHE: std::sync::Mutex<
-    Option<(std::time::Instant, Vec<(NeedsYouLane, serde_json::Value)>)>,
-> = std::sync::Mutex::new(None);
+static FORGE_AWAITING_CACHE: std::sync::Mutex<Option<Vec<(NeedsYouLane, serde_json::Value)>>> =
+    std::sync::Mutex::new(None);
 
 fn needs_you_forge_login<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
     NEEDS_YOU_FORGE_LOGIN
@@ -93939,11 +93874,7 @@ fn needs_you_forge_login<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String
 // first pass hasn't completed yet, which the serve reports as a note rather
 // than a blank lane (the false-negative this surface exists to prevent).
 fn forge_awaiting_items_cached() -> Option<Vec<(NeedsYouLane, serde_json::Value)>> {
-    FORGE_AWAITING_CACHE
-        .lock()
-        .unwrap()
-        .as_ref()
-        .map(|(_, c)| c.clone())
+    FORGE_AWAITING_CACHE.lock().unwrap().clone()
 }
 
 // Warm at launch (short settle delay), refresh on a 90s cadence, and emit
@@ -93972,7 +93903,7 @@ fn spawn_forge_awaiting_refresher(app: AppHandle) {
                     let kept = FORGE_AWAITING_CACHE
                         .lock()
                         .ok()
-                        .and_then(|c| c.as_ref().map(|(_, v)| v.len()))
+                        .and_then(|c| c.as_ref().map(|v| v.len()))
                         .unwrap_or(0);
                     append_bram_trace_line(
                         &app,
@@ -93999,7 +93930,7 @@ fn spawn_forge_awaiting_refresher(app: AppHandle) {
             let sig = keys.join(",");
             let changed = sig != last_sig;
             let n = fresh.len();
-            *FORGE_AWAITING_CACHE.lock().unwrap() = Some((std::time::Instant::now(), fresh));
+            *FORGE_AWAITING_CACHE.lock().unwrap() = Some(fresh);
             if changed || first {
                 last_sig = sig;
                 emit_replayable_signal(&app, "needs-you-changed");
@@ -95167,12 +95098,7 @@ fn needs_you_dismissed_pairs<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<(Stri
                     Some((
                         e.get("id")?.as_str()?.to_string(),
                         e.get("marker")?.as_str()?.to_string(),
-                        // Pre-TTL records (version 1) carry no stamp; treat
-                        // them as dismissed now so the migration costs them
-                        // nothing rather than retiring them on sight.
-                        e.get("dismissedAtMs")
-                            .and_then(|v| v.as_i64())
-                            .unwrap_or_else(unix_now_ms),
+                        e.get("dismissedAtMs")?.as_i64()?,
                     ))
                 })
                 .collect()
@@ -102209,17 +102135,10 @@ fn handle_search_query<R: tauri::Runtime>(
             } else {
                 (String::new(), String::new())
             };
-            // search-index-opencode-sessions: rows indexed by the first
-            // build of this item stored an OpenCode date in milliseconds;
-            // anything past ~5138 AD as seconds is ms.
-            let date = match h.date.parse::<i64>() {
-                Ok(d) if d > 100_000_000_000 => (d / 1000).to_string(),
-                _ => h.date.clone(),
-            };
             serde_json::json!({
                 "type": h.kind,
                 "source": h.source,
-                "date": date,
+                "date": h.date,
                 "link": h.link,
                 "snippet": h.snippet,
                 "rank": h.rank,
@@ -104290,7 +104209,6 @@ fn route_request<R: tauri::Runtime>(
                 let mut by_file: Vec<serde_json::Value> = Vec::new();
                 let mut materialized = 0usize;
                 let mut elided = 0usize;
-                let mut combined = String::new();
                 for fp in &file_paths {
                     let diff = if let Some(body) = per_file.get(fp.as_str()) {
                         cap_patch(fp, body.clone())
@@ -104350,10 +104268,6 @@ fn route_request<R: tauri::Runtime>(
                         }
                         by_file.push(rec);
                     }
-                    if !combined.is_empty() && !diff.is_empty() {
-                        combined.push('\n');
-                    }
-                    combined.push_str(&diff);
                 }
                 if bram_trace_enabled() {
                     append_bram_trace_line(
@@ -104370,9 +104284,6 @@ fn route_request<R: tauri::Runtime>(
                     );
                 }
                 if let Some(obj) = item.as_object_mut() {
-                    // `diff` is kept for one release so nothing reading it
-                    // breaks mid-change; `diffByFile` is what the pane renders.
-                    obj.insert("diff".to_string(), serde_json::Value::String(combined));
                     obj.insert("diffByFile".to_string(), serde_json::Value::Array(by_file));
                 }
             }
@@ -108341,16 +108252,9 @@ struct PlanPhase {
     status: PlanPhaseStatus,
     /// When the user clicked the plan: the consent for this phase.
     approved_at_ms: i64,
-    /// When this phase's `approved:` turn was issued (the click for the first
-    /// phase; the delivery for a later one).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    issued_at_ms: Option<i64>,
     /// The `after` ids a commit has pruned so far.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     landed: Vec<String>,
-    /// Why a cancelled phase was cancelled ("dropped-predecessor").
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
     /// The dropped `after` id that cancelled it.
     #[serde(skip_serializing_if = "Option::is_none")]
     predecessor: Option<String>,
@@ -108412,9 +108316,7 @@ fn worklist_plan_phases_on_click(plan: &serde_json::Value, now_ms: i64) -> Vec<P
                     PlanPhaseStatus::Pending
                 },
                 approved_at_ms: now_ms,
-                issued_at_ms: if first { Some(now_ms) } else { None },
                 landed: Vec::new(),
-                reason: None,
                 predecessor: None,
             }
         })
@@ -108458,7 +108360,6 @@ fn plan_phases_cancel_for_dropped(phases: &mut [PlanPhase], dropped: &[String]) 
                 continue;
             };
             phase.status = PlanPhaseStatus::Cancelled;
-            phase.reason = Some("dropped-predecessor".to_string());
             phase.predecessor = Some(pred);
             gone.extend(phase.ids.iter().cloned());
             cancelled.push(phase.clone());
@@ -108793,7 +108694,6 @@ fn worklist_plan_deliver_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, sou
     };
     for i in &ready {
         phases[*i].status = PlanPhaseStatus::Delivered;
-        phases[*i].issued_at_ms = Some(record.issued_at_ms);
     }
     append_bram_trace_line(
         app,
@@ -108878,13 +108778,10 @@ mod worklist_plan_phase_tests {
         let phases = worklist_plan_phases_on_click(&phased_plan(), 100);
         assert_eq!(phases.len(), 4, "start steps only: {phases:?}");
         assert_eq!(phases[0].status, PlanPhaseStatus::Delivered);
-        assert_eq!(phases[0].issued_at_ms, Some(100));
         assert!(phases[1..]
             .iter()
             .all(|p| p.status == PlanPhaseStatus::Pending));
-        assert!(phases[1..]
-            .iter()
-            .all(|p| p.approved_at_ms == 100 && p.issued_at_ms.is_none()));
+        assert!(phases[1..].iter().all(|p| p.approved_at_ms == 100));
         // No `after` anywhere: nothing to hold, the click clears as before.
         let flat = json!({"steps": [{"verb": "start", "ids": ["a", "b"]}]});
         assert!(worklist_plan_phases_on_click(&flat, 1).is_empty());
@@ -108911,7 +108808,6 @@ mod worklist_plan_phase_tests {
         let cancelled = plan_phases_cancel_for_dropped(&mut phases, &s(&["a"]));
         let ids: Vec<&str> = cancelled.iter().map(|p| p.ids[0].as_str()).collect();
         assert_eq!(ids, vec!["b", "c", "d"], "c waited on b, which waited on a");
-        assert_eq!(phases[2].reason.as_deref(), Some("dropped-predecessor"));
         assert_eq!(phases[2].predecessor.as_deref(), Some("b"));
         assert_eq!(phases[1].predecessor.as_deref(), Some("a"));
         // Nothing pending remains; the delivered first phase is untouched.
@@ -108956,9 +108852,7 @@ mod worklist_plan_phase_tests {
         let phases = worklist_plan_phases_on_click(&phased_plan(), 100);
         let v = serde_json::to_value(&phases).unwrap();
         assert_eq!(v[1]["status"], "pending");
-        assert!(v[1].get("issuedAtMs").is_none());
         assert!(v[1].get("landed").is_none());
-        assert!(v[1].get("reason").is_none());
         assert_eq!(v[0]["status"], "delivered");
         let back: Vec<PlanPhase> = serde_json::from_value(v).unwrap();
         assert_eq!(back, phases);
@@ -109535,12 +109429,6 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
         .and_then(|p| p.as_str())
         .unwrap_or("")
         .to_string();
-    let source = v
-        .get("source")
-        .and_then(|s| s.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("claude-guard-opt-out")
-        .to_string();
     let turn_key = v
         .get("turnKey")
         .and_then(|t| t.as_str())
@@ -109560,7 +109448,8 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
         }
     }
 
-    let mut rec = audit_authorization_record("direct-edit", &[] as &[String], &source, false);
+    let mut rec =
+        audit_authorization_record("direct-edit", &[] as &[String], "bram-guard-opt-out", false);
     if let Some(obj) = rec.as_object_mut() {
         obj.insert("provider".to_string(), serde_json::json!(provider));
     }

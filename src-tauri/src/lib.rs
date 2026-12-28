@@ -84465,7 +84465,9 @@ fn trace_field_i64(line: &str, token: &str) -> Option<i64> {
     digits.parse::<i64>().ok()
 }
 
-fn coordination_trace_summary(trace_text: &str) -> serde_json::Value {
+// `hook_log` is the guard's own log (guard::append_breadcrumb): its denials
+// are never written to the trace.
+fn coordination_trace_summary(trace_text: &str, hook_log: &str) -> serde_json::Value {
     let lines: Vec<&str> = trace_text.lines().rev().take(5000).collect();
     let mut inflight_writes = 0;
     let mut inflight_clears = 0;
@@ -84487,20 +84489,17 @@ fn coordination_trace_summary(trace_text: &str) -> serde_json::Value {
         if line.contains("rejected_stale") {
             stale_rejects += 1;
         }
-        if line.contains("worklist-guard") || line.contains("[guard]") {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("block") || lower.contains("deny") {
-                guard_blocks += 1;
-            }
-            last_guard = coordination_trace_line_iso(line);
-        }
-        if line.contains("interrupt")
-            || line.contains("silence-clear")
-            || line.contains("agent-turn-end")
-            || line.contains("Esc")
-        {
+        if line.contains("] [interrupt] op=interrupt ") {
             interrupts += 1;
             last_interrupt = coordination_trace_line_iso(line);
+        }
+    }
+    for line in hook_log.lines().rev().take(5000) {
+        if line.contains(" decided=deny ") {
+            guard_blocks += 1;
+            if last_guard.is_empty() {
+                last_guard = line.split(' ').next().unwrap_or("").to_string();
+            }
         }
     }
 
@@ -84513,6 +84512,31 @@ fn coordination_trace_summary(trace_text: &str) -> serde_json::Value {
         "lastGuard": last_guard,
         "lastInterrupt": last_interrupt,
     })
+}
+
+#[cfg(test)]
+mod coordination_trace_summary_tests {
+    // A turn's ordinary end, and a terminal preview showing an agent's "esc to
+    // interrupt", are not interrupts; the guard's denials are in its own log.
+    #[test]
+    fn counts_real_interrupts_and_guard_denials() {
+        let trace = "[T1] [signal] kind=agent-turn-end\n\
+             [T2] [pty-in] preview=worklist-guard deny (Esc to interrupt)\n\
+             [T3] [interrupt] op=interrupt reason=jsonl-request-interrupted id=x\n";
+        let hooks =
+            "H1 claude-rs PreToolUse Write decided=deny target=a.rs ms=2 reason=no-coverage\n\
+             H2 codex-rs PreToolUse Bash decided=deny target=- ms=2 reason=x\n\
+             H3 claude-rs PreToolUse Bash decided=allow target=- ms=2 reason=bash-read-only\n";
+        let got = super::coordination_trace_summary(trace, hooks);
+        assert_eq!(
+            (&got["interrupts"], &got["lastInterrupt"]),
+            (&1.into(), &"T3".into())
+        );
+        assert_eq!(
+            (&got["guardBlocks"], &got["lastGuard"]),
+            (&2.into(), &"H2".into())
+        );
+    }
 }
 
 fn recent_worklist_history<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_json::Value> {
@@ -85312,7 +85336,10 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     let trace_text = bram_trace_log_file(app)
         .and_then(|p| std::fs::read_to_string(p).ok())
         .unwrap_or_default();
-    let trace = coordination_trace_summary(&trace_text);
+    let hook_log = bram_trace_log_file(app)
+        .and_then(|p| std::fs::read_to_string(p.with_file_name("hook-events.log")).ok())
+        .unwrap_or_default();
+    let trace = coordination_trace_summary(&trace_text, &hook_log);
     let history = recent_worklist_history(app);
     let last_history = history
         .first()

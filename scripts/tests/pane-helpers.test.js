@@ -337,6 +337,9 @@ test("a long prompt is priced at its tier, and a fresh call at its own", () => {
   // A model with one price reads as it did.
   same(w.__bramContextSavingRows({ tokens: 300000, floor: 50000, model: "claude-opus-5" }, rates).map((r) => [r.usd, r.note]),
     [["$0.13", ""], ["$0.50", "repaid in 4 calls"]]);
+  // A provider that charges no cache write still charges for the floor.
+  same(w.__bramContextSavingRows({ tokens: 300000, floor: 50000, model: "gpt-6.2-astra" }, rates).map((r) => [r.usd, r.note]),
+    [["$0.10", ""], ["$0.40", "repaid in 4 calls"]]);
 });
 
 test("Status shows the move's dry run only while state is still in resources/", () => {

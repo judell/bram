@@ -21385,6 +21385,8 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
     // table-headers-explained: the re-read is cheap per call because it is
     // cached; the cold start after an idle hour re-writes it all at the
     // premium, and that is the figure a person coming back should know.
+    // Only Anthropic's rows have a write rate, and only its cache is known
+    // to last the hour, so other providers' models get no such figure.
     var writeRate = function (r) { return r.cacheWrite1h || r.cacheWrite5m || 0; };
     var c = (ctx.tokens * writeRate(row) - Math.min(floor, ctx.tokens) * writeRate(fresh)) / 1e6;
     if (c >= 0.01) cold = ", and about **$" + c.toFixed(2) + "** the first time you come back after an hour away, when the cache has gone cold";
@@ -21442,12 +21444,14 @@ window.__bramContextSavingRows = function (ctx, rates) {
   var pace = ctx.pace;
   if (pace && pace.callsPerTurn > 0) out.push(mk("one turn at this session's pace", pace.callsPerTurn));
   if (pace && pace.callsPerActiveHour > 0) out.push(mk("one active hour at this session's pace", pace.callsPerActiveHour));
-  var writeRate = fresh.cacheWrite1h || fresh.cacheWrite5m;
+  // Where the provider charges no cache write, the floor costs its input rate.
+  var cacheWrite = fresh.cacheWrite1h || fresh.cacheWrite5m;
+  var writeRate = cacheWrite || fresh.input;
   if (writeRate > 0) {
     var cost = (ctx.floor / 1e6) * writeRate;
     var n = perCall > 0 ? Math.ceil(cost / perCall) : 0;
     out.push({
-      unit: "the switch itself (one cache write of the floor)", calls: 0, tokens: ctx.floor,
+      unit: "the switch itself (" + (cacheWrite ? "one cache write of the floor" : "the floor, uncached") + ")", calls: 0, tokens: ctx.floor,
       usd: usd(cost), ratio: ratio,
       note: n > 0 ? "repaid in " + n + (n === 1 ? " call" : " calls") : ""
     });
@@ -24121,7 +24125,7 @@ window.__bramCostFixedLines = function (report) {
 // table's heading and opens the surface's existing modal. Pure functions.
 var __BRAM_GLOSSARY = {
   call: "**Call.** One request to the model. The agent makes one for your message and one more after each tool result it reads, so a turn is usually several calls. Every call sends the whole context again.",
-  cache: "**Cache.** Most of what a call sends was sent before, and the provider reads it from a cache at a fraction of the input price (Claude: 2.5%). Each new token is written to the cache once, at a premium (Claude: twice the input price). The cache goes cold after an idle gap (an hour here), and the first call after that re-writes the whole context at the premium. So a long context costs a little on every call while you work, and a lot once when you come back to it.",
+  cache: "**Cache.** Most of what a call sends was sent before, and the provider reads it from a cache at a small fraction of the input price (a fortieth to a tenth, depending on the model). Some providers also charge a premium to write each new token to the cache. The cache goes cold after an idle gap, and the first call after that pays the full input price, or the premium, for the whole context. So a long context costs a little on every call while you work, and a lot once when you come back to it.",
 };
 window.__bramGlossaryText = function (term) {
   return __BRAM_GLOSSARY[term] || "";

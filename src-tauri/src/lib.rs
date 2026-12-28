@@ -42775,6 +42775,11 @@ struct SessionIndexPassStats {
 // 15.0 s of content followed 14 s later by 13.9 s of intent on the same file,
 // roughly 40% of what session indexing still costs.
 //
+// That holds only for descriptions cached before the content pass read them,
+// so the time recorded is that read, compared with when the refresh was asked
+// for. On 2026-12-19 a session indexed one second before its descriptions were
+// cached lost all 37 of them.
+//
 // Recorded here rather than inferred, because the existing delta gate did NOT
 // withhold that pass and the trace could not say why (the scan line reports
 // `indexed=1` without naming the file). This makes the cause moot: whatever
@@ -42789,21 +42794,48 @@ fn recently_indexed_sessions_cell() -> &'static Mutex<std::collections::HashMap<
     CELL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
 }
 
-fn note_session_content_indexed(path: &str) {
+fn note_session_content_indexed(path: &str, intent_read_ms: i64) {
     if let Ok(mut m) = recently_indexed_sessions_cell().lock() {
+        m.insert(path.to_string(), intent_read_ms);
         let now = unix_now_ms();
-        m.insert(path.to_string(), now);
         m.retain(|_, t| now - *t < INTENT_COVERED_WINDOW_MS);
     }
 }
 
-fn session_content_covers_intent(path: &str) -> bool {
+fn session_content_covers_intent(path: &str, asked_ms: i64) -> bool {
     recently_indexed_sessions_cell()
         .lock()
         .ok()
         .and_then(|m| m.get(path).copied())
-        .map(|t| unix_now_ms() - t < INTENT_COVERED_WINDOW_MS)
+        .map(|t| t > asked_ms && unix_now_ms() - t < INTENT_COVERED_WINDOW_MS)
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod intent_covered_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_later_content_pass_covers_a_refresh() {
+        let path = format!("/p/{}.jsonl", uuid::Uuid::new_v4());
+        let now = unix_now_ms();
+        note_session_content_indexed(&path, now);
+        assert!(session_content_covers_intent(&path, now - 1_000));
+        // Descriptions cached after the pass read them: still to be indexed.
+        assert!(!session_content_covers_intent(&path, now + 1_000));
+        assert!(!session_content_covers_intent("/p/other.jsonl", 0));
+    }
+
+    // A refresh withheld for cost comes back, with the time it was asked for.
+    #[test]
+    fn a_withheld_refresh_is_kept() {
+        let path = format!("/p/{}.jsonl", uuid::Uuid::new_v4());
+        requeue_search_intent_refresh([path.clone()], 42);
+        assert!(has_pending_search_intent_refresh());
+        let back = take_search_intent_refresh();
+        assert!(back.path_hints.contains(&path));
+        assert!(back.asked_ms >= 42);
+    }
 }
 
 // live-session-reindex-treadmill: the ACTIVE session is appended to
@@ -43227,6 +43259,7 @@ fn run_search_index_pass_filtered<R: tauri::Runtime>(
             .saturating_add(extracted.content.len() as u64);
         extract_elapsed += extract_started.elapsed();
         let intent_started = std::time::Instant::now();
+        let intent_read_ms = unix_now_ms();
         let (intent, intent_descriptions) =
             cached_session_intent_text(app, &intent_model, &extracted.tool_ids);
         intent_elapsed += intent_started.elapsed();
@@ -43265,7 +43298,7 @@ fn run_search_index_pass_filtered<R: tauri::Runtime>(
             search_index::index_doc(&conn, &row, mtime, size).map_err(|e| e.to_string())?;
         write_elapsed += write_started.elapsed();
         stats.indexed += 1;
-        note_session_content_indexed(&row.file);
+        note_session_content_indexed(&row.file, intent_read_ms);
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
@@ -43414,6 +43447,7 @@ fn run_codex_search_index_pass_filtered<R: tauri::Runtime>(
             .saturating_add(extracted.content.len() as u64);
         extract_elapsed += extract_started.elapsed();
         let intent_started = std::time::Instant::now();
+        let intent_read_ms = unix_now_ms();
         let (intent, intent_descriptions) =
             cached_session_intent_text(app, &intent_model, &extracted.tool_ids);
         intent_elapsed += intent_started.elapsed();
@@ -43440,7 +43474,7 @@ fn run_codex_search_index_pass_filtered<R: tauri::Runtime>(
         search_index::index_doc(&conn, &row, mtime, size).map_err(|e| e.to_string())?;
         write_elapsed += write_started.elapsed();
         stats.indexed += 1;
-        note_session_content_indexed(&row.file);
+        note_session_content_indexed(&row.file, intent_read_ms);
         if bram_trace_enabled() {
             append_bram_trace_line(
                 app,
@@ -44697,6 +44731,8 @@ struct PendingSearchIntentRefresh {
     tool_ids: HashSet<String>,
     path_hints: HashSet<String>,
     all_sessions: bool,
+    /// When the newest of these was asked for.
+    asked_ms: i64,
 }
 
 fn pending_search_intent_refresh() -> &'static Mutex<PendingSearchIntentRefresh> {
@@ -44711,8 +44747,18 @@ fn queue_search_intent_refresh(tool_ids: &[String], path_hint: Option<String>, a
             pending.path_hints.insert(path);
         }
         pending.all_sessions |= all_sessions;
+        pending.asked_ms = unix_now_ms();
     }
     search_index_request(IndexBucket::SessionIntents);
+}
+
+// Put back refreshes that were withheld for cost. No request: the indexer
+// looks again at its next wake, and the staleness bound lets them through.
+fn requeue_search_intent_refresh(paths: impl IntoIterator<Item = String>, asked_ms: i64) {
+    if let Ok(mut pending) = pending_search_intent_refresh().lock() {
+        pending.path_hints.extend(paths);
+        pending.asked_ms = pending.asked_ms.max(asked_ms);
+    }
 }
 
 fn take_search_intent_refresh() -> PendingSearchIntentRefresh {
@@ -44814,7 +44860,7 @@ fn run_session_intent_refresh<R: tauri::Runtime>(app: &AppHandle<R>) -> usize {
     // than depending on a diagnosis that was never completed.
     if !refresh.all_sessions {
         let before = paths.len();
-        paths.retain(|p| !session_content_covers_intent(p));
+        paths.retain(|p| !session_content_covers_intent(p, refresh.asked_ms));
         if before != paths.len() && bram_trace_enabled() {
             append_bram_trace_line(
                 app,
@@ -44835,30 +44881,34 @@ fn run_session_intent_refresh<R: tauri::Runtime>(app: &AppHandle<R>) -> usize {
     //
     // The urgency is not earned. `intent` is documented as "weighted below
     // primary content", so its freshness can ride the same staleness bound the
-    // content does: drop paths the gate would withhold, and the next natural
-    // pass (or the bound expiring) indexes content and intent together. An
+    // content does: hold back paths the gate would withhold until the next
+    // natural pass or the bound expiring. They go back in the queue, because a
+    // finished session's file never changes again to bring a pass. An
     // explicit all-sessions refresh is still honoured.
     if !refresh.all_sessions {
         if let Some(db) = search_index_db_path(app) {
             if let Ok(conn) = search_index::open(&db.to_string_lossy()) {
                 let now_s = unix_now_ms() / 1000;
-                let before = paths.len();
-                paths.retain(|p| {
-                    let size = std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0);
-                    match search_index::indexed_meta(&conn, p) {
-                        Ok(Some((prev_size, indexed_at))) => {
-                            session_reindex_due(prev_size, size, now_s - indexed_at)
+                let (due, withheld): (HashSet<String>, HashSet<String>) =
+                    paths.into_iter().partition(|p| {
+                        let size = std::fs::metadata(p).map(|m| m.len() as i64).unwrap_or(0);
+                        match search_index::indexed_meta(&conn, p) {
+                            Ok(Some((prev_size, indexed_at))) => {
+                                session_reindex_due(prev_size, size, now_s - indexed_at)
+                            }
+                            _ => true,
                         }
-                        _ => true,
-                    }
-                });
-                if before != paths.len() && bram_trace_enabled() {
+                    });
+                paths = due;
+                let held = withheld.len();
+                requeue_search_intent_refresh(withheld, refresh.asked_ms);
+                if held > 0 && bram_trace_enabled() {
                     append_bram_trace_line(
                         app,
                         "search-index",
                         &format!(
                             "op=skip-intent-refresh withheld={} kept={}",
-                            before - paths.len(),
+                            held,
                             paths.len()
                         ),
                     );
@@ -48555,6 +48605,12 @@ fn start_search_indexer<R: tauri::Runtime>(app: AppHandle<R>) {
                     wanted.push(IndexBucket::Issues);
                 }
                 issues_due = std::time::Instant::now() + issues_poll;
+                // Intent refreshes withheld for cost ride the same wake.
+                if has_pending_search_intent_refresh()
+                    && !wanted.contains(&IndexBucket::SessionIntents)
+                {
+                    wanted.push(IndexBucket::SessionIntents);
+                }
             }
             if wanted.is_empty() {
                 continue;

@@ -18,9 +18,9 @@ A bare fixture writes ``.bram/.gitignore`` holding the single line ``*`` before
 anything else in ``.bram/``: that file is Bram's ownership marker for a state
 folder (``is_bram_state_dir`` in ``src-tauri/src/guard_policy.rs``: the
 ``.gitignore`` is exactly ``*``, or ``.migrated-from`` exists).  Without it Bram
-holds the launch as "another tool's folder".  If that test changes, change
-``BARE_STATE_MARKER`` below with it.  ``new --bare`` on an existing folder
-refuses unless ``--replace``, which also clears Claude's per-path sessions.
+holds the launch as "another tool's folder".  ``new --bare`` on an existing
+folder refuses unless ``--replace``, which deletes only a bare fixture or an
+empty folder, with Claude's sessions for the path.
 """
 
 from __future__ import annotations
@@ -78,8 +78,6 @@ BARE_STARTERS = ("freestyle-survey",)
 FIXTURES_DIR = SOURCE_ROOT / "scripts" / "fixtures"
 DEFAULT_BARE_REPO = SOURCE_ROOT.parent / "bram-freestyle-survey"
 BARE_STATE_DIR = ".bram"
-# Bram's state-folder ownership marker; see the module docstring.
-BARE_STATE_MARKER = ".gitignore"
 SCENARIO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 AGENT_ENV_KEYS = (
@@ -1500,17 +1498,6 @@ def _git_init_bare(repo: Path) -> None:
     run_git(repo, "commit", "-q", "-m", "Survey folder", env=_fixed_git_env(50))
 
 
-def _has_bram_marker(repo: Path) -> bool:
-    """Mirror of `is_bram_state_dir` (guard_policy.rs) for `<repo>/.bram/`."""
-    state = repo / BARE_STATE_DIR
-    try:
-        if (state / BARE_STATE_MARKER).read_text().strip() == "*":
-            return True
-    except OSError:
-        pass
-    return (state / ".migrated-from").exists()
-
-
 def _claude_project_dir(repo: Path) -> Path:
     """Claude Code's per-path session folder: the absolute path, `/` as `-`."""
     return Path.home() / ".claude" / "projects" / str(repo.resolve()).replace("/", "-")
@@ -1534,7 +1521,7 @@ def _recorded_mode(repo: Path) -> str | None:
 def _describe_existing(repo: Path) -> str:
     state = repo / BARE_STATE_DIR
     if state.is_dir():
-        owned = "carries" if _has_bram_marker(repo) else "lacks"
+        owned = "carries" if bram_state.is_bram_state_dir(repo) else "lacks"
         bram = f".bram/ exists and {owned} Bram's marker"
     else:
         bram = ".bram/ does not exist"
@@ -1571,18 +1558,14 @@ def new_bare(
                 "folder and Claude's sessions for the path; "
                 "pass --replace to delete the folder and the Claude project folder first"
             )
-        _replace_bare_folder(repo)
-    marker = _marker_of(repo)
-    if repo.exists():
+        marker = _marker_of(repo)
         if not marker:
             if not repo.is_dir() or any(repo.iterdir()):
                 raise DemoError(f"refusing {repo}: exists and is not a demo fixture")
         elif marker.get("bare") is not True:
             raise DemoError(f"refusing {repo}: a git demo repo, not a bare fixture")
+        _replace_bare_folder(repo)
     repo.mkdir(parents=True, exist_ok=True)
-    if marker:
-        _refuse_running(repo)
-        _clear_bare_folder(repo)
     _materialize_folder(seed, repo)
     write_json(
         repo / MARKER,
@@ -1931,7 +1914,7 @@ def _bare_status(repo: Path) -> dict[str, Any]:
         "repo": str(repo),
         "scenarios": [],
         "starter": marker.get("starter"),
-        "bramMarker": _has_bram_marker(repo),
+        "bramMarker": bram_state.is_bram_state_dir(repo),
         "recordedMode": _recorded_mode(repo),
         "claudeSessions": _claude_session_count(repo) or 0,
     }

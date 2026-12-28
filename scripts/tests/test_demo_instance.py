@@ -516,5 +516,53 @@ class DemoInstanceTests(unittest.TestCase):
         self.assertNotIn("HardLink", script)
 
 
+class BareReplaceTests(unittest.TestCase):
+    """`new --bare --replace` deletes only a bare fixture or an empty folder."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        self.repo = root / "project"
+        home = root / "home"
+        home.mkdir()
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = str(home)
+        self.addCleanup(
+            lambda: os.environ.pop("HOME") if old is None else os.environ.update(HOME=old)
+        )
+
+    def replace(self) -> Path:
+        return demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0], replace=True)
+
+    def assert_refused_and_kept(self) -> None:
+        keep = self.repo / "keep.txt"
+        keep.write_text("mine")
+        sessions = demo._claude_project_dir(self.repo)
+        sessions.mkdir(parents=True)
+        with self.assertRaises(demo.DemoError):
+            self.replace()
+        self.assertEqual(keep.read_text(), "mine")
+        self.assertTrue(sessions.is_dir())
+
+    def test_an_unmarked_folder_is_refused_and_kept(self) -> None:
+        self.repo.mkdir()
+        self.assert_refused_and_kept()
+
+    def test_a_git_demo_repo_is_refused_and_kept(self) -> None:
+        self.repo.mkdir()
+        (self.repo / demo.MARKER).write_text(json.dumps({"kind": "bram-synthetic-demo"}))
+        self.assert_refused_and_kept()
+
+    def test_a_bare_fixture_is_replaced(self) -> None:
+        demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0])
+        stray = self.repo / demo.BARE_STATE_DIR / "stray"
+        stray.parent.mkdir(exist_ok=True)
+        stray.write_text("old")
+        self.replace()
+        self.assertFalse(stray.exists())
+        self.assertTrue(demo.is_bare(self.repo))
+
+
 if __name__ == "__main__":
     unittest.main()

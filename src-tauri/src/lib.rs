@@ -98722,10 +98722,6 @@ fn route_request<R: tauri::Runtime>(
         }
         if let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) {
             for item in items {
-                let file_paths = worklist_item_files(item);
-                if file_paths.is_empty() {
-                    continue;
-                }
                 if let Some(id) = item.get("id").and_then(|v| v.as_str()).map(String::from) {
                     if let Some(list) = feedback_by_item.get_mut(&id) {
                         list.sort_by(|a, b| b.0.cmp(&a.0));
@@ -98740,6 +98736,10 @@ fn route_request<R: tauri::Runtime>(
                             );
                         }
                     }
+                }
+                let file_paths = worklist_item_files(item);
+                if file_paths.is_empty() {
+                    continue;
                 }
                 // issue-374: a declared directory becomes the changed paths
                 // under it before anything downstream reads the list.

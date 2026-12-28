@@ -47418,7 +47418,13 @@ fn handle_launch_run_decision<R: tauri::Runtime>(
 // non-zero exit or a failed spawn is a warning whose action names the log.
 fn launch_run_status_row(view: &LaunchRunView) -> Option<serde_json::Value> {
     let command = view.command.as_deref()?;
-    let (level, state, action) = match (view.decision, view.last_run.as_ref()) {
+    // Turning the switch off runs the stop command, which says nothing about
+    // this one, and may end this one with a signal.
+    let last_run = view
+        .last_run
+        .as_ref()
+        .filter(|o| o.reason != "stop" && view.decision != LaunchRunDecision::Off);
+    let (level, state, action) = match (view.decision, last_run) {
         (_, Some(o)) if o.state == LaunchRunState::Running => ("none", "running".to_string(), None),
         (_, Some(o)) if o.state == LaunchRunState::Exited && o.code == Some(0) => {
             ("ok", "exited 0".to_string(), None)
@@ -47437,14 +47443,12 @@ fn launch_run_status_row(view: &LaunchRunView) -> Option<serde_json::Value> {
         (_, None) => ("none", "not run yet".to_string(), None),
     };
     let mut detail = format!("`{}` from the project root", command);
-    if let Some(o) = view.last_run.as_ref() {
+    if let Some(o) = last_run {
         if let Some(line) = o.last_line.as_deref().or(o.error.as_deref()) {
             detail.push_str(&format!(". Last output: {}", line));
         }
     }
-    let seen = view
-        .last_run
-        .as_ref()
+    let seen = last_run
         .map(|o| format_iso_utc_ms(o.ended_at_ms.unwrap_or(o.started_at_ms)))
         .unwrap_or_default();
     let mut row = serde_json::json!({
@@ -47741,6 +47745,20 @@ mod launch_run_tests {
         let mut none = view(LaunchRunDecision::NotConfigured, None);
         none.command = None;
         assert!(launch_run_status_row(&none).is_none());
+    }
+
+    // The switch turned off in a repo with launch.stop: the last thing run is
+    // the stop command.
+    #[test]
+    fn a_stop_command_is_not_reported_as_the_launch_command() {
+        for (reason, code) in [("stop", Some(0)), ("stop", Some(1)), ("launch", None)] {
+            let mut o = outcome(LaunchRunState::Exited, code);
+            o.reason = reason.to_string();
+            let row = launch_run_status_row(&view(LaunchRunDecision::Off, Some(o))).unwrap();
+            assert_eq!(row["level"], "none");
+            assert_eq!(row["state"], "turned off in Settings");
+            assert!(!row["detail"].as_str().unwrap().contains("Last output"));
+        }
     }
 
     // Uninstall, and a fresh clone at a path Bram has seen, drop the leave to

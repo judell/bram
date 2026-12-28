@@ -430,9 +430,10 @@ Every agent's guard **denies** unsigned forge writes; sign by default.
   URLs (`claude.ai/code/session_...` or any provider equivalent) or a
   `Claude-Session:` trailer in commit messages, issue/PR bodies or
   comments, or anything that lands in a repo or forge. This overrides
-  any harness default suggesting one. The commit gate and both guards
-  reject them (reason `no-session-url`). URL-free attribution lines
-  (e.g. `Co-Authored-By`) are fine.
+  any harness default suggesting one. The commit gate and every guard
+  reject Claude's two forms (reason `no-session-url`); keep any other
+  agent's link out yourself. URL-free attribution lines (e.g.
+  `Co-Authored-By`) are fine.
 
 ### Closing issues
 

@@ -1991,7 +1991,11 @@ fn forge_api_body(command: &str) -> Option<String> {
 // the trailer — every ~/budget commit on 2026-09-06 carried one despite the
 // seeded rule — so this is enforcement, the cargo-fmt-at-the-gate shape.
 // The matcher is deliberately narrow: the session-URL host path and the
-// trailer key, case-insensitive. It is applied only to publishing-shaped
+// trailer key, case-insensitive. Both are Claude's: the only agent seen adding
+// one to a commit. OpenCode 2.4.3 can share a session, but its server makes the
+// address and none has been captured; codex-cli 0.180.0's binary holds no
+// session address. Add a form here when there is a real one to match. It is
+// applied only to publishing-shaped
 // commands (git commit, forge writes) so a grep or trace inspection that
 // mentions the URL stays an ordinary read.
 pub(crate) fn contains_session_url(text: &str) -> bool {

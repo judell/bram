@@ -11897,7 +11897,9 @@ window.bramSubscribeTauriEvent = (function () {
       },
       shouldReplayLatest
     );
-    var replayLatest = function () {
+    // For the PushSource that just mounted. The others have had the event, and
+    // a listener on their tick would refetch for it again.
+    var replayLatest = function (fire) {
       if (typeof window.fetch !== "function") return;
       window.fetch("/__event/latest?name=" + encodeURIComponent(eventName), { cache: "no-store" })
         .then(function (r) { return r.json(); })
@@ -11906,11 +11908,10 @@ window.bramSubscribeTauriEvent = (function () {
           tick += 1;
           lastPayload = data.payload || null;
           var snapshot = { tick: tick, payload: lastPayload, replayed: true, name: eventName, tsMs: data.tsMs || 0 };
-          subscribers.forEach(function (fn) {
-            try { fn(snapshot); } catch (err) {
-              console.error("[bramSubscribeTauriEvent] replay subscriber threw:", err);
-            }
-          });
+          if (!subscribers.has(fire)) return;
+          try { fire(snapshot); } catch (err) {
+            console.error("[bramSubscribeTauriEvent] replay subscriber threw:", err);
+          }
         })
         .catch(function () {});
     };
@@ -11920,7 +11921,7 @@ window.bramSubscribeTauriEvent = (function () {
       };
       subscribers.add(fire);
       if (shouldReplayLatest) fire();
-      if (shouldReplayLatest) replayLatest();
+      if (shouldReplayLatest) replayLatest(fire);
       return function () { subscribers.delete(fire); };
     };
     byEvent[cacheKey] = factory;

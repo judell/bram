@@ -527,6 +527,22 @@ test("a command isn't split at an escaped semicolon or pipe", () => {
   same(split("echo 'a;b' && ls"), ["echo 'a;b'", "  && ls"]);
 });
 
+test("mounting a PushSource replays the last event to that one only", async () => {
+  const w = loadHelpers();
+  w.fetch = async () => ({ ok: true, json: async () => ({ exists: true, payload: { n: 1 }, tsMs: 5 }) });
+  const settle = () => new Promise((r) => setTimeout(r, 5));
+  const subscribe = w.bramSubscribeTauriEvent("test-event");
+  const a = [], b = [];
+  subscribe((s) => a.push(s));
+  await settle();
+  const before = a.length;
+  assert.ok(a.some((s) => s.replayed && s.payload.n === 1));
+  subscribe((s) => b.push(s));
+  await settle();
+  same(a.length, before);
+  assert.ok(b.some((s) => s.replayed && s.payload.n === 1));
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

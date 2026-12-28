@@ -15958,7 +15958,10 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     // prefilter keeps the per-chunk strip off the hot path; "need review"
     // is contiguous in both captured specimens (marker-adjacent ANSI
     // splits would defeat it — specimen-driven, revisit on a miss).
-    if chunk.windows(11).any(|w| w == b"need review") {
+    if [&b"need review"[..], b"needs review"]
+        .iter()
+        .any(|title| chunk.windows(title.len()).any(|w| w == *title))
+    {
         let stripped = strip_ansi(chunk);
         let text = String::from_utf8_lossy(&stripped);
         if let Some(menu) = codex_trust_prompt_menu_from_chunk(&text) {

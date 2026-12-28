@@ -94,7 +94,6 @@ fn deny_msg(
 /// trace header fields.
 fn deny_coverage_parts(
     target_rel: &str,
-    opt_out_attempted: bool,
     project_root: Option<&Path>,
     session_root: Option<&Path>,
     session_bypass_detail: Option<&str>,
@@ -104,9 +103,6 @@ fn deny_coverage_parts(
         target = target_rel,
         sd = STATE_DIR_NEW
     );
-    if opt_out_attempted {
-        msg.push_str("\n  - (Detected what looked like opt-out language, but it didn't match the expected phrasing. The opt-out is exactly \"just do it\".)");
-    }
     let mut reason = "no-coverage-no-opt-out".to_string();
     let (_, worktree) = worktree_coverage_target(target_rel);
     if let Some(worktree) = worktree {
@@ -4839,7 +4835,7 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
         }
         // No session-root leg on this surface, and the header carries the
         // process cwd rather than the payload's.
-        let (reason, body) = deny_coverage_parts(first, false, Some(&project_root), None, None);
+        let (reason, body) = deny_coverage_parts(first, Some(&project_root), None, None);
         return deny_msg(
             reason.clone(),
             first.clone(),
@@ -5117,12 +5113,8 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
     if let Some(msg) = opt_out_clears(&project_root, payload) {
         return opt_out_allow("opt-out-phrase", rel, &msg);
     }
-    // `opt_out_attempted` is a near-miss heuristic on the last user message.
-    let last_msg = last_user_text(&str_field(payload, "transcript_path")).to_lowercase();
-    let opt_out_attempted = last_msg.contains("worklist") && last_msg.contains("no");
     let (reason, body) = deny_coverage_parts(
         &rel,
-        opt_out_attempted,
         Some(&project_root),
         session_root.as_deref(),
         session_detail,

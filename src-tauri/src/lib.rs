@@ -84297,31 +84297,6 @@ fn worklist_item_files(item: &serde_json::Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
-fn git_changed_files(root: &Path) -> HashSet<String> {
-    let out = hidden_command("git")
-        .args(["status", "--porcelain=v1"])
-        .current_dir(root)
-        .output();
-    let Ok(out) = out else {
-        return HashSet::new();
-    };
-    if !out.status.success() {
-        return HashSet::new();
-    }
-    String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .filter_map(|line| {
-            if line.len() < 4 {
-                return None;
-            }
-            let path = line[3..].trim();
-            let path = path.rsplit_once(" -> ").map(|(_, to)| to).unwrap_or(path);
-            Some(path.trim_matches('"').to_string())
-        })
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 fn authorization_rows<R: tauri::Runtime>(app: &AppHandle<R>, now: i64) -> Vec<serde_json::Value> {
     let Some(path) = worklist_auth_file(app) else {
         return vec![
@@ -85029,16 +85004,10 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         .iter()
         .filter(|item| worklist_item_status(item) == "applied")
         .collect();
-    let changed_files = project_root_path
-        .as_ref()
-        .map(|p| git_changed_files(p))
-        .unwrap_or_default();
     let mut stale_applied = Vec::new();
     let mut matched_applied = 0usize;
     for item in &applied_items {
-        let files = worklist_item_files(item);
-        let matched = files.iter().any(|f| changed_files.contains(f));
-        if matched {
+        if !worklist_item_files(item).is_empty() && begun_item_has_changes(app, item) {
             matched_applied += 1;
         } else if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
             stale_applied.push(id.to_string());
@@ -90317,13 +90286,19 @@ mod needs_you_checking_tests {
 // declared files. An item with no files, or a git failure, counts as having
 // changes: when unsure, the row stays where the user will see it.
 fn begun_item_has_changes<R: tauri::Runtime>(app: &AppHandle<R>, item: &serde_json::Value) -> bool {
-    let files = worklist_item_files(item);
+    item_files_have_changes(&worklist_item_files(item), |args| git_run(app, args))
+}
+
+fn item_files_have_changes(
+    files: &[String],
+    git: impl Fn(&[&str]) -> Result<String, String>,
+) -> bool {
     if files.is_empty() {
         return true;
     }
     let mut args = vec!["status", "--porcelain", "--"];
     args.extend(files.iter().map(String::as_str));
-    git_status_reports_changes(git_run(app, &args).ok().as_deref())
+    git_status_reports_changes(git(&args).ok().as_deref())
 }
 
 fn git_status_reports_changes(porcelain: Option<&str>) -> bool {
@@ -108094,6 +108069,28 @@ mod quoted_path_tests {
             assert!(idx.diff_by_path[&n].contains("+two"), "{n}");
         }
         assert_eq!(idx.status_by_path.get("né.txt"), Some(&"new"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // The Status tab's "Applied integrity" and Needs you: real work must not
+    // read as "nothing changed, drop it".
+    #[test]
+    fn item_with_work_in_a_new_folder_has_changes() {
+        let (root, _) = repo("applied");
+        std::fs::create_dir_all(root.join("newdir")).unwrap();
+        std::fs::write(root.join("newdir/file.txt"), "x\n").unwrap();
+        let changed =
+            |f: &str| item_files_have_changes(&[f.to_string()], |args| git_in(&root, None, args));
+        for f in ["newdir/file.txt", "newdir/", "café.txt"] {
+            assert!(changed(f), "{f}");
+        }
+        git_in(&root, None, &["add", "-A"]).unwrap();
+        git_in(&root, None, &["commit", "-qm", "all"]).unwrap();
+        assert!(!changed("newdir/file.txt"));
+        // A git that can't answer is not "no changes".
+        assert!(item_files_have_changes(&["a".to_string()], |_| Err(
+            "no git".to_string()
+        )));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -761,7 +761,6 @@ function savedToolsWidthPct() {
   }
 }
 const TOOLS_ROUTE_KEY = "bram.tools.route";
-const TOOLS_ROUTE_POLL_MS = 500;
 
 // #279: localStorage is one shared store per machine (tauri://localhost
 // origin), so an unsuffixed TOOLS_ROUTE_KEY lets every Bram instance —
@@ -2193,10 +2192,6 @@ listen("pty-send-sent", (e) => {
       src: toolsInitialSrc,
     });
   }
-  setInterval(() => {
-    const currentTools = document.getElementById("tools-pane");
-    if (currentTools?.contentWindow) persistToolsRoute(currentTools.contentWindow);
-  }, TOOLS_ROUTE_POLL_MS);
   document
     .getElementById("reload-right")
     ?.addEventListener("click", reloadAll);

@@ -19171,7 +19171,7 @@ fn bram_issue_lifecycle_map<R: tauri::Runtime>(
         .collect();
     map.extend(history_committed_issue_map(app));
     if let Some(path) = issue_close_queue_file(app) {
-        for r in read_pending_issue_closes(&path) {
+        for r in read_json_list::<PendingIssueClose>(&path) {
             map.insert(r.issue, "committed · closes on next push".to_string());
         }
     }
@@ -19574,7 +19574,7 @@ fn attach_pending_closes<R: tauri::Runtime>(app: &AppHandle<R>, arr: &mut Vec<se
     let Some(path) = issue_close_queue_file(app) else {
         return;
     };
-    let records = read_pending_issue_closes(&path);
+    let records: Vec<PendingIssueClose> = read_json_list(&path);
     if records.is_empty() {
         return;
     }
@@ -25970,13 +25970,6 @@ fn host_notes_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     project_resource_path(app, ".host-notes.json")
 }
 
-fn read_host_notes(path: &Path) -> Vec<HostNote> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<HostNote>>(&s).ok())
-        .unwrap_or_default()
-}
-
 fn write_host_notes(path: &Path, notes: &[HostNote]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
@@ -26067,7 +26060,8 @@ fn drop_state_moved_notes_for_new_session<R: tauri::Runtime>(app: &AppHandle<R>)
         return;
     };
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let (kept, dropped) = host_notes_dropping_kind(read_host_notes(&path), STATE_MOVED_NOTE_KIND);
+    let (kept, dropped) =
+        host_notes_dropping_kind(read_json_list::<HostNote>(&path), STATE_MOVED_NOTE_KIND);
     if dropped.is_empty() {
         return;
     }
@@ -26092,7 +26086,8 @@ fn drop_doorway_say_notes_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
         return;
     };
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let (kept, dropped) = host_notes_dropping_kind(read_host_notes(&path), DOORWAY_SAY_NOTE_KIND);
+    let (kept, dropped) =
+        host_notes_dropping_kind(read_json_list::<HostNote>(&path), DOORWAY_SAY_NOTE_KIND);
     if dropped.is_empty() {
         return;
     }
@@ -26122,7 +26117,7 @@ fn queue_host_note<R: tauri::Runtime>(app: &AppHandle<R>, kind: &str, text: Stri
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
     let (notes, replaced) = host_notes_with_queued(
-        read_host_notes(&path),
+        read_json_list::<HostNote>(&path),
         HostNote {
             id: id.clone(),
             kind: kind.to_string(),
@@ -26166,7 +26161,7 @@ fn peek_host_notes<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<HostNote> {
         return Vec::new();
     };
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    read_host_notes(&path)
+    read_json_list::<HostNote>(&path)
 }
 
 fn clear_delivered_host_notes<R: tauri::Runtime>(app: &AppHandle<R>, delivered: &[HostNote]) {
@@ -26175,7 +26170,7 @@ fn clear_delivered_host_notes<R: tauri::Runtime>(app: &AppHandle<R>, delivered: 
     };
     let ids: Vec<String> = delivered.iter().map(|n| n.id.clone()).collect();
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let remaining = host_notes_without(read_host_notes(&path), &ids);
+    let remaining = host_notes_without(read_json_list::<HostNote>(&path), &ids);
     let _ = write_host_notes(&path, &remaining);
     append_bram_trace_line(
         app,
@@ -35009,7 +35004,7 @@ fn describe_stranded_closes<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
     let Some(path) = issue_close_queue_file(app) else {
         return String::new();
     };
-    let records = read_pending_issue_closes(&path);
+    let records: Vec<PendingIssueClose> = read_json_list(&path);
     if records.is_empty() {
         return String::new();
     }
@@ -72965,7 +72960,8 @@ fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<
     // only: this is a dry run's reader, not a writer.
     let auth_kind = auth_kind.or_else(|| {
         let state = root.join(state_dir_on_disk_name(root));
-        let parked = read_parked_grants_at(&state.join(WORKLIST_AUTH_PARKED_REL));
+        let parked: Vec<WorklistAuthorizationRecord> =
+            read_json_list(&state.join(WORKLIST_AUTH_PARKED_REL));
         if parked.is_empty() {
             return None;
         }
@@ -92302,7 +92298,7 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
 
     // bram-local: issue closes queued for your next push (ground truth).
     let pending = issue_close_queue_file(app)
-        .map(|p| read_pending_issue_closes(&p))
+        .map(|p| read_json_list::<PendingIssueClose>(&p))
         .unwrap_or_default();
     if !pending.is_empty() {
         let issues: Vec<String> = pending.iter().map(|r| format!("#{}", r.issue)).collect();
@@ -94727,13 +94723,6 @@ fn mark_resolve_slot(body: &mut serde_json::Value, slot: GrantSlot) {
     }
 }
 
-fn read_parked_grants_at(path: &Path) -> Vec<WorklistAuthorizationRecord> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<WorklistAuthorizationRecord>>(&s).ok())
-        .unwrap_or_default()
-}
-
 // Pretty-printed like the live record; an empty list removes the file.
 fn write_parked_grants_at(path: &Path, parked: &[WorklistAuthorizationRecord]) -> bool {
     if parked.is_empty() {
@@ -94773,7 +94762,7 @@ fn read_parked_grants<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<WorklistAuth
     let Some(path) = worklist_auth_parked_file(app) else {
         return Vec::new();
     };
-    let parked = read_parked_grants_at(&path);
+    let parked: Vec<WorklistAuthorizationRecord> = read_json_list(&path);
     if parked.is_empty() {
         return parked;
     }
@@ -96002,37 +95991,17 @@ fn worklist_item_plan<R: tauri::Runtime>(app: &AppHandle<R>, item_id: &str) -> O
     parse_worklist_draft(&raw).map(|(_, after)| after)
 }
 
-fn read_pending_worklist_push_mirrors(path: &Path) -> Vec<PendingWorklistPushMirror> {
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|s| serde_json::from_str::<Vec<PendingWorklistPushMirror>>(&s).ok())
-        .unwrap_or_default()
-}
-
-fn write_pending_worklist_push_mirrors(
-    path: &Path,
-    records: &[PendingWorklistPushMirror],
-) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
-    let body = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{}\n", body))
-        .map_err(|e| format!("write {}: {}", path.display(), e))
-}
-
 fn enqueue_pending_worklist_push_mirror_path(
     path: &Path,
     record: PendingWorklistPushMirror,
 ) -> Result<(), String> {
-    let mut records = read_pending_worklist_push_mirrors(path);
+    let mut records: Vec<PendingWorklistPushMirror> = read_json_list(path);
     let exists = records.iter().any(|r| {
         r.item_id == record.item_id && r.issue == record.issue && r.commit_sha == record.commit_sha
     });
     if !exists {
         records.push(record);
-        write_pending_worklist_push_mirrors(path, &records)?;
+        write_json_list(path, &records)?;
     }
     Ok(())
 }
@@ -96074,7 +96043,7 @@ fn flush_pending_worklist_push_mirrors<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(path) = worklist_push_mirror_file(app) else {
         return;
     };
-    let records = read_pending_worklist_push_mirrors(&path);
+    let records: Vec<PendingWorklistPushMirror> = read_json_list(&path);
     if records.is_empty() {
         return;
     }
@@ -96102,7 +96071,7 @@ fn flush_pending_worklist_push_mirrors<R: tauri::Runtime>(app: &AppHandle<R>) {
             Ok(false) | Err(_) => remaining.push(record),
         }
     }
-    if let Err(e) = write_pending_worklist_push_mirrors(&path, &remaining) {
+    if let Err(e) = write_json_list(&path, &remaining) {
         eprintln!("[worklist-push-mirror] write remaining failed: {}", e);
     }
 }
@@ -96227,19 +96196,22 @@ fn find_origin_commit_by_patch_id(
     None
 }
 
-fn read_pending_issue_closes(path: &Path) -> Vec<PendingIssueClose> {
+// A JSON array file as a list; a missing or unreadable one is empty.
+fn read_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
     std::fs::read_to_string(path)
         .ok()
-        .and_then(|s| serde_json::from_str::<Vec<PendingIssueClose>>(&s).ok())
+        .and_then(|s| serde_json::from_str::<Vec<T>>(&s).ok())
         .unwrap_or_default()
 }
 
-fn write_pending_issue_closes(path: &Path, records: &[PendingIssueClose]) -> Result<(), String> {
+fn write_json_list<T: serde::Serialize>(path: &Path, records: &[T]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
     }
     let body = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{}\n", body)).map_err(|e| e.to_string())
+    std::fs::write(path, format!("{}\n", body))
+        .map_err(|e| format!("write {}: {}", path.display(), e))
 }
 
 // issue-close-enqueue-flush-race: one lock for EVERY writer of the close
@@ -96254,7 +96226,7 @@ fn issue_close_queue_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-// issue-382-withdraw-queued-close: unlike read_pending_issue_closes (which
+// issue-382-withdraw-queued-close: unlike read_json_list (which
 // collapses "file missing" and "parse failed mid-write" to the same empty
 // Vec), the watcher's disappearance detector needs the distinction. A
 // missing file is a legitimate empty queue (every record withdrawn or
@@ -96295,10 +96267,10 @@ fn withdraw_pending_issue_close_path(
     issue: u64,
     commit_sha: &str,
 ) -> Result<bool, String> {
-    let records = read_pending_issue_closes(path);
+    let records: Vec<PendingIssueClose> = read_json_list(path);
     let (remaining, removed) = withdraw_pending_issue_close(records, issue, commit_sha);
     if removed {
-        write_pending_issue_closes(path, &remaining)?;
+        write_json_list(path, &remaining)?;
     }
     Ok(removed)
 }
@@ -96576,7 +96548,7 @@ fn handle_issue_close_queue_withdraw<R: tauri::Runtime>(
 // the same pair updates the comment (the dialog's last word wins) but never
 // duplicates.
 fn enqueue_pending_issue_close_path(path: &Path, record: PendingIssueClose) -> Result<(), String> {
-    let mut records = read_pending_issue_closes(path);
+    let mut records: Vec<PendingIssueClose> = read_json_list(path);
     if let Some(existing) = records
         .iter_mut()
         .find(|r| r.issue == record.issue && r.commit_sha == record.commit_sha)
@@ -96585,7 +96557,7 @@ fn enqueue_pending_issue_close_path(path: &Path, record: PendingIssueClose) -> R
     } else {
         records.push(record);
     }
-    write_pending_issue_closes(path, &records)
+    write_json_list(path, &records)
 }
 
 // Parse the dialog-authored `close-issue: N [comment: "..."]` lines out of an
@@ -96868,7 +96840,7 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
     let Some(path) = issue_close_queue_file(app) else {
         return;
     };
-    let records = read_pending_issue_closes(&path);
+    let records: Vec<PendingIssueClose> = read_json_list(&path);
     if records.is_empty() {
         return;
     }
@@ -97097,7 +97069,7 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
         &pairs_before,
         &pairs_after,
     );
-    if let Err(e) = write_pending_issue_closes(&path, &remaining) {
+    if let Err(e) = write_json_list(&path, &remaining) {
         eprintln!("[issue-close-queue] write remaining failed: {}", e);
         let mut marked = issue_close_queue_host_removals()
             .lock()
@@ -97142,7 +97114,7 @@ mod close_on_push_tests {
         close_issue_pr_comment, enqueue_pending_issue_close_path,
         issue_close_queue_classify_vanished, issue_close_queue_mark_host_removals,
         issue_close_queue_set_changed, issue_close_queue_vanished_pairs,
-        parse_close_issue_selections, read_pending_issue_closes, read_pending_issue_closes_settled,
+        parse_close_issue_selections, read_json_list, read_pending_issue_closes_settled,
         withdraw_pending_issue_close, withdraw_pending_issue_close_path, PendingIssueClose,
     };
     use std::collections::HashSet;
@@ -97216,7 +97188,7 @@ mod close_on_push_tests {
             },
         )
         .unwrap();
-        let recs = read_pending_issue_closes(&path);
+        let recs: Vec<PendingIssueClose> = read_json_list(&path);
         assert_eq!(recs.len(), 2);
         let same_sha = recs.iter().find(|r| r.commit_sha == "abc123").unwrap();
         assert_eq!(same_sha.comment.as_deref(), Some("final"));
@@ -97276,14 +97248,14 @@ mod close_on_push_tests {
 
         let removed = withdraw_pending_issue_close_path(&path, 7, "abc123").unwrap();
         assert!(removed);
-        let recs = read_pending_issue_closes(&path);
+        let recs: Vec<PendingIssueClose> = read_json_list(&path);
         assert_eq!(recs.len(), 1);
         assert_eq!(recs[0].issue, 9);
 
         // Withdrawing again is a well-formed no-op, not an error.
         let removed_again = withdraw_pending_issue_close_path(&path, 7, "abc123").unwrap();
         assert!(!removed_again);
-        assert_eq!(read_pending_issue_closes(&path).len(), 1);
+        assert_eq!(read_json_list::<PendingIssueClose>(&path).len(), 1);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -99698,7 +99670,7 @@ fn route_request<R: tauri::Runtime>(
             .and_then(|r| r.rsplit('/').next().map(|s| s.to_string()))
             .filter(|s| !s.is_empty());
         let pending: Vec<serde_json::Value> = issue_close_queue_file(app)
-            .map(|p| read_pending_issue_closes(&p))
+            .map(|p| read_json_list::<PendingIssueClose>(&p))
             .unwrap_or_default()
             .iter()
             .map(|r| {
@@ -110969,25 +110941,25 @@ mod worklist_authorization_tests {
         classify_worklist_removals, draft_markdown_path, enqueue_pending_worklist_push_mirror_path,
         ensure_no_unrelated_staged_files, ensure_worklist_commit_authorized, feedback_draft_path,
         inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_payload,
-        read_pending_worklist_push_mirrors, resource_relative_path,
-        retire_worklist_authorization_record, split_diff_by_file, staged_path_covered_by,
-        staged_paths_left_behind, turn_text_has_direct_edit_opt_out,
-        validate_post_commit_prune_status, validate_worklist_advance_status,
-        validate_worklist_mutate_authorization, work_ended_applies, worklist_auth_feedback_for_ids,
-        worklist_commit_add_args, worklist_commit_consumed_retry_message,
-        worklist_commit_files_for_ids, worklist_draft_path, worklist_feedback_ref_item_id,
-        worklist_item_display_name, worklist_items, worklist_iteration_comment_body,
-        worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
-        worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
-        worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
-        PendingWorklistPushMirror, WorklistAuthRetirement, WorklistAuthorizationRecord,
-        WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
+        read_json_list, resource_relative_path, retire_worklist_authorization_record,
+        split_diff_by_file, staged_path_covered_by, staged_paths_left_behind,
+        turn_text_has_direct_edit_opt_out, validate_post_commit_prune_status,
+        validate_worklist_advance_status, validate_worklist_mutate_authorization,
+        work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
+        worklist_commit_consumed_retry_message, worklist_commit_files_for_ids, worklist_draft_path,
+        worklist_feedback_ref_item_id, worklist_item_display_name, worklist_items,
+        worklist_iteration_comment_body, worklist_lifecycle_comment_body,
+        worklist_lifecycle_item_issue_numbers, worklist_mirror_signature_line,
+        worklist_pushed_lifecycle_comment_body, worklist_raw_parseable, AuthExtension,
+        DeclaredWork, ParsedWorklistAuthorization, PendingWorklistPushMirror,
+        WorklistAuthRetirement, WorklistAuthorizationRecord, WorklistWait, WORKLIST_AUTH_TTL_MS,
+        WORKLIST_WAIT_MAX_MS,
     };
     use super::{
         grant_holding, grant_life_for, ids_to_park, invalidate_worklist_authorization_at,
-        mark_resolve_slot, prune_parked_grants, read_parked_grants_at, record_value,
-        retire_parked_grants, stamp_parked_work_ended, write_parked_grants_at, GrantAlive,
-        GrantLife, GrantSlot, GrantSlotWire, ParkExpiry,
+        mark_resolve_slot, prune_parked_grants, record_value, retire_parked_grants,
+        stamp_parked_work_ended, write_parked_grants_at, GrantAlive, GrantLife, GrantSlot,
+        GrantSlotWire, ParkExpiry,
     };
     use serde_json::json;
     use std::path::Path;
@@ -112077,7 +112049,10 @@ mod worklist_authorization_tests {
             serde_json::from_str(&std::fs::read_to_string(&live_path).unwrap()).unwrap();
         assert_eq!(reread.interrupted_at_ms, Some(2_000_000));
         assert_eq!(std::fs::read(&parked_path).unwrap(), before);
-        assert_eq!(read_parked_grants_at(&parked_path)[0].ids, ids(&["a"]));
+        assert_eq!(
+            read_json_list::<WorklistAuthorizationRecord>(&parked_path)[0].ids,
+            ids(&["a"])
+        );
         // A second Esc has nothing to mark.
         assert!(invalidate_worklist_authorization_at(&live_path, 2_000_001).is_none());
         // An empty list removes the file.
@@ -114436,7 +114411,7 @@ mod worklist_authorization_tests {
         enqueue_pending_worklist_push_mirror_path(&path, record.clone()).expect("enqueue works");
         enqueue_pending_worklist_push_mirror_path(&path, record).expect("dedupe works");
 
-        let records = read_pending_worklist_push_mirrors(&path);
+        let records: Vec<PendingWorklistPushMirror> = read_json_list(&path);
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].issue, 215);
         assert_eq!(records[0].commit_sha, "abcdef123456");
@@ -126280,7 +126255,7 @@ mod search_not_ready_tests {
 mod host_note_tests {
     use super::{
         close_withdrawn_note_text, host_notes_dropping_kind, host_notes_with_queued,
-        host_notes_without, prepend_host_notes, read_host_notes, turn_accepts_host_notes,
+        host_notes_without, prepend_host_notes, read_json_list, turn_accepts_host_notes,
         write_host_notes, HostNote,
     };
 
@@ -126401,14 +126376,14 @@ mod host_note_tests {
                 .unwrap_or(0)
         ));
         let path = dir.join(".host-notes.json");
-        let mut notes = read_host_notes(&path);
+        let mut notes: Vec<HostNote> = read_json_list(&path);
         assert!(notes.is_empty(), "missing file reads as no notes");
         notes.push(note("1", "first"));
         write_host_notes(&path, &notes).unwrap();
-        let mut notes = read_host_notes(&path);
+        let mut notes: Vec<HostNote> = read_json_list(&path);
         notes.push(note("2", "second"));
         write_host_notes(&path, &notes).unwrap();
-        assert_eq!(read_host_notes(&path).len(), 2);
+        assert_eq!(read_json_list::<HostNote>(&path).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

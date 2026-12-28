@@ -105013,6 +105013,37 @@ fn git_reset_index_paths(root: &Path, rev: &str, paths: &[String]) -> Result<Str
     )
 }
 
+// Why the chosen paths can't be committed on their own right now. git refuses
+// the same cases: the commit has one parent, so it would drop a merge, and it
+// takes files as they are on disk, conflict markers included.
+fn git_tab_commit_refusal(root: &Path, paths: &[String]) -> Option<String> {
+    for (head, what, cancel) in [
+        ("MERGE_HEAD", "merge", "git merge --abort"),
+        (
+            "CHERRY_PICK_HEAD",
+            "cherry-pick or rebase",
+            "git status shows how",
+        ),
+    ] {
+        if git_in(root, None, &["rev-parse", "-q", "--verify", head]).is_ok() {
+            return Some(format!(
+                "a {} is in progress, so files can't be committed one by one. Finish it or \
+                 cancel it in the terminal ({}), then commit here.",
+                what, cancel
+            ));
+        }
+    }
+    let mut args: Vec<&str> = vec!["--literal-pathspecs", "ls-files", "-u", "-z", "--"];
+    args.extend(paths.iter().map(|p| p.as_str()));
+    let unmerged = git_in(root, None, &args).unwrap_or_default();
+    let file = unmerged.split('\0').next()?.split_once('\t')?.1;
+    Some(format!(
+        "{} still has a conflict. Edit it to settle the marked lines, run git add on it in \
+         the terminal, then commit here.",
+        file
+    ))
+}
+
 // Commit exactly `paths` (working-tree content) on top of HEAD without
 // touching the real index's staged state beyond those paths.
 fn git_tab_commit(
@@ -105216,6 +105247,9 @@ fn handle_git_commit<R: tauri::Runtime>(
     let Some(root) = project_root(Some(app)) else {
         return (500, TEXT, b"no project root".to_vec());
     };
+    if let Some(why) = git_tab_commit_refusal(&root, &req.paths) {
+        return (409, TEXT, why.into_bytes());
+    }
     match git_tab_commit(&root, &req.paths, &req.message) {
         Ok((sha, subject)) => {
             emit_replayable_signal(app, "git-status-changed");
@@ -105375,6 +105409,41 @@ mod git_tab_tests {
         let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
         assert_eq!(tree, "base.txt/inner\n");
         assert_eq!(g(&dir, &["status", "--porcelain"]), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unfinished_merge_and_conflicts_are_refused() {
+        let dir = temp_repo("merge");
+        let base = vec!["base.txt".to_string()];
+        assert_eq!(git_tab_commit_refusal(&dir, &base), None);
+        // A stash that conflicts leaves unmerged files and no merge.
+        std::fs::write(dir.join("base.txt"), "stashed\n").unwrap();
+        g(&dir, &["stash", "-q"]);
+        std::fs::write(dir.join("base.txt"), "ours\n").unwrap();
+        g(&dir, &["commit", "-qam", "ours"]);
+        assert!(git_in(&dir, None, &["stash", "pop"]).is_err());
+        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
+        let why = git_tab_commit_refusal(&dir, &base).unwrap();
+        assert!(why.starts_with("base.txt still has a conflict"), "{why}");
+        assert_eq!(
+            git_tab_commit_refusal(&dir, &["other.txt".to_string()]),
+            None
+        );
+        g(&dir, &["reset", "-q", "--hard"]);
+        // A merge blocks every file until it is finished.
+        g(&dir, &["checkout", "-q", "-b", "side", "HEAD~1"]);
+        std::fs::write(dir.join("base.txt"), "theirs\n").unwrap();
+        g(&dir, &["commit", "-qam", "theirs"]);
+        g(&dir, &["checkout", "-q", "-"]);
+        assert!(git_in(&dir, None, &["merge", "side"]).is_err());
+        for path in ["base.txt", "other.txt"] {
+            let why = git_tab_commit_refusal(&dir, &[path.to_string()]).unwrap();
+            assert!(why.starts_with("a merge is in progress"), "{why}");
+        }
+        std::fs::write(dir.join("base.txt"), "both\n").unwrap();
+        g(&dir, &["commit", "-qam", "merged"]);
+        assert_eq!(git_tab_commit_refusal(&dir, &base), None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

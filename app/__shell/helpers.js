@@ -827,12 +827,27 @@ window.__bramAnswerTypeSomething = function (key, text, promptId) {
     textLength: said.length,
   });
   if (!said || !key) return;
-  window.__bramSendMenuAnswer(String(key), promptId);
-  setTimeout(function () {
-    window.sendKeys(said);
-    setTimeout(function () { window.sendKeys("\r"); }, 150);
-  }, 250);
+  // Without the digit there is no input line, and the text and Enter would
+  // land in the prompt that opened since, or go out as a chat turn.
+  Promise.resolve(window.__bramSendMenuAnswer(String(key), promptId)).then(function (sent) {
+    if (!sent) return;
+    setTimeout(function () {
+      var open = window.bramAgentMenu && window.bramAgentMenu.promptId;
+      if (open && String(open) !== String(promptId)) {
+        window.__bramIframeTrace("menu-answer-client", {
+          op: "type-something-other-prompt",
+          promptId: String(promptId),
+          openPromptId: String(open),
+        });
+        return;
+      }
+      window.sendKeys(said);
+      setTimeout(function () { window.sendKeys("\r"); }, 150);
+    }, 250);
+  });
 };
+// Resolves true when the answer was queued for the host, which still checks
+// the prompt's identity before writing it.
 window.__bramSendMenuAnswer = function (text, promptId) {
   var id = String(promptId || "");
   var data = String(text || "");
@@ -846,27 +861,28 @@ window.__bramSendMenuAnswer = function (text, promptId) {
     op: !invoke ? "no-invoke" : (!id || !data) ? "bad-input" : "act",
     promptId: id,
   });
-  if (!invoke || !id || !data) return;
+  if (!invoke || !id || !data) return Promise.resolve(false);
   if (window.__bramSentMenuAnswerIds.has(id)) {
     window.__bramIframeTrace("menu-answer-client", {
       op: "duplicate-rejected",
       promptId: id,
     });
-    return;
+    return Promise.resolve(false);
   }
   while (window.__bramSentMenuAnswerIds.size >= 64) {
     window.__bramSentMenuAnswerIds.delete(window.__bramSentMenuAnswerIds.values().next().value);
   }
   window.__bramSentMenuAnswerIds.add(id);
-  invoke("queue_pty_intent", {
+  return invoke("queue_pty_intent", {
     payload: { kind: "menuAnswer", data: data, promptId: id },
-  }).catch(function (e) {
+  }).then(function () { return true; }).catch(function (e) {
     window.__bramSentMenuAnswerIds.delete(id);
     console.error("menuAnswer queue_pty_intent", e);
     window.__bramIframeTrace("menu-answer-invoke-failed", {
       promptId: id,
       error: String((e && e.message) || e),
     });
+    return false;
   });
 };
 window.__bramAgentSwitcherTrace = function (stage, fields) {

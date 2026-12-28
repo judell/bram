@@ -22,29 +22,48 @@ test("every approval records the gate its turn line shows", () => {
   same(gates(["new"], true), ["apply-and-commit"]);
 });
 
+// The pane with a host that records what it was asked to write to the terminal.
+const withHost = (reply = () => undefined) => {
+  const writes = [];
+  const invoke = async (cmd, args) => {
+    const out = reply(cmd, args);
+    if (cmd === "queue_pty_intent") writes.push(args.payload.data);
+    return out;
+  };
+  const globals = { __TAURI__: { core: { invoke } }, __bramSentMenuAnswerIds: new Set() };
+  return { w: loadHelpers({ globals }), writes };
+};
+const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+
+test("a typed answer follows only the digit that opened its input", async () => {
+  const { w, writes } = withHost();
+  w.bramAgentMenu = { promptId: "p1" };
+  w.__bramAnswerTypeSomething("3", "blue", "p1");
+  w.__bramAnswerTypeSomething("3", "blue", "p1"); // a double click
+  await wait(500);
+  same(writes, ["3", "blue", "\r"]);
+  // Another prompt opened before the text was typed.
+  writes.length = 0;
+  w.bramAgentMenu = { promptId: "p2" };
+  w.__bramAnswerTypeSomething("3", "red", "p2");
+  w.bramAgentMenu = { promptId: "p3" };
+  await wait(500);
+  same(writes, ["3"]);
+});
+
 test("a refused gate click tells the pane why, and sends no turn", async () => {
   const reason = "a.js is being changed by other. Commit or Drop that item first.";
-  const calls = [];
-  const w = loadHelpers({
-    globals: {
-      __TAURI__: {
-        core: {
-          invoke: (cmd) => {
-            calls.push(cmd);
-            return cmd === "record_worklist_action_authorization" ? Promise.reject(reason) : Promise.resolve();
-          },
-        },
-      },
-    },
-  });
+  const { w, writes } = withHost((cmd) =>
+    cmd === "record_worklist_action_authorization" ? Promise.reject(reason) : undefined,
+  );
   let seen = null;
   w.bramSubscribeGateRefusal()((v) => (seen = v));
   w.submitAuthorizedWorklistTurn({ turnText: "approved: {}", authorizationPayload: { kind: "approved", items: [] } });
-  await new Promise((r) => setTimeout(r, 5));
+  await wait(5);
   const said = [];
   w.__bramToastGateRefusal(seen, { error: (m) => said.push(m) });
   same(said, ["Nothing was sent to the agent. " + reason]);
-  assert.ok(!calls.includes("queue_pty_intent"));
+  same(writes, []);
 });
 
 (async () => {

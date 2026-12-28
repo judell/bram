@@ -474,11 +474,11 @@ fn claude_compaction_point_is_derived_and_recorded_per_session() {
         claude_compaction_point_of(&at(123_310, 12)),
         Some((1_027_583, 12))
     );
-    assert!(note_claude_point("s-point-a", 395_210, 10));
-    assert!(!note_claude_point("s-point-a", 395_210, 10));
-    assert!(note_claude_point("s-point-a", 398_000, 20));
+    assert!(note_claude_status("s-point-a", &at(39_521, 10)));
+    assert!(!note_claude_status("s-point-a", &at(39_521, 10)));
+    assert!(note_claude_status("s-point-a", &at(79_600, 20)));
     // Coarser (a post after a compaction) leaves the sharper one in place.
-    assert!(!note_claude_point("s-point-a", 380_000, 5));
+    assert!(!note_claude_status("s-point-a", &at(19_000, 5)));
     assert_eq!(claude_compaction_point("s-point-a"), Some(398_000));
     assert_eq!(claude_compaction_point("s-point-none"), None);
     let no_window: ClaudeStatus = serde_json::from_str(r#"{"session_id":"s"}"#).unwrap();
@@ -825,4 +825,28 @@ fn the_switch_expectation_is_taken_once() {
         "pty-menu-user-reject",
         now + 20
     ));
+}
+
+#[test]
+fn a_changed_window_drops_the_old_compaction_point() {
+    let post = |size: u64, tokens: u64, pct: u8| {
+        let data: ClaudeStatus = serde_json::from_value(serde_json::json!({
+            "session_id": "s-window",
+            "context_window": {"context_window_size": size, "total_input_tokens": tokens, "used_percentage": pct}
+        }))
+        .unwrap();
+        note_claude_status("s-window", &data)
+    };
+    let point = || claude_compaction_point("s-window");
+    assert!(post(200_000, 160_000, 80));
+    assert_eq!(point(), Some(200_000));
+    // A post that names no window says nothing about a change.
+    assert!(!post(0, 100_000, 10));
+    assert_eq!(point(), Some(200_000));
+    // `/model` to a 1M model: the same tokens are a lower percentage.
+    assert!(post(1_000_000, 160_000, 16));
+    assert_eq!(point(), Some(1_000_000));
+    // Too early in the new window to derive a point: no point, not the old one.
+    assert!(post(200_000, 8_000, 4));
+    assert_eq!(point(), None);
 }

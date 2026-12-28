@@ -1358,10 +1358,10 @@ fn switch_order_trace(order: &[SwitchCandidate]) -> String {
 // ---- Claude's compaction point ----------------------------------------------
 
 /// Each Claude session's compaction point, as its statusLine last implied it,
-/// with the `used_percentage` it was derived from. Kept per session and in
+/// with the `used_percentage` it was derived from and the window it was for. Kept per session and in
 /// memory only: it is this window's own session, posted to this window's
 /// port, and the next reply after a restart reports it again.
-static CLAUDE_POINTS: OnceLock<Mutex<std::collections::HashMap<String, (u64, u8)>>> =
+static CLAUDE_POINTS: OnceLock<Mutex<std::collections::HashMap<String, (u64, u8, Option<u64>)>>> =
     OnceLock::new();
 
 /// The lowest `used_percentage` worth deriving from. It arrives as a whole
@@ -1389,19 +1389,29 @@ fn claude_compaction_point_of(data: &ClaudeStatus) -> Option<(u64, u8)> {
     Some((point, pct.round() as u8))
 }
 
-/// Record `point` for `session` unless the stored one came from a higher
-/// `used_percentage`: a later, sharper reading replaces an earlier one, and
-/// the coarse readings after a compaction don't undo it. True when the
-/// stored point changed.
-fn note_claude_point(session: &str, point: u64, percent: u8) -> bool {
+/// Record the point `data` implies for `session` unless the stored one came
+/// from a higher `used_percentage`: a later, sharper reading replaces an
+/// earlier one, and the coarse readings after a compaction don't undo it. A
+/// post naming another window (`/model` to a larger one) drops the stored
+/// point, which was the old window's; a post naming none says nothing about
+/// it. True when the stored point changed.
+fn note_claude_status(session: &str, data: &ClaudeStatus) -> bool {
+    let window = claude_window_size(data);
     let map = CLAUDE_POINTS.get_or_init(|| Mutex::new(Default::default()));
     let Ok(mut g) = map.lock() else { return false };
-    let prev = g.get(session).copied();
-    if matches!(prev, Some((_, p)) if p > percent) {
-        return false;
+    let before = g.get(session).map(|(point, _, _)| *point);
+    let resized = |old: Option<u64>| window.is_some() && old.is_some() && old != window;
+    if g.get(session).is_some_and(|(_, _, old)| resized(*old)) {
+        g.remove(session);
     }
-    g.insert(session.to_string(), (point, percent));
-    prev.map(|(stored, _)| stored) != Some(point)
+    let prev = g.get(session).copied();
+    if let Some((point, percent)) = claude_compaction_point_of(data) {
+        if !matches!(prev, Some((_, p, _)) if p > percent) {
+            let window = window.or(prev.and_then(|(_, _, w)| w));
+            g.insert(session.to_string(), (point, percent, window));
+        }
+    }
+    g.get(session).map(|(point, _, _)| *point) != before
 }
 
 /// The compaction point Claude's statusLine implied for `session`, if it has
@@ -1413,7 +1423,7 @@ pub fn claude_compaction_point(session: &str) -> Option<u64> {
         .lock()
         .ok()?
         .get(session)
-        .map(|(p, _)| *p)
+        .map(|(p, _, _)| *p)
 }
 
 /// One `claude.json` per machine, not per account. Claude Code's statusLine
@@ -1440,8 +1450,8 @@ pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, 
             dash(point.map(|(p, _)| p))
         ),
     );
-    if let (Some(id), Some((p, pct))) = (data.session_id.as_deref(), point) {
-        if note_claude_point(id, p, pct) {
+    if let Some(id) = data.session_id.as_deref() {
+        if note_claude_status(id, &data) {
             // The footer's threshold reads it at its next refresh; push one
             // now rather than wait for the next turn end.
             crate::emit_session_context_changed(app);

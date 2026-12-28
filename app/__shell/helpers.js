@@ -15981,6 +15981,11 @@ function __bramDistanceAgo(iso) {
 window.__bramIssueMarkedText = function (row) {
   return (row && (row.bodyOpen != null ? row.bodyOpen : row.body)) || "";
 };
+// The history item a link names, from the tab's rows or the longer list.
+window.__bramHistoryEntry = function (id, rows, older) {
+  if (!id) return null;
+  return (rows || []).concat(older || []).find(function (h) { return h.id === id; }) || null;
+};
 // findable-list-udc HistoryDetail: flat typed rows for FindableList, preserving
 // the current section order. Computed metadata is baked in (frozen row-scope
 // trap); searchable rows (before/after/feedback-phase) carry `body`, every

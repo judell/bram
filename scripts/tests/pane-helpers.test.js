@@ -616,6 +616,12 @@ test("a .md link the Context tab's memory list doesn't hold opens in the preview
   same([memory, opened], [["known.md"], ["docs/authorization.md"]]);
 });
 
+test("a History link finds an item past the tab's rows", () => {
+  const w = loadHelpers();
+  const id = (...a) => (w.__bramHistoryEntry(...a) || {}).id;
+  same([id("new", [{ id: "new" }], null), id("old", [{ id: "new" }], [{ id: "new" }, { id: "old" }]), id("", [{ id: "" }], null), id("gone", undefined, undefined)], ["new", "old", undefined, undefined]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

@@ -13,7 +13,7 @@
     source: h.title || '',
     rowTint: h.id === tintEntry ? '$color-secondary-50' : ''
   }))}"
-  var.deepLinkedGroup="{$queryParams.entry ? (((historyList.value || []).find(h => h.id === $queryParams.entry)) || null) : null}">
+  var.deepLinkedGroup="{window.__bramHistoryEntry($queryParams.entry, historyList.value, olderHistory.value)}">
 
   <!-- issue-67: CommitDetail's "Worklist history" link deep-links here as
        /history?entry=<item id> — h.id is the worklist item id (the group
@@ -42,6 +42,10 @@
        limit 200. Each row carries its full group in `extra`, so the expander
        renders HistoryDetail with no re-fetch. -->
   <DataSource id="historyList" url="/__history-index" queryParams="{{ limit: 300 }}" />
+  <!-- A linked item older than the rows above: ask once for as many as the host
+       gives (2000). -->
+  <DataSource id="olderHistory" url="/__history-index" queryParams="{{ limit: 2000 }}"
+    when="{!!$queryParams.entry &amp;&amp; historyList.loaded &amp;&amp; !window.__bramHistoryEntry($queryParams.entry, historyList.value, null)}" />
   <!-- tab-refresh-after-index: the history pass emits worklist-history-changed
        once a new snapshot is indexed; refetch the list on it so the tab stays
        live instead of only loading on mount. -->
@@ -57,8 +61,8 @@
        mounted) re-derives deepLinkedGroup. Not the list's length: a new item
        would reopen a modal the user closed. -->
   <ChangeListener
-    listenTo="{($queryParams.entry || '') + '|' + (historyList.value ? 1 : 0)}"
-    onDidChange="deepLinkedGroup = ($queryParams.entry ? (((historyList.value || []).find(h => h.id === $queryParams.entry)) || null) : null)" />
+    listenTo="{($queryParams.entry || '') + '|' + (historyList.value ? 1 : 0) + (olderHistory.value ? 1 : 0)}"
+    onDidChange="deepLinkedGroup = window.__bramHistoryEntry($queryParams.entry, historyList.value, olderHistory.value)" />
   <!-- The needle/filter/rows chain lives in ROOT var. attributes: element-
        declared <variable>s went stale against the root searchQuery (the
        Commits DEBUG receipt, 2026-08-16). Filtering is filterHistoryList

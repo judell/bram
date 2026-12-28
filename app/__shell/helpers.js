@@ -23937,8 +23937,8 @@ window.__bramCostHeadline = function (report, rates, period) {
   out += ". On a subscription these dollars are usage against your plan, not a bill.";
   return out;
 };
-var __bramCostTitleOf = function (list, f) {
-  var arr = Array.isArray(list) ? list : [];
+var __bramCostTitleOf = function (lists, f) {
+  var arr = [].concat.apply([], (lists || []).filter(Array.isArray));
   for (var i = 0; i < arr.length; i++) {
     var s = arr[i];
     if (s && s.id === f.id && s.provider === f.provider && s.title) return s.title;
@@ -23952,8 +23952,9 @@ var __bramCostHours = function (f) {
 };
 var COST_ROWS_CAP = 10;
 // Rows for By session, costliest first. `settings` is /__settings (the
-// threshold is sessions.suggestAtContextTokens; 0 means never).
-window.__bramCostSessionRows = function (report, sessionsList, rates, settings, showAll) {
+// threshold is sessions.suggestAtContextTokens; 0 means never), `lists` each
+// provider's /__sessions/list.
+window.__bramCostSessionRows = function (report, lists, rates, settings, showAll) {
   var folds = window.__bramCostSessionFolds(report, rates);
   folds.sort(function (a, b) { return __bramCostSortKey(b) - __bramCostSortKey(a); });
   // session-suggestion-share-of-compaction-point: per fold, by its provider
@@ -23964,7 +23965,7 @@ window.__bramCostSessionRows = function (report, sessionsList, rates, settings, 
     return {
       key: f.key,
       when: __bramLocalDay(f.firstMs),
-      title: __bramCostTitleOf(sessionsList, f),
+      title: __bramCostTitleOf(lists, f),
       hours: __bramCostHours(f),
       calls: I(f.calls),
       peak: K(f.peak),

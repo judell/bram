@@ -20,7 +20,12 @@
        page (__bramStorySince, allowlisted); everything else reads the report,
        the rates file, the sessions list (titles) and Settings (the threshold).
        https://www.xmlui.org/docs/howto/hide-an-element-until-its-datasource-is-ready -->
-  <DataSource id="costSessions" url="/__sessions/list" queryParams="{{ limit: 500 }}" />
+  <!-- Titles: the bill names every provider's sessions, and a list without a
+       provider is only the current one's. -->
+  <DataSource id="claudeTitles" url="/__sessions/list" queryParams="{{ provider: 'claude', limit: 500 }}" />
+  <DataSource id="codexTitles" url="/__sessions/list" queryParams="{{ provider: 'codex', limit: 500 }}" />
+  <DataSource id="opencodeTitles" url="/__sessions/list" queryParams="{{ provider: 'opencode', limit: 500 }}" />
+  <DataSource id="antigravityTitles" url="/__sessions/list" queryParams="{{ provider: 'antigravity', limit: 500 }}" />
   <DataSource id="tokenRates" url="/tools/resources/model-rates.json" />
   <DataSource id="costSettings" url="/__settings" />
   <DataSource id="tokens" url="{window.__bramCostUrl(window.__bramCostSince(period))}" />
@@ -72,7 +77,7 @@
                https://www.xmlui.org/docs/reference/components/Column -->
           <Button size="xs" variant="ghost" icon="info" label="What the columns mean" onClick="tokenInfoKey = 'sessionColumns'" />
         </HStack>
-        <Table data="{window.__bramCostSessionRows(tokens.value, costSessions.value, tokenRates.value, costSettings.value, showAllSessions)}">
+        <Table data="{window.__bramCostSessionRows(tokens.value, [claudeTitles.value, codexTitles.value, opencodeTitles.value, antigravityTitles.value], tokenRates.value, costSettings.value, showAllSessions)}">
           <Column bindTo="when" header="When" width="95px" />
           <Column bindTo="title" header="Session"><Text breakMode="anywhere" value="{$item.title}" /></Column>
           <Column bindTo="hours" header="Hours" width="70px" />

@@ -283,6 +283,13 @@ test("the Cost table's When is the user's day", () => {
   same(rows.map((r) => r.when), ["2026-12-27", "2026-12-27"]);
 });
 
+test("the Cost table titles every provider's sessions", () => {
+  const w = loadHelpers();
+  const report = { sessions: ["claude", "codex"].map((provider) => ({ provider, id: "s-" + provider, thread: "main", calls: 1, models: [] })) };
+  const lists = [[{ provider: "claude", id: "s-claude", title: "One" }], [{ provider: "codex", id: "s-codex", title: "Two" }], undefined, null];
+  same(w.__bramCostSessionRows(report, lists, rates, {}, true).map((r) => r.title), ["One", "Two"]);
+});
+
 test("Claude's cache writes: one-hour in the main thread, five-minute in subagents", () => {
   const w = loadHelpers();
   const s = (provider, thread) => ({ provider, id: "s", thread, calls: 1, cacheCreation: 1e6, models: ["claude-opus-5"], firstMs: 1, lastMs: 1 });

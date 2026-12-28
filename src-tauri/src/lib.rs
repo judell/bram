@@ -23891,19 +23891,20 @@ fn pty_write(app: AppHandle, data: String, state: State<'_, AppState>) -> Result
 }
 
 fn pty_escape_is_user_interrupt_source(caller_hint: &str) -> bool {
-    !matches!(caller_hint, "agent-switch-escape" | "agent-reload-escape")
+    !matches!(
+        caller_hint,
+        "agent-switch-escape" | "agent-reload-escape" | "agent-new-escape" | "agent-fresh-escape"
+    )
 }
 
 #[cfg(test)]
 mod pty_escape_source_tests {
     #[test]
     fn shell_control_escapes_are_not_user_interrupts() {
-        assert!(!super::pty_escape_is_user_interrupt_source(
-            "agent-switch-escape"
-        ));
-        assert!(!super::pty_escape_is_user_interrupt_source(
-            "agent-reload-escape"
-        ));
+        for hint in ["switch", "reload", "new", "fresh"] {
+            let hint = format!("agent-{hint}-escape");
+            assert!(!super::pty_escape_is_user_interrupt_source(&hint));
+        }
         assert!(super::pty_escape_is_user_interrupt_source(
             "pty-intent-sendKeys"
         ));

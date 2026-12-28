@@ -1850,6 +1850,8 @@ const { listen } = window.__TAURI__.event;
 const CONTROL_ESCAPE_SOURCES = new Set([
   "agent-switch-escape",
   "agent-reload-escape",
+  "agent-new-escape",
+  "agent-fresh-escape",
 ]);
 const isControlEscapeSource = (source) => CONTROL_ESCAPE_SOURCES.has(String(source || ""));
 

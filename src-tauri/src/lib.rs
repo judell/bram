@@ -46660,9 +46660,11 @@ fn trace_launch_run<R: tauri::Runtime>(app: &AppHandle<R>, line: &str) {
 fn launch_run_log_last_line(log_path: &Path, offset: u64) -> Option<String> {
     use std::io::{Read, Seek, SeekFrom};
     let mut f = std::fs::File::open(log_path).ok()?;
-    f.seek(SeekFrom::Start(offset)).ok()?;
+    // The end of a long output, never before `offset`.
+    let from = f.metadata().ok()?.len().saturating_sub(64 * 1024);
+    f.seek(SeekFrom::Start(offset.max(from))).ok()?;
     let mut buf = Vec::new();
-    f.take(64 * 1024).read_to_end(&mut buf).ok()?;
+    f.read_to_end(&mut buf).ok()?;
     let text = String::from_utf8_lossy(&buf);
     text.lines()
         .rev()
@@ -47745,6 +47747,23 @@ mod launch_run_tests {
         let mut none = view(LaunchRunDecision::NotConfigured, None);
         none.command = None;
         assert!(launch_run_status_row(&none).is_none());
+    }
+
+    #[test]
+    fn the_last_line_of_a_long_output_is_its_last() {
+        let log = std::env::temp_dir().join(format!("bram-launch-log-{}", uuid::Uuid::new_v4()));
+        let mut text = "an earlier run\n".to_string();
+        let offset = text.len() as u64;
+        text.push_str(&"building\n".repeat(20_000));
+        text.push_str("error: port 8765 is in use\n");
+        std::fs::write(&log, &text).unwrap();
+        assert_eq!(
+            launch_run_log_last_line(&log, offset).as_deref(),
+            Some("error: port 8765 is in use")
+        );
+        // Nothing written since `offset`: not the run before it.
+        assert_eq!(launch_run_log_last_line(&log, text.len() as u64), None);
+        let _ = std::fs::remove_file(&log);
     }
 
     // The switch turned off in a repo with launch.stop: the last thing run is

@@ -1408,10 +1408,7 @@ fn forge_issue_only_write(command: &str) -> bool {
 
 /// Issue #176: `gh … --body @…`. `(?:^|\s|;|&&|\|\||\|)gh\s.*?--body\s+@\S`,
 /// MULTILINE — ported per line because `.` never crosses a newline.
-fn is_gh_body_at_antipattern(command: &str) -> bool {
-    gh_body_at_match(command).is_some()
-}
-
+///
 /// The deny prints `Detected: <span>`, so it needs the matched span, not just
 /// the boolean. The span opens at the
 /// boundary token the alternation consumed — `^` (zero-width), one whitespace
@@ -6001,11 +5998,13 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if is_gh_body_at_antipattern(&command) {
-        // The matched text is not filled in here, unlike at the Claude site.
+    if let Some(matched) = gh_body_at_match(&command) {
         return codex_deny(
-            "gh --body takes a literal string, not stdin or a file reference.\n\
-Use --body-file - (stdin) or --body-file <path> instead.\nDetected: <match>",
+            &format!(
+                "gh --body takes a literal string, not stdin or a file reference.\n\
+Use --body-file - (stdin) or --body-file <path> instead.\nDetected: {}",
+                matched
+            ),
             "-",
         );
     }
@@ -8089,9 +8088,7 @@ mod guard_policy_tests {
             (v.decision.as_str(), v.reason.as_str()),
             ("deny", "gh-body-at-antipattern")
         );
-        assert!(!is_gh_body_at_antipattern(
-            "gh issue comment 5 --body \"x\""
-        ));
+        assert!(gh_body_at_match("gh issue comment 5 --body \"x\"").is_none());
     }
 
     #[test]
@@ -9919,6 +9916,8 @@ request (route=None, nonce=None, age=0s)"
                 "gh --body takes a literal string, not stdin or a file reference."
             )
         );
+
+        assert!(v.message.contains("\nDetected: gh issue comment"));
 
         // Unsigned forge write.
         let v = decide(

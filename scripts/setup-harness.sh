@@ -269,6 +269,10 @@ launch_refused() {
   return 1
 }
 
+# What Setup writes at a project's root, for every agent. The checks that
+# nothing was written read this one list.
+SETUP_ENTRIES=".claude .opencode .agents AGENTS.md CLAUDE.md .bram.json"
+
 # A refused launch starts and writes nothing: no Setup files, no startup
 # scaffold, no agent.
 assert_refused() {
@@ -279,7 +283,7 @@ assert_refused() {
   else
     bad "autostart held ($kind)" "no op=autostart-held line in $WORK_ROOT/$SCENARIO.log"
   fi
-  for p in resources .bram .claude AGENTS.md CLAUDE.md .bram.json; do
+  for p in resources .bram $SETUP_ENTRIES; do
     [ -e "$dir/$p" ] && written="$written $p"
   done
   if [ -z "$written" ]; then
@@ -352,7 +356,7 @@ assert_recorded_mode() {
 # (port, trace) is the only new thing in the folder.
 assert_nothing_seeded() {
   local dir="$1" p written=""
-  for p in resources .claude AGENTS.md CLAUDE.md .bram.json .opencode .agents; do
+  for p in resources $SETUP_ENTRIES; do
     [ -e "$dir/$p" ] && written="$written $p"
   done
   if [ -z "$written" ]; then ok "nothing seeded in $(basename "$dir")"; else bad "nothing seeded in $(basename "$dir")" "found:$written"; fi
@@ -665,7 +669,7 @@ scenario_subfolder() {
     bad "toplevel names the repo root" "got: $top"
   fi
   local p written=""
-  for p in resources .bram .claude AGENTS.md .bram.json; do
+  for p in resources .bram $SETUP_ENTRIES; do
     [ -e "$repo/$p" ] && written="$written $p"
   done
   if [ -z "$written" ]; then ok "nothing written at the repo root"; else bad "nothing written at the repo root" "found:$written"; fi
@@ -797,7 +801,7 @@ assert_held() {
   else
     bad "the refusal is on stderr" "no op=refuse-write line"
   fi
-  for p in .claude AGENTS.md CLAUDE.md .bram.json resources/.bram-port resources/bram-traces; do
+  for p in $SETUP_ENTRIES resources/.bram-port resources/bram-traces; do
     [ -e "$dir/$p" ] && written="$written $p"
   done
   if [ -z "$written" ]; then ok "nothing written (port, trace, Setup)"; else bad "nothing written (port, trace, Setup)" "found:$written"; fi
@@ -954,6 +958,54 @@ scenario_antigravity_reasons() {
   assert_field providerNeedsSetup false
 }
 
+scenario_opencode_reasons() {
+  # As antigravity_reasons, for OpenCode's guard plugin and its instructions.
+  local dir="$WORK_ROOT/opencode_reasons"; mkdir -p "$dir"
+  git -C "$dir" init -q
+  printf '# scratch\n' > "$dir/README.md"
+  printf '{"shell":{"agent":"opencode","startupPolicy":"none"}}\n' > "$dir/.bram.json"
+  launch "$dir" || return
+  run_setup; sleep 1
+  assert_field activeProvider opencode
+  assert_field opencodeNeedsSetup false
+  assert_field 'setupReasons|tojson' '[]' "empty when OpenCode setup is current"
+  rm -f "$dir/.opencode/plugins/bram.js"
+  sleep 1
+  assert_field opencodeNeedsSetup true
+  assert_field providerNeedsSetup true
+  assert_field 'setupReasons|tojson' '["opencode-plugin-missing"]' "missing OpenCode plugin"
+  rm -f "$dir/.opencode/opencode.json"
+  sleep 1
+  assert_field 'setupReasons|tojson' '["opencode-plugin-missing","opencode-instructions-missing"]' "missing plugin and instructions"
+  run_setup; sleep 1
+  assert_field opencodeNeedsSetup false
+  assert_field providerNeedsSetup false
+}
+
+scenario_codex_reasons() {
+  # The same for Codex's AGENTS.md. Its hook and developer instructions are in
+  # the real ~/.codex/config.toml, which a scenario mustn't damage, so
+  # codex-hook-missing and codex-developer-instructions-missing are left to the
+  # unit tests of setup_reasons.
+  local dir="$WORK_ROOT/codex_reasons"; mkdir -p "$dir"
+  git -C "$dir" init -q
+  printf '# scratch\n' > "$dir/README.md"
+  printf '{"shell":{"agent":"codex","startupPolicy":"none"}}\n' > "$dir/.bram.json"
+  launch "$dir" || return
+  run_setup; sleep 1
+  assert_field activeProvider codex
+  assert_field codexNeedsSetup false
+  assert_field 'setupReasons|tojson' '[]' "empty when Codex setup is current"
+  printf '<!-- bram:start -->\nold text\n<!-- bram:end -->\n' > "$dir/AGENTS.md"
+  sleep 1
+  assert_field codexNeedsSetup true
+  assert_field providerNeedsSetup true
+  assert_field 'setupReasons|tojson' '["codex-instructions-stale"]' "stale AGENTS.md block"
+  run_setup; sleep 1
+  assert_field codexNeedsSetup false
+  assert_field providerNeedsSetup false
+}
+
 scenario_nested() {
   # A managed parent means this launch is nested, which is near-certainly a
   # mistake (lib.rs:33555). Setup is NOT run here -- the point is the warning.
@@ -990,7 +1042,7 @@ require_bin
 command -v jq >/dev/null || { echo "jq required"; exit 127; }
 printf 'workdir: %s\n' "$WORK_ROOT"
 
-SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
+SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons opencode_reasons codex_reasons nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
 [ $# -gt 0 ] && SCENARIOS=("$@")
 
 for s in "${SCENARIOS[@]}"; do

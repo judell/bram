@@ -91,6 +91,11 @@
       <Text when="{initError}" color="$color-danger-600" value="{initError}" />
     </VStack>
 
+    <VStack when="{worktree.value &amp;&amp; worktree.value.error === 'git-failed'}" gap="$space-2">
+      <Text value="Git couldn't read this folder's repository. Ask your agent to fix what git reported, then open this tab again." />
+      <Text color="$textColor-secondary" value="{worktree.value.detail}" />
+    </VStack>
+
     <VStack when="{window.__bramGitGroup(worktree.value, 'untracked').length > 0}" gap="$space-1">
       <Heading level="h4">Not yet in git</Heading>
       <Items data="{window.__bramGitGroup(worktree.value, 'untracked')}">

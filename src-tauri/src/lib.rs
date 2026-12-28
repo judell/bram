@@ -106096,9 +106096,18 @@ fn git_tab_commit(
     result
 }
 
+// Whether a repository is here or in a parent folder, readable or not: git
+// answers "not a repository" and "not yours to read" with the same exit code.
+fn has_git_dir(root: &Path) -> bool {
+    root.ancestors().any(|d| d.join(".git").exists())
+}
+
 fn git_tab_init(root: &Path) -> Result<String, String> {
     if git_toplevel_of(root).is_some() {
         return Err("already a git repository".to_string());
+    }
+    if has_git_dir(root) {
+        return Err("this folder has a repository that git can't read".to_string());
     }
     git_in(root, None, &["init", "-q"])?;
     let branch = git_in(root, None, &["symbolic-ref", "--short", "-q", "HEAD"])
@@ -106153,13 +106162,14 @@ fn handle_git_worktree<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static 
             );
             (200, JSON, serde_json::to_vec(&status).unwrap_or_default())
         }
-        Err(e) => (
-            200,
-            JSON,
-            serde_json::json!({ "error": "not-a-git-repo", "detail": e })
-                .to_string()
-                .into_bytes(),
-        ),
+        Err(e) => {
+            let error = if has_git_dir(&root) {
+                "git-failed"
+            } else {
+                "not-a-git-repo"
+            };
+            json_reply(200, serde_json::json!({ "error": error, "detail": e }))
+        }
     }
 }
 
@@ -106452,6 +106462,13 @@ mod git_tab_tests {
         assert!(!branch.is_empty());
         assert!(dir.join(".git").exists());
         assert_eq!(git_tab_init(&dir).unwrap_err(), "already a git repository");
+        // One git can't read is left as it is, not started over.
+        std::fs::write(dir.join(".git").join("HEAD"), "damaged").unwrap();
+        assert!(git_tab_init(&dir).unwrap_err().contains("can't read"));
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".git").join("HEAD")).unwrap(),
+            "damaged"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

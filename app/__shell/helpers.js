@@ -17711,7 +17711,7 @@ window.__bramGitTrackedTranscript = function (wt) {
 };
 window.__bramGitBranchLabel = function (wt) {
   if (!wt) return "";
-  if (wt.error) return "no repository here";
+  if (wt.error) return wt.error === "not-a-git-repo" ? "no repository here" : "";
   return wt.branch ? "on " + wt.branch : "";
 };
 // The entries of one group: untracked, changed (unstaged edits/deletes), or staged.

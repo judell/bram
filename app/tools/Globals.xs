@@ -326,7 +326,6 @@ function diffViewRows(apiResult, fallbackText) {
 }
 
 var worklistVoiceTarget = '';
-var worklistVoiceSeq = 0;
 var worklistVoiceProcessing = false;
 var worklistVoiceProcessingTarget = '';
 // True between mediaRecorder actually starting in the parent shell and the
@@ -340,7 +339,6 @@ var worklistVoiceRecordingActive = false;
 
 
 function setWorklistVoiceTarget(target) {
-  window.__bramIframeTrace('voice-trace', { stage: 'setTarget-enter', target: target || '', current: worklistVoiceTarget || '' });
   const next = target || '';
   window.bramSetActiveVoiceTargetMirror(next);
   if (worklistVoiceTarget === next) {
@@ -349,23 +347,12 @@ function setWorklistVoiceTarget(target) {
   }
   worklistVoiceTarget = next;
   window.__bramIframeTrace('voice-input', { target: worklistVoiceTarget || 'terminal', stage: 'target' });
-  window.__bramIframeTrace('voice-trace', { stage: 'setTarget-exit', target: worklistVoiceTarget || '' });
 }
 
 function isWorklistVoiceProcessingTarget(target) {
   const t = target || '';
   const p = worklistVoiceProcessingTarget || '';
   return !!worklistVoiceProcessing && (p === t || (t === 'feedback' && p.indexOf('feedback:') === 0));
-}
-
-// Top-level xs function — writes to module-scope worklistVoiceSeq
-// correctly. The arrow body inside toggleVoiceForCurrentTarget's
-// voiceStop callback can't do this assignment (closure-local bug);
-// see fix-voice-iframetrace-bare-name draft for full background.
-function bumpWorklistVoiceSeq() {
-  const before = worklistVoiceSeq;
-  worklistVoiceSeq = worklistVoiceSeq + 1;
-  window.__bramIframeTrace('voice-trace', { stage: 'bumpSeq', before: before, after: worklistVoiceSeq });
 }
 
 const ESC_TOOLBAR_DEDUPE_MS = 200;
@@ -424,9 +411,6 @@ function toggleVoiceForCurrentTarget(recording) {
       if (window.__bramIsWorklistTextVoiceTarget(deliveryTarget)) {
         window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-text-target-branch', target: deliveryTarget });
         window.__bramSetLatestVoiceState(t, Object.assign({}, meta || {}, { target: deliveryTarget }));
-        window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-after-setLatest' });
-        window.bumpWorklistVoiceSeq();
-        window.__bramIframeTrace('voice-trace', { stage: 'voiceStop-cb-after-bumpSeq' });
         window.__bramIframeTrace('voice-input', {
           target: deliveryTarget || 'message-agent',
           stage: 'stop',

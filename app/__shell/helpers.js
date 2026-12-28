@@ -18,6 +18,18 @@
 // bound in a long-lived pane: 7,516 entries against a cap of 200 on 2026-11-18
 // (xs-verbose-off-by-default).
 
+// "tag#id.class.class" for a diagnostic line.
+function __bramElName(el) {
+  try {
+    if (!el || el.nodeType !== 1) return String(el);
+    var id = el.id ? "#" + el.id : "";
+    var cls = (typeof el.className === "string" && el.className.trim())
+      ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
+      : "";
+    return el.tagName.toLowerCase() + id + cls;
+  } catch (e) { return "?"; }
+}
+
 // ResizeObserver flood detector (diagnostic, #150 startup unresponsiveness).
 // The browser logs "ResizeObserver loop completed with undelivered
 // notifications" but names no culprit. We wrap the constructor (class extends
@@ -59,16 +71,6 @@
   var SYNC_MIN_GAP_MS = 2000;
   var firesSinceTick = 0;
   var lastSyncDumpMs = 0;
-  function describe(el) {
-    try {
-      if (!el || el.nodeType !== 1) return String(el);
-      var id = el.id ? "#" + el.id : "";
-      var cls = (typeof el.className === "string" && el.className.trim())
-        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
-        : "";
-      return el.tagName.toLowerCase() + id + cls;
-    } catch (e) { return "?"; }
-  }
   function shortKey(k) {
     if (k.indexOf("._row_") >= 0) return "row";
     if (k.indexOf("._mainContentArea_") >= 0) return "main";
@@ -101,7 +103,7 @@
         var now = Math.round(performance.now());
         for (var i = 0; i < entries.length; i++) {
           var el = entries[i] && entries[i].target;
-          var k = describe(el);
+          var k = __bramElName(el);
           counts[k] = (counts[k] || 0) + 1;
           var isNew = false;
           if (seen && el && el.nodeType === 1) {
@@ -185,16 +187,6 @@
   // steady-state noise appears.
   var THRESHOLD_MS = 100;
   var lastLog = 0;
-  function describe(el) {
-    try {
-      if (!el || el.nodeType !== 1) return String(el);
-      var id = el.id ? "#" + el.id : "";
-      var cls = (typeof el.className === "string" && el.className.trim())
-        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
-        : "";
-      return el.tagName.toLowerCase() + id + cls;
-    } catch (e) { return "?"; }
-  }
   function onInput(ev) {
     var t0 = performance.now();
     var type = ev.type;
@@ -204,7 +196,7 @@
     if (type === "keydown") window.__bramLastKeydownAt = Date.now();
     var hadFocus = false;
     try { hadFocus = document.hasFocus(); } catch (e) {}
-    var tgt = describe(ev.target);
+    var tgt = __bramElName(ev.target);
     requestAnimationFrame(function () {
       var dt = performance.now() - t0;
       if (dt < THRESHOLD_MS) return;
@@ -217,8 +209,7 @@
         // into direct evidence.
         var llt = window.__bramLastLongTask || null;
         var lltFresh = llt && (Date.now() - llt.at) <= 1500;
-        var route = "";
-        try { route = String(location.hash || ""); } catch (eRt) { /* ignore */ }
+        var route = String(location.hash || "");
         window.__bramIframeTrace("input-latency", {
           context: "iframe", event: type, latencyMs: Math.round(dt),
           hadFocus: hadFocus, target: tgt, route: route,
@@ -427,9 +418,7 @@ window.__bramPaneHealthFields = function () {
 (function paneBoot() {
   if (window.location.pathname.indexOf("/tools/") === -1) return;
   setTimeout(function () {
-    try {
-      window.__bramIframeTrace("pane-boot", window.__bramPaneHealthFields());
-    } catch (e) {}
+    window.__bramIframeTrace("pane-boot", window.__bramPaneHealthFields());
   }, 5000);
 })();
 
@@ -471,21 +460,16 @@ window.__bramPaneHealthFields = function () {
       // Globals.xs applyAgentMenu). Reset still runs so a fresh
       // window starts post-dismiss.
       if (!window.__bramMenuPending) {
-        try {
-          window.logToHost({
-            kind: "iframe-trace",
-            subkind: "heartbeat-batch",
-            fires: batch.fires,
-            spanMs: Date.now() - batch.sinceMs,
-            sumDriftMs: Math.round(batch.sumDrift),
-            avgDriftMs: Math.round(batch.sumDrift / batch.fires),
-            maxDriftMs: Math.round(batch.maxDrift),
-            spikes: batch.spikes,
-            bgFires: batch.bgFires,
-            roFiresPerSec: window.__bramRoFiresPerSec || 0,
-            at: new Date().toISOString(),
-          });
-        } catch (e) {}
+        window.__bramIframeTrace("heartbeat-batch", {
+          fires: batch.fires,
+          spanMs: Date.now() - batch.sinceMs,
+          sumDriftMs: Math.round(batch.sumDrift),
+          avgDriftMs: Math.round(batch.sumDrift / batch.fires),
+          maxDriftMs: Math.round(batch.maxDrift),
+          spikes: batch.spikes,
+          bgFires: batch.bgFires,
+          roFiresPerSec: window.__bramRoFiresPerSec || 0,
+        });
       }
       batch = { fires: 0, sumDrift: 0, maxDrift: 0, spikes: 0, sinceMs: 0, bgFires: 0 };
     }
@@ -526,16 +510,11 @@ window.__bramPaneHealthFields = function () {
       }
     }
     if (drift >= DRIFT_THRESHOLD_MS && !window.__bramMenuPending) {
-      try {
-        window.logToHost({
-          kind: "iframe-trace",
-          subkind: "heartbeat-drift",
-          drift_ms: Math.round(drift),
-          hidden: hidden,
-          focused: focused,
-          at: new Date().toISOString(),
-        });
-      } catch (e) {}
+      window.__bramIframeTrace("heartbeat-drift", {
+        drift_ms: Math.round(drift),
+        hidden: hidden,
+        focused: focused,
+      });
     }
     // WebKit has no Long Tasks API, so the PerformanceObserver('longtask')
     // below records nothing. The heartbeat IS the working stall source: a
@@ -578,16 +557,13 @@ window.__bramPaneHealthFields = function () {
       var ariaLabel = (t && t.getAttribute && t.getAttribute("aria-label")) || "";
       var role = (t && t.getAttribute && t.getAttribute("role")) || "";
       var disabled = !!(t && t.disabled);
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "dom-click",
+      window.__bramIframeTrace("dom-click", {
         tagName: String(tagName || ""),
         ariaLabel: String(ariaLabel),
         role: String(role),
         disabled: disabled,
         x: e.clientX,
         y: e.clientY,
-        at: new Date().toISOString(),
       });
     } catch (le) {}
   }, true);
@@ -609,72 +585,45 @@ window.__bramPaneHealthFields = function () {
   document.addEventListener("keydown", function () { bump("keys"); }, true);
 })();
 
-// Outbound right-pane → PTY intents route through `queue_pty_intent`
-// (#86), which appends to `resources/.pty-intent.jsonl` and drains
-// under a process-wide mutex. The disk hop keeps each click durably
-// recorded even if the iframe context is unsettled when the IPC fires
-// — the host drains independently of the originating iframe state.
+// Pane → PTY intents route through `queue_pty_intent` (#86), which appends
+// to `.pty-intent.jsonl` in Bram's state folder and drains under a
+// process-wide mutex. The disk hop keeps each click durably recorded even if
+// the iframe context is unsettled when the IPC fires — the host drains
+// independently of the originating iframe state.
 //
-// `toShell` / `toTurn` / `sendKeys` keep their application-level
-// responsibilities (whitespace normalization in `toTurn`, the
-// implicit "\n" semantic in `toShell`, the "no framing" contract in
-// `sendKeys`); PTY framing (bracketed-paste markers around toTurn
-// data, trailing newline for toShell) is applied host-side in the
-// drain so the right pane stays ignorant of terminal escape
-// sequences.
-// Write per-item feedback to resources/feedback-drafts/<feedbackId>.md
-// without going through the PTY paste channel. toTurn collapses every
-// whitespace run into a single space (line 227) and the receiving TUI's
-// bracketed-paste buffer has its own content limits, so long Iterate
-// feedback can lose structure or get truncated. Iterate now writes the
-// feedback to disk via this helper and sends only a small feedbackRef
-// in the toTurn payload; the agent reads the draft file directly. See
-// #144.
+// `toShell` implies a trailing "\n" and `sendKeys` adds nothing. PTY framing
+// (bracketed-paste markers around toTurn data, the newline for toShell) and
+// whitespace normalization are applied host-side in the drain, so the pane
+// stays ignorant of terminal escape sequences.
+//
+// queueFeedbackDraft writes per-item feedback to
+// `feedback-drafts/<feedbackId>.md` in the state folder, without going
+// through the PTY paste channel. The host still collapses the whitespace of
+// inline lifecycle turns (iterate:, approved:, drop:), and the receiving
+// TUI's bracketed-paste buffer has its own content limits, so long feedback
+// would lose structure or get truncated. The turn carries only a small
+// feedbackRef, and the agent reads the draft file directly. See #144.
 window.queueFeedbackDraft = function (feedbackId, text) {
   var id = String(feedbackId || "");
   var s = String(text == null ? "" : text);
-  // stage=source: what the iframe got from the textbox. stage=sink:
-  // what was passed to the invoke. Identical lengths confirm no
-  // client-side mangling; a delta points at iframe-side regression.
-  try {
-    window.logToHost({
-      kind: "iframe-trace",
-      subkind: "feedback-draft-write",
-      stage: "source",
-      feedback_id: id,
-      source_bytes: s.length,
-      at: new Date().toISOString(),
-    });
-  } catch (e) {}
+  // What the iframe got from the textbox; the host traces what it wrote.
+  window.__bramIframeTrace("feedback-draft-write", {
+    stage: "source",
+    feedback_id: id,
+    source_bytes: s.length,
+  });
   var invoke = getTauriInvoke();
   if (!invoke) return Promise.resolve(false);
-  try {
-    invoke("log_from_right_pane", {
-      payload: {
-        kind: "iframe-trace",
-        subkind: "feedback-draft-write",
-        stage: "sink",
-        feedback_id: id,
-        sink_bytes: s.length,
-        at: new Date().toISOString(),
-      },
-    }).catch(function () {});
-  } catch (e) {}
   return invoke("queue_feedback_draft", { payload: { feedback_id: id, text: s } })
     .then(function () {
       return true;
     })
     .catch(function (e) {
       console.error("queueFeedbackDraft invoke", e);
-      try {
-        window.logToHost({
-          kind: "iframe-trace",
-          subkind: "feedback-draft-write-failed",
-          feedback_id: id,
-          error: String((e && e.message) || e),
-          at: new Date().toISOString(),
-        });
-      } catch (le) {}
+      window.__bramIframeTrace("feedback-draft-write-failed", {
+        feedback_id: id,
+        error: String((e && e.message) || e),
+      });
       return false;
     });
 };
@@ -699,15 +648,7 @@ window.__bramRunSkill = function (name, argsRaw) {
   if (!name) return;
   var args = String(argsRaw || "").trim();
   var cmd = args ? "/" + name + " " + args : "/" + name;
-  try {
-    window.logToHost({
-      kind: "iframe-trace",
-      subkind: "skill-invoke",
-      name: name,
-      args_len: args.length,
-      at: new Date().toISOString(),
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("skill-invoke", { name: name, args_len: args.length });
   window.toTurn(cmd);
 };
 
@@ -718,17 +659,8 @@ window.toShell = function (text) {
   // "helper invoked but queue / drain lost" (trace line present but
   // no [pty-intent] op=enqueue follows). kind: "iframe-trace" routes
   // through log_from_right_pane's iframe-trace branch into the
-  // [iframe] category of resources/bram-traces/bram-trace.log.
-  try {
-    window.logToHost({
-      kind: "iframe-trace",
-      subkind: "to-shell",
-      stage: "source",
-      textLength: s.length,
-      textPreview: s.slice(0, 80),
-      at: new Date().toISOString(),
-    });
-  } catch (e) {}
+  // [iframe] category of bram-traces/bram-trace.log.
+  window.__bramIframeTrace("to-shell", { stage: "source", textLength: s.length, textPreview: s.slice(0, 80) });
   var invoke = getTauriInvoke();
   if (!invoke) {
     // issue-343: affirmative evidence at the link that died. In the target
@@ -739,28 +671,12 @@ window.toShell = function (text) {
   }
   invoke("queue_pty_intent", { payload: { kind: "toShell", data: s } }).catch(function (e) {
     console.error("toShell queue_pty_intent", e);
-    try {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "to-shell-invoke-failed",
-        error: String((e && e.message) || e),
-        at: new Date().toISOString(),
-      });
-    } catch (le) {}
+    window.__bramIframeTrace("to-shell-invoke-failed", { error: String((e && e.message) || e) });
   });
 };
 window.toTurn = function (text, questionSession) {
   var s = String(text);
-  try {
-    window.logToHost({
-      kind: "iframe-trace",
-      subkind: "to-turn",
-      stage: "source",
-      textLength: s.length,
-      textPreview: s.slice(0, 80),
-      at: new Date().toISOString(),
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("to-turn", { stage: "source", textLength: s.length, textPreview: s.slice(0, 80) });
   // kickoff-yields-to-queued-turn: remember that someone spoke to this
   // agent, so a fresh autostart's greeting kickoff stands down. The kickoff
   // itself doesn't count.
@@ -770,7 +686,6 @@ window.toTurn = function (text, questionSession) {
   // (docs/turn-transport-redesign.md step 6): the host collapses whitespace
   // only for small inline sends, while substantial/image-bearing sends ride
   // a filesystem envelope with full fidelity — multiline text survives.
-  var normalized = s;
   var invoke = getTauriInvoke();
   if (!invoke) {
     // issue-343: see toShell — the wedge's breadcrumb, silent where refusal
@@ -778,28 +693,11 @@ window.toTurn = function (text, questionSession) {
     window.__bramIframeTrace("host-helper", { op: "no-invoke", fn: "toTurn" });
     return;
   }
-  invoke("log_from_right_pane", {
-    payload: {
-      kind: "iframe-trace",
-      subkind: "to-turn",
-      stage: "sink",
-      textLength: normalized.length,
-      textPreview: normalized.slice(0, 80),
-      at: new Date().toISOString(),
-    },
-  }).catch(function () {});
-  var payload = { kind: "toTurn", data: normalized };
+  var payload = { kind: "toTurn", data: s };
   if (questionSession) payload.questionSession = questionSession;
   return invoke("queue_pty_intent", { payload: payload }).then(function () { return true; }).catch(function (e) {
     console.error("toTurn queue_pty_intent", e);
-    try {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "to-turn-invoke-failed",
-        error: String((e && e.message) || e),
-        at: new Date().toISOString(),
-      });
-    } catch (le) {}
+    window.__bramIframeTrace("to-turn-invoke-failed", { error: String((e && e.message) || e) });
   });
 };
 
@@ -810,14 +708,7 @@ window.recordWorklistActionAuthorization = function (payload) {
     .then(function () { return true; })
     .catch(function (e) {
       console.error("recordWorklistActionAuthorization invoke", e);
-      try {
-        window.logToHost({
-          kind: "iframe-trace",
-          subkind: "worklist-action-auth-failed",
-          error: String((e && e.message) || e),
-          at: new Date().toISOString(),
-        });
-      } catch (le) {}
+      window.__bramIframeTrace("worklist-action-auth-failed", { error: String((e && e.message) || e) });
       return false;
     });
 };
@@ -861,14 +752,7 @@ window.sendKeys = function (text) {
   }
   invoke("queue_pty_intent", { payload: { kind: "sendKeys", data: String(text) } }).catch(function (e) {
     console.error("sendKeys queue_pty_intent", e);
-    try {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "send-keys-invoke-failed",
-        error: String((e && e.message) || e),
-        at: new Date().toISOString(),
-      });
-    } catch (le) {}
+    window.__bramIframeTrace("send-keys-invoke-failed", { error: String((e && e.message) || e) });
   });
 };
 // Permission-menu answers are not generic PTY keystrokes. Carry the host's
@@ -968,15 +852,10 @@ window.__bramSendMenuAnswer = function (text, promptId) {
   }).catch(function (e) {
     window.__bramSentMenuAnswerIds.delete(id);
     console.error("menuAnswer queue_pty_intent", e);
-    try {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "menu-answer-invoke-failed",
-        promptId: id,
-        error: String((e && e.message) || e),
-        at: new Date().toISOString(),
-      });
-    } catch (le) {}
+    window.__bramIframeTrace("menu-answer-invoke-failed", {
+      promptId: id,
+      error: String((e && e.message) || e),
+    });
   });
 };
 window.__bramAgentSwitcherTrace = function (stage, fields) {
@@ -1527,7 +1406,7 @@ function __bramNoticeBridge(spec) {
     forCreate = null;
     if (!o || Date.now() - o.at > CREATE_TTL_MS) return null;
     if (String(provider || "").toLowerCase() !== o.toProvider) return null;
-    try { window.__bramIframeTrace("pair-offer", { op: "create", to: o.toProvider }); } catch (e) {}
+    window.__bramIframeTrace("pair-offer", { op: "create", to: o.toProvider });
     return o;
   };
   window.__bramClearPairOfferForCreate = function () { forCreate = null; };
@@ -1807,34 +1686,17 @@ function __bramReloadAgentSessionNow(provider, sessionId) {
   var id = String(sessionId || "");
   var invoke = getTauriInvoke();
   if (!invoke) return Promise.reject(new Error("Tauri IPC unavailable"));
-  try {
-    window.__bramIframeTrace("agent-reload", {
-      stage: "invoke",
-      provider: key,
-      session: id,
-      at: new Date().toISOString(),
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("agent-reload", { stage: "invoke", provider: key, session: id });
   return window.__bramWithAgentCommandTimeout(invoke("reload_agent_session", { provider: key, session: id }), "agent reload").then(function () {
-    try {
-      window.__bramIframeTrace("agent-reload", {
-        stage: "sent",
-        provider: key,
-        session: id,
-        at: new Date().toISOString(),
-      });
-    } catch (e) {}
+    window.__bramIframeTrace("agent-reload", { stage: "sent", provider: key, session: id });
     return key;
   }).catch(function (e) {
-    try {
-      window.__bramIframeTrace("agent-reload", {
-        stage: "error",
-        provider: key,
-        session: id,
-        error: String((e && e.message) || e),
-        at: new Date().toISOString(),
-      });
-    } catch (le) {}
+    window.__bramIframeTrace("agent-reload", {
+      stage: "error",
+      provider: key,
+      session: id,
+      error: String((e && e.message) || e),
+    });
     throw e;
   });
 };
@@ -2010,7 +1872,7 @@ window.__bramDecisionCandidatesTurn = function () {
   );
 };
 window.__bramRequestDecisionCandidates = function () {
-  try { window.__bramIframeTrace("new-session-client", { op: "decisions-requested" }); } catch (e) {}
+  window.__bramIframeTrace("new-session-client", { op: "decisions-requested" });
   if (typeof window.toTurn === "function") window.toTurn(window.__bramDecisionCandidatesTurn());
   return true;
 };
@@ -2085,20 +1947,20 @@ window.__bramRetryHeldKickoff = function () {
   var reason = Date.now() - held > 600000 ? "stale" : spoke > held ? "turn-sent" : "";
   if (reason) {
     try { window.sessionStorage.removeItem(key); } catch (e) {}
-    try { window.__bramIframeTrace("new-session-client", { op: "kickoff-dropped", reason: reason, attempts: __bramKickoffAttempts }); } catch (e) {}
+    window.__bramIframeTrace("new-session-client", { op: "kickoff-dropped", reason: reason, attempts: __bramKickoffAttempts });
     __bramKickoffAttempts = 0;
     return;
   }
   __bramKickoffAttempts += 1;
   var attemptAt = Date.now();
-  try { window.__bramIframeTrace("new-session-client", { op: "kickoff-retry", attempt: __bramKickoffAttempts }); } catch (e) {}
+  window.__bramIframeTrace("new-session-client", { op: "kickoff-retry", attempt: __bramKickoffAttempts });
   window.toTurn(window.__bramNewSessionKickoff);
   // A refusal comes back as send-restore within the drain's own tick, which
   // re-arms the timer above; two seconds without one means it went.
   setTimeout(function () {
     if (__bramKickoffRefusedAt > attemptAt) return;
     try { window.sessionStorage.removeItem(key); } catch (e) {}
-    try { window.__bramIframeTrace("new-session-client", { op: "kickoff-resent", attempts: __bramKickoffAttempts }); } catch (e) {}
+    window.__bramIframeTrace("new-session-client", { op: "kickoff-resent", attempts: __bramKickoffAttempts });
     __bramKickoffAttempts = 0;
   }, 2000);
 };
@@ -2122,10 +1984,10 @@ window.__bramKickoffAfterFreshAutostart = function (outcome) {
   // above, so a reload doesn't send the greeting either.
   var spoke = window.__bramTurnSentAt();
   if (spoke && spoke >= at - 120000) {
-    try { window.__bramIframeTrace("new-session-client", { op: "kickoff-skipped", reason: "turn-sent", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
+    window.__bramIframeTrace("new-session-client", { op: "kickoff-skipped", reason: "turn-sent", provider: String(o.provider || ""), cause: "fresh-autostart" });
     return;
   }
-  try { window.__bramIframeTrace("new-session-client", { op: "kickoff-queued", provider: String(o.provider || ""), cause: "fresh-autostart" }); } catch (e) {}
+  window.__bramIframeTrace("new-session-client", { op: "kickoff-queued", provider: String(o.provider || ""), cause: "fresh-autostart" });
   window.toTurn(window.__bramNewSessionKickoff);
 };
 window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, predecessor, decisions, offeredDecisions, cause) {
@@ -2203,14 +2065,7 @@ window.__bramCreateNewSessionClick = function (provider, name, toastApi, words, 
 window.__bramReloadAgentSessionClick = function (provider, sessionId, toastApi) {
   var key = window.__bramProviderKey(provider) || "claude";
   var id = String(sessionId || "");
-  try {
-    window.__bramIframeTrace("agent-reload", {
-      stage: "click",
-      provider: key,
-      session: id,
-      at: new Date().toISOString(),
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("agent-reload", { stage: "click", provider: key, session: id });
   // warn-before-ending-running-subagents: toast and navigate only once the
   // reload goes, not while the footer asks about running subagents.
   var onGo = function () {
@@ -2397,7 +2252,7 @@ window.__bramTraceSafeValue = function (value, depth) {
 // iframeTrace: the [iframe] category of the comms-path trace log
 // (issue #49). Forwards a structured record to the host's
 // `log_from_right_pane` Tauri command, which routes records whose
-// `kind` is `"iframe-trace"` into resources/bram-traces/bram-trace.log
+// `kind` is `"iframe-trace"` into bram-traces/bram-trace.log
 // when BRAM_TRACE=1 is set on the host. No-op when logToHost isn't
 // wired up. subkind is a token from the spec's maintained vocabulary
 // (click, inflight-set, inflight-clear, listener-fired, ...); fields
@@ -2609,7 +2464,7 @@ window.__bramSetProjectMark = function (base) {
 // settings-changed event (decision 2026-12-05-app-setup-defaults-inside-bram).
 window.__bramShowMyApp = function () {
   window.__bramSetProjectMark("bram.appShowSent");
-  try { window.__bramIframeTrace("offer-row", { op: "click", key: "appShow" }); } catch (e) {}
+  window.__bramIframeTrace("offer-row", { op: "click", key: "appShow" });
   return window
     .fetch("/__settings", {
       method: "POST",
@@ -2631,13 +2486,13 @@ window.__bramForgetStaleMarks = function (forgotAtMs) {
     window.sessionStorage.setItem(key, String(forgotAtMs));
   } catch (e) { return false; }
   var n = window.__bramForgetProjectMarks();
-  try { window.__bramIframeTrace("folder-mode", { op: "forget-marks", cause: "stale-record", count: n }); } catch (e) {}
+  window.__bramIframeTrace("folder-mode", { op: "forget-marks", cause: "stale-record", count: n });
   return true;
 };
 
 // message-box-on-draft-editor-pattern: the message box's unsent draft is
 // saved by the host, like the Queue. POST /__draft/save writes
-// resources/.bram-message-draft.json in this project, so it's per project by
+// .bram-message-draft.json in this project, so it's per project by
 // construction and survives relaunch (#271: unsent prose "must survive").
 // A sessionStorage copy (per window; survives a pane reload) gives the box
 // its text synchronously at mount. The host copy arrives async and fills an
@@ -2658,7 +2513,7 @@ var __bramDraftTyped = false;
 var __bramDraftHeldForHost = null;
 
 function __bramDraftTrace(subkind, fields) {
-  try { window.__bramIframeTrace && window.__bramIframeTrace(subkind, fields); } catch (e) {}
+  window.__bramIframeTrace(subkind, fields);
 }
 
 // next-move-offers-delegation: a person emptying the box (select-all, then
@@ -3140,7 +2995,7 @@ window.__bramComposerTakeDirectEnter = function () {
   // issue-506: say whether a note existed and how old it was when the
   // submit looked for it, so a stale note reads differently from none.
   if (at > 0) {
-    try { window.__bramIframeTrace("composer-direct-enter", { op: fresh ? "taken" : "stale", ageMs: ageMs }); } catch (e) {}
+    window.__bramIframeTrace("composer-direct-enter", { op: fresh ? "taken" : "stale", ageMs: ageMs });
   }
   return fresh;
 };
@@ -7495,8 +7350,7 @@ window.__bramSendFollowupTab = function (route) {
 window.__bramSendFollowupSend = function (text) {
   var s = window.__bramSendFollowup;
   var t = String(text || "");
-  var route = "";
-  try { route = String(location.hash || ""); } catch (e) {}
+  var route = String(location.hash || "");
   var vr = window.__bramVisibleRange || null;
   var m = /^\s*(approved|drop|iterate|skip-worklist|voice):/.exec(t);
   s.seq += 1;
@@ -7561,8 +7415,7 @@ window.__bramSendFollowupStatus = function (v) {
   var s = window.__bramSendFollowup;
   var working = !!(v && v.state === "working");
   if (s.wasWorking && !working) {
-    var route = "";
-    try { route = String(location.hash || ""); } catch (e) {}
+    var route = String(location.hash || "");
     window.__bramIframeTrace("send-followup", {
       op: "turn-end",
       sendId: s.last ? s.last.id : "",
@@ -8474,7 +8327,7 @@ window.__bramUnmarkOffer = function (key) {
     var k = window.__bramProjectScopedKey(o.mark);
     if (k) { try { window.localStorage.removeItem(k); } catch (e) {} }
   }
-  try { window.__bramIframeTrace("offer-row", { op: "refused", key: key }); } catch (e) {}
+  window.__bramIframeTrace("offer-row", { op: "refused", key: key });
 };
 // fresh-clone-asks-again: Show my app offers a repo's existing app (a root
 // index.html counts) on a first run: the greeting is up or the mode was
@@ -9223,14 +9076,12 @@ window.__bramPrepareWorklistMessageSubmission = function (opts) {
   window.__bramWorklistMessageSubmissionSeq = (window.__bramWorklistMessageSubmissionSeq || 0) + 1;
   var seq = window.__bramWorklistMessageSubmissionSeq;
   // Every submit attempt traces BEFORE any gating/empty checks, so a send that silently goes nowhere is visible in bram-trace (2026-07-03: "message 2 resent got eaten" left zero traces).
-  try {
-    window.__bramIframeTrace("message-agent-submit", {
-      stage: "attempt",
-      seq: seq,
-      chars: rawText.length,
-      skipWorklist: skipWorklist,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("message-agent-submit", {
+    stage: "attempt",
+    seq: seq,
+    chars: rawText.length,
+    skipWorklist: skipWorklist,
+  });
   if (skipWorklist && !rawText.trim()) return { submitted: false };
   var text = skipWorklist ? ("skip-worklist: " + rawText.trim()) : rawText;
   if (justDoIt) text += "\n\nJust do it and commit.";
@@ -9588,16 +9439,14 @@ window.__bramApplyAgentMenu = function (menu, source) {
 };
 
 window.__bramTraceAgentMenuRender = function (menu, surface) {
-  try {
-    window.__bramIframeTrace("agent-menu-render", {
-      surface: surface || "",
-      present: !!menu,
-      tool: (menu && menu.tool) || "",
-      options: (menu && menu.options && menu.options.length) || 0,
-      menuId: window.__bramMenuIdentity(menu),
-      transcriptMounted: !!window.__bramTranscriptMounted,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("agent-menu-render", {
+    surface: surface || "",
+    present: !!menu,
+    tool: (menu && menu.tool) || "",
+    options: (menu && menu.options && menu.options.length) || 0,
+    menuId: window.__bramMenuIdentity(menu),
+    transcriptMounted: !!window.__bramTranscriptMounted,
+  });
 };
 
 window.__bramSetAgentMenuFromEvent = function (e, surface) {
@@ -10203,35 +10052,21 @@ window.subscribeTalkSessionChange = function (key, fn) {
   // investigation (#tsc-drop): a sub/resub churn pattern would explain
   // some of the 175→83 delivery gap if the parent listen() were
   // racing the iframe's swap window.
-  try {
-    if (typeof window.logToHost === "function") {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "subscriber-changed",
-        at: new Date().toISOString(),
-        context: "talk-session-changed",
-        op: "subscribe",
-        key: key,
-        count: __talkSessionSubscribers.length,
-      });
-    }
-  } catch (e) {}
+  window.__bramIframeTrace("subscriber-changed", {
+    context: "talk-session-changed",
+    op: "subscribe",
+    key: key,
+    count: __talkSessionSubscribers.length,
+  });
   window[key] = function () {
     var idx = __talkSessionSubscribers.indexOf(fn);
     if (idx >= 0) __talkSessionSubscribers.splice(idx, 1);
-    try {
-      if (typeof window.logToHost === "function") {
-        window.logToHost({
-          kind: "iframe-trace",
-          subkind: "subscriber-changed",
-          at: new Date().toISOString(),
-          context: "talk-session-changed",
-          op: "unsubscribe",
-          key: key,
-          count: __talkSessionSubscribers.length,
-        });
-      }
-    } catch (e) {}
+    window.__bramIframeTrace("subscriber-changed", {
+      context: "talk-session-changed",
+      op: "unsubscribe",
+      key: key,
+      count: __talkSessionSubscribers.length,
+    });
     window[key] = null;
   };
   return window[key];
@@ -10297,18 +10132,11 @@ function __bramListenWithDedup(ev, eventName, callback) {
       }
     } catch (e) {}
     try { if (store) store[storeKey] = null; } catch (e) {}
-    try {
-      if (typeof window.logToHost === "function") {
-        window.logToHost({
-          kind: "iframe-trace",
-          subkind: "tauri-listener-dedup",
-          at: new Date().toISOString(),
-          event_name: eventName,
-          iframe_key: iframeKey,
-          stage: "drained-stale",
-        });
-      }
-    } catch (e) {}
+    window.__bramIframeTrace("tauri-listener-dedup", {
+      event_name: eventName,
+      iframe_key: iframeKey,
+      stage: "drained-stale",
+    });
   }
   var listenResult;
   try {
@@ -10336,20 +10164,13 @@ try {
       var payload = (event && event.payload) || {};
       var correlationId = payload.correlation_id || "";
       var atHostMs = (typeof payload.at_host_ms === "number") ? payload.at_host_ms : 0;
-      try {
-        if (typeof window.logToHost === "function") {
-          window.logToHost({
-            kind: "iframe-trace",
-            subkind: "event-received",
-            at: new Date().toISOString(),
-            context: "talk-session-changed",
-            correlation_id: correlationId,
-            subscribers: __talkSessionSubscribers.length,
-            at_host_ms: atHostMs,
-            delta_to_emit_ms: atHostMs ? (Date.now() - atHostMs) : -1,
-          });
-        }
-      } catch (e) {}
+      window.__bramIframeTrace("event-received", {
+        context: "talk-session-changed",
+        correlation_id: correlationId,
+        subscribers: __talkSessionSubscribers.length,
+        at_host_ms: atHostMs,
+        delta_to_emit_ms: atHostMs ? (Date.now() - atHostMs) : -1,
+      });
       var n = __talkSessionSubscribers.length;
       for (var i = 0; i < n; i++) {
         try { __talkSessionSubscribers[i](correlationId, atHostMs, payload); } catch (e) {}
@@ -10381,17 +10202,7 @@ function __ensureTauriEventListener(eventName) {
     var listenResult = __bramListenWithDedup(ev, eventName, function (e) {
       window.__bramLastTauriEventMs = Date.now(); // pane-alive sinceEventMs (#515)
       var subs = __tauriEventSubscribers[eventName] || [];
-      try {
-        if (typeof window.logToHost === "function") {
-          window.logToHost({
-            kind: "iframe-trace",
-            subkind: "event-received",
-            at: new Date().toISOString(),
-            event_name: eventName,
-            subscribers: subs.length,
-          });
-        }
-      } catch (err) {}
+      window.__bramIframeTrace("event-received", { event_name: eventName, subscribers: subs.length });
       for (var i = 0; i < subs.length; i++) {
         var subStart = (typeof performance !== "undefined" && performance.now)
           ? performance.now()
@@ -10402,10 +10213,7 @@ function __ensureTauriEventListener(eventName) {
             var subEnd = (typeof performance !== "undefined" && performance.now)
               ? performance.now()
               : Date.now();
-            window.logToHost({
-              kind: "iframe-trace",
-              subkind: "subscriber-fired",
-              at: new Date().toISOString(),
+            window.__bramIframeTrace("subscriber-fired", {
               event_name: eventName,
               subscriber_index: i,
               elapsed_ms: Math.round(subEnd - subStart),
@@ -10946,17 +10754,6 @@ window.bramSubscribeEnhanceStatusTick = __bramPushSource("[bramSubscribeEnhanceS
   });
 });
 
-// Voice transcript scratch setter — invoked from xs arrow bodies that
-// can't write `window.foo = x` as an LValue (XMLUI's expression engine
-// rejects member-expression LValues with "Left value variable not
-// found in scope" — see bram-trace 2026-06-17 00:43:03). Plain JS, no
-// xs evaluator involvement.
-// Plain-JS append helper. xs `function foo()` declarations do NOT
-// reliably hoist onto window from the iframe's runtime context — see
-// 2026-06-17 voice debugging where window.appendVoiceTranscript and
-// window.bumpWorklistVoiceSeq calls returned without entering the
-// function body. Defining the append helper directly on window
-// guarantees the call lands.
 // Dictating over a selection (voice-replaces-selection). The mic click can
 // move focus off the textarea, so a document-level listener remembers the
 // last textarea that had a non-empty selection; voiceStart captures from
@@ -11047,7 +10844,7 @@ window.__bramVoiceCaptureSelection = function (target) {
     return d;
   };
   var skip = function (reason) {
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", Object.assign({ stage: "selection-skipped", target: target, reason: reason }, diag())); } catch (e) {}
+    window.__bramIframeTrace("voice-trace", Object.assign({ stage: "selection-skipped", target: target, reason: reason }, diag()));
     return null;
   };
   try {
@@ -11091,7 +10888,7 @@ window.__bramVoiceCaptureSelection = function (target) {
     var base = String(el.value || "");
     if (start === end && start >= base.length) return skip("at-end");
     var sel = { el: el, start: start, end: end, base: base };
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "selection-captured", target: target, kind: start === end ? "caret" : "range", start: start, end: end, len: end - start, via: via }); } catch (e) {}
+    window.__bramIframeTrace("voice-trace", { stage: "selection-captured", target: target, kind: start === end ? "caret" : "range", start: start, end: end, len: end - start, via: via });
     return sel;
   } catch (e) { return skip("error"); }
 };
@@ -11129,15 +10926,14 @@ window.__bramVoiceReplaceSpan = function (sel, cleaned) {
   return { text: before + sp1 + cleaned + sp2 + after, caret: before.length + sp1.length + cleaned.length };
 };
 window.__bramAppendVoiceToBox = function (component, transcript) {
-  try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-enter", tLen: (transcript || "").length, hasComponent: !!component }); } catch (e) {}
   if (!component || !transcript) {
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-early-return", reason: !component ? "no-component" : "no-transcript" }); } catch (e) {}
+    window.__bramIframeTrace("voice-trace", { stage: "windowAppend-early-return", reason: !component ? "no-component" : "no-transcript" });
     return false;
   }
   var current = String(component.value || "");
   var cleaned = transcript.replace(/\r?\n/g, " ").replace(/[ \t]+/g, " ").trim();
   if (!cleaned) {
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-cleaned-empty" }); } catch (e) {}
+    window.__bramIframeTrace("voice-trace", { stage: "windowAppend-cleaned-empty" });
     return false;
   }
   var spacer = current && !/\s$/.test(current) ? " " : "";
@@ -11150,12 +10946,10 @@ window.__bramAppendVoiceToBox = function (component, transcript) {
     next = rep.text;
     caretAt = rep.caret;
   }
-  try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-calling-setValue", currentLen: current.length, nextLen: next.length }); } catch (e) {}
   try {
     component.setValue(next);
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-after-setValue" }); } catch (e) {}
   } catch (e) {
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "windowAppend-setValue-threw", error: String(e && e.message) }); } catch (e2) {}
+    window.__bramIframeTrace("voice-trace", { stage: "windowAppend-setValue-threw", error: String(e && e.message) });
     return false;
   }
   try {
@@ -11166,12 +10960,11 @@ window.__bramAppendVoiceToBox = function (component, transcript) {
 };
 
 window.__bramSetLatestVoiceState = function (t, meta) {
-  try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "setLatest-enter", tLen: (t || "").length }); } catch (e) {}
   try {
     window.dispatchEvent(new CustomEvent("bram:voice-arrival", {
       detail: { transcript: t || "", meta: meta || null, at: Date.now() },
     }));
-    try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "setLatest-dispatched" }); } catch (e) {}
+    window.__bramIframeTrace("voice-trace", { stage: "setLatest-dispatched" });
   } catch (e) {
     console.error("[bram] voice-arrival dispatch failed:", e);
   }
@@ -11190,7 +10983,7 @@ window.addEventListener("message", function (ev) {
 });
 
 // External-driven voice-arrival bridge. xs-side writes to module vars
-// (worklistVoiceSeq) don't propagate through XMLUI's
+// don't propagate through XMLUI's
 // reactive system when triggered from arrow-body callbacks (see
 // 2026-06-17 voice debugging). This External listens to a window-side
 // CustomEvent that __bramSetLatestVoiceState dispatches, giving the
@@ -11208,17 +11001,16 @@ window.bramSubscribeVoiceArrival = (function () {
     };
     window.addEventListener("bram:voice-arrival", function (evt) {
       currentEvent = (evt && evt.detail) || null;
-      try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "external-event-received", tLen: ((currentEvent && currentEvent.transcript) || "").length, subscribers: subscribers.size }); } catch (e) {}
       notify();
       currentEvent = null;
     });
     factory = function (emit) {
       var fire = function () {
-        try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "external-fire", hasEvent: !!currentEvent }); } catch (e) {}
+        window.__bramIframeTrace("voice-trace", { stage: "external-fire", hasEvent: !!currentEvent });
         emit(currentEvent);
       };
       subscribers.add(fire);
-      try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "external-subscribed", totalSubscribers: subscribers.size }); } catch (e) {}
+      window.__bramIframeTrace("voice-trace", { stage: "external-subscribed", totalSubscribers: subscribers.size });
       emit(null);
       return function () { subscribers.delete(fire); };
     };
@@ -11321,7 +11113,7 @@ function __bramVoiceNewRec(requestId, target) {
     get: function () { return rec.get(); },
     set: function (text) { rec.set(text); },
     trace: function (stage, info) {
-      try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", Object.assign({ stage: stage, target: target }, info)); } catch (e) {}
+      window.__bramIframeTrace("voice-trace", Object.assign({ stage: stage, target: target }, info));
     },
     // Tell main.js where the edit is, so a pause repair never folds later
     // windows into a part the field no longer reads.
@@ -11369,7 +11161,7 @@ window.__bramVoiceRepairWait = function (target, resend) {
     clearTimeout(timer);
     setTimeout(function () {
       __bramVoiceRepairWaiting = false;
-      try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "send-repair-wait", target: target, reason: reason, waitedMs: Date.now() - t0 }); } catch (e) {}
+      window.__bramIframeTrace("voice-trace", { stage: "send-repair-wait", target: target, reason: reason, waitedMs: Date.now() - t0 });
       __bramVoiceRepairResending = true;
       try { resend(); } catch (e) {
         console.error("[bram] send after repair wait failed:", e);
@@ -11393,7 +11185,7 @@ window.__bramVoiceStopOnSend = function (target) {
     rec = __bramVoiceNewRec(window._voiceSession, target);
   }
   rec.field.markStopped();
-  try { window.__bramIframeTrace && window.__bramIframeTrace("voice-trace", { stage: "live-send-stop", target: target }); } catch (e) {}
+  window.__bramIframeTrace("voice-trace", { stage: "live-send-stop", target: target });
   window.voiceStop(function (t, meta) {
     window.__bramSetLatestVoiceState(t, Object.assign({}, meta || {}, { target: target }));
   });
@@ -11593,9 +11385,7 @@ window.bramSubscribeVoiceSetup = __bramPushSource("[bram] voice-setup", null, fu
 });
 
 function __bramVoiceSetupTrace(stage, info) {
-  try {
-    window.__bramIframeTrace && window.__bramIframeTrace("voice-setup", Object.assign({ stage: stage }, info || {}));
-  } catch (e) {}
+  window.__bramIframeTrace("voice-setup", Object.assign({ stage: stage }, info || {}));
 }
 
 // "Not now" on the ffmpeg-only notice is focus, not a decision: it lasts
@@ -12086,13 +11876,11 @@ window.__bramMeasureTurnsRender = function (count) {
   var raf = window.requestAnimationFrame || function (f) { return setTimeout(f, 16); };
   raf(function () {
     raf(function () {
-      try {
-        window.__bramIframeTrace("search-render", {
-          op: "turns",
-          turns: count,
-          ms: Math.round(now() - t0),
-        });
-      } catch (e) {}
+      window.__bramIframeTrace("search-render", {
+        op: "turns",
+        turns: count,
+        ms: Math.round(now() - t0),
+      });
     });
   });
 };
@@ -12140,31 +11928,27 @@ window.__bramOpenLocalLinkPreview = function (request) {
     renderMode: "loading",
     at: Date.now(),
   });
-  try {
-    window.__bramIframeTrace("local-link-preview", {
-      stage: "fetch",
-      href: request.href || "",
-      path: request.path || "",
-      line: request.line || null,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("local-link-preview", {
+    stage: "fetch",
+    href: request.href || "",
+    path: request.path || "",
+    line: request.line || null,
+  });
   window.fetch("/__local-file-preview?" + qs, { cache: "no-store" })
     .then(function (r) { return r.json(); })
     .then(function (payload) {
       payload = payload || {};
       payload.href = request.href || request.path;
       payload.at = Date.now();
-      try {
-        window.__bramIframeTrace("local-link-preview", {
-          stage: "response",
-          ok: !!payload.ok,
-          href: request.href || "",
-          path: payload.path || request.path || "",
-          displayPath: payload.displayPath || "",
-          renderMode: payload.renderMode || "",
-          error: payload.error || "",
-        });
-      } catch (e) {}
+      window.__bramIframeTrace("local-link-preview", {
+        stage: "response",
+        ok: !!payload.ok,
+        href: request.href || "",
+        path: payload.path || request.path || "",
+        displayPath: payload.displayPath || "",
+        renderMode: payload.renderMode || "",
+        error: payload.error || "",
+      });
       // A range request (Tasks' View on a saved row) shows only those lines.
       if (request.line && request.endLine && payload.ok && typeof payload.content === "string") {
         var all = payload.content.split("\n");
@@ -12177,14 +11961,12 @@ window.__bramOpenLocalLinkPreview = function (request) {
       window.__bramSetLocalLinkPreview(payload);
     })
     .catch(function (e) {
-      try {
-        window.__bramIframeTrace("local-link-preview", {
-          stage: "fetch-error",
-          href: request.href || "",
-          path: request.path || "",
-          error: String(e && e.message || e),
-        });
-      } catch (traceErr) {}
+      window.__bramIframeTrace("local-link-preview", {
+        stage: "fetch-error",
+        href: request.href || "",
+        path: request.path || "",
+        error: String(e && e.message || e),
+      });
       window.__bramShowLinkPreviewError(request.href || request.path, String(e && e.message || e));
     });
 };
@@ -12222,18 +12004,11 @@ window.bramSubscribeTauriEvent = (function () {
         // `subscribers` counts Tauri-listener registrations (one per cache
         // key), not the PushSources behind it. push_subscribers is how many
         // mounted PushSources this event actually reaches.
-        try {
-          if (typeof window.logToHost === "function") {
-            window.logToHost({
-              kind: "iframe-trace",
-              subkind: "push-fanout",
-              at: new Date().toISOString(),
-              event_name: eventName,
-              tick: tick,
-              push_subscribers: subscribers.size,
-            });
-          }
-        } catch (err) {}
+        window.__bramIframeTrace("push-fanout", {
+          event_name: eventName,
+          tick: tick,
+          push_subscribers: subscribers.size,
+        });
         subscribers.forEach(function (fn) {
           try { fn(snapshot); } catch (err) {
             console.error("[bramSubscribeTauriEvent] subscriber threw:", err);
@@ -12293,10 +12068,7 @@ window.__bramRefetchOnLiveEvent = function (eventValue) {
   // no host serve = refetch() didn't reach the host.
   try {
     if (typeof window.logToHost === "function" && eventValue) {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "live-refetch",
-        at: new Date().toISOString(),
+      window.__bramIframeTrace("live-refetch", {
         event_name: eventValue.name || "",
         tick: eventValue.tick || 0,
         replayed: !!eventValue.replayed,
@@ -12755,8 +12527,7 @@ window.__bramBroadcastProjectedTurns = function (payload, reason) {
   // that motivated this: ~195ms settles on #/worklist, a page that
   // renders no transcript rows (Workspace subscribes to the projection).
   try {
-    var __bcastRoute = "";
-    try { __bcastRoute = String(location.hash || ""); } catch (eR) { /* ignore */ }
+    var __bcastRoute = String(location.hash || "");
     var __bcastTurns = (payload && payload.turns && payload.turns.length) || 0;
     var __bcastReason = reason || "unknown";
     window.__bramIframeTrace("projection-broadcast", {
@@ -12770,15 +12541,13 @@ window.__bramBroadcastProjectedTurns = function (payload, reason) {
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
         __busyClose();
-        try {
-          window.__bramIframeTrace("projection-broadcast", {
-            stage: "settle",
-            reason: __bcastReason,
-            route: __bcastRoute,
-            turns: __bcastTurns,
-            settleMs: Date.now() - __bcastSettleT0,
-          });
-        } catch (eS) { /* ignore */ }
+        window.__bramIframeTrace("projection-broadcast", {
+          stage: "settle",
+          reason: __bcastReason,
+          route: __bcastRoute,
+          turns: __bcastTurns,
+          settleMs: Date.now() - __bcastSettleT0,
+        });
       });
     });
   } catch (eB) { __busyClose(); }
@@ -13215,9 +12984,8 @@ function __bramVisibleToolIds() {
 function __bramPumpDescribeQueue() {
   // eager-describe-scan-instrumentation: bracket the visibility work.
   // On non-Transcript pages the visible-range signal is absent and
-  // __bramVisibleToolIds falls back to a [data-index] DOM scrape — a
-  // layout query that also rides the 1.5s drain interval. `via` names
-  // which path ran; emitted only when the queue had work, so
+  // __bramVisibleToolIds falls back to a [data-index] DOM scrape. `via`
+  // names which path ran; emitted only when the queue had work, so
   // steady-state noise is zero.
   var __pumpT0 = Date.now();
   var __pumpVia = "";
@@ -13238,19 +13006,15 @@ function __bramPumpDescribeQueue() {
     }
   } catch (e) {}
   if (__pumpVia) {
-    try {
-      var __pumpRoute = "";
-      try { __pumpRoute = String(location.hash || ""); } catch (eR) { /* ignore */ }
-      window.__bramIframeTrace("describe-scan", {
-        op: "pump",
-        ms: Date.now() - __pumpT0,
-        via: __pumpVia,
-        visible: __pumpVisible,
-        queue: __bramDescribeQueue.length,
-        subQueue: __bramSubagentDescribeQueue.length,
-        route: __pumpRoute,
-      });
-    } catch (eT) { /* ignore */ }
+    window.__bramIframeTrace("describe-scan", {
+      op: "pump",
+      ms: Date.now() - __pumpT0,
+      via: __pumpVia,
+      visible: __pumpVisible,
+      queue: __bramDescribeQueue.length,
+      subQueue: __bramSubagentDescribeQueue.length,
+      route: String(location.hash || ""),
+    });
   }
   while (__bramDescribeInFlight < __BRAM_DESCRIBE_CONCURRENCY &&
          (__bramDescribeQueue.length || __bramSubagentDescribeQueue.length)) {
@@ -13265,13 +13029,6 @@ function __bramPumpDescribeQueue() {
     });
   }
 }
-setInterval(function () {
-  if ((__bramDescribeQueue.length || __bramSubagentDescribeQueue.length) &&
-      !window.__bramDescribeUnavailable) {
-    __bramPumpDescribeQueue();
-  }
-}, 1500);
-
 // Return describable rows that appeared after this stream's historical
 // frontier. Main projections can initially be a latest=N suffix; until a
 // windowStart=0 payload arrives, every newly revealed id is still baseline.
@@ -13348,8 +13105,7 @@ function __bramEagerDescribe(payload) {
       __bramDescribeQueue = __bramDescribeQueue.concat(collected.queue);
     }
     try {
-      var __scanRoute = "";
-      try { __scanRoute = String(location.hash || ""); } catch (eR) { /* ignore */ }
+      var __scanRoute = String(location.hash || "");
       window.__bramIframeTrace("describe-scan", {
         op: "scan",
         ms: Date.now() - __scanT0,
@@ -13389,17 +13145,15 @@ window.__bramEagerDescribeSubagent = function (payload, refetch) {
     for (var q = 0; q < collected.queue.length; q++) {
       __bramSubagentDescribeIds[collected.queue[q].id] = true;
     }
-    try {
-      window.__bramIframeTrace("describe-scan", {
-        op: "scan-subagent",
-        agentId: String(payload.agentId || ""),
-        ms: Date.now() - __subScanT0,
-        turns: turns.length,
-        entries: collected.entries,
-        queued: collected.queue.length,
-        baseline: collected.baseline ? 1 : 0,
-      });
-    } catch (eT) { /* ignore */ }
+    window.__bramIframeTrace("describe-scan", {
+      op: "scan-subagent",
+      agentId: String(payload.agentId || ""),
+      ms: Date.now() - __subScanT0,
+      turns: turns.length,
+      entries: collected.entries,
+      queued: collected.queue.length,
+      baseline: collected.baseline ? 1 : 0,
+    });
     __bramPumpDescribeQueue();
   } catch (err) {}
 };
@@ -13451,15 +13205,8 @@ window.__bramPatchProjectedToolDescription = function (toolId, description) {
   if (!__describeFlushArmed) {
     __describeFlushArmed = true;
     // Adaptive window (describe-backfill-pacing): 2s during backfill,
-    // 400ms otherwise — the guarded call tolerates load order (the
-    // window fn is defined later in this file; by first patch it exists).
-    var win = 400;
-    try {
-      if (typeof window.__bramDescribeFlushWindowMs === "function") {
-        win = window.__bramDescribeFlushWindowMs();
-      }
-    } catch (e) { /* ignore */ }
-    setTimeout(function () { window.__bramFlushDescribePatches(); }, win);
+    // 400ms otherwise.
+    setTimeout(function () { window.__bramFlushDescribePatches(); }, window.__bramDescribeFlushWindowMs());
   }
   return true;
 };
@@ -13482,12 +13229,10 @@ window.__bramFlushDescribePatches = function () {
       }
     }
     if (subMatched && typeof __bramSubagentDescribeRefetch === "function") {
-      try {
-        window.__bramIframeTrace("describe-patch", {
-          stage: "subagent-refetch",
-          patches: subMatched,
-        });
-      } catch (subTraceErr) { /* ignore */ }
+      window.__bramIframeTrace("describe-patch", {
+        stage: "subagent-refetch",
+        patches: subMatched,
+      });
       __bramSubagentDescribeRefetch();
     }
   } catch (subErr) { /* ignore */ }
@@ -13520,30 +13265,26 @@ window.__bramFlushDescribePatches = function () {
   // logToHost -> invoke so the host records the attempt even if the iframe
   // freezes inside the broadcast; a begin with no end names the culprit.
   // The bracket now measures the real unit of work: one flush of N patches.
-  try {
-    window.__bramIframeTrace("describe-patch", {
-      stage: "begin",
-      patches: applied,
-      queued: ids.length,
-      provider: prev.provider || "",
-      turns: turns.length,
-    });
-  } catch (traceErr) { /* ignore */ }
+  window.__bramIframeTrace("describe-patch", {
+    stage: "begin",
+    patches: applied,
+    queued: ids.length,
+    provider: prev.provider || "",
+    turns: turns.length,
+  });
   var __describePatchT0 = Date.now();
   window.__bramBroadcastProjectedTurns({
     sid: prev.sid,
     provider: prev.provider,
     turns: newTurns,
   }, "describe-flush");
-  try {
-    window.__bramIframeTrace("describe-patch", {
-      stage: "end",
-      patches: applied,
-      provider: prev.provider || "",
-      turns: turns.length,
-      ms: Date.now() - __describePatchT0,
-    });
-  } catch (traceErr2) { /* ignore */ }
+  window.__bramIframeTrace("describe-patch", {
+    stage: "end",
+    patches: applied,
+    provider: prev.provider || "",
+    turns: turns.length,
+    ms: Date.now() - __describePatchT0,
+  });
   // describe-backfill-observability: the sync end above shows ms:0-1 —
   // the real cost lands in the subscriber fan-out + React re-render after
   // the broadcast. Measure to the second next paint (menu-paint /
@@ -13553,14 +13294,12 @@ window.__bramFlushDescribePatches = function () {
     var __describeSettleT0 = Date.now();
     requestAnimationFrame(function () {
       requestAnimationFrame(function () {
-        try {
-          window.__bramIframeTrace("describe-patch", {
-            stage: "settle",
-            patches: applied,
-            settleMs: Date.now() - __describeSettleT0,
-            sinceBeginMs: Date.now() - __describePatchT0,
-          });
-        } catch (e) { /* ignore */ }
+        window.__bramIframeTrace("describe-patch", {
+          stage: "settle",
+          patches: applied,
+          settleMs: Date.now() - __describeSettleT0,
+          sinceBeginMs: Date.now() - __describePatchT0,
+        });
       });
     });
   } catch (settleErr) { /* ignore */ }
@@ -13615,10 +13354,7 @@ window.__bramRefetchProjectedTurns = function (reason, forceFull) {
         __projectedTurnsLastCostMs = Date.now() - startedMs;
         try {
           if (window.logToHost && !window.__bramMenuPending) {
-            window.logToHost({
-              kind: "iframe-trace",
-              subkind: "projected-turns",
-              at: new Date().toISOString(),
+            window.__bramIframeTrace("projected-turns", {
               reason: reason || "",
               windowed: windowed ? 1 : 0,
               sid: (next && next.sid) || "",
@@ -13650,11 +13386,9 @@ window.bramSubscribeProjectedTurns = (function () {
         try { fn(); } catch (e) { console.error("[bramSubscribeProjectedTurns] subscriber threw:", e); }
         var __subMs = Date.now() - __subT0;
         if (__subMs >= 50) {
-          try {
-            window.__bramIframeTrace("projection-subscriber", {
-              idx: idx, ms: __subMs, total: subscribers.size,
-            });
-          } catch (eT) { /* ignore */ }
+          window.__bramIframeTrace("projection-subscriber", {
+            idx: idx, ms: __subMs, total: subscribers.size,
+          });
         }
         idx++;
       });
@@ -14114,8 +13848,7 @@ window.bramSubscribeTranscriptUnseen = (function () {
     // errors — leaves the flag true from another tab, silently
     // swallowing arrivals), and reads the synchronous follow truth
     // instead of the stale-able visibleRange snapshot.
-    var onTranscript = false;
-    try { onTranscript = String(location.hash || "").indexOf("/transcript") >= 0; } catch (e) { /* ignore */ }
+    var onTranscript = String(location.hash || "").indexOf("/transcript") >= 0;
     var atBottomLive = onTranscript && window.__bramTranscriptMounted &&
       window.__bramFollowAtBottom !== false;
     if (atBottomLive) base = lastTotal;
@@ -14129,8 +13862,7 @@ window.bramSubscribeTranscriptUnseen = (function () {
     base = lastTotal;
     var had = window.__bramUnseenCount;
     if (had > 0) {
-      var route = "";
-      try { route = String(location.hash || ""); } catch (e) { /* ignore */ }
+      var route = String(location.hash || "");
       if (cause === "unseen-jump" && window.__bramUnseenJumpRoute) {
         route = window.__bramUnseenJumpRoute;
         window.__bramUnseenJumpRoute = "";
@@ -14170,8 +13902,7 @@ window.bramSubscribeTranscriptFindClear = (function () {
   };
 
   window.__bramClearTranscriptFind = function (cause) {
-    var route = "";
-    try { route = String(location.hash || ""); } catch (e) { /* ignore */ }
+    var route = String(location.hash || "");
     var live = route.indexOf("/transcript") >= 0 &&
       window.__bramTranscriptMounted && subscribers.size > 0;
     if (!live) {
@@ -14217,8 +13948,7 @@ window.bramSubscribeTranscriptFindClear = (function () {
 // navigate('/transcript'); same-route navigation is a no-op.
 window.__bramUnseenJump = function () {
   if (window.__bramSendFollowup) window.__bramSendFollowup.chipAt = Date.now();
-  var onTranscript = false;
-  try { onTranscript = String(location.hash || "").indexOf("/transcript") >= 0; } catch (e) { /* ignore */ }
+  var onTranscript = String(location.hash || "").indexOf("/transcript") >= 0;
   window.__bramClearTranscriptFind("unseen-jump");
   if (onTranscript && window.__bramTranscriptMounted) {
     window.__bramTranscriptScroll("bottom");
@@ -14240,8 +13970,7 @@ window.__bramUnseenJump = function () {
 // the tagged list's scroller directly.
 window.__bramChipJumpPending = 0;
 window.__bramUnseenChipClick = function () {
-  var route = "";
-  try { route = String(location.hash || ""); } catch (e) { /* ignore */ }
+  var route = String(location.hash || "");
   var onTranscript = route.indexOf("/transcript") >= 0;
   var mounted = !!window.__bramTranscriptMounted;
   window.__bramIframeTrace("follow-state", {
@@ -14433,14 +14162,12 @@ window.__bramFollowReadingAtMs = 0;
 window.__bramFollowRepinOk = function (varAtBottom, agentId) {
   var truth = window.__bramFollowAtBottom !== false;
   if (!truth && varAtBottom) {
-    try {
-      window.__bramIframeTrace("follow-state", {
-        op: "repin-blocked", varAtBottom: !!varAtBottom,
-        sinceReadingMs: window.__bramFollowReadingAtMs
-          ? (Date.now() - window.__bramFollowReadingAtMs) : -1,
-        agentId: agentId || "main",
-      });
-    } catch (e) { /* ignore */ }
+    window.__bramIframeTrace("follow-state", {
+      op: "repin-blocked", varAtBottom: !!varAtBottom,
+      sinceReadingMs: window.__bramFollowReadingAtMs
+        ? (Date.now() - window.__bramFollowReadingAtMs) : -1,
+      agentId: agentId || "main",
+    });
   }
   return truth;
 };
@@ -14541,8 +14268,7 @@ window.__bramFollowTransition = function (to, cause, agentId) {
     if (!to) window.__bramFollowReadingAtMs = Date.now();
     if (c.indexOf("user-scroll") !== 0) window.__bramFollowEchoOpen(c);
     if (to && window.__bramUnseenMarkSeen) window.__bramUnseenMarkSeen(c);
-    var route = "";
-    try { route = String(location.hash || ""); } catch (e2) { /* ignore */ }
+    var route = String(location.hash || "");
     window.__bramIframeTrace("follow-state", {
       op: "transition", to: !!to, cause: c, route: route,
       agentId: agentId || "main",
@@ -14896,8 +14622,7 @@ window.__bramFollowVerify = function (cause, agentId, total) {
               winH = window.innerHeight || -1;
             } catch (e6) { /* ignore */ }
           }
-          var route = "";
-          try { route = String(location.hash || ""); } catch (e4) { /* ignore */ }
+          var route = String(location.hash || "");
 
           window.__bramIframeTrace("follow-state", {
             op: landed ? "verify" : "violation",
@@ -14934,7 +14659,7 @@ window.__bramFollowVerify = function (cause, agentId, total) {
 // the existing xmlui-probe subkind (vocabulary unchanged). Arm from
 // devtools with: window.__xmluiEvalTraceUntil = performance.now() + 3000
 window.__xmluiEvalTraceSink = function (op, d) {
-  try { window.__bramIframeTrace("xmlui-probe", { op: op, d: d }); } catch (e) { /* ignore */ }
+  window.__bramIframeTrace("xmlui-probe", { op: op, d: d });
 };
 
 window.__bramRegisterTranscriptScroll = function (goTop, goBottom, youStep) {
@@ -14955,12 +14680,10 @@ window.__bramTranscriptScroll = function (dir) {
 // everything else runs here, and the enter line times the mount against the
 // render (tau-hub 2026-10-08: onMount ran ~18 s after the Transcript drew).
 window.__bramTranscriptOnMount = function (goTop, goBottom, youStep) {
-  try {
-    window.__bramIframeTrace("follow-state", {
-      op: "transcript-onmount-enter",
-      pendingChipMs: window.__bramChipJumpPending ? Date.now() - window.__bramChipJumpPending : -1,
-    });
-  } catch (e) { /* ignore */ }
+  window.__bramIframeTrace("follow-state", {
+    op: "transcript-onmount-enter",
+    pendingChipMs: window.__bramChipJumpPending ? Date.now() - window.__bramChipJumpPending : -1,
+  });
   window.__bramChipJumpPending = 0;
   window.__bramRegisterTranscriptScroll(goTop, goBottom, youStep);
   window.__bramTranscriptMount();
@@ -15223,7 +14946,7 @@ window.__bramSupabaseSqlJson = function (text) {
 };
 
 // transcript-wrap-freeform-feedback: a Read of an iterate feedback draft
-// (resources/feedback-drafts/<ref>.md) is our own freeform prose — no
+// (feedback-drafts/<ref>.md) is our own freeform prose — no
 // alignment to preserve, so it renders wrapped instead of as a scrolling
 // code block. Substring match covers absolute and repo-relative hints.
 window.__bramIsFeedbackDraftRead = function (toolName, hint) {
@@ -16661,22 +16384,18 @@ window.__bramDiffRevealPlan = function (listRef, plan, visibleRange) {
   var start = range && Number(range.startIndex);
   var end = range && Number(range.endIndex);
   var mounted = r >= 0 && start >= 0 && end >= start && r >= start && r <= end;
-  try {
-    window.logToHost && window.logToHost({
-      kind: "iframe-trace",
-      subkind: "diff-find-scroll",
-      rows: (plan.rows || []).length,
-      active: plan.activeIndex == null ? -1 : Number(plan.activeIndex),
-      row: r,
-      hasRef: !!(listRef && listRef.scrollToIndex),
-      mounted: mounted,
-      visibleStart: start == null || isNaN(start) ? -1 : start,
-      visibleEnd: end == null || isNaN(end) ? -1 : end,
-      total: Number(plan.total) || 0,
-      expected: plan.expectedTotal == null ? -1 : Number(plan.expectedTotal),
-      countMatches: plan.countMatches !== false,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("diff-find-scroll", {
+    rows: (plan.rows || []).length,
+    active: plan.activeIndex == null ? -1 : Number(plan.activeIndex),
+    row: r,
+    hasRef: !!(listRef && listRef.scrollToIndex),
+    mounted: mounted,
+    visibleStart: start == null || isNaN(start) ? -1 : start,
+    visibleEnd: end == null || isNaN(end) ? -1 : end,
+    total: Number(plan.total) || 0,
+    expected: plan.expectedTotal == null ? -1 : Number(plan.expectedTotal),
+    countMatches: plan.countMatches !== false,
+  });
   if (r < 0 || !listRef || !listRef.scrollToIndex) return false;
   if (!mounted) {
     listRef.scrollToIndex(r);
@@ -17626,7 +17345,7 @@ window.__bramCloseQueueRows = function (queue) {
 // moment the response lands rather than waiting on a push-event listener
 // — the same synchronous-feedback fix #338 made for Awaiting You
 // dismissals). The host traces and audits this removal as via=pane; a
-// hand-edit of resources/.worklist-issue-close.json is caught separately
+// hand-edit of .worklist-issue-close.json is caught separately
 // by the file watcher and traced via=file-edit, so either way the removal
 // is on the record.
 // Withdraw a queued issue-close, then refresh the surfaces that RENDER the
@@ -17848,19 +17567,17 @@ window.__bramApplyDoorwayStage = function (evtValue, box) {
       } catch (e) { ok = false; }
     }
     if (!ok || stageTs <= lastTs) {
-      try {
-        window.__bramIframeTrace("doorway-stage", {
-          path: "replay-skipped",
-          prompt: (p && p.prompt) || "",
-          tsMs: stageTs,
-          lastTsMs: lastTs,
-        });
-      } catch (e) {}
+      window.__bramIframeTrace("doorway-stage", {
+        path: "replay-skipped",
+        prompt: (p && p.prompt) || "",
+        tsMs: stageTs,
+        lastTsMs: lastTs,
+      });
       return;
     }
   }
   if (!box) {
-    try { window.__bramIframeTrace("doorway-stage", { skipped: true, hasBox: false }); } catch (e) {}
+    window.__bramIframeTrace("doorway-stage", { skipped: true, hasBox: false });
     return;
   }
   if (stageKey) {
@@ -17869,13 +17586,11 @@ window.__bramApplyDoorwayStage = function (evtValue, box) {
   // repo-declares-app-first: a staged prompt needs the user; show Bram if
   // the top bar's bram button (or the repo's appFirst) hid it.
   window.__bramRevealBram("prompt");
-  try {
-    window.__bramIframeTrace("doorway-stage", {
-      path: replayed ? "replay" : "live",
-      prompt: (p && p.prompt) || "",
-      tsMs: stageTs,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("doorway-stage", {
+    path: replayed ? "replay" : "live",
+    prompt: (p && p.prompt) || "",
+    tsMs: stageTs,
+  });
   var existing = "";
   try {
     existing = box.value == null ? "" : String(box.value);
@@ -18000,7 +17715,7 @@ window.__bramApplyDoorwaySay = function (evtValue, box) {
     var last = 0;
     try { last = key ? Number(window.sessionStorage.getItem(key)) || 0 : Infinity; } catch (e) { last = Infinity; }
     if (!(ts > last)) {
-      try { window.__bramIframeTrace("doorway-say", { path: "replay-shown", message: p.message || "" }); } catch (e) {}
+      window.__bramIframeTrace("doorway-say", { path: "replay-shown", message: p.message || "" });
       return;
     }
   }
@@ -18008,13 +17723,11 @@ window.__bramApplyDoorwaySay = function (evtValue, box) {
     try { window.sessionStorage.setItem(key, String(ts)); } catch (e) {}
   }
   window.__bramRevealBram("doorway-say");
-  try {
-    window.__bramIframeTrace("doorway-say", {
-      path: replayed ? "replay" : "live",
-      message: p.message || "",
-      chars: String(p.text).length,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("doorway-say", {
+    path: replayed ? "replay" : "live",
+    message: p.message || "",
+    chars: String(p.text).length,
+  });
   if (!box) return;
   setTimeout(function () {
     try {
@@ -18047,14 +17760,12 @@ window.__bramSplitDoorwaySays = function (notes) {
 // (https://www.xmlui.org/docs/howto/show-toast-notifications-from-code), used
 // to say why a refused send came back (p.reason === "shell-foreground").
 window.__bramApplySendRestore = function (snapshot, box, toastApi) {
-  try {
-    window.__bramIframeTrace("send-restore", {
-      stage: "enter",
-      hasSnapshot: !!snapshot,
-      hasText: !!(snapshot && snapshot.payload && snapshot.payload.text),
-      hasBox: !!box,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("send-restore", {
+    stage: "enter",
+    hasSnapshot: !!snapshot,
+    hasText: !!(snapshot && snapshot.payload && snapshot.payload.text),
+    hasBox: !!box,
+  });
   var p = snapshot && snapshot.payload;
   var text = p && p.text;
   if (!text) return;
@@ -18064,7 +17775,7 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   // not the user's words, so it doesn't go back into the message box (Jon,
   // 2026-11-10: "do not echo the message to the box"); say to click again.
   if (window.__bramSequenceQuestion && text.indexOf(window.__bramSequenceQuestion) === 0) {
-    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "sequence-question" }); } catch (e) {}
+    window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "sequence-question" });
     if (typeof toastApi === "function") toastApi("The agent wasn't ready, so What's my next move? wasn't sent. Click it again in a moment.");
     return;
   }
@@ -18074,7 +17785,7 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   // the toast says to click it again.
   var offer = window.__bramRefusedOffer(snapshot);
   if (offer) {
-    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "offer-" + offer.key }); } catch (e) {}
+    window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "offer-" + offer.key });
     if (typeof toastApi === "function") {
       var waiting = p.reason === "prompt-on-screen" ? " is waiting on a prompt in the terminal" : " isn't ready";
       var agent = window.__bramProviderKey(p.provider) ? window.__bramProviderLabel(p.provider) : "The agent";
@@ -18088,7 +17799,7 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   // stays out of the box and goes out once the host says the prompt is
   // gone (2026-12-09 18:01Z: the note landed in the message box instead).
   if (text === window.__bramNewSessionKickoff) {
-    try { window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "kickoff" }); } catch (e) {}
+    window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true, reason: "kickoff" });
     window.__bramHoldKickoffForPrompt();
     return;
   }
@@ -18110,13 +17821,11 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
   if (box && typeof box.setValue === "function") {
     try { box.setValue(merged); } catch (e) {}
   }
-  try {
-    window.__bramIframeTrace("send-restore", {
-      chars: text.length,
-      merged: existing.trim().length > 0,
-      reason: (p && p.reason) || "",
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("send-restore", {
+    chars: text.length,
+    merged: existing.trim().length > 0,
+    reason: (p && p.reason) || "",
+  });
   if (p && p.reason === "shell-foreground" && typeof toastApi === "function") {
     toastApi("No agent is running in the terminal, so your message wasn't sent. It's back in the message box.");
   }
@@ -18148,20 +17857,18 @@ window.__bramMenuRowKey = function (menu) {
 // Trace pending-menu state against Transcript mount state. The menu remains
 // interleaved on Transcript; other tabs do not render the full menu.
 window.__bramTraceMenuRow = function (menu, stage) {
-  try {
-    window.__bramIframeTrace("transcript-menu-row", {
-      stage: stage || "change",
-      present: !!menu,
-      tool: (menu && menu.tool) || "",
-      options: (menu && menu.options && menu.options.length) || 0,
-      key: window.__bramMenuRowKey(menu),
-      // Whether the Transcript page is currently mounted. The host setter
-      // fires this trace regardless of active tab, so `present:true` with
-      // `transcriptMounted:false` means the host pushed a menu while
-      // Transcript was unmounted.
-      transcriptMounted: !!window.__bramTranscriptMounted,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("transcript-menu-row", {
+    stage: stage || "change",
+    present: !!menu,
+    tool: (menu && menu.tool) || "",
+    options: (menu && menu.options && menu.options.length) || 0,
+    key: window.__bramMenuRowKey(menu),
+    // Whether the Transcript page is currently mounted. The host setter
+    // fires this trace regardless of active tab, so `present:true` with
+    // `transcriptMounted:false` means the host pushed a menu while
+    // Transcript was unmounted.
+    transcriptMounted: !!window.__bramTranscriptMounted,
+  });
 };
 
 // Set by Transcript.xmlui on mount/unmount so __bramTraceMenuRow can record
@@ -18595,7 +18302,7 @@ window.__bramSaveTaskTurn = function (row) {
   (row.spellings || []).forEach(function (sp) {
     lines.push("- `" + String(sp.text).replace(/`/g, "'") + "` (" + plural(sp.runs || 0, "run", "runs") + ")");
   });
-  try { window.__bramIframeTrace("tasks-save-click", { key: row.key }); } catch (e) {}
+  window.__bramIframeTrace("tasks-save-click", { key: row.key });
   window.toTurn(lines.join("\n"));
   // The agent answers in the Transcript: go there, as the gate buttons do
   // (Jon, 2026-11-12: "that's where you need to be looking next").
@@ -18629,7 +18336,7 @@ window.__bramTaskRowNote = function (row, report) {
 // Tasks' View on a saved row: the Makefile, cut to the saved rules' lines.
 window.__bramTaskViewSaved = function (row) {
   var r = row && row.savedLines;
-  try { window.__bramIframeTrace("tasks-view-click", { key: row && row.key, lines: r || null }); } catch (e) {}
+  window.__bramIframeTrace("tasks-view-click", { key: row && row.key, lines: r || null });
   window.__bramOpenLocalLinkPreview({ path: "Makefile", line: r ? r[0] : null, endLine: r ? r[1] : null });
 };
 // While a row is open, the page shows only that row, the way the Worklist's
@@ -18885,15 +18592,13 @@ window.__bramDescribeFlushWindowMs = function () {
 function __bramDescribeLoadTick() {
   __describeLoad.armed = false;
   if (__describeLoad.issued === 0 && __describeLoad.inflight === 0 && !__describeHold.length) return;
-  try {
-    window.__bramIframeTrace("describe-load", {
-      issued_1s: __describeLoad.issued,
-      inflight: __describeLoad.inflight,
-      requested_total: __describeLoad.total,
-      held: __describeHold.length,
-      window_ms: window.__bramDescribeFlushWindowMs(),
-    });
-  } catch (e) { /* ignore */ }
+  window.__bramIframeTrace("describe-load", {
+    issued_1s: __describeLoad.issued,
+    inflight: __describeLoad.inflight,
+    requested_total: __describeLoad.total,
+    held: __describeHold.length,
+    window_ms: window.__bramDescribeFlushWindowMs(),
+  });
   __describeLoad.issued = 0;
   if (__describeLoad.inflight > 0) {
     __describeLoad.armed = true;
@@ -19600,17 +19305,22 @@ window.__bramApiTiming = function (id, op) {
     var now = Date.now();
     if (op === "before") window.__bramApiTimingStarts[id] = now;
     var started = window.__bramApiTimingStarts[id];
-    if (typeof window.logToHost !== "function") return;
-    window.logToHost({
-      kind: "iframe-trace",
-      subkind: "api-timing",
-      at: new Date(now).toISOString(),
+    window.__bramIframeTrace("api-timing", {
       id: id,
       op: op,
       ms: op === "before" || !started ? 0 : now - started,
     });
   } catch (e) {}
 };
+
+// The click / done / failed lines of one pane action, with the ms since it
+// started.
+function __bramActionTrace(subkind, fields) {
+  var started = Date.now();
+  return function (op, extra) {
+    window.__bramIframeTrace(subkind, Object.assign({ op: op, ms: Date.now() - started }, fields, extra));
+  };
+}
 
 // pane-buttons-acknowledge-clicks: a pane action as a plain fetch, in place of
 // an APICall whose onSuccess (and post-success invalidation) reached the pane
@@ -19642,22 +19352,7 @@ window.__bramSubscribePaneAction = function (name) {
 window.__bramPaneAction = function (name, url, init) {
   var ch = window.__bramPaneActionChannel(name);
   var opts = init || {};
-  var started = Date.now();
-  var trace = function (op, extra) {
-    try {
-      if (typeof window.logToHost !== "function") return;
-      var payload = {
-        kind: "iframe-trace",
-        subkind: "pane-action",
-        at: new Date().toISOString(),
-        name: name,
-        op: op,
-        ms: Date.now() - started,
-      };
-      if (extra) Object.assign(payload, extra);
-      window.logToHost(payload);
-    } catch (e) {}
-  };
+  var trace = __bramActionTrace("pane-action", { name: name });
   var publish = function (fields) {
     ch.tick += 1;
     var snap = Object.assign({ tick: ch.tick, name: name }, fields);
@@ -19710,22 +19405,7 @@ window.__bramPaneAction = function (name, url, init) {
 // path completed ~30 s late in the pane on macOS and Windows
 // (issue-469-state-move-pane-fixes). Traced click and done, with elapsed ms.
 window.__bramStateMoveDecide = function (choice) {
-  var started = Date.now();
-  var trace = function (op, extra) {
-    try {
-      if (typeof window.logToHost !== "function") return;
-      var payload = {
-        kind: "iframe-trace",
-        subkind: "state-move-decide",
-        at: new Date().toISOString(),
-        op: op,
-        choice: choice,
-        ms: Date.now() - started,
-      };
-      if (extra) Object.assign(payload, extra);
-      window.logToHost(payload);
-    } catch (e) {}
-  };
+  var trace = __bramActionTrace("state-move-decide", { choice: choice });
   trace("click");
   return window
     .fetch("/__state-dir/decision", {
@@ -19745,22 +19425,7 @@ window.__bramStateMoveDecide = function (choice) {
 //   launch-run-setting; the commands themselves are authored in the repo
 //   (companion-app-settings).
 window.__bramLaunchRunDecide = function (choice) {
-  var started = Date.now();
-  var trace = function (op, extra) {
-    try {
-      if (typeof window.logToHost !== "function") return;
-      var payload = {
-        kind: "iframe-trace",
-        subkind: "launch-run-decide",
-        at: new Date().toISOString(),
-        op: op,
-        choice: choice,
-        ms: Date.now() - started,
-      };
-      if (extra) Object.assign(payload, extra);
-      window.logToHost(payload);
-    } catch (e) {}
-  };
+  var trace = __bramActionTrace("launch-run-decide", { choice: choice });
   trace("click");
   return window
     .fetch("/__launch-run/decision", {
@@ -19850,7 +19515,7 @@ window.__bramUninstallCan = function (plan, what, sk) {
 // holds; Jon, 2026-12-08: the welcome "did not" lead into them after a hand
 // cleanup), then show the report.
 window.__bramUninstallRun = function (source, toastApi) {
-  try { window.__bramIframeTrace("uninstall", { op: "click" }); } catch (e) {}
+  window.__bramIframeTrace("uninstall", { op: "click" });
   return window
     .fetch("/__uninstall", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })
     .then(function (r) {
@@ -19863,7 +19528,7 @@ window.__bramUninstallRun = function (source, toastApi) {
     });
 };
 window.__bramUninstallQuit = function () {
-  try { window.__bramIframeTrace("uninstall", { op: "quit" }); } catch (e) {}
+  window.__bramIframeTrace("uninstall", { op: "quit" });
   return window.fetch("/__uninstall/quit", { method: "POST" }).catch(function () {});
 };
 // Every localStorage key scoped to this project (__bramProjectScopedKey's
@@ -19880,7 +19545,7 @@ window.__bramForgetProjectMarks = function () {
     }
     gone.forEach(function (k) { window.localStorage.removeItem(k); });
   } catch (e) {}
-  try { window.__bramIframeTrace("uninstall", { op: "forget-marks", count: gone.length }); } catch (e) {}
+  window.__bramIframeTrace("uninstall", { op: "forget-marks", count: gone.length });
   return gone.length;
 };
 
@@ -19939,7 +19604,7 @@ window.__bramSafekeepingCopy = function (source, toastApi) {
   return window.__bramSafekeepingPost("/__safekeeping/copy", {}, source, toastApi);
 };
 window.__bramSafekeepingPost = function (url, body, source, toastApi) {
-  try { window.__bramIframeTrace("safekeeping", { op: "click", url: url }); } catch (e) {}
+  window.__bramIframeTrace("safekeeping", { op: "click", url: url });
   var fail = function (msg) {
     if (toastApi && typeof toastApi.error === "function") toastApi.error(msg);
   };
@@ -20275,17 +19940,17 @@ window.__bramSettingsExpandAll = function (on) {
       }
     } catch (e) {}
   }
-  try { window.__bramIframeTrace("settings", { op: "expand-all", on: !!on }); } catch (e) {}
+  window.__bramIframeTrace("settings", { op: "expand-all", on: !!on });
 };
 
 // "Propose a change…": the host stages the request in the message box
 // through the doorway's event (POST /__companion-app/propose).
 window.__bramCompanionPropose = function () {
-  try { window.__bramIframeTrace("companion-app", { op: "propose-click" }); } catch (e) {}
+  window.__bramIframeTrace("companion-app", { op: "propose-click" });
   return window
     .fetch("/__companion-app/propose", { method: "POST" })
     .catch(function (e) {
-      try { window.__bramIframeTrace("companion-app", { op: "propose-failed", error: String(e) }); } catch (e2) {}
+      window.__bramIframeTrace("companion-app", { op: "propose-failed", error: String(e) });
     });
 };
 
@@ -20354,17 +20019,7 @@ window.__bramStateDirPlanKept = function (value) {
 window.__bramStateMoveTraceOffer = function (offer, choice) {
   if (window.__bramStateMoveOfferLast === offer) return;
   window.__bramStateMoveOfferLast = offer;
-  try {
-    if (typeof window.logToHost === "function") {
-      window.logToHost({
-        kind: "iframe-trace",
-        subkind: "state-move-offer",
-        at: new Date().toISOString(),
-        offer: offer,
-        choice: choice || null,
-      });
-    }
-  } catch (e) {}
+  window.__bramIframeTrace("state-move-offer", { offer: offer, choice: choice || null });
 };
 
 window.__bramLandedNote = function (board) {
@@ -20690,7 +20345,7 @@ function __bramQueueVoiceLeaveCheck(ev) {
   var el = ev.target && ev.target.closest ? ev.target : null;
   var entry = el && el.closest('[data-automation-id="queue-entry-' + id + '"]');
   if (entry) return;
-  try { window.__bramIframeTrace("voice-trace", { stage: "leave-entry-stop", target: target, via: ev.type }); } catch (e) {}
+  window.__bramIframeTrace("voice-trace", { stage: "leave-entry-stop", target: target, via: ev.type });
   window.__bramVoiceStopOnSend(target);
 }
 document.addEventListener("pointerdown", __bramQueueVoiceLeaveCheck, true);
@@ -21028,14 +20683,12 @@ document.addEventListener("click", function (e) {
   var href = a.getAttribute("href");
   if (!href) return;
   var linkText = (a.textContent || "").trim().slice(0, 120);
-  try {
-    window.__bramIframeTrace("local-link-click", {
-      stage: "anchor",
-      href: href,
-      text: linkText,
-      tagName: String((e.target && e.target.tagName) || ""),
-    });
-  } catch (traceErr) {}
+  window.__bramIframeTrace("local-link-click", {
+    stage: "anchor",
+    href: href,
+    text: linkText,
+    tagName: String((e.target && e.target.tagName) || ""),
+  });
   // log-shows-start-commit-push-search: on the Log tab a Markdown link to
   // the forge (a commit's URL) opens in the system browser, the way every
   // forge link in the pane does (openExternal), instead of navigating the
@@ -21065,26 +20718,22 @@ document.addEventListener("click", function (e) {
   if (localRequest && !localRequest.skip) {
     e.preventDefault();
     e.stopPropagation();
-    try {
-      window.__bramIframeTrace("local-link-click", {
-        stage: "intercept",
-        href: href,
-        path: localRequest.path || "",
-        line: localRequest.line || null,
-      });
-    } catch (traceErr2) {}
+    window.__bramIframeTrace("local-link-click", {
+      stage: "intercept",
+      href: href,
+      path: localRequest.path || "",
+      line: localRequest.line || null,
+    });
     window.__bramOpenLocalLink(localRequest, e);
     return;
   }
   if (localRequest && localRequest.skip) {
-    try {
-      window.__bramIframeTrace("local-link-click", {
-        stage: "skip",
-        href: href,
-        reason: localRequest.reason || "",
-        raw: localRequest.raw || "",
-      });
-    } catch (traceErr3) {}
+    window.__bramIframeTrace("local-link-click", {
+      stage: "skip",
+      href: href,
+      reason: localRequest.reason || "",
+      raw: localRequest.raw || "",
+    });
   }
   if (/^https?:/i.test(href)) {
     e.preventDefault();
@@ -22133,14 +21782,14 @@ window.__bramSessionContextNewSessionTurn = function () {
 };
 window.__bramSessionContextNewSession = function (ctx, title) {
   if (typeof window.toTurn === "function" && window.getTauriInvoke && window.getTauriInvoke()) {
-    try { window.__bramIframeTrace("new-session-client", { op: "brief-requested" }); } catch (e) {}
+    window.__bramIframeTrace("new-session-client", { op: "brief-requested" });
     window.toTurn(window.__bramSessionContextNewSessionTurn());
     window.__bramGateGoTranscript();
     // The footer dims its button until the suggestion arrives (Jon,
     // 2026-12-04: "the Start new session button should dim when clicked").
     return Date.now();
   }
-  try { window.__bramIframeTrace("new-session-client", { op: "brief-fallback" }); } catch (e) {}
+  window.__bramIframeTrace("new-session-client", { op: "brief-fallback" });
   var name = "continue: " + (title || "this session");
   // No agent turn: the dialog opens at once, so the button needn't dim.
   window
@@ -22507,7 +22156,7 @@ window.__bramInstallCodeBlockTools();
   window.__bramFilesReadsOn = function (on) {
     var v = window.__bramFilesView();
     save(v.query, v.expanded, !!on);
-    try { window.__bramIframeTrace("files", { op: "reads-switch", on: !!on }); } catch (e) {}
+    window.__bramIframeTrace("files", { op: "reads-switch", on: !!on });
     return !!on;
   };
 
@@ -22586,14 +22235,12 @@ window.__bramInstallCodeBlockTools();
     if (!rows) {
       if (payload && !lastOddLogged) {
         lastOddLogged = true;
-        try {
-          window.__bramIframeTrace("files", {
-            op: "tree-data-odd",
-            type: Array.isArray(payload) ? "array" : typeof payload,
-            keys: Object.keys(payload).slice(0, 8).join(","),
-            length: Array.isArray(payload) ? payload.length : -1,
-          });
-        } catch (e) {}
+        window.__bramIframeTrace("files", {
+          op: "tree-data-odd",
+          type: Array.isArray(payload) ? "array" : typeof payload,
+          keys: Object.keys(payload).slice(0, 8).join(","),
+          length: Array.isArray(payload) ? payload.length : -1,
+        });
       }
       return lastRowsOut;
     }
@@ -22627,15 +22274,11 @@ window.__bramInstallCodeBlockTools();
       .then(function (body) {
         var rows = ((body && body.rows) || []).map(function (r) { return decorate(r, reads); });
         if (onlyRead) rows = rows.filter(function (r) { return !!r.hasRead; });
-        try {
-          window.__bramIframeTrace("files", { op: "load-dir", path: dir, rows: rows.length, ms: Date.now() - started });
-        } catch (e) {}
+        window.__bramIframeTrace("files", { op: "load-dir", path: dir, rows: rows.length, ms: Date.now() - started });
         return rows;
       })
       .catch(function (e) {
-        try {
-          window.__bramIframeTrace("files", { op: "load-dir-error", path: dir, error: String((e && e.message) || e) });
-        } catch (e2) {}
+        window.__bramIframeTrace("files", { op: "load-dir-error", path: dir, error: String((e && e.message) || e) });
         return [];
       });
   };
@@ -22661,9 +22304,7 @@ window.__bramInstallCodeBlockTools();
     if (key === lastReadRowsKey) return lastReadRowsOut;
     lastReadRowsKey = key;
     lastReadRowsOut = all.filter(function (r) { return !!r.hasRead; });
-    try {
-      window.__bramIframeTrace("files", { op: "read-tree-data", rows: lastReadRowsOut.length, read: reads.count });
-    } catch (e) {}
+    window.__bramIframeTrace("files", { op: "read-tree-data", rows: lastReadRowsOut.length, read: reads.count });
     return lastReadRowsOut;
   };
   // What that Tree starts expanded to: the user's open folders plus every
@@ -22744,7 +22385,7 @@ window.__bramInstallCodeBlockTools();
   window.__bramFilesSubmit = function (query, openIds) {
     var q = stripQuotes(String(query || "").trim());
     save(q, openIds);
-    try { window.__bramIframeTrace("files", { op: "search", chars: q.length }); } catch (e) {}
+    window.__bramIframeTrace("files", { op: "search", chars: q.length });
     return q;
   };
   // Emptying the box returns to browse.
@@ -22757,7 +22398,7 @@ window.__bramInstallCodeBlockTools();
   window.__bramFilesOpen = function (item) {
     if (!item || item.isDir) return;
     var path = typeof item.file === "string" ? item.file : String(item.id || "");
-    try { window.__bramIframeTrace("files", { op: "open", path: path, line: item.line || null }); } catch (e) {}
+    window.__bramIframeTrace("files", { op: "open", path: path, line: item.line || null });
     window.__bramOpenLocalLinkPreview(item.line ? { path: path, line: item.line } : { path: path });
   };
 
@@ -24211,7 +23852,7 @@ window.__bramLimitsModelSwitchTip = function (data, session, nowTick) {
 // close doesn't void a live grant.
 window.__bramSwitchModel = function (model) {
   if (!model) return;
-  try { window.__bramIframeTrace("limits-client", { op: "model-switch", model: model }); } catch (e) {}
+  window.__bramIframeTrace("limits-client", { op: "model-switch", model: model });
   return window.toTurn("/model " + model);
 };
 // Footer: "· 5h 93% left · Weekly 73% left", "· Claude and GPT models limited
@@ -24441,12 +24082,10 @@ window.__bramLimitsStayChoose = function (stays, data, session, nowTick) {
   });
   if (item && w && w.resetsAtMs) next[item.provider] = { resetsAtMs: w.resetsAtMs };
   try { window.localStorage.setItem(__BRAM_LIMITS_STAY_KEY, JSON.stringify(next)); } catch (e) {}
-  try {
-    window.__bramIframeTrace("limits-stay", {
-      provider: (item && item.provider) || "",
-      resetsAtMs: (w && w.resetsAtMs) || 0,
-    });
-  } catch (e) {}
+  window.__bramIframeTrace("limits-stay", {
+    provider: (item && item.provider) || "",
+    resetsAtMs: (w && w.resetsAtMs) || 0,
+  });
   return next;
 };
 window.__bramLimitsFooterColor = function (data, session, nowTick, stays) {

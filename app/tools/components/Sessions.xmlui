@@ -7,7 +7,7 @@
   var.renamingSession="{null}"
   var.renameDraft=""
   var.pendingDeletes="{loadPendingSessionDeletes()}"
-  var.pendingRenames="{loadPendingSessionRenames()}"
+  var.pendingRenames="{[]}"
   var.lastDeleteId="{null}"
   var.lastRenameId="{null}"
   var.lastRenameProvider="{null}"
@@ -147,9 +147,11 @@
     id="renameSessionAct"
     initial="{null}"
     subscribe="{window.__bramSubscribePaneAction('renameSession')}" />
+  <!-- The channel hands its last result to a new mount too; the id this mount
+       renamed tells that from an answer. -->
   <ChangeListener
     listenTo="{renameSessionAct.value &amp;&amp; renameSessionAct.value.tick}"
-    onDidChange="() => { const a = renameSessionAct.value; if (a &amp;&amp; !a.busy) { if (a.ok) { sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); if (searchReady) window.__bramRefetchSearchList(lastRenameProvider, searchListClaude, searchListCodex, searchListOpencode, searchListAntigravity); } else { pendingRenames = pendingRenames.filter(id => id !== lastRenameId); savePendingSessionRenames(pendingRenames); renamingSession = { id: lastRenameId, provider: lastRenameProvider, title: lastRenameOriginalTitle }; renameDraft = lastRenameTitle; } } }" />
+    onDidChange="() => { const a = renameSessionAct.value; if (a &amp;&amp; !a.busy &amp;&amp; lastRenameId) { pendingRenames = pendingRenames.filter(id => id !== lastRenameId); if (a.ok) { toast('Session renamed.'); sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); if (searchReady) window.__bramRefetchSearchList(lastRenameProvider, searchListClaude, searchListCodex, searchListOpencode, searchListAntigravity); } else { toast.error('Could not rename: ' + a.error); renamingSession = { id: lastRenameId, provider: lastRenameProvider, title: lastRenameOriginalTitle }; renameDraft = lastRenameTitle; } } }" />
 
   <ModalDialog
     id="renameDialog"
@@ -175,7 +177,7 @@
         <Button
           label="Rename"
           enabled="{renameDraft &amp;&amp; renameDraft.trim().length > 0}"
-          onClick="let target = renamingSession; let title = renameDraft; lastRenameId = target.id; lastRenameProvider = target.provider; lastRenameOriginalTitle = target.title || ''; lastRenameTitle = title; pendingRenames = pendingRenames.includes(target.id) ? pendingRenames : pendingRenames.concat([target.id]); savePendingSessionRenames(pendingRenames); renamingSession = null; renameDraft = ''; toast('Session renamed. Reload Bram to see the new title in the session list.'); window.__bramPaneAction('renameSession', '/__sessions/rename', { query: { id: target.id, provider: target.provider, title: title } })" />
+          onClick="let target = renamingSession; let title = renameDraft; lastRenameId = target.id; lastRenameProvider = target.provider; lastRenameOriginalTitle = target.title || ''; lastRenameTitle = title; pendingRenames = pendingRenames.includes(target.id) ? pendingRenames : pendingRenames.concat([target.id]); renamingSession = null; renameDraft = ''; window.__bramPaneAction('renameSession', '/__sessions/rename', { query: { id: target.id, provider: target.provider, title: title } })" />
       </HStack>
     </VStack>
   </ModalDialog>

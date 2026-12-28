@@ -20376,15 +20376,13 @@ window.__bramReconcilePendingIssueCloses = function (rows) {
   return window.__bramPendingIssueCloseList();
 };
 
-// Sessions tab: pending-delete and pending-rename ids persist across
-// iframe reloads, so the dim+disable state survives until the user
-// explicitly clears it (or the JSONL stops resolving to the same id).
-// Two separate keys mirror the in-memory pendingDeletes / pendingRenames
-// vars in Sessions.xmlui.
+// Sessions tab: pending-delete ids persist across iframe reloads, so the
+// dim+disable state survives until the row is gone. (A rename is pending
+// only while its request is out, so it is kept in Sessions.xmlui alone.)
 //
 // issue-271-storage-classification-rule: SESSION storage, not localStorage.
 // These name an IN-FLIGHT operation (focus), not a decision -- surviving an
-// app restart means replaying an intent (dim this row, expect a rename)
+// app restart means replaying an intent (dim this row, expect it gone)
 // whose triggering action and context are gone. No migration: the old
 // values under the plain localStorage keys are simply never read again.
 window.loadPendingSessionDeletes = function () {
@@ -20398,24 +20396,6 @@ window.loadPendingSessionDeletes = function () {
 window.savePendingSessionDeletes = function (ids) {
   try {
     sessionStorage.setItem("session-pending-deletes", JSON.stringify(ids || []));
-  } catch (e) {}
-};
-window.loadPendingSessionRenames = function () {
-  try {
-    var raw = sessionStorage.getItem("session-pending-renames");
-    // Clear on read: the dim is meant to signal "reload Bram to see
-    // the new title". A fresh iframe boot means the dim's job is done.
-    // Sessions renamed later in this iframe lifetime stay dimmed via
-    // the in-memory append in Sessions.xmlui's onSuccess handler.
-    sessionStorage.removeItem("session-pending-renames");
-    if (!raw) return [];
-    var v = JSON.parse(raw);
-    return Array.isArray(v) ? v : [];
-  } catch (e) { return []; }
-};
-window.savePendingSessionRenames = function (ids) {
-  try {
-    sessionStorage.setItem("session-pending-renames", JSON.stringify(ids || []));
   } catch (e) {}
 };
 // Route external anchors through openExternal and local-file anchors through

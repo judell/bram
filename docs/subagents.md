@@ -24,7 +24,7 @@ child's activity is never the main session's activity.
 | Link to parent | the directory | `parent_thread_id` in `session_meta` | `parent_conversation_id` in `conversation_summaries.db` (`nesting_depth` 1) | `parent_id` |
 | Child's id | `agent-<id>` | `id` (its `session_id` is the **parent's**) | its `conversation_id` | the row's `id` |
 | Label | `.meta.json`: `agentType`, `description`, `toolUseId` | `agent_path`, `agent_nickname` | the parent's `.system_generated/subagents/<child>.json`: `subagentDescriptor.role`, `typeName` | `agent`, `title` |
-| Link to the dispatching call | `toolUseId` | the parent's `spawn_agent` call (join not worked out) | the parent's `invoke_subagent` result names the child's `conversationId`; the sidecar's `spawnStepIndex` | the `subagent` tool's `metadata.sessionID` |
+| Link to the dispatching call | `toolUseId` | the parent's `SubAgentActivity` record of kind `started`: its `id` is the `spawn_agent` call's, its `agent_thread_id` the child's | the parent's `invoke_subagent` result names the child's `conversationId`; the sidecar's `spawnStepIndex` | the `subagent` tool's `metadata.sessionID` |
 | Task | the first user turn | encrypted in `spawn_agent` | the child's step 0, a `SYSTEM_MESSAGE` with `sender=<parent>` and the brief in `content=` | the first user turn |
 | Completion | `<task-notification>` in the parent | none: `task_complete` ends a turn, so idle stands in for finished | the child's `send_message`: a `SYSTEM_MESSAGE` in the parent with `sender=<child id>` | `time_idle` no earlier than `time_busy`, and no running `job` row of the child's own |
 | Evidence | `st_subagent_files` | [`codex` specimens](agent-specimens/codex/README.md), rollouts `01a18d7d…` and `01a18ddf…` | [`antigravity` specimens](agent-specimens/antigravity/README.md#subagents), conversations `25f3af97…` and `56c15607…` (2026-12-15, agy 1.5.20) | [`opencode` specimens](agent-specimens/opencode/README.md) |
@@ -48,10 +48,11 @@ OpenCode's list reads top-level rows only. The Claude path's assumptions:
 - **`st_subagent_files`** finds children by walking the directory from
   `st_session_subagents_dir`, which is the sidecar layout. For a Codex or
   OpenCode session that directory doesn't exist, so the answer is an empty
-  list, not an error. Two callers are still Claude-only for Codex too:
-  - `st_tag_agent_tool_entries`, which gives tool rows their peek
-  - `sweep_subagents_for_pending_call` and the pending-call lookups, which
-    find a subagent's permission prompt
+  list, not an error. `st_tag_agent_tool_entries`, which gives Claude's tool
+  rows their peek, needs it; the other providers' records name the child, so
+  the turn parser tags theirs. `sweep_subagents_for_pending_call` and the
+  pending-call lookups, which find a subagent's permission prompt, are still
+  Claude-only.
 - **`is_subagent_transcript_path`** tests for a path component named
   `subagents`. A Codex child has none, so the turn-end gate in
   `check_jsonl_for_turn_end` also asks `codex_session_is_subagent`.
@@ -294,11 +295,7 @@ reloads.
 
 ## Open
 
-- How to join a Codex child to its `spawn_agent` call, for the inline peek.
-  An Antigravity child could be joined through its parent's `invoke_subagent`
-  result, which names the child's `conversationId`; not done yet.
-- An OpenCode child's permission prompt shows only in OpenCode's terminal, and
-  its inline peek isn't joined to the parent's `subagent` call.
+- An OpenCode child's permission prompt shows only in OpenCode's terminal.
 - Antigravity children reach the roster on the spine's tick
   (`SUBAGENT_SPINE_TICK_MS`), not on a file event: the parent's watcher runs
   only during the parent's turn, and a child works while the parent is idle.

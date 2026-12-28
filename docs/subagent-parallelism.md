@@ -258,8 +258,8 @@ a resumed child works, so it would show ✓ on a busy child.
 OpenCode can leave a child recorded as mid-turn, or with a running job: its
 chip then reads ⏸, because nothing records that it ended.
 
-**Not on every provider:** the inline peek under the dispatching call and a
-child's permission prompt in the pane are Claude only.
+**Not on every provider:** a child's permission prompt in the pane is Claude
+only.
 
 ## How Bram recognizes each child
 

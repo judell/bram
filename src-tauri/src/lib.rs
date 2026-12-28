@@ -38898,6 +38898,7 @@ fn opencode_session_jsonl(
                             results.push(serde_json::json!({
                                 "type": "tool_result", "tool_use_id": tool_id,
                                 "content": output, "is_error": errored,
+                                "agentId": state["metadata"]["sessionID"],
                             }));
                         }
                         _ => skipped += 1,
@@ -40023,7 +40024,7 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
                                 + i as u64
                         );
                         content.push(serde_json::json!({"type":"tool_use","id":tool_id,"name":tool_name,"input":tool_input}));
-                        pending_tool_results.push_back(tool_id);
+                        pending_tool_results.push_back((tool_id, name == "invoke_subagent"));
                     }
                 }
                 if content.is_empty() {
@@ -40044,8 +40045,13 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
             }
             "GENERIC" => {
                 let text = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(tool_id) = pending_tool_results.pop_front() {
-                    let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":text,"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR")});
+                if let Some((tool_id, spawned)) = pending_tool_results.pop_front() {
+                    // "Created the following subagent: { "conversationId": "…"".
+                    let child = text
+                        .split_once("\"conversationId\":")
+                        .and_then(|(_, rest)| rest.split('"').nth(1))
+                        .filter(|_| spawned);
+                    let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":text,"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR"),"agentId":child});
                     emit(
                         serde_json::json!({"type":"user","message":{"role":"user","content":[result]},"timestamp":stamp}),
                     )?;
@@ -53607,6 +53613,54 @@ mod intent_search_projection_tests {
 }
 
 #[cfg(test)]
+mod subagent_peek_tag_tests {
+    use super::*;
+
+    fn agent_id(jsonl: &str) -> serde_json::Value {
+        let turns = st_parse_lines_to_turns(jsonl);
+        let row = turns
+            .iter()
+            .flat_map(|t| t["entries"].as_array().into_iter().flatten())
+            .find(|e| e["kind"] == "tool")
+            .expect("a tool row");
+        row["agentId"].clone()
+    }
+
+    #[test]
+    fn a_dispatch_row_names_the_child_it_started() {
+        let codex = r#"{"type":"response_item","payload":{"type":"function_call","namespace":"collaboration","name":"spawn_agent","call_id":"call_1","arguments":"{\"task_name\":\"viewer\",\"message\":\"gAAAA\"}"}}
+{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"SubAgentActivity","id":"call_1","kind":"started","agent_thread_id":"01a270cb-8850","agent_path":"/root/viewer"}}}"#;
+        assert_eq!(agent_id(codex), "01a270cb-8850");
+
+        let agy = include_str!(
+            "../../docs/agent-specimens/antigravity/subagent-parent-spawn-records.jsonl"
+        );
+        let (export, _) = antigravity_transcript_jsonl("parent", agy).unwrap();
+        assert_eq!(agent_id(&export), "56c15607-80b4-4220-bb0e-a54a535e67ae");
+
+        let specimen: serde_json::Value = serde_json::from_str(include_str!(
+            "../../docs/agent-specimens/opencode/transcript-record-subagent-parent-tool.json"
+        ))
+        .unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_message (id TEXT, session_id TEXT, type TEXT, seq INTEGER, data TEXT);",
+        )
+        .unwrap();
+        let data = serde_json::json!({
+            "time": { "created": 1, "completed": 2 }, "content": specimen[0]["content"],
+        });
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m1', 'ses_p', 'assistant', 1, ?1)",
+            [data.to_string()],
+        )
+        .unwrap();
+        let (export, _, _) = opencode_session_jsonl(&conn, "ses_p", "").unwrap();
+        assert_eq!(agent_id(&export), "ses_e7a003fefffecYAWFUlmpZYLTI");
+    }
+}
+
+#[cfg(test)]
 mod mcp_sql_display_tests {
     use super::*;
 
@@ -54746,6 +54800,18 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
         }
         if typ == "event_msg" && r["payload"]["type"] == "item_completed" {
             let item = &r["payload"]["item"];
+            // Codex names the child a spawn_agent call started under the
+            // call's own id.
+            if item["type"] == "SubAgentActivity" && item["kind"] == "started" {
+                let call = item["id"].as_str().unwrap_or("");
+                if let Some(entry) = tool_entry_locations
+                    .get(call)
+                    .copied()
+                    .and_then(|(t, e)| st_turn_entry_mut(&mut turns, t, e))
+                {
+                    entry.insert("agentId".to_string(), item["agent_thread_id"].clone());
+                }
+            }
             if item["type"] == "AgentMessage" && item["delivery"] == "async" {
                 if let (Some(id), Some(questions)) =
                     (item["id"].as_str(), item["questions"].as_array())
@@ -54892,6 +54958,11 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                             {
                                 let searches = &intent_searches;
                                 st_write_tool_result(entry, tool_use_id, &txt, errored, searches);
+                                // The child it started: Bram's OpenCode and
+                                // Antigravity exports name it on the result.
+                                if let Some(agent) = c.get("agentId").filter(|v| v.is_string()) {
+                                    entry.insert("agentId".to_string(), agent.clone());
+                                }
                             }
                         }
                     } else if c_typ == "thinking" {
@@ -56444,8 +56515,8 @@ mod subagent_model_tests {
 
 // Tag Agent/Task tool entries in the MAIN projection with the agentId of
 // the subagent they dispatched, joined via the meta.json sidecars'
-// toolUseId. Tool entries with an agentId gain the pane's subagent
-// affordances (inline peek, footer chip focus).
+// toolUseId, which gives them the pane's inline peek. The other providers'
+// records name the child, so st_parse_lines_to_turns_in tags theirs.
 fn st_tag_agent_tool_entries(session_path: &Path, turns: &mut [serde_json::Value]) {
     let mut by_tool_use: std::collections::HashMap<String, String> =
         std::collections::HashMap::new();

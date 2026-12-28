@@ -110,15 +110,15 @@
       borderRadius="$borderRadius"
       backgroundColor="$color-surface-100"
       var.textLines="{($props.menu.text || '').split('\n')}">
-      <!-- AskUserQuestion's text is a prose question -> body font. Other
-           menus' text can be a command-like preview -> keep monospace. -->
+      <!-- A question card's text is prose -> body font ('Question' is
+           OpenCode's and Antigravity's card). Other menus' text can be a command-like preview -> keep monospace. -->
       <Text
-        when="{$props.menu.tool === 'AskUserQuestion'}"
+        when="{['AskUserQuestion', 'Question'].includes($props.menu.tool)}"
         value="{textLines.slice(0, 24).join('\n')}"
         fontSize="$fontSize-sm"
         preserveLinebreaks="true" />
       <Text
-        when="{$props.menu.tool !== 'AskUserQuestion'}"
+        when="{!['AskUserQuestion', 'Question'].includes($props.menu.tool)}"
         value="{textLines.slice(0, 24).join('\n')}"
         fontFamily="$fontFamily-monospace"
         fontSize="$fontSize-xs"

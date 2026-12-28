@@ -91,7 +91,7 @@ Four checkouts, each with its own checks, run before and after each release:
 - **XMLUI:** nested `xmlui/` instance finds its own port; tracked `AGENTS.md` untouched by migration; `audit-findings-2026-09-22.md` reported as foreign and left in place; an `iterate:` turn writes its draft under `.bram/`.
 - **Bram Studio:** `upstream-drafts/` preserved; three reminders still in `worklist.json`; history count unchanged; OpenCode port discovery and the Codex request/reply files work from the new folder.
 - **community-calendar:** tracked `.bram.json` keeps `server.*` at the root and `git status` is clean of personal keys; `xmlui/resources/` migrates independently; `.opencode/` and `.agents/` no longer untracked-and-unignored.
-- **Bram (this repo):** the mixed-folder dialog offers the selective move; the six tracked files stay; the source-repo special cases in Setup still hold.
+- **Bram (this repo):** the mixed-folder dialog offers the selective move; the tracked files stay; the source-repo special cases in Setup still hold.
 
 For all four: `git status --porcelain` differs only by the lines that named `resources/` disappearing; `worklist-history/` count unchanged; the Commits tab resolves its SHAs.
 

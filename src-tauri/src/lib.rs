@@ -107489,6 +107489,42 @@ fn landed_seen_cell() -> &'static Mutex<HashSet<String>> {
     LANDED_SEEN.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+// The board, for a route that acts on it. Never an empty board for one that
+// can't be read: a mutate would write that back over every item.
+fn read_worklist_doc(path: &Path) -> Result<serde_json::Value, String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))
+        .map_err(|e| {
+            format!(
+                "worklist unreadable ({}); nothing was changed. Repair {} and retry.",
+                e,
+                path.display()
+            )
+        })
+}
+
+#[cfg(test)]
+mod read_worklist_doc_tests {
+    #[test]
+    fn a_damaged_or_missing_board_is_an_error_not_an_empty_board() {
+        let path =
+            std::env::temp_dir().join(format!("bram-read-board-{}.json", std::process::id()));
+        std::fs::remove_file(&path).ok();
+        assert!(super::read_worklist_doc(&path).is_err());
+        std::fs::write(&path, "{\"items\":[{\"id\":\"a\"").unwrap();
+        assert!(super::read_worklist_doc(&path)
+            .unwrap_err()
+            .starts_with("worklist unreadable"));
+        std::fs::write(&path, "{\"items\":[{\"id\":\"a\"}]}").unwrap();
+        assert_eq!(
+            super::read_worklist_doc(&path).unwrap()["items"][0]["id"],
+            "a"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+}
+
 // Writes the board as its next version.
 fn write_next_worklist_version(path: &Path, wl: &mut serde_json::Value) -> std::io::Result<()> {
     // Bump the optimistic-concurrency version field so a parallel direct
@@ -107556,12 +107592,9 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
         Some(p) => p,
         None => return json_error(500, "no project root"),
     };
-    let mut wl: serde_json::Value = match std::fs::read_to_string(&wl_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(v) => v,
-        None => return json_error(500, "worklist unreadable"),
+    let mut wl = match read_worklist_doc(&wl_path) {
+        Ok(wl) => wl,
+        Err(e) => return json_error(500, e),
     };
     let items = wl
         .get("items")
@@ -107685,12 +107718,9 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
         Some(p) => p,
         None => return json_error(500, "no project root"),
     };
-    let mut wl: serde_json::Value = match std::fs::read_to_string(&wl_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-    {
-        Some(v) => v,
-        None => return json_error(500, "worklist unreadable"),
+    let mut wl = match read_worklist_doc(&wl_path) {
+        Ok(wl) => wl,
+        Err(e) => return json_error(500, e),
     };
     let prior_version = worklist_version_from_doc(&wl);
     if base_version != Some(prior_version) {
@@ -107895,10 +107925,10 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
             return json_error(500, "no project root");
         }
     };
-    let mut wl: serde_json::Value = std::fs::read_to_string(&wl_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({"items":[]}));
+    let mut wl = match read_worklist_doc(&wl_path) {
+        Ok(wl) => wl,
+        Err(e) => return json_error(500, e),
+    };
     let items = match wl.get_mut("items").and_then(|v| v.as_array_mut()) {
         Some(arr) => arr,
         None => {
@@ -109064,10 +109094,10 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     let Some(wl_path) = worklist_file(app) else {
         return json_error(500, "no project root");
     };
-    let wl: serde_json::Value = std::fs::read_to_string(&wl_path)
-        .ok()
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_else(|| serde_json::json!({"items":[]}));
+    let wl = match read_worklist_doc(&wl_path) {
+        Ok(wl) => wl,
+        Err(e) => return json_error(500, e),
+    };
     let Some(items) = wl.get("items").and_then(|v| v.as_array()) else {
         return json_error(500, "worklist missing items[]");
     };

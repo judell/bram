@@ -66625,9 +66625,13 @@ fn normalize_codex_hook_block_for_currentness(block: &str) -> String {
 // (Codex 0.147, Windows) left one on Bram's PreToolUse guard after Bram's own
 // keystrokes toggled it in Codex's hooks screen, and every status surface
 // still said the hooks were installed. The format is from his report: no 0.162
-// specimen of a disabled hook has been captured. Matched on the events Bram
-// registers; Bram's block is normally the only hook set in that config.
-const CODEX_BRAM_HOOK_EVENTS: &[&str] = &["pre_tool_use", "permission_request", "post_tool_use"];
+// specimen of a disabled hook has been captured. The state name of each event
+// Bram registers, with its table header.
+const CODEX_BRAM_HOOK_EVENTS: &[(&str, &str)] = &[
+    ("pre_tool_use", "[[hooks.PreToolUse]]"),
+    ("permission_request", "[[hooks.PermissionRequest]]"),
+    ("post_tool_use", "[[hooks.PostToolUse]]"),
+];
 
 fn codex_hooks_state_key(line: &str) -> Option<&str> {
     let key = line
@@ -66641,9 +66645,52 @@ fn codex_hooks_state_key(line: &str) -> Option<&str> {
         .or_else(|| key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
 }
 
-fn codex_key_is_bram_event(key: &str) -> bool {
-    key.split(':')
-        .any(|seg| CODEX_BRAM_HOOK_EVENTS.contains(&seg))
+// Bram's own hooks as `(event, group)`. A group counts that event's tables
+// from the top of the file, so the user's hooks above Bram's block move it.
+fn codex_bram_hook_groups(config: &str) -> Vec<(&'static str, usize)> {
+    let Ok(Some(block)) = managed_block_range(
+        config,
+        ENHANCE_CODEX_TOML_MARKER_START,
+        ENHANCE_CODEX_TOML_MARKER_END,
+    ) else {
+        return Vec::new();
+    };
+    CODEX_BRAM_HOOK_EVENTS
+        .iter()
+        .map(|(event, table)| {
+            let above = config[..block.start]
+                .lines()
+                .filter(|l| l.split('#').next().unwrap_or("").trim() == *table)
+                .count();
+            (*event, above)
+        })
+        .collect()
+}
+
+// The event a hooks.state key names, when it is one of Bram's own hooks: a
+// hook of the user's on the same event, in this file or another, is not.
+fn codex_key_bram_event(
+    key: &str,
+    config_path: &Path,
+    ours: &[(&'static str, usize)],
+) -> Option<&'static str> {
+    let mut parts = key.rsplitn(4, ':');
+    let (hook, group, event, path) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    // A basic-string key escapes its backslashes.
+    let path = fold_scope_path(&path.replace("\\\\", "\\"));
+    let same_file = |c: &Path| {
+        let c = fold_scope_path(&c.to_string_lossy());
+        path == c || (c.as_bytes().get(1) == Some(&b':') && path.eq_ignore_ascii_case(&c))
+    };
+    if hook != "0"
+        || !(same_file(config_path)
+            || std::fs::canonicalize(config_path).map_or(false, |c| same_file(&c)))
+    {
+        return None;
+    }
+    ours.iter()
+        .find(|(e, g)| *e == event && group.parse() == Ok(*g))
+        .map(|(e, _)| *e)
 }
 
 fn is_enabled_false(line: &str) -> bool {
@@ -66651,14 +66698,16 @@ fn is_enabled_false(line: &str) -> bool {
     squashed == "enabled=false"
 }
 
-// The hooks.state keys of Bram-event hooks Codex has switched off.
-fn codex_disabled_bram_hooks(config: &str) -> Vec<String> {
+// The hooks.state keys of Bram's hooks Codex has switched off.
+fn codex_disabled_bram_hooks(config: &str, config_path: &Path) -> Vec<String> {
+    let ours = codex_bram_hook_groups(config);
     let mut out: Vec<String> = Vec::new();
     let mut current: Option<&str> = None;
     for line in config.lines() {
         let t = line.trim();
         if t.starts_with('[') {
-            current = codex_hooks_state_key(t).filter(|k| codex_key_is_bram_event(k));
+            current = codex_hooks_state_key(t)
+                .filter(|k| codex_key_bram_event(k, config_path, &ours).is_some());
             continue;
         }
         if let Some(key) = current {
@@ -66673,13 +66722,16 @@ fn codex_disabled_bram_hooks(config: &str) -> Vec<String> {
 // Setup's repair: drop those `enabled = false` lines wherever they sit (inside
 // Bram's marker block the rewrite already drops them; outside it, only this
 // does), so running Setup switches Bram's guard back on.
-fn strip_disabled_bram_hook_flags(config: &str) -> String {
+fn strip_disabled_bram_hook_flags(config: &str, config_path: &Path) -> String {
+    let ours = codex_bram_hook_groups(config);
     let mut out: Vec<&str> = Vec::new();
     let mut in_bram_state = false;
     for line in config.lines() {
         let t = line.trim();
         if t.starts_with('[') {
-            in_bram_state = codex_hooks_state_key(t).map_or(false, codex_key_is_bram_event);
+            in_bram_state = codex_hooks_state_key(t).map_or(false, |k| {
+                codex_key_bram_event(k, config_path, &ours).is_some()
+            });
         } else if in_bram_state && is_enabled_false(t) {
             continue;
         }
@@ -66694,30 +66746,53 @@ fn strip_disabled_bram_hook_flags(config: &str) -> String {
 
 #[cfg(test)]
 mod codex_disabled_hook_tests {
-    use super::{codex_disabled_bram_hooks, strip_disabled_bram_hook_flags};
-    // Shape from #443 (Codex 0.147, Windows): Bram's PreToolUse guard off.
-    const CFG: &str = "model = \"x\"\n\n[hooks.state]\n\n[hooks.state.\"C:\\\\Users\\\\a\\\\.codex\\\\config.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:pre\"\nenabled = false\n\n[hooks.state.\"C:\\\\Users\\\\a\\\\.codex\\\\config.toml:permission_request:0:0\"]\ntrusted_hash = \"sha256:perm\"\n\n[tui]\nenabled = false\n";
+    use super::*;
+    const WIN: &str = r"C:\Users\a\.codex\config.toml";
+    const FLAG: &str = "trusted_hash = \"sha256:x\"\nenabled = false\n";
 
-    #[test]
-    fn finds_only_bram_event_hooks_switched_off() {
-        let found = codex_disabled_bram_hooks(CFG);
-        assert_eq!(found.len(), 1, "{found:?}");
-        assert!(found[0].ends_with(":pre_tool_use:0:0"), "{found:?}");
-        assert!(codex_disabled_bram_hooks("[tui]\nenabled = false\n").is_empty());
-        assert!(codex_disabled_bram_hooks(
-            "[hooks.state.\"/c.toml:pre_tool_use:0:0\"]\nenabled = true\n"
+    // Bram's block with one hook of the user's above it on the same event,
+    // so Bram's PreToolUse is group 1. Then a state table per key, each off.
+    fn config(keys: &[&str]) -> String {
+        let link = PathBuf::from("/Users/example/.bram/bram-guard");
+        let block = codex_hook_toml_block(Some(&link)).expect("block");
+        let state: String = keys
+            .iter()
+            .map(|k| format!("\n[hooks.state.{k}]\n{FLAG}"))
+            .collect();
+        format!(
+            "[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n\n{block}\n{state}\n[tui]\nenabled = false\n"
         )
-        .is_empty());
     }
 
+    // A hook of the user's that Codex has off stays off: on the same event in
+    // this file, in another file, or a second command under Bram's matcher.
     #[test]
-    fn repair_drops_only_those_flags() {
-        let fixed = strip_disabled_bram_hook_flags(CFG);
-        assert!(codex_disabled_bram_hooks(&fixed).is_empty());
-        assert!(fixed.contains("trusted_hash = \"sha256:pre\""));
-        // The [tui] flag is not a hook's and stays.
-        assert!(fixed.ends_with("[tui]\nenabled = false\n"), "{fixed}");
-        assert_eq!(strip_disabled_bram_hook_flags("a = 1\n"), "a = 1\n");
+    fn only_brams_own_hooks_are_found_and_switched_back_on() {
+        let ours = [
+            r"'C:\Users\a\.codex\config.toml:pre_tool_use:1:0'",
+            r#""C:\\Users\\a\\.codex\\config.toml:post_tool_use:0:0""#,
+        ];
+        let theirs = [
+            r"'C:\Users\a\.codex\config.toml:pre_tool_use:0:0'",
+            r"'C:\Users\a\.codex\config.toml:pre_tool_use:1:1'",
+            r"'C:\Users\a\.codex\hooks.json:permission_request:0:0'",
+            r"'D:\app\.codex\config.toml:post_tool_use:0:0'",
+        ];
+        let win = Path::new(WIN);
+        let cfg = config(&[&ours[..], &theirs[..]].concat());
+        assert_eq!(codex_disabled_bram_hooks(&cfg, win).len(), 2);
+        let fixed = strip_disabled_bram_hook_flags(&cfg, win);
+        assert!(codex_disabled_bram_hooks(&fixed, win).is_empty());
+        // The user's four, and the [tui] flag, which is no hook's.
+        assert_eq!(fixed.matches("enabled = false").count(), 5, "{fixed}");
+        assert_eq!(fixed.matches("trusted_hash").count(), 6);
+        assert_eq!(
+            codex_untrusted_bram_hooks(&cfg, win),
+            ["permission_request"]
+        );
+        assert!(codex_disabled_bram_hooks(&config(&theirs), win).is_empty());
+        assert_eq!(codex_untrusted_bram_hooks(&config(&theirs), win).len(), 3);
+        assert_eq!(strip_disabled_bram_hook_flags("a = 1\n", win), "a = 1\n");
     }
 }
 
@@ -66764,7 +66839,8 @@ fn codex_block_with_state(block: &str, state: &str) -> String {
 // The events Bram registers that have no trust record: Codex won't run
 // those hooks until the user trusts them in Codex. Format from Codex 0.148
 // (the backup) and #443 (0.147); no 0.162 specimen of a trust write.
-fn codex_untrusted_bram_hooks(config: &str) -> Vec<&'static str> {
+fn codex_untrusted_bram_hooks(config: &str, config_path: &Path) -> Vec<&'static str> {
+    let ours = codex_bram_hook_groups(config);
     let mut trusted: Vec<&'static str> = Vec::new();
     let mut current: Option<&str> = None;
     for line in config.lines() {
@@ -66776,17 +66852,13 @@ fn codex_untrusted_bram_hooks(config: &str) -> Vec<&'static str> {
         if let Some(key) = current {
             let squashed: String = t.chars().filter(|c| !c.is_whitespace()).collect();
             if squashed.starts_with("trusted_hash=") {
-                for ev in CODEX_BRAM_HOOK_EVENTS {
-                    if key.split(':').any(|seg| seg == *ev) && !trusted.contains(ev) {
-                        trusted.push(ev);
-                    }
-                }
+                trusted.extend(codex_key_bram_event(key, config_path, &ours));
             }
         }
     }
     CODEX_BRAM_HOOK_EVENTS
         .iter()
-        .copied()
+        .map(|(ev, _)| *ev)
         .filter(|ev| !trusted.contains(ev))
         .collect()
 }
@@ -66807,13 +66879,20 @@ trusted_hash = "sha256:perm"
 [hooks.state.'C:\Users\jon\.codex\config.toml:post_tool_use:0:0']
 trusted_hash = "sha256:post"
 "#;
-        assert!(codex_untrusted_bram_hooks(state).is_empty());
-        assert_eq!(codex_disabled_bram_hooks(state).len(), 1);
-        let repaired = strip_disabled_bram_hook_flags(state);
-        assert!(codex_disabled_bram_hooks(&repaired).is_empty());
-        assert!(codex_untrusted_bram_hooks(&repaired).is_empty());
-        let partial = state.replace("trusted_hash = \"sha256:post\"", "");
-        assert_eq!(codex_untrusted_bram_hooks(&partial), vec!["post_tool_use"]);
+        let link = PathBuf::from("/Users/example/.bram/bram-guard");
+        let block = codex_hook_toml_block(Some(&link)).expect("block");
+        let config = codex_block_with_state(&block, state);
+        let win = Path::new(r"C:\Users\jon\.codex\config.toml");
+        assert!(codex_untrusted_bram_hooks(&config, win).is_empty());
+        assert_eq!(codex_disabled_bram_hooks(&config, win).len(), 1);
+        let repaired = strip_disabled_bram_hook_flags(&config, win);
+        assert!(codex_disabled_bram_hooks(&repaired, win).is_empty());
+        assert!(codex_untrusted_bram_hooks(&repaired, win).is_empty());
+        let partial = config.replace("trusted_hash = \"sha256:post\"", "");
+        assert_eq!(
+            codex_untrusted_bram_hooks(&partial, win),
+            vec!["post_tool_use"]
+        );
         assert_eq!(codex_hooks_state_tables(state), state.trim_end());
         assert!(codex_hooks_state_key("[hooks.state.'mismatched\"]").is_none());
         assert!(codex_hooks_state_key("[hooks.state.unquoted]").is_none());
@@ -66840,16 +66919,17 @@ trusted_hash = "sha256:post"
 
     #[test]
     fn untrusted_lists_the_events_without_a_hash() {
-        assert!(codex_untrusted_bram_hooks(&block_with_state()).is_empty());
+        let config = Path::new("/Users/example/.codex/config.toml");
+        assert!(codex_untrusted_bram_hooks(&block_with_state(), config).is_empty());
         let link = PathBuf::from("/Users/example/.bram/bram-guard");
         let bare = codex_hook_toml_block(Some(&link)).expect("block");
-        assert_eq!(codex_untrusted_bram_hooks(&bare).len(), 3);
+        assert_eq!(codex_untrusted_bram_hooks(&bare, config).len(), 3);
         let partial = bare.replace(
             ENHANCE_CODEX_TOML_MARKER_END,
-            "[hooks.state.\"/c.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:x\"\n# bram:end",
+            "[hooks.state.\"/Users/example/.codex/config.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:x\"\n# bram:end",
         );
         assert_eq!(
-            codex_untrusted_bram_hooks(&partial),
+            codex_untrusted_bram_hooks(&partial, config),
             vec!["permission_request", "post_tool_use"]
         );
     }
@@ -66866,7 +66946,7 @@ fn codex_hook_block_current(config_path: &Path, guard_link: Option<&Path>) -> bo
     };
     // issue-443: a Bram hook Codex has switched off is not current, whatever
     // the block says, so Status reads needs-setup and Setup repairs it.
-    if !codex_disabled_bram_hooks(&disk).is_empty() {
+    if !codex_disabled_bram_hooks(&disk, config_path).is_empty() {
         return false;
     }
     extract_marker_block(
@@ -67177,8 +67257,10 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     let codex_hooks_untrusted: Vec<&'static str> = if codex_hook_block_current {
         codex_config_path
             .as_ref()
-            .and_then(|config| std::fs::read_to_string(config).ok())
-            .map(|text| codex_untrusted_bram_hooks(&text))
+            .and_then(|config| {
+                let text = std::fs::read_to_string(config).ok()?;
+                Some(codex_untrusted_bram_hooks(&text, config))
+            })
             .unwrap_or_default()
     } else {
         Vec::new()
@@ -70658,7 +70740,7 @@ fn install_codex_config(
     // retire-python-hooks-rust-only: no Python scripts are installed to
     // ~/.bram; the config block references only the bram-guard link.
     let hook_block = codex_hook_toml_block(guard_link);
-    let new_content = match codex_config_with_hooks(&existing, hook_block.as_deref())
+    let new_content = match codex_config_with_hooks(&existing, config_path, hook_block.as_deref())
         .and_then(|text| codex_config_with_instructions(&text))
     {
         Ok(text) => text,
@@ -70668,7 +70750,7 @@ fn install_codex_config(
         }
     };
     // issue-443: switch Bram's own hooks back on if Codex recorded them off.
-    let disabled = codex_disabled_bram_hooks(&existing);
+    let disabled = codex_disabled_bram_hooks(&existing, config_path);
     if !disabled.is_empty() {
         skipped.push(format!(
             "re-enabled Bram hook(s) Codex had switched off: {}",
@@ -70703,13 +70785,17 @@ fn install_codex_config(
 // previously installed block (its commands would fail per call) goes.
 // run_enhance errors out on the Claude side before reaching here, so that arm
 // is defensive.
-fn codex_config_with_hooks(existing: &str, block: Option<&str>) -> Result<String, String> {
+fn codex_config_with_hooks(
+    existing: &str,
+    config_path: &Path,
+    block: Option<&str>,
+) -> Result<String, String> {
     let (start, end) = (
         ENHANCE_CODEX_TOML_MARKER_START,
         ENHANCE_CODEX_TOML_MARKER_END,
     );
     let cleaned = strip_marker_block(
-        &strip_disabled_bram_hook_flags(existing),
+        &strip_disabled_bram_hook_flags(existing, config_path),
         ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
         ENHANCE_CODEX_LEGACY_TOML_MARKER_END,
     )?;

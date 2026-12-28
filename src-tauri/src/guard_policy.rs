@@ -1819,12 +1819,115 @@ fn is_forge_write(command: &str) -> bool {
         return true;
     }
     let lower = command.to_ascii_lowercase();
-    lower.contains("gh api")
+    let explicit = lower.contains("gh api")
         && (lower.contains("--method post")
             || lower.contains("--method patch")
             || lower.contains("-x post")
             || lower.contains("-x patch"))
-        && (lower.contains("/comments") || lower.contains("gists/"))
+        && (lower.contains("/comments") || lower.contains("gists/"));
+    explicit
+        || gh_api_calls(&c)
+            .iter()
+            .any(|words| gh_api_call_posts(words))
+}
+
+/// Where each shell word outside quotes begins. Text whose quotes don't
+/// balance can't be read that way, so there every boundary counts.
+fn word_starts(c: &[char]) -> Vec<usize> {
+    let mut out = Vec::new();
+    let mut quote: Option<char> = None;
+    let mut i = 0usize;
+    while i < c.len() {
+        if quote.is_none() && at_boundary(c, i) {
+            out.push(i);
+        }
+        if c[i] == '\\' && quote != Some('\'') {
+            i += 2;
+            continue;
+        }
+        match quote {
+            Some(q) if c[i] == q => quote = None,
+            None if matches!(c[i], '\'' | '"') => quote = Some(c[i]),
+            _ => {}
+        }
+        i += 1;
+    }
+    if quote.is_some() {
+        return (0..c.len()).filter(|&i| at_boundary(c, i)).collect();
+    }
+    out
+}
+
+/// The words after `gh api` in each such call, as written.
+fn gh_api_calls(c: &[char]) -> Vec<Vec<String>> {
+    let call_at = |i: usize| {
+        let j = lit(c, ws1(c, lit(c, i, "gh")?)?, "api")?;
+        word_end(c, j).then_some(j)
+    };
+    let mut out = Vec::new();
+    for mut p in word_starts(c).into_iter().filter_map(call_at) {
+        let mut words = Vec::new();
+        loop {
+            while p < c.len() && matches!(c[p], ' ' | '\t') {
+                p += 1;
+            }
+            if let Some(next) = lit(c, p, "\\\n") {
+                p = next;
+                continue;
+            }
+            let end = shell_word_end(c, p);
+            if end == p {
+                break;
+            }
+            words.push(c[p..end].iter().collect());
+            p = end;
+        }
+        out.push(words);
+    }
+    out
+}
+
+/// A `gh api` flag's values, whichever way they are joined to it: `-X POST`,
+/// `-XPOST`, `--method=POST`.
+fn gh_api_flag<'a>(words: &'a [String], short: &str, long: &str) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < words.len() {
+        let word = words[i].as_str();
+        if word == short || word == long {
+            i += 1;
+            out.extend(words.get(i).map(String::as_str));
+        } else if let Some(rest) = word.strip_prefix(long) {
+            out.extend(rest.strip_prefix('='));
+        } else if let Some(rest) = word.strip_prefix(short) {
+            out.push(rest.strip_prefix('=').unwrap_or(rest));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Whether this call writes a comment or a gist. With no method given, `gh api`
+/// sends POST as soon as it has a field or an input file.
+fn gh_api_call_posts(words: &[String]) -> bool {
+    let method = gh_api_flag(words, "-X", "--method").last().copied();
+    let posts = match method {
+        Some(m) => {
+            let m = strip_surrounding_quotes(m);
+            m.eq_ignore_ascii_case("post") || m.eq_ignore_ascii_case("patch")
+        }
+        None => {
+            !gh_api_flag(words, "-f", "--raw-field").is_empty()
+                || !gh_api_flag(words, "-F", "--field").is_empty()
+                || words
+                    .iter()
+                    .any(|w| w == "--input" || w.starts_with("--input="))
+        }
+    };
+    posts
+        && words
+            .iter()
+            .any(|w| w.contains("/comments") || w.contains("gists/"))
 }
 
 fn forge_positional_body_file(command: &str) -> Option<String> {
@@ -1841,6 +1944,20 @@ fn forge_positional_body_file(command: &str) -> Option<String> {
 }
 
 fn forge_api_body(command: &str) -> Option<String> {
+    // A field's quotes may open before `body=` or after it.
+    for words in gh_api_calls(&chars(command)) {
+        let fields = gh_api_flag(&words, "-f", "--raw-field")
+            .into_iter()
+            .chain(gh_api_flag(&words, "-F", "--field"));
+        for field in fields {
+            if let Some(value) = field.strip_prefix("body=") {
+                return Some(unquote_shell(value));
+            }
+            if let Some(value) = unquote_shell(field).strip_prefix("body=") {
+                return Some(value.to_string());
+            }
+        }
+    }
     let lower = command.to_ascii_lowercase();
     let body_pos = lower.find("body=")?;
     let start = body_pos + "body=".len();
@@ -2046,13 +2163,10 @@ fn input_file_arg(command: &str) -> Option<String> {
         return None;
     }
     let c = chars(command);
-    for i in 0..c.len() {
+    for i in word_starts(&c) {
         let Some(j) = lit(&c, i, "--input") else {
             continue;
         };
-        if !at_boundary(&c, i) {
-            continue;
-        }
         let k = if j < c.len() && c[j] == '=' {
             j + 1
         } else if let Some(k) = ws1(&c, j) {
@@ -2072,10 +2186,11 @@ fn input_file_arg(command: &str) -> Option<String> {
     None
 }
 
-/// `(?:--body|-b|--message|-m|--description)(?:=|\s+)("…"|'…'|\S+)`
+/// `(?:--body|-b|--message|-m|--description)(?:=|\s+)("…"|'…'|\S+)`, for a
+/// flag that is a word of its own: one inside a quoted title is prose (#347).
 fn body_literal_arg(command: &str) -> Option<String> {
     let c = chars(command);
-    for i in 0..c.len() {
+    for i in word_starts(&c) {
         for flag in ["--body", "-b", "--message", "-m", "--description"] {
             let Some(j) = lit(&c, i, flag) else { continue };
             let k = if j < c.len() && c[j] == '=' {
@@ -11254,6 +11369,64 @@ mod guard_gap_tests {
                 assert_eq!(v.decision, "allow", "{provider} {prose}: {}", v.message);
             }
         }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_gh_api_comment_without_a_method_is_a_forge_write() {
+        let api = "gh api repos/o/r/issues/5/comments";
+        for args in [
+            "-f body='unsigned'",
+            "-fbody=unsigned",
+            "--raw-field body=unsigned",
+            "--field=body=unsigned",
+            "-F body=@/tmp/b.md",
+            "--input /tmp/b.json",
+            "-XPOST -f body=unsigned",
+            "--method=PATCH -f body=unsigned",
+        ] {
+            assert!(is_forge_write(&format!("{api} {args}")), "{args}");
+        }
+        for command in [
+            format!("{api} --paginate --jq '.[].body'"),
+            format!("{api} --method GET -f per_page=100"),
+            format!("{api} -XGET -F per_page=100"),
+            format!("{api}/1 -X DELETE"),
+            format!("{api} | grep -f /tmp/patterns"),
+            format!("{api} --jq '.[]' && gh api user -f x=y"),
+            "gh api graphql -f query='{ viewer { login } }'".to_string(),
+        ] {
+            assert!(!is_forge_write(&command), "{command}");
+        }
+    }
+
+    #[test]
+    fn a_signed_literal_body_is_read_whole() {
+        let root = project("literal-body");
+        let signed = "Jon's Claude (main thread, Opus 5) speaking from the Bram project (github.com/o/r):\n\nBody text";
+        assert!(body_is_signed(signed, &root));
+        let check = |command: &str| crossboundary_signature_verdict(command, &root).0;
+        for command in [
+            // The quote may come after `body=`, or before it.
+            format!("gh api repos/o/r/issues/5/comments -f body=\"{signed}\""),
+            format!("gh api -X POST repos/o/r/issues/5/comments --raw-field=body=\"{signed}\""),
+            // A flag named in a title is prose.
+            format!("gh issue create --title \"The -m flag breaks\" --body \"{signed}\""),
+            format!("gh issue create --title 'say --body x' --body \"{signed}\""),
+        ] {
+            assert_eq!(check(&command), "signed", "{command}");
+        }
+        for command in [
+            "gh api repos/o/r/issues/5/comments -f body=\"no signature\"",
+            "gh issue create --title \"The -m flag\" --body \"no signature\"",
+        ] {
+            assert_eq!(check(command), "unsigned", "{command}");
+        }
+        // The same rule for the file-naming flags.
+        assert_eq!(
+            input_file_arg("gh api x -f t=\"the --input flag\" --input /tmp/a.json").as_deref(),
+            Some("/tmp/a.json")
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 }

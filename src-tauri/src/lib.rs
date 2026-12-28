@@ -31322,6 +31322,7 @@ fn create_new_session(
     if trimmed.is_empty() {
         return Err("session name is required".to_string());
     }
+    clear_pending_startup_agent_choice(&app, "new-session");
     // Pre-allocate the Claude session id at click time (#274): `--session-id`
     // makes the sid known before any JSONL exists, so the queued title binds
     // to exactly this session and rotation detection confirms a known id
@@ -31382,6 +31383,13 @@ fn create_new_session(
     pty_write_internal(&app, &state, "\x03", "agent-new-interrupt-1")?;
     std::thread::sleep(std::time::Duration::from_millis(AGENT_INTERRUPT_GAP_MS));
     pty_write_internal(&app, &state, "\x03", "agent-new-interrupt-2")?;
+    // The outgoing session's name would outrank the new session's file, as
+    // start_agent_fresh knows. The reserved Claude id isn't named here:
+    // pending_row_started reads a name as the CLI's own report.
+    if new_provider == SessionProvider::Antigravity {
+        clear_antigravity_live_session(&app, "new-session");
+    }
+    set_named_session(new_provider, None);
     // Codex does not create a rollout file until the first real user turn.
     // Refresh now so /__sessions/list can expose the queued title as the
     // provisional current row while the launch waits on the prompt.

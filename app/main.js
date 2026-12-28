@@ -2041,7 +2041,7 @@ listen("pty-send-sent", (e) => {
     parent.appendChild(newTools);
     newTools.src = toolsSrcWithHash(newSrc, preservedHash);
   }
-  // reloadAll: reload BOTH iframes. Used by the manual "reload xmlui app"
+  // reloadAll: reload BOTH iframes (the right one only when it is on). Used by the manual "reload xmlui app"
   // toolbar button and by the "tools-pane-reload" watcher event (drawer
   // code changed, both panes may consume it). Right pane swaps src in
   // place (the user's project app handles its own loading state); tools
@@ -2053,11 +2053,16 @@ listen("pty-send-sent", (e) => {
       rightSrc,
       toolsSrc,
     });
-    iframe.src = rightSrc;
-    tracePaneReload("right-src-set", {
-      source: "reload-all",
-      src: rightSrc,
-    });
+    // As in reloadRightPaneOnly: don't load a pane that is switched off.
+    if (window.__bramTargetPaneArmed) {
+      iframe.src = rightSrc;
+      tracePaneReload("right-src-set", {
+        source: "reload-all",
+        src: rightSrc,
+      });
+    } else {
+      tracePaneReload("right-reload-skipped", { reason: "target-pane-off" });
+    }
     swapToolsIframe(toolsSrc);
     tracePaneReload("tools-swap-start", {
       source: "reload-all",

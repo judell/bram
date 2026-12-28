@@ -1,11 +1,8 @@
 # Bram manages the agent in this terminal. It autostarts the configured
 # provider on launch (set shell.agent / shell.args in .bram.json) and the
 # header switcher / Sessions tab change providers deliberately. Bram tracks
-# the current provider host-side, so launching claude or codex by hand here
+# the current provider host-side, so launching an agent by hand here
 # does NOT update Bram's UI -- use the header switcher to change providers.
-#
-# No shell functions wrap claude/codex any more: the host owns current-agent
-# state and types launch commands itself.
 Write-Host "Bram manages the agent here - use the header switcher to change providers."
 
 # shell-reports-prompt-and-exit-status, Windows half: report this shell's
@@ -34,7 +31,7 @@ function global:__bramEmit([string]$payload) {
 # guess working as a second line of defence.
 #
 # $LASTEXITCODE, not $?: the status that matters is an agent process exiting,
-# and claude / codex are native executables, which is exactly what
+# and the agents' CLIs are native executables, which is exactly what
 # $LASTEXITCODE reports. $? is a cmdlet-success boolean, a different question.
 function global:prompt {
   $s = if ($null -eq $LASTEXITCODE) { 0 } else { $LASTEXITCODE }

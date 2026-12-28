@@ -349,8 +349,9 @@ ride the same path). Ownership is marker-based: Setup refreshes only
 files carrying the `<!-- bram-managed -->` marker line — a same-named
 skill without it is user-owned, never clobbered, and reported as
 skipped in the Setup result. Skill staleness is deliberately NOT part
-of the needs-setup banner; refresh is best-effort at Setup time. This
-is a Claude-only surface (Codex has no skills concept). Do not make
+of the needs-setup banner; refresh is best-effort at Setup time. Claude
+and OpenCode read `.claude/skills/`; Codex and Antigravity read
+`.agents/skills/`, where Setup doesn't seed them yet. Do not make
 functional edits in an installed `.claude/skills/` copy of a bundled
 skill; edit `app/skills/<name>/SKILL.md` in the Bram source.
 

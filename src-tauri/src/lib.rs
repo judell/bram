@@ -65181,8 +65181,8 @@ fn search_session_hit_provider_and_id(key: &str) -> (String, String) {
     (provider.to_string(), id)
 }
 
-// /__turns[?provider=claude|codex][&id=<session-id>][&latest=N] — the
-// projection route. No id: freshest session (provider-scoped when
+// /__turns[?provider=<any session provider>][&id=<session-id>][&latest=N] —
+// the projection route. No id: freshest session (provider-scoped when
 // given). With id: that session, resolved the same way
 // /__sessions/content resolves it. latest=N: tail window for live
 // refreshes.
@@ -67745,6 +67745,9 @@ fn codex_instr_block_current(config_path: &Path) -> bool {
     .unwrap_or(false)
 }
 
+// Fewer events than Claude registers: Codex asks the user to review
+// every new hook event ("Hooks need review"), so Bram registers only those the
+// guard and the menus need (docs/decisions/2026-10-27-bram-chooses-the-session.md).
 fn codex_hook_toml_block(guard_link: Option<&Path>) -> Option<String> {
     // retire-python-hooks-rust-only: the block references only the
     // bram-guard link — no interpreter, no scripts — so it resolves on a
@@ -70110,8 +70113,9 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     }
 
     // Bram-bundled skills (bram-bundled-skills): seed each app/skills/<name>/
-    // SKILL.md into <proj>/.claude/skills/<name>/SKILL.md. Claude-only surface
-    // (Codex has no skills concept). Ownership is marker-based: Setup
+    // SKILL.md into <proj>/.claude/skills/<name>/SKILL.md, which Claude and
+    // OpenCode read. Codex and Antigravity read .agents/skills instead, where
+    // Setup doesn't seed them yet. Ownership is marker-based: Setup
     // writes/refreshes only files carrying BRAM_SKILL_MARKER; a same-named
     // user skill without the marker is preserved and reported in `skipped`.
     // Best-effort by design — skill staleness never flips providerNeedsSetup;
@@ -92731,6 +92735,20 @@ mod needs_you_tests {
             "none needs → no banner"
         );
         // Provider active — unchanged: exactly that provider's need.
+        assert!(provider_needs_setup_for(
+            Some(SessionProvider::Antigravity),
+            false,
+            false,
+            false,
+            true
+        ));
+        assert!(!provider_needs_setup_for(
+            Some(SessionProvider::Antigravity),
+            true,
+            true,
+            true,
+            false
+        ));
         assert!(provider_needs_setup_for(
             Some(SessionProvider::Claude),
             true,

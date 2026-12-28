@@ -32501,80 +32501,37 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
         token_accounting::compaction_points_cached().as_deref(),
         &suggest_fallback,
     );
-    let (
-        agent,
-        args,
-        first_command,
-        startup_policy,
-        show_target_app,
-        tools_pane_hot_reload,
-        tracing_enabled,
-        inspector_tap,
-        archive_after_days,
-        menus_parse,
-        mirror_worklist_lifecycle_to_issue,
-    ) = match config {
-        Some(c) => {
-            let traces = c.traces;
-            let show_target_app = effective_show_target_app(c.ui.as_ref(), c.launch.as_ref());
-            let ui = c.ui;
-            let menus = c.menus;
-            let shell = c.shell;
-            let mirror_worklist_lifecycle_to_issue =
-                c.mirror_worklist_lifecycle_to_issue.unwrap_or(false);
-            (
-                // Normalize to the launched provider (`claude` / `codex` / `opencode`) so the
-                // box always shows what actually starts, mapping legacy/blank
-                // values (e.g. "agent") to `claude`. Matches the autostart path.
-                agent_provider_from_command(shell.as_ref().and_then(|s| s.agent.as_deref()))
-                    .to_string(),
-                shell_args_from_config(shell.as_ref()),
-                // Default "" when absent (send nothing); preserve an explicit value.
-                shell
-                    .as_ref()
-                    .and_then(|s| s.first_command.clone())
-                    .unwrap_or_default(),
-                startup_policy_from_shell(shell.as_ref())
-                    .as_str()
-                    .to_string(),
-                // Default OFF — the embedded target app is opt-in, or the
-                // repo's launch.appFirst (effective_show_target_app).
-                show_target_app,
-                // Default OFF — only explicit `true` enables.
-                ui.as_ref()
-                    .and_then(|u| u.tools_pane_hot_reload)
-                    .unwrap_or(false),
-                // Default ON — tracing is the observability backbone; an
-                // explicit `false` (or BRAM_TRACE=0) turns it off.
-                traces.as_ref().and_then(|t| t.enabled).unwrap_or(true),
-                traces
-                    .as_ref()
-                    .and_then(|t| t.inspector_tap)
-                    .unwrap_or(false),
-                traces
-                    .and_then(|t| t.archive_after_days)
-                    .unwrap_or(DEFAULT_TRACE_ARCHIVE_AFTER_DAYS)
-                    .clamp(1, MAX_TRACE_ARCHIVE_AFTER_DAYS),
-                // Default OFF — menu parsing is opt-in.
-                menus.and_then(|m| m.parse_and_display).unwrap_or(false),
-                // Default OFF — external issue mirroring is opt-in.
-                mirror_worklist_lifecycle_to_issue,
-            )
-        }
-        None => (
-            "claude".to_string(),
-            "".to_string(),
-            "".to_string(),
-            AgentStartupPolicy::AgentRecent.as_str().to_string(),
-            false,
-            false,
-            true,
-            false,
-            DEFAULT_TRACE_ARCHIVE_AFTER_DAYS,
-            false,
-            false,
-        ),
-    };
+    let c = config.unwrap_or_default();
+    let shell = c.shell.as_ref();
+    let ui = c.ui.as_ref();
+    let traces = c.traces.as_ref();
+    // Normalize to the launched provider (`claude` / `codex` / `opencode`) so the
+    // box always shows what actually starts, mapping legacy/blank
+    // values (e.g. "agent") to `claude`. Matches the autostart path.
+    let agent = agent_provider_from_command(shell.and_then(|s| s.agent.as_deref()));
+    let args = shell_args_from_config(shell);
+    // Default "" when absent (send nothing); preserve an explicit value.
+    let first_command = shell
+        .and_then(|s| s.first_command.clone())
+        .unwrap_or_default();
+    let startup_policy = startup_policy_from_shell(shell).as_str();
+    // Default OFF — the embedded target app is opt-in, or the
+    // repo's launch.appFirst (effective_show_target_app).
+    let show_target_app = effective_show_target_app(ui, c.launch.as_ref());
+    // Default OFF — only explicit `true` enables.
+    let tools_pane_hot_reload = ui.and_then(|u| u.tools_pane_hot_reload).unwrap_or(false);
+    // Default ON — tracing is the observability backbone; an
+    // explicit `false` (or BRAM_TRACE=0) turns it off.
+    let tracing_enabled = traces.and_then(|t| t.enabled).unwrap_or(true);
+    let inspector_tap = traces.and_then(|t| t.inspector_tap).unwrap_or(false);
+    let archive_after_days = traces
+        .and_then(|t| t.archive_after_days)
+        .unwrap_or(DEFAULT_TRACE_ARCHIVE_AFTER_DAYS)
+        .clamp(1, MAX_TRACE_ARCHIVE_AFTER_DAYS);
+    // Default OFF — menu parsing is opt-in.
+    let menus_parse = c.menus.and_then(|m| m.parse_and_display).unwrap_or(false);
+    // Default OFF — external issue mirroring is opt-in.
+    let mirror_worklist_lifecycle_to_issue = c.mirror_worklist_lifecycle_to_issue.unwrap_or(false);
     serde_json::json!({
         "mirrorWorklistLifecycleToIssue": mirror_worklist_lifecycle_to_issue,
         "shell": {

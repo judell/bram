@@ -10234,8 +10234,6 @@ window.bramCurrentPasteTarget = function () {
   return window.bramActiveVoiceTargetMirror || "";
 };
 window.bramPastedImageForCurrentTurn = window.bramPastedImageForCurrentTurn || false;
-window.bramPastedImageTarget = window.bramPastedImageTarget || "";
-window.bramLastConsumedPastedImages = window.bramLastConsumedPastedImages || [];
 window.bramPasteImageTraceSigs = window.bramPasteImageTraceSigs || {};
 function bramPendingPastedImageSummary() {
   return (window.bramPendingPastedImages || []).map(function (e) {
@@ -10290,7 +10288,6 @@ document.addEventListener("paste", function (event) {
   window.bramPastedImageForCurrentTurn = true;
   var currentTarget = (window.bramCurrentPasteTarget && window.bramCurrentPasteTarget()) || "";
   var pasteTarget = currentTarget || "message-agent";
-  window.bramPastedImageTarget = pasteTarget;
   bramTracePasteImage("intake", {
     source: "paste",
     currentTarget: currentTarget,
@@ -10338,7 +10335,6 @@ document.addEventListener("drop", function (event) {
   window.bramPastedImageForCurrentTurn = true;
   var currentTarget = (window.bramCurrentPasteTarget && window.bramCurrentPasteTarget()) || "";
   var dropTarget = currentTarget || "message-agent";
-  window.bramPastedImageTarget = dropTarget;
   bramTracePasteImage("intake", {
     source: "drop",
     currentTarget: currentTarget,
@@ -10356,7 +10352,7 @@ window.bramStagePastedImage = function (file, target) {
   if (!file) return Promise.reject(new Error("no file"));
   var type = file.type || "image/png";
   var url = "/__paste-image?type=" + encodeURIComponent(type);
-  var stageTarget = target || window.bramPastedImageTarget || "message-agent";
+  var stageTarget = target || "message-agent";
   // Read as ArrayBuffer first. `fetch(url, { body: file })` with a File body
   // in this Tauri webview wrote 0-byte files server-side (the host saw an
   // empty request body). Sending an ArrayBuffer via fetch reliably carries
@@ -10393,7 +10389,6 @@ window.bramStagePastedImage = function (file, target) {
           bramTracePasteImage("staged", {
             path: json.path,
             target: stageTarget,
-            currentGlobalTarget: window.bramPastedImageTarget || "",
             bytes: reader.result.byteLength,
             pendingAfter: bramPendingPastedImageSummary()
           });
@@ -10421,8 +10416,6 @@ window.bramConsumePastedImagePaths = function (target) {
   if (!window.bramPastedImageForCurrentTurn) {
     window.bramPendingPastedImages = [];
     window.bramPastedImageForCurrentTurn = false;
-    window.bramPastedImageTarget = "";
-    window.bramLastConsumedPastedImages = [];
     bramTracePasteImage("consume", { target: target || "", reason: "no-current-turn", consumed: [], retained: [] });
     bramNotifyPasteState();
     return [];
@@ -10432,8 +10425,6 @@ window.bramConsumePastedImagePaths = function (target) {
     var allPaths = arr.map(function (e) { return e && e.path; }).filter(Boolean);
     window.bramPendingPastedImages = [];
     window.bramPastedImageForCurrentTurn = false;
-    window.bramPastedImageTarget = "";
-    window.bramLastConsumedPastedImages = allPaths.slice();
     bramTracePasteImage("consume", { target: "", mode: "drain-all", consumed: allPaths, retained: [] });
     bramNotifyPasteState();
     return allPaths;
@@ -10451,9 +10442,7 @@ window.bramConsumePastedImagePaths = function (target) {
   window.bramPendingPastedImages = kept;
   if (kept.length === 0) {
     window.bramPastedImageForCurrentTurn = false;
-    window.bramPastedImageTarget = "";
   }
-  window.bramLastConsumedPastedImages = taken.slice();
   bramTracePasteImage("consume", {
     target: target,
     mode: "target",
@@ -10462,9 +10451,6 @@ window.bramConsumePastedImagePaths = function (target) {
   });
   bramNotifyPasteState();
   return taken;
-};
-window.bramLastConsumedPastedImagePaths = function () {
-  return (window.bramLastConsumedPastedImages || []).slice();
 };
 window.bramRemovePastedImagePath = function (path) {
   if (!path) return;
@@ -10479,9 +10465,6 @@ window.bramRemovePastedImagePath = function (path) {
       return;
     }
   }
-};
-window.bramHasPendingPastedImages = function () {
-  return (window.bramPendingPastedImages || []).length > 0;
 };
 window.bramPendingPastedImageCount = function () {
   return (window.bramPendingPastedImages || []).length;
@@ -10505,15 +10488,6 @@ window.bramPendingPastedImagePathsForTarget = function (target) {
     .filter(Boolean);
   bramTracePasteImage("query-paths", { target: t, count: paths.length, paths: paths }, "paths:" + t);
   return paths;
-};
-window.bramTracePastedImageStrip = function (source, target, count, paths, staging) {
-  bramTracePasteImage("strip", {
-    source: source || "",
-    target: target || "",
-    count: count || 0,
-    paths: paths || [],
-    staging: staging || 0
-  }, "strip:" + (source || "") + ":" + (target || ""));
 };
 window.bramStagingPastedImageCount = function () {
   return window.bramStagingPastedImages || 0;

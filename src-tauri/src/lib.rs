@@ -2037,7 +2037,12 @@ mod hook_claim_resolution_tests {
 // runs only while claims are queued. Scans the main session plus live
 // subagent tails (the same set the pending sweep reads).
 fn janitor_resolved_claims<R: tauri::Runtime>(app: &AppHandle<R>) {
-    if menu_hook_claims_empty() {
+    // Claude only: it fires no PostToolUse for a failed command, and Codex
+    // does. Read against Claude's file, a Codex claim (which has no call id)
+    // would be dropped because Claude once ran the same command.
+    if menu_hook_claims_empty()
+        || current_provider(app).is_some_and(|p| p != SessionProvider::Claude)
+    {
         return;
     }
     let Some(path) = latest_claude_session_path(app).ok().flatten() else {

@@ -1,60 +1,11 @@
 // context-growth-explains-jumps: what each Token growth point says.
 // Run: node scripts/tests/context-growth-explain.test.js
 // Loads the REAL app/__shell/helpers.js under the stub window of
-// selection-prediction.test.js and checks the explanation builder on small
+// helpers-window.js and checks the explanation builder on small
 // calls + blocks fixtures: Claude's numbered blocks, Codex's call-0 blocks
 // joined by time, a compaction drop, a mismatch, the user's words, escaping.
-const vm = require("node:vm");
-const fs = require("node:fs");
-const path = require("node:path");
 const assert = require("node:assert");
-const shell = path.join(__dirname, "../../app/__shell");
-
-const inert = () =>
-  new Proxy(function () {}, {
-    get: (t, k) => {
-      if (k === Symbol.toPrimitive) return () => "";
-      if (k === "then") return undefined;
-      if (k === Symbol.iterator) return function* () {};
-      if (k === "length") return 0;
-      return inert();
-    },
-    apply: () => inert(),
-    construct: () => inert(),
-    has: () => true,
-  });
-
-const real = {
-  console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
-  Date, JSON, Math, Object, Array, String, Number, Boolean, RegExp, Error, Promise, Map, Set, WeakMap, Symbol,
-  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, undefined, NaN, Infinity,
-  fetch: () => Promise.resolve({ ok: false, status: 0, json: async () => ({}), text: async () => "" }),
-  addEventListener: () => {},
-  removeEventListener: () => {},
-  dispatchEvent: () => true,
-  parent: { postMessage: () => {} },
-  document: new Proxy(
-    { activeElement: null, addEventListener: () => {}, currentScript: null },
-    { get: (t, k) => (k in t ? t[k] : inert()) },
-  ),
-};
-const sandbox = new Proxy(real, {
-  has: () => true,
-  get: (t, k) => {
-    if (k === "window" || k === "self" || k === "globalThis" || k === "top") return sandbox;
-    if (k in t) return t[k];
-    if (typeof k === "symbol") return undefined;
-    return inert();
-  },
-  set: (t, k, v) => {
-    t[k] = v;
-    return true;
-  },
-});
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(shell, "helpers.js"), "utf8"), sandbox, {
-  filename: "helpers.js",
-});
+const real = require("./helpers-window.js")();
 
 // Values built inside the vm carry its realm's prototypes; compare as JSON.
 const eq = (a, b, m) => assert.deepStrictEqual(JSON.parse(JSON.stringify(a)), b, m || "unexpected value");

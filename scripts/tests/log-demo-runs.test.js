@@ -2,58 +2,8 @@
 // Run: node scripts/tests/log-demo-runs.test.js
 // Loads the REAL app/__shell/helpers.js under a stub window and feeds
 // __bramStoryTell trace lines.
-const vm = require("node:vm");
-const fs = require("node:fs");
-const path = require("node:path");
 const assert = require("node:assert");
-const shell = path.join(__dirname, "../../app/__shell");
-
-const inert = () =>
-  new Proxy(function () {}, {
-    get: (t, k) => {
-      if (k === Symbol.toPrimitive) return () => "";
-      if (k === "then") return undefined;
-      if (k === Symbol.iterator) return function* () {};
-      if (k === "length") return 0;
-      return inert();
-    },
-    apply: () => inert(),
-    construct: () => inert(),
-    has: () => true,
-  });
-
-const real = {
-  console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
-  Date, JSON, Math, Object, Array, String, Number, Boolean, RegExp, Error, Promise, Map, Set, WeakMap, Symbol,
-  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, undefined, NaN, Infinity,
-  fetch: () => Promise.resolve({ ok: false, status: 0, json: async () => ({}), text: async () => "" }),
-  addEventListener: () => {},
-  removeEventListener: () => {},
-  dispatchEvent: () => true,
-  parent: { postMessage: () => {} },
-  document: new Proxy(
-    { activeElement: null, addEventListener: () => {}, currentScript: null },
-    { get: (t, k) => (k in t ? t[k] : inert()) },
-  ),
-};
-const sandbox = new Proxy(real, {
-  has: () => true,
-  get: (t, k) => {
-    if (k === "window" || k === "self" || k === "globalThis" || k === "top") return sandbox;
-    if (k in t) return t[k];
-    if (typeof k === "symbol") return undefined;
-    return inert();
-  },
-  set: (t, k, v) => {
-    t[k] = v;
-    return true;
-  },
-});
-vm.createContext(sandbox);
-vm.runInContext(fs.readFileSync(path.join(shell, "helpers.js"), "utf8"), sandbox, {
-  filename: "helpers.js",
-});
-
+const real = require("./helpers-window.js")();
 
 const tell = real.__bramStoryTell;
 const line = real.__bramStoryScenarioLine;

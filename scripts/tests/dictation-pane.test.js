@@ -6,78 +6,33 @@
 // the messages main.js sends. It covers the wiring between helpers.js and
 // BramDictation.createField; the field logic itself is in
 // dictation-logic.test.js. No microphone, no XMLUI, no Bram window.
-//
-// The stub answers anything helpers.js touches at load with an inert value.
-// If a later helpers.js needs something real at load, this fails at the
-// load step and names the line; add that one thing to `real` below.
-const vm = require("node:vm");
-const fs = require("node:fs");
-const path = require("node:path");
 const assert = require("node:assert");
-const shell = path.join(__dirname, "../../app/__shell");
-
-const inert = () =>
-  new Proxy(function () {}, {
-    get: (t, k) => {
-      if (k === Symbol.toPrimitive) return () => "";
-      if (k === "then") return undefined;
-      if (k === Symbol.iterator) return function* () {};
-      if (k === "length") return 0;
-      return inert();
-    },
-    apply: () => inert(),
-    construct: () => inert(),
-    has: () => true,
-  });
 
 const listeners = {};
 const posted = []; // what the pane posts to the shell
 const docListeners = {}; // document-level listeners helpers.js registers
-const real = {
-  console, setTimeout, clearTimeout, setInterval: () => 0, clearInterval: () => {},
-  Date, JSON, Math, Object, Array, String, Number, Boolean, RegExp, Error, Promise, Map, Set, WeakMap, Symbol,
-  parseInt, parseFloat, isNaN, isFinite, encodeURIComponent, decodeURIComponent, undefined, NaN, Infinity,
-  fetch: () => Promise.resolve({ ok: false, status: 0, json: async () => ({}), text: async () => "" }),
-  CustomEvent: function (type, init) {
-    this.type = type;
-    this.detail = init && init.detail;
+const real = require("./helpers-window.js")({
+  scripts: ["dictation.js", "helpers.js"],
+  document: {
+    addEventListener: (type, fn) => (docListeners[type] = docListeners[type] || []).push(fn),
+    contains: () => true,
   },
-  addEventListener: (type, fn) => (listeners[type] = listeners[type] || []).push(fn),
-  removeEventListener: (type, fn) => {
-    listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
-  },
-  dispatchEvent: (ev) => {
-    (listeners[ev.type] || []).slice().forEach((fn) => fn(ev));
-    return true;
-  },
-  parent: { postMessage: (m) => posted.push(m) },
-  document: new Proxy(
-    {
-      activeElement: null,
-      addEventListener: (type, fn) => (docListeners[type] = docListeners[type] || []).push(fn),
-      contains: () => true,
-      currentScript: null,
+  globals: {
+    CustomEvent: function (type, init) {
+      this.type = type;
+      this.detail = init && init.detail;
     },
-    { get: (t, k) => (k in t ? t[k] : inert()) },
-  ),
-};
-const sandbox = new Proxy(real, {
-  has: () => true,
-  get: (t, k) => {
-    if (k === "window" || k === "self" || k === "globalThis" || k === "top") return sandbox;
-    if (k in t) return t[k];
-    if (typeof k === "symbol") return undefined;
-    return inert();
-  },
-  set: (t, k, v) => {
-    t[k] = v;
-    return true;
+    addEventListener: (type, fn) => (listeners[type] = listeners[type] || []).push(fn),
+    removeEventListener: (type, fn) => {
+      listeners[type] = (listeners[type] || []).filter((f) => f !== fn);
+    },
+    dispatchEvent: (ev) => {
+      (listeners[ev.type] || []).slice().forEach((fn) => fn(ev));
+      return true;
+    },
+    parent: { postMessage: (m) => posted.push(m) },
   },
 });
-vm.createContext(sandbox);
-for (const f of ["dictation.js", "helpers.js"]) {
-  vm.runInContext(fs.readFileSync(path.join(shell, f), "utf8"), sandbox, { filename: f });
-}
 
 const traces = [];
 real.__bramIframeTrace = (kind, info) => {

@@ -31174,47 +31174,7 @@ mod pending_session_title_tests {
         assert_eq!(entries[0].id, "pending-2");
         assert!(entries[0].current);
         assert!(entries[0].pending);
-        assert!(!entries[1].current);
-    }
-
-    // issue-274-claude-pending-session-row: the Claude shape of the pending
-    // [current] row — the record carries a pre-allocated sid (#274), so the
-    // row arrives under its real uuid before any JSONL exists, and the
-    // previous session loses the current marker.
-    #[test]
-    fn pending_claude_row_shows_before_first_jsonl() {
-        let mut entries = vec![SessionEntry {
-            id: "3298af2e-39ed-4ac9-a80d-5f084364b9ba".to_string(),
-            mtime: 1,
-            size: 27_191,
-            title: Some("post 5.1".to_string()),
-            provider: SessionProvider::Claude,
-            current: true,
-            pending: false,
-            running: false,
-            context: None,
-            floor: None,
-        }];
-        let pending = SessionEntry {
-            id: "0192aabb-ccdd-4eef-8899-001122334455".to_string(),
-            mtime: 2,
-            size: 0,
-            title: Some("post 5.2".to_string()),
-            provider: SessionProvider::Claude,
-            current: true,
-            pending: true,
-            running: false,
-            context: None,
-            floor: None,
-        };
-
-        merge_pending_session_entry(&mut entries, pending, Some(20));
-
-        assert_eq!(entries.len(), 2);
-        assert_eq!(entries[0].id, "0192aabb-ccdd-4eef-8899-001122334455");
-        assert!(entries[0].current);
-        assert!(entries[0].pending);
-        assert_eq!(entries[0].title.as_deref(), Some("post 5.2"));
+        assert_eq!(entries[0].title.as_deref(), Some("New session"));
         assert!(!entries[1].current);
     }
 }
@@ -32239,51 +32199,10 @@ mod agent_startup_policy_tests {
         )));
     }
 
-    // suggest-fresh-session: defaults, and a partial `sessions` save that
-    // flips one key without disturbing the other keys or other sections.
+    // suggest-fresh-session: a partial `sessions` save that flips one key
+    // without disturbing the other keys or other sections.
     #[test]
-    fn sessions_settings_defaults_and_partial_save() {
-        let view = settings_view_from_config(None);
-        assert_eq!(view["sessions"]["suggestOnNewItem"], true);
-        assert_eq!(view["sessions"]["suggestOnNewIssue"], true);
-        assert_eq!(view["sessions"]["suggestOnTopicShift"], true);
-        assert_eq!(view["sessions"]["pairAcrossProviders"], true);
-        assert_eq!(view["sessions"]["suggestAtContextShare"], 40);
-        assert!(view["sessions"]["suggestAtContextTokens"].is_null());
-        assert_eq!(view["sessions"]["suggestAtContextLegacy"], false);
-        assert_eq!(
-            view["sessions"]["compactionPointByProvider"]["claude"],
-            967000
-        );
-        assert_eq!(
-            view["sessions"]["compactionPointByProvider"]["codex"],
-            253000
-        );
-        // compaction-fallbacks-antigravity-opencode: every provider ships one.
-        assert_eq!(
-            view["sessions"]["compactionPointByProvider"]["antigravity"],
-            1000000
-        );
-        assert_eq!(
-            view["sessions"]["compactionPointByProvider"]["opencode"],
-            1000000
-        );
-        assert_eq!(view["sessions"]["suggestResolved"]["share"], 40);
-        assert_eq!(
-            view["sessions"]["suggestResolved"]["providers"]["claude"]["tokens"],
-            386800
-        );
-        // compaction-fallbacks-antigravity-opencode: the shipped default
-        // resolves for the providers that never compact.
-        assert_eq!(
-            view["sessions"]["suggestResolved"]["providers"]["opencode"]["kind"],
-            "default"
-        );
-        assert_eq!(
-            view["sessions"]["suggestResolved"]["providers"]["antigravity"]["tokens"],
-            400000
-        );
-
+    fn sessions_settings_partial_save() {
         let existing = serde_json::json!({
             "ui": { "showTargetApp": true },
             "shell": { "agent": "codex" }

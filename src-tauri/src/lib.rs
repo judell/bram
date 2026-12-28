@@ -32194,7 +32194,6 @@ mod agent_startup_policy_tests {
         let config = serde_json::from_value::<ProjectConfig>(merged).unwrap();
         let view = settings_view_from_config(Some(config));
         assert_eq!(view["shell"]["startupPolicy"], "none");
-        assert_eq!(view["shell"]["continueLast"], false);
     }
 
     #[test]
@@ -32635,8 +32634,7 @@ mod agent_startup_policy_tests {
                 "agent": "claude",
                 "args": "",
                 "firstCommand": "",
-                "startupPolicy": "agentRecent",
-                "continueLast": true
+                "startupPolicy": "agentRecent"
             },
             "worklist": { "enforcement": "on" },
             "ui": { "showTargetApp": false, "toolsPaneHotReload": false },
@@ -32940,11 +32938,7 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
             "agent": agent,
             "args": args,
             "firstCommand": first_command,
-            "startupPolicy": startup_policy,
-            // Compatibility for older tools panes during an upgrade. New code
-            // reads startupPolicy; old code still sees its familiar boolean.
-            "continueLast": startup_policy != AgentStartupPolicy::NewSession.as_str()
-                && startup_policy != AgentStartupPolicy::None.as_str()
+            "startupPolicy": startup_policy
         },
         "worklist": { "enforcement": enforcement },
         "ui": {

@@ -4506,7 +4506,7 @@ window.__bramSettingsFormData = function (settings, section) {
     var shell = s.shell || {};
     var policy = shell.startupPolicy;
     if (policy !== "lastActive" && policy !== "agentRecent" && policy !== "newSession" && policy !== "none") {
-      policy = shell.continueLast === false ? "newSession" : "agentRecent";
+      policy = "agentRecent";
     }
     return {
       agent: window.__bramProviderKey(shell.agent) || "claude",

@@ -239,7 +239,7 @@
     </property>
 
     <Text
-      when="{!repoOrigin.value || !repoOrigin.value.htmlBase}"
+      when="{repoOrigin.loaded &amp;&amp; (!repoOrigin.value || !repoOrigin.value.htmlBase)}"
       color="$textColor-secondary">
       No forge remote detected for this project. Add an origin remote (GitHub or GitLab) to populate this tab.
     </Text>

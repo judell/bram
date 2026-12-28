@@ -28,7 +28,7 @@
       fontWeight="bold"
       color="$textColor-secondary"
       value="{window.__bramSubagentHeaderLine(peekTurns.value)}" />
-    <Items data="{window.__bramTranscriptEventsFromTurns(peekTurns.value, null)}">
+    <Items data="{window.__bramTranscriptEventsFromTurns(peekTurns.value)}">
       <VStack gap="$space-0_5">
         <Text
           when="{$item.kind === 'user'}"

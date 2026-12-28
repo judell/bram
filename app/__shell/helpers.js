@@ -13961,8 +13961,6 @@ window.__bramBroadcastProjectedTurns = function (payload, reason) {
       subscribers: window.__bramProjectionEmitCount || 0,
       turns: __bcastTurns,
       ms: Date.now() - __bcastT0,
-      tail_emits: window.__bramProjectionTailEmits || 0,
-      tail_skips: window.__bramProjectionTailSkips || 0,
     });
     var __bcastSettleT0 = Date.now();
     requestAnimationFrame(function () {
@@ -14864,67 +14862,6 @@ window.bramSubscribeProjectedTurns = (function () {
       subscribers.add(fire);
       fire();
       window.__bramRefetchProjectedTurns(lastValue == null ? "first-subscribe" : "subscribe");
-      return function () { subscribers.delete(fire); };
-    };
-    return factory;
-  };
-})();
-
-// workspace-tail-subscription (graduation of projection-broadcast-attribution
-// c0e88c1): tail-only consumers subscribe here instead of to the full
-// projection. The last exchange is computed ONCE per broadcast in plain JS
-// and re-emitted ONLY when the fields tail consumers read change
-// (lastAssistantText.text, lastExchange.userText/assistantText, image
-// count). During a describe backfill — old rows gaining aiDescription —
-// that is essentially never, so a tail consumer's reactive graph idles
-// through the storm instead of re-evaluating per broadcast (the
-// 153-310ms-per-settle #/worklist cost that produced 20 slow keystrokes
-// vs the Transcript boot's 1). tail_emits/tail_skips ride the
-// projection-broadcast trace line, so the fix reports through the same
-// instrument that convicted the problem.
-window.__bramProjectionTailEmits = 0;
-window.__bramProjectionTailSkips = 0;
-window.bramSubscribeProjectedLastExchange = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    var subscribers = new Set();
-    var lastKey = null;
-    var lastValue = null;
-    var keyOf = function (t) {
-      if (!t) return "";
-      var a = (t.lastAssistantText && t.lastAssistantText.text) || "";
-      var ex = t.lastExchange || {};
-      return a + "\u0000" + (ex.userText || "") + "\u0000" +
-        (ex.assistantText || "") + "\u0000" + ((ex.userImages || []).length);
-    };
-    var recompute = function (v) {
-      var next = window.__bramProjectedLastExchange(v);
-      var k = keyOf(next);
-      if (lastValue !== null && k === lastKey) {
-        window.__bramProjectionTailSkips++;
-        return;
-      }
-      lastKey = k;
-      lastValue = next;
-      window.__bramProjectionTailEmits++;
-      subscribers.forEach(function (fn) {
-        try { fn(); } catch (e) { console.error("[bramSubscribeProjectedLastExchange] subscriber threw:", e); }
-      });
-    };
-    window.onProjectedTurnsChange(function (v) { recompute(v); });
-    recompute(window.getProjectedTurns());
-    factory = function (emit) {
-      var fire = function () { emit(lastValue); };
-      subscribers.add(fire);
-      fire();
-      // Preserve the full-projection factory's subscribe-refetch semantics:
-      // on a Worklist-only boot this subscription is what pulls the first
-      // projection (provider-start/talk-session ticks also trigger, but do
-      // not depend on them).
-      window.__bramRefetchProjectedTurns(
-        window.getProjectedTurns() == null ? "tail-first-subscribe" : "tail-subscribe"
-      );
       return function () { subscribers.delete(fire); };
     };
     return factory;
@@ -16887,60 +16824,6 @@ window.__bramFormatToolResult = function (result, toolName, hint) {
   return out;
 };
 
-// Append the live pending agent menu (if any) as the last transcript event.
-// Called by the projected-turns adapter (__bramTranscriptEventsFromTurns).
-window.__bramAppendMenuEvents = function (events, menu, turnEnd) {
-  // menu-stack-pty-inflight-prose: while a permission menu is up, Claude hasn't
-  // written the turn's assistant record to its JSONL yet, so the explanatory
-  // prose is missing from the transcript. Show the grid-sourced prose
-  // (menu.inflightProse) as a PROVISIONAL block above the menu. A live menu
-  // supplies the prose; once it's dismissed there is a ~0.5–1.6s gap before the
-  // real record lands, during which we KEEP showing the prose (bridge) so it
-  // doesn't blink out and back. The bridge clears when the real record lands
-  // (content match) or when the agent's turn ends (a no-tool_use prompt may
-  // never produce a record). Both are events: the turns payload and the
-  // agent-turn-end tick (`turnEnd`) are arguments, so the binding re-runs on
-  // either (read-scoped-rendering-on; formerly an 8s clock backstop, which
-  // nothing re-evaluated once it expired). The provisional is a separate block, never inserted into
-  // the record list, so there is no duplicate risk; a stable id keeps XMLUI from
-  // remounting (flashing) across the live→bridge→swap transitions.
-  var prose = ((menu && menu.inflightProse) || "").trim();
-  // No turnEnd argument (SessionDetail's history view): show live prose
-  // only, and leave the live Transcript's bridge alone.
-  var endTick = turnEnd || 0;
-  if (turnEnd === undefined) {
-    // no bridge here
-  } else if (prose) {
-    window.__bramPendingProse = { text: prose, turnEnd: endTick };
-  } else if (window.__bramPendingProse) {
-    if (window.__bramPendingProse.turnEnd === endTick) prose = window.__bramPendingProse.text;
-    else window.__bramPendingProse = null;
-  }
-  if (prose) {
-    var key = prose.replace(/\s+/g, " ").trim().toLowerCase().slice(0, 40);
-    var present = false;
-    for (var k = events.length - 1; k >= 0 && events.length - k <= 10; k--) {
-      if (
-        events[k].kind === "text" &&
-        key &&
-        events[k].text.replace(/\s+/g, " ").toLowerCase().indexOf(key) >= 0
-      ) {
-        present = true;
-        break;
-      }
-    }
-    if (present) {
-      window.__bramPendingProse = null;
-    } else {
-      events.push({ id: "menu-prose", kind: "menu-prose", text: prose });
-    }
-  }
-  if (menu) {
-    events.push({ id: "menu-pending-" + window.__bramMenuIdentity(menu), kind: "menu", menu: menu });
-  }
-  return events;
-};
-
 // Presentation adapter: flatten projected turns (host shape: { role, text,
 // entries[], images[] }) into the Transcript's flat event stream. No JSONL
 // parsing and no resolution rules here — that is the host projection's job
@@ -16949,7 +16832,7 @@ window.__bramAppendMenuEvents = function (events, menu, turnEnd) {
 // unchanged rows keep identical event objects and the List doesn't
 // re-mount them.
 window.__bramProjectedEventCache = (typeof WeakMap === "function") ? new WeakMap() : null;
-window.__bramTranscriptEventsFromTurns = function (payload, menu, turnEnd) {
+window.__bramTranscriptEventsFromTurns = function (payload) {
   // viewport-priority describe: the pump maps mounted rows' data-index
   // back to entries through this snapshot of the adapter's last output.
 
@@ -17067,7 +16950,7 @@ window.__bramTranscriptEventsFromTurns = function (payload, menu, turnEnd) {
     for (var si = 0; si < slice.length; si++) events.push(slice[si]);
   window.__bramLastTranscriptEvents = events;
   }
-  return window.__bramAppendMenuEvents(events, menu, turnEnd);
+  return events;
 };
 
 // issue-470-compaction-summary-collapsed: when Claude Code auto-compacts, it
@@ -17151,8 +17034,8 @@ window.__bramSplitHostNotes = function (text) {
   return { notes: notes, text: rest };
 };
 window.__bramHostNotesEventCache = (typeof WeakMap === "function") ? new WeakMap() : null;
-window.__bramLiveTranscriptEvents = function (payload, menu, turnEnd) {
-  var events = window.__bramTranscriptEventsFromTurns(payload, menu, turnEnd);
+window.__bramLiveTranscriptEvents = function (payload) {
+  var events = window.__bramTranscriptEventsFromTurns(payload);
   for (var i = 0; i < events.length; i++) {
     var ev = events[i];
     if (!ev || ev.kind !== "user") continue;
@@ -18444,39 +18327,6 @@ window.__bramTranscriptFindPlan = function (events, needle, cursor) {
     });
   }
   return { rows: rows, total: total, activeEventIndex: activeEventIndex, cursor: cur };
-};
-
-window.__bramProjectedLastExchange = function (payload) {
-  var turns = (payload && payload.turns) || [];
-  var lastUser = null;
-  var lastAssistantText = "";
-  for (var i = 0; i < turns.length; i++) {
-    var t = turns[i] || {};
-    if (t.notification) continue;
-    if (t.role === "user") {
-      lastUser = {
-        userText: t.text || "",
-        userImages: t.images || [],
-        assistantText: "",
-      };
-    } else if (t.role === "assistant") {
-      var parts = [];
-      var entries = t.entries || [];
-      for (var j = 0; j < entries.length; j++) {
-        var e = entries[j] || {};
-        if (e.kind === "text" && e.text) parts.push(e.text);
-      }
-      var text = parts.join("\n\n").trim();
-      if (text) {
-        lastAssistantText = text;
-        if (lastUser) lastUser.assistantText = text;
-      }
-    }
-  }
-  return {
-    lastAssistantText: { text: lastAssistantText },
-    lastExchange: lastUser || { userText: "", userImages: [], assistantText: "" },
-  };
 };
 
 // ---- Subagent visibility (surface-subagent-activity-in-pane) ----

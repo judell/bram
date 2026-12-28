@@ -65,7 +65,6 @@ const READ_OK = {
   __bramProjectedEventCache: "WeakMap memo keyed by the argument's turns",
   __bramHostNotesEventCache: "WeakMap memo keyed by the argument's events",
   __bramCompactionEventCache: "WeakMap memo keyed by the argument's events",
-  __bramPendingProse: "the menu-prose bridge; set and cleared by the call from its turns and turn-end arguments",
   __bramTurnContext: "fallback only; bindings pass gateTurnCtx.value (bramSubscribeTurnContext)",
   __bramVisibleRange: "var initializers of mount state (Transcript atBottom, mountReturnState); scroll handlers reassign them",
 };

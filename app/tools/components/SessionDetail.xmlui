@@ -22,7 +22,7 @@
        changes (avoids the virtua remount / RO-flood a new array each render
        would cause). -->
   <variable name="events"
-    value="{turns.value ? window.__bramThinkingApply(window.__bramTranscriptEventsFromTurns(turns.value, null), thinkingOn) : []}" />
+    value="{turns.value ? window.__bramThinkingApply(window.__bramTranscriptEventsFromTurns(turns.value), thinkingOn) : []}" />
   <!-- reasoning-display-per-provider: storage read once; the helpers read only
        their arguments. $props.provider is the session's own provider. -->
   <variable name="thinkingPrefs" value="{window.__bramThinkingPrefsInitial()}" />

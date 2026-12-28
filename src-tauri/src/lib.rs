@@ -41397,6 +41397,12 @@ fn handle_agent_session<R: tauri::Runtime>(
     // `pending-` row in the Sessions list.
     if matches!(provider, SessionProvider::Antigravity) {
         apply_pending_session_title(app, provider, session, true);
+        // A new conversation's first turn opens before agy names it, so its
+        // live-transcript watch started on the previous conversation.
+        let turn_open = antigravity_turn_cell().lock().is_ok_and(|g| g.is_some());
+        if turn_open {
+            start_antigravity_turn_watch(app);
+        }
     }
     emit_replayable_signal(app, "sessions-list-changed");
     emit_talk_session_changed_for_provider(app, Some(provider));

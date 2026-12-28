@@ -69645,8 +69645,8 @@ fn opencode_instruction_paths(is_source_repo: bool) -> &'static [&'static str] {
     }
 }
 
-// A config Setup can't parse (OpenCode also accepts comments) counts as
-// current: Setup won't rewrite it, so flagging it would raise the banner and
+// A config Setup can't edit (OpenCode also accepts comments; `instructions`
+// may not be a list) counts as current: Setup won't rewrite it, so flagging it would raise the banner and
 // re-run auto-Setup forever. Setup names it in `skipped` instead.
 fn opencode_instructions_current(proj: &Path, is_source_repo: bool) -> bool {
     let Ok(text) = std::fs::read_to_string(proj.join(ENHANCE_OPENCODE_CONFIG_REL)) else {
@@ -69655,11 +69655,13 @@ fn opencode_instructions_current(proj: &Path, is_source_repo: bool) -> bool {
     let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else {
         return true;
     };
-    let listed: Vec<&str> = value
-        .get("instructions")
-        .and_then(|v| v.as_array())
-        .map(|a| a.iter().filter_map(|e| e.as_str()).collect())
-        .unwrap_or_default();
+    let listed: Vec<&str> = match (value.as_object(), value.get("instructions")) {
+        (Some(_), None) => Vec::new(),
+        (Some(_), Some(serde_json::Value::Array(a))) => {
+            a.iter().filter_map(|e| e.as_str()).collect()
+        }
+        _ => return true,
+    };
     opencode_instruction_paths(is_source_repo)
         .iter()
         .all(|p| listed.contains(p))
@@ -69784,22 +69786,27 @@ mod opencode_instructions_tests {
     }
 
     #[test]
-    fn a_commented_config_is_reported_not_rewritten() {
+    fn a_config_setup_cannot_edit_is_reported_not_rewritten() {
         let dir = scratch("oc-jsonc");
         std::fs::create_dir_all(dir.join(".opencode")).unwrap();
-        let original = "// mine\n{\"model\":\"x\"}\n";
-        std::fs::write(dir.join(ENHANCE_OPENCODE_CONFIG_REL), original).unwrap();
-        let (wrote, skipped) = seed(&dir, false);
-        assert!(wrote.is_empty());
-        assert_eq!(skipped.len(), 1);
-        assert_eq!(
-            std::fs::read_to_string(dir.join(ENHANCE_OPENCODE_CONFIG_REL)).unwrap(),
-            original
-        );
-        assert!(
-            opencode_instructions_current(&dir, false),
-            "unmanageable counts as current, so no banner loop"
-        );
+        for original in [
+            "// mine\n{\"model\":\"x\"}\n",
+            "[]\n",
+            "{\"instructions\":\"docs/style.md\"}\n",
+        ] {
+            std::fs::write(dir.join(ENHANCE_OPENCODE_CONFIG_REL), original).unwrap();
+            let (wrote, skipped) = seed(&dir, false);
+            assert!(wrote.is_empty());
+            assert_eq!(skipped.len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(dir.join(ENHANCE_OPENCODE_CONFIG_REL)).unwrap(),
+                original
+            );
+            assert!(
+                opencode_instructions_current(&dir, false),
+                "unmanageable counts as current, so no banner loop: {original}"
+            );
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 

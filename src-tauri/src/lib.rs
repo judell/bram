@@ -75105,20 +75105,35 @@ fn membership_partition_engine<R: tauri::Runtime>(
 // git reports them (core.quotePath=false), so they are literal file names
 // membership_seed_now_index can stage. Split out of the engine for issue-437,
 // so the declared-entries-to-seeded-tree path is testable without an app.
+// Err when git fails, with its stderr: an empty universe says nobody owns
+// anything, and would let a commit take another item's lines.
 fn membership_universe(
     root: &Path,
     pathspecs: &[String],
     spawns: &std::cell::Cell<usize>,
-) -> std::collections::BTreeMap<String, (usize, usize)> {
-    let git = |args: &[&str]| -> Option<String> {
+) -> Result<std::collections::BTreeMap<String, (usize, usize)>, String> {
+    let git = |args: &[&str]| -> Result<String, String> {
         spawns.set(spawns.get() + 1);
         let out = hidden_command("git")
             .current_dir(root)
             .args(args)
             .output()
-            .ok()?;
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
+            .map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     };
+    // Git refuses the whole list over one entry outside the repo, and nothing
+    // out there can be in this repo's universe. With no entry left, git would
+    // read the whole tree.
+    let pathspecs: Vec<&String> = pathspecs
+        .iter()
+        .filter(|p| validate_worklist_commit_paths(std::slice::from_ref(*p)).is_ok())
+        .collect();
+    if pathspecs.is_empty() {
+        return Ok(Default::default());
+    }
     // Universe, tracked half: one pathspec-scoped numstat — per concrete
     // changed path, (added, removed) vs HEAD. Never the whole tree.
     let mut universe: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
@@ -75138,7 +75153,7 @@ fn membership_universe(
             "--",
         ];
         args.extend(pathspecs.iter().map(|s| s.as_str()));
-        for line in git(&args).unwrap_or_default().lines() {
+        for line in git(&args)?.lines() {
             let mut parts = line.splitn(3, '\t');
             let (Some(a), Some(r), Some(p)) = (parts.next(), parts.next(), parts.next()) else {
                 continue;
@@ -75173,7 +75188,7 @@ fn membership_universe(
             "--",
         ];
         args.extend(pathspecs.iter().map(|s| s.as_str()));
-        for line in git(&args).unwrap_or_default().lines() {
+        for line in git(&args)?.lines() {
             let Some(rest) = line.strip_prefix("?? ") else {
                 continue;
             };
@@ -75195,7 +75210,7 @@ fn membership_universe(
             entry.0 += n;
         }
     }
-    universe
+    Ok(universe)
 }
 
 // issue-437: seed the membership engine's present-state index: HEAD, plus
@@ -75512,7 +75527,13 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
         .collect();
     pathspecs.sort();
     pathspecs.dedup();
-    let universe = membership_universe(&root, &pathspecs, &spawns);
+    let universe = match membership_universe(&root, &pathspecs, &spawns) {
+        Ok(u) => u,
+        Err(stderr) => {
+            trace_fail(app, spawns.get(), started, "universe-failed", Some(&stderr));
+            return None;
+        }
+    };
     // issue-437: nothing under the begun items' declared paths differs from
     // HEAD. That is an answer (nobody owns anything), not a missing one, so it
     // is memoized and returned like any compute. As `None` it read as "no
@@ -75980,7 +76001,7 @@ mod issue_437_seed_tests {
     fn seed(root: &Path, declared: &[&str]) -> Result<Vec<String>, String> {
         let spawns = std::cell::Cell::new(0usize);
         let pathspecs: Vec<String> = declared.iter().map(|s| s.to_string()).collect();
-        let universe = membership_universe(root, &pathspecs, &spawns);
+        let universe = membership_universe(root, &pathspecs, &spawns)?;
         let paths: Vec<String> = universe.keys().cloned().collect();
         let idx = root.join("../").join(format!(
             "{}-idx",
@@ -76030,6 +76051,26 @@ mod issue_437_seed_tests {
             seed(&root, &["edited.js", "planned.js"]),
             Ok(vec!["M\tedited.js".to_string()])
         );
+    }
+
+    // One item's path outside the repo made git refuse the whole list, and the
+    // failure read as "nothing changed": every item owned nothing.
+    #[test]
+    fn a_path_outside_the_repo_does_not_empty_the_universe() {
+        let root = scratch_repo("universe-outside");
+        std::fs::write(root.join("a.js"), "a\n").unwrap();
+        commit_all(&root, "head");
+        std::fs::write(root.join("a.js"), "a\nb\n").unwrap();
+        let spawns = std::cell::Cell::new(0usize);
+        let universe = |declared: &[&str]| {
+            let pathspecs: Vec<String> = declared.iter().map(|s| s.to_string()).collect();
+            membership_universe(&root, &pathspecs, &spawns)
+        };
+        let edited = std::collections::BTreeMap::from([("a.js".to_string(), (1, 0))]);
+        assert_eq!(universe(&["a.js", "../elsewhere.js"]), Ok(edited));
+        assert_eq!(universe(&["../elsewhere.js"]), Ok(Default::default()));
+        // Any other failure is an error, never an empty universe.
+        assert!(membership_universe(&root.join(".git"), &["a.js".to_string()], &spawns).is_err());
     }
 
     #[test]
@@ -108849,7 +108890,7 @@ mod quoted_path_tests {
     fn membership_reads_their_names() {
         let (root, files) = repo("membership");
         let spawns = std::cell::Cell::new(0usize);
-        let universe = membership_universe(&root, &files, &spawns);
+        let universe = membership_universe(&root, &files, &spawns).unwrap();
         for n in &files {
             assert_eq!(universe.get(n), Some(&(1, 0)), "{n}");
         }

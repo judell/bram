@@ -21510,7 +21510,7 @@ window.__bramSessionSuggestIngest = function (payload) {
     var at = Number(p.atMs) || 0;
     if (!at || Date.now() - at > 60000 || at <= window.__bramSessionSuggestLastAt) return;
     window.__bramSessionSuggestLastAt = at;
-    var sug = { at: at, name: String(p.name || ""), whatsNext: String(p.whatsNext || "") };
+    var sug = { at: at, name: String(p.name || ""), whatsNext: String(p.whatsNext || ""), cause: String(p.cause || "") };
     // new-session-form-decision-candidates: decisions ride along when the host sends any.
     if (Array.isArray(p.decisions) && p.decisions.length) {
       sug.decisions = p.decisions.map(function (d) {

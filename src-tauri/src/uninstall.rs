@@ -411,10 +411,10 @@ fn marked_file(ctx: &mut Ctx, rel: &str, marker: &str, what: &str) {
     }
 }
 
-/// The `<n>` of `bram-conventions-<n>.md`, when the name has one.
+/// The `<n>` of `bram-conventions-<n>.md`, a name Setup gives a rule. The
+/// stem ends with the hyphen.
 fn antigravity_rule_part(name: &str) -> Option<usize> {
     name.strip_prefix(crate::ANTIGRAVITY_RULE_STEM)?
-        .strip_prefix('-')?
         .strip_suffix(".md")?
         .parse()
         .ok()
@@ -422,12 +422,13 @@ fn antigravity_rule_part(name: &str) -> Option<usize> {
 
 // antigravity-rule-parts-named (Jon, 2026-12-09: "why the duplication"):
 // Setup cuts the rule into parts for Antigravity's size cap; say so per part.
-fn antigravity_rule_label(name: &str, total: usize) -> String {
-    match antigravity_rule_part(name) {
-        Some(n) if total > 1 => format!(
-            "Bram's conventions, part {n} of {total}, as an Antigravity rule (cut to fit its 24,000-byte limit)"
-        ),
-        _ => "Bram's conventions, as an Antigravity rule".to_string(),
+fn antigravity_rule_label(part: usize, total: usize) -> String {
+    if total > 1 {
+        format!(
+            "Bram's conventions, part {part} of {total}, as an Antigravity rule (cut to fit its 24,000-byte limit)"
+        )
+    } else {
+        "Bram's conventions, as an Antigravity rule".to_string()
     }
 }
 
@@ -513,25 +514,26 @@ fn plan_repo_files(ctx: &mut Ctx) {
         object_is_empty,
     );
     if let Ok(entries) = std::fs::read_dir(root.join(crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL)) {
-        let mut names: Vec<String> = entries
+        // Setup's own test of a rule: its header, not the word somewhere in it.
+        let mut rules: Vec<(usize, String)> = entries
             .flatten()
-            .map(|e| e.file_name().to_string_lossy().to_string())
-            .filter(|n| n.starts_with(crate::ANTIGRAVITY_RULE_STEM) && n.ends_with(".md"))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                Some((antigravity_rule_part(&name)?, name))
+            })
+            .map(|(part, name)| {
+                let rel = format!("{}/{name}", crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL);
+                (part, rel)
+            })
             .collect();
-        names.sort();
-        // Numeric order when every name carries a part number (2 before 10).
-        if names.iter().all(|n| antigravity_rule_part(n).is_some()) {
-            names.sort_by_key(|n| antigravity_rule_part(n));
-        }
-        let total = names.len();
-        for name in &names {
-            let rel = format!("{}/{name}", crate::ENHANCE_ANTIGRAVITY_RULES_DIR_REL);
-            marked_file(
-                ctx,
-                &rel,
-                crate::ANTIGRAVITY_RULE_MARKER,
-                &antigravity_rule_label(name, total),
-            );
+        rules.sort();
+        rules.retain(|(_, rel)| {
+            read_or_keep(ctx, rel)
+                .is_some_and(|t| crate::antigravity_rule_is_bram_managed(t.as_bytes()))
+        });
+        let total = rules.len();
+        for (part, rel) in &rules {
+            ctx.remove(rel, &antigravity_rule_label(*part, total));
         }
     }
     // Each shared folder's self-ignore file, when it's Bram's.
@@ -964,18 +966,17 @@ mod tests {
 
     #[test]
     fn antigravity_rule_parts_are_named_and_a_lone_one_is_plain() {
-        let stem = crate::ANTIGRAVITY_RULE_STEM;
-        let names = [format!("{stem}-1.md"), format!("{stem}-2.md")];
-        let plain = "Bram's conventions, as an Antigravity rule";
-        let labels: Vec<String> = names
-            .iter()
-            .map(|n| antigravity_rule_label(n, names.len()))
-            .collect();
-        assert_eq!(labels[0], "Bram's conventions, part 1 of 2, as an Antigravity rule (cut to fit its 24,000-byte limit)");
-        assert_eq!(labels[1], "Bram's conventions, part 2 of 2, as an Antigravity rule (cut to fit its 24,000-byte limit)");
-        assert_eq!(antigravity_rule_label(&names[0], 1), plain);
-        assert_eq!(antigravity_rule_label(&format!("{stem}-x.md"), 2), plain);
-        assert_eq!(antigravity_rule_part(&format!("{stem}-10.md")), Some(10));
+        assert_eq!(antigravity_rule_label(1, 2), "Bram's conventions, part 1 of 2, as an Antigravity rule (cut to fit its 24,000-byte limit)");
+        assert_eq!(antigravity_rule_label(2, 2), "Bram's conventions, part 2 of 2, as an Antigravity rule (cut to fit its 24,000-byte limit)");
+        assert_eq!(
+            antigravity_rule_label(1, 1),
+            "Bram's conventions, as an Antigravity rule"
+        );
+        // The name Setup writes, from the function that writes it.
+        let written = crate::antigravity_rule_path(Path::new("/r"), 10);
+        let name = written.file_name().unwrap().to_string_lossy().to_string();
+        assert_eq!(antigravity_rule_part(&name), Some(10));
+        assert_eq!(antigravity_rule_part("bram-conventions-x.md"), None);
     }
 
     struct Scratch(PathBuf);
@@ -1240,6 +1241,44 @@ mod tests {
         let plan = run(&root, &state, &[], None, false);
         assert_eq!(step_kind(&plan, rel), None, "nothing of Bram's in it");
     }
+
+    #[test]
+    fn a_users_antigravity_rule_is_kept_as_setup_keeps_it() {
+        let (_s, root) = scratch_repo();
+        for (part, body) in [(1, "a"), (2, "b"), (10, "c")] {
+            let text = crate::antigravity_rule_header(part, 3) + body;
+            write(
+                &root,
+                &format!(".agents/rules/bram-conventions-{part}.md"),
+                &text,
+            );
+        }
+        write(
+            &root,
+            ".agents/rules/bram-conventions-notes.md",
+            "My notes on bram-managed rules\n",
+        );
+        write(
+            &root,
+            ".agents/rules/bram-conventions-3.md",
+            "Mine, about bram-managed skills\n",
+        );
+        let plan = run(&root, &root.join(".bram"), &[], None, false);
+        let steps: Vec<(&str, bool)> = plan
+            .steps
+            .iter()
+            .map(|s| (s.path.as_str(), s.what.contains("of 3,")))
+            .collect();
+        assert_eq!(
+            steps,
+            vec![
+                (".agents/rules/bram-conventions-1.md", true),
+                (".agents/rules/bram-conventions-2.md", true),
+                (".agents/rules/bram-conventions-10.md", true),
+            ]
+        );
+    }
+
     #[test]
     fn a_file_that_cannot_be_read_is_reported_and_kept() {
         let (_s, root) = scratch_repo();

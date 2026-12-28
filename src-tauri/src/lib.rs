@@ -104596,6 +104596,7 @@ fn validate_post_commit_prune_status(
     op: &str,
     auth_kind: &str,
     commit_too: bool,
+    caller: MutateCaller,
     ids: &[String],
     items: &[serde_json::Value],
 ) -> Result<(), String> {
@@ -104606,8 +104607,10 @@ fn validate_post_commit_prune_status(
     // item's files (worklist_commit_files_for_ids accepts both statuses),
     // so its post-commit prune must accept `proposed` too. Without commit_too the
     // applied-status guard stands — it blocks pruning an as-yet-unapplied approved
-    // item on the normal apply gate, which would lose the work.
-    if commit_too {
+    // item on the normal apply gate, which would lose the work. The commit
+    // route's own prune names items it has just committed, so their work is
+    // safe whatever their status was.
+    if commit_too || caller == MutateCaller::Internal {
         return Ok(());
     }
     for id in ids {
@@ -107211,7 +107214,9 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     // allowed when every requested id is already status=applied —
     // blocks an agent from pruning an as-yet-unapplied approved item,
     // which would lose the work.
-    if let Err(e) = validate_post_commit_prune_status(op, &auth_kind, commit_too, &ids, items) {
+    if let Err(e) =
+        validate_post_commit_prune_status(op, &auth_kind, commit_too, caller, &ids, items)
+    {
         return json_error(400, e);
     }
 
@@ -109053,9 +109058,9 @@ mod worklist_authorization_tests {
         worklist_commit_files_for_ids, worklist_item_display_name, worklist_iteration_comment_body,
         worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
         worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
-        worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
-        PendingWorklistPushMirror, WorklistAuthRetirement, WorklistAuthorizationRecord,
-        WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
+        worklist_raw_parseable, AuthExtension, DeclaredWork, MutateCaller,
+        ParsedWorklistAuthorization, PendingWorklistPushMirror, WorklistAuthRetirement,
+        WorklistAuthorizationRecord, WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
     };
     use super::{
         grant_holding, grant_life_for, ids_to_park, invalidate_worklist_authorization_at,
@@ -110362,6 +110367,7 @@ mod worklist_authorization_tests {
             "prune",
             "approved",
             false,
+            MutateCaller::External,
             &ids(&["a"]),
             &proposed_items,
         )
@@ -110371,13 +110377,39 @@ mod worklist_authorization_tests {
             "post-commit prune requires applied status: a is proposed"
         );
 
-        validate_post_commit_prune_status("prune", "approved", false, &ids(&["a"]), &applied_items)
-            .expect("applied item can be pruned after commit");
+        validate_post_commit_prune_status(
+            "prune",
+            "approved",
+            false,
+            MutateCaller::External,
+            &ids(&["a"]),
+            &applied_items,
+        )
+        .expect("applied item can be pruned after commit");
 
         // One-click apply-and-commit (commit_too) prunes a still-proposed item:
         // the same auth authorized committing it, so the prune must accept it.
-        validate_post_commit_prune_status("prune", "approved", true, &ids(&["a"]), &proposed_items)
-            .expect("commit_too authorizes pruning a proposed item after the one-shot commit");
+        validate_post_commit_prune_status(
+            "prune",
+            "approved",
+            true,
+            MutateCaller::External,
+            &ids(&["a"]),
+            &proposed_items,
+        )
+        .expect("commit_too authorizes pruning a proposed item after the one-shot commit");
+
+        // The commit route prunes what it has just committed, whatever the
+        // item's status: a commit under a plain Start is allowed.
+        validate_post_commit_prune_status(
+            "prune",
+            "approved",
+            false,
+            MutateCaller::Internal,
+            &ids(&["a"]),
+            &proposed_items,
+        )
+        .expect("the commit route's own prune accepts a proposed item");
     }
 
     #[test]

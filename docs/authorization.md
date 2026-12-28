@@ -410,8 +410,9 @@ the route is refused. Same inline-text limit as above: a script file hides it.
 Commit use kind `approved`; only apply-and-commit adds `commitToo`.
 `ensure_worklist_commit_authorized` checks kind, ids and freshness, not a
 separate commit-only capability. The post-commit prune check accepts
-approved ids with applied status, or with `commitToo`; it does not itself
-prove a commit occurred. Agents must use the prescribed gate sequence and
+approved ids with applied status, or with `commitToo`, or any status when
+the commit route prunes what it has just committed; for other callers it
+does not itself prove a commit occurred. Agents must use the prescribed gate sequence and
 let the commit route prune, despite these coarser checks.
 
 **Consumption is not comprehensive revocation.** Resolve and interruption

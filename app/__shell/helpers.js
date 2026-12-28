@@ -1577,11 +1577,9 @@ window.__bramUnpairSession = function (provider, id, toastApi) {
   var name = function (p) { return window.__bramProviderLabel(p); };
   var label = function (title, id) { return title ? "'" + title + "'" : String(id || "").slice(0, 8); };
   var derive = function (p) {
-    if (!p.active || !p.path) return null;
+    if (!p.active || !p.sources || !p.sources.length) return null;
     // session-groups: one source per group member with new turns.
-    var sources = (p.sources && p.sources.length) ? p.sources : [{
-      provider: p.fromProvider, id: p.fromSessionId, title: p.fromTitle, path: p.path, turns: p.turns,
-    }];
+    var sources = p.sources;
     var parts = sources.map(function (s) {
       var n = Number(s.turns) || 0;
       return name(s.provider) + " session " + label(s.title, s.id) + " (" + n + " turn" + (n === 1 ? "" : "s") + ")";

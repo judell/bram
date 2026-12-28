@@ -28986,15 +28986,15 @@ fn catch_up_group_turn_text(sources: &[(String, usize, String)]) -> String {
 }
 
 // The pane's "Catch <agent> up" notice. Replayable (a cross-provider switch
-// reloads the pane); any switch without a digest clears it. The first
-// source's fields stay at the top level for the single-source case.
+// reloads the pane); any switch without a digest clears it. An
+// active offer always has a source.
 fn emit_group_catch_up_offer<R: tauri::Runtime>(
     app: &AppHandle<R>,
     to: Option<SessionProvider>,
     sources: Vec<CatchUpSource>,
 ) {
-    let payload = match (to, sources.first()) {
-        (Some(tp), Some(((fp, fid), path, turns))) => {
+    let payload = match to.filter(|_| !sources.is_empty()) {
+        Some(tp) => {
             let turn_text = catch_up_sources_turn_text(app, &sources);
             let listed: Vec<serde_json::Value> = sources
                 .iter()
@@ -29010,12 +29010,7 @@ fn emit_group_catch_up_offer<R: tauri::Runtime>(
                 .collect();
             serde_json::json!({
                 "active": true,
-                "fromProvider": session_provider_label(*fp),
-                "fromSessionId": fid,
-                "fromTitle": session_title_by_id(app, *fp, fid),
                 "toProvider": session_provider_label(tp),
-                "path": path,
-                "turns": turns,
                 "sources": listed,
                 "turnText": turn_text,
                 "atMs": unix_now_ms(),
@@ -62656,10 +62651,9 @@ struct DescribeCache {
     path: PathBuf,
     model: String,
     invalidated_rows: usize,
-    // Keep the request key beside the description so a model/prompt-input
-    // change cannot hit merely because the tool-use id stayed the same.
-    by_id: std::collections::HashMap<String, (String, String)>,
     by_key: std::collections::HashMap<String, String>,
+    // By tool-use id. A hit also needs the entry's request key to match, so a
+    // model or prompt-input change can't hit on an unchanged id.
     records: std::collections::HashMap<String, DescribeCacheEntry>,
 }
 
@@ -62669,7 +62663,6 @@ impl DescribeCache {
             path,
             model: model.to_string(),
             invalidated_rows: 0,
-            by_id: std::collections::HashMap::new(),
             by_key: std::collections::HashMap::new(),
             records: std::collections::HashMap::new(),
         }
@@ -62719,15 +62712,10 @@ impl DescribeCache {
     }
 
     fn rebuild_indexes(&mut self) {
-        self.by_id.clear();
         self.by_key.clear();
         let mut entries: Vec<&DescribeCacheEntry> = self.records.values().collect();
         entries.sort_by_key(|entry| (entry.touched_at_ms, entry.id.as_str()));
         for entry in entries {
-            self.by_id.insert(
-                entry.id.clone(),
-                (entry.key.clone(), entry.description.clone()),
-            );
             // Newest record for an identical request wins deterministically.
             self.by_key
                 .insert(entry.key.clone(), entry.description.clone());
@@ -63034,7 +63022,7 @@ fn build_describe_prompt(
     prompt
 }
 
-// Snapshot of by_id for the projection overlay. Loading is lazy so cached
+// Snapshot of the descriptions by tool-use id for the projection overlay. Loading is lazy so cached
 // descriptions are available on the first projection after a Bram restart.
 fn current_describe_model<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
     let config = project_root(Some(app)).and_then(|root| load_project_config(&root));
@@ -63066,9 +63054,9 @@ fn describe_overlay_snapshot<R: tauri::Runtime>(
         .and_then(|guard| {
             guard.as_ref().map(|cache| {
                 cache
-                    .by_id
+                    .records
                     .iter()
-                    .map(|(id, (_, description))| (id.clone(), description.clone()))
+                    .map(|(id, entry)| (id.clone(), entry.description.clone()))
                     .collect()
             })
         })
@@ -63088,10 +63076,7 @@ fn cached_session_intent_text<R: tauri::Runtime>(
         .and_then(|guard| {
             guard.as_ref().map(|cache| {
                 session_intent_text(tool_ids, |id| {
-                    cache
-                        .by_id
-                        .get(id)
-                        .map(|(_, description)| description.clone())
+                    cache.records.get(id).map(|entry| entry.description.clone())
                 })
             })
         })
@@ -111867,8 +111852,11 @@ mod describe_cache_tests {
 
         let loaded = DescribeCache::load(db.path().to_path_buf(), model).expect("reload cache");
         assert_eq!(
-            loaded.by_id.get("tool-1"),
-            Some(&(key.clone(), "Inspect the cache behavior".to_string()))
+            loaded
+                .records
+                .get("tool-1")
+                .map(|e| (e.key.as_str(), e.description.as_str())),
+            Some((key.as_str(), "Inspect the cache behavior"))
         );
         assert_eq!(
             loaded.by_key.get(&key).map(String::as_str),
@@ -112422,9 +112410,11 @@ fn handle_describe_command<R: tauri::Runtime>(
             }
         };
         let cache = guard.as_mut().expect("describe cache initialized");
-        let id_hit = cache.by_id.get(id).and_then(|(stored_key, description)| {
-            (stored_key == &cache_key).then(|| description.clone())
-        });
+        let id_hit = cache
+            .records
+            .get(id)
+            .filter(|entry| entry.key == cache_key)
+            .map(|entry| entry.description.clone());
         let mut refresh_ids = Vec::new();
         let (hit, source) = if let Some(description) = id_hit {
             (Some(description), "id")

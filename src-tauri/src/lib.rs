@@ -25785,6 +25785,18 @@ fn record_skip_worklist_authorization<R: tauri::Runtime>(app: &AppHandle<R>, tur
     if trimmed.strip_prefix("skip-worklist:").is_none() {
         return;
     }
+    let provider = current_provider(app)
+        .map(session_provider_label)
+        .unwrap_or_default();
+    write_direct_edit_grant(app, "host-skip-worklist-prefix", provider);
+}
+
+// Writes the direct-edit grant, with its trace, mirror and audit row.
+fn write_direct_edit_grant<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    source: &'static str,
+    provider: &str,
+) {
     // issue-352: the grant's own sidecar — a later gate click writing the
     // shared authorization file can no longer destroy it.
     let Some(path) = worklist_direct_edit_file(app) else {
@@ -25802,15 +25814,13 @@ fn record_skip_worklist_authorization<R: tauri::Runtime>(app: &AppHandle<R>, tur
         "issued_at_ms": issued_at_ms,
         "issuedAtMs": issued_at_ms,
         "paths": ["*"],
-        "source": "host-skip-worklist-prefix",
+        "source": source,
     });
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "auth-record",
-            "op=write kind=direct-edit ids=[] source=host-skip-worklist-prefix",
-        );
-    }
+    append_bram_trace_line(
+        app,
+        "auth-record",
+        &format!("op=write kind=direct-edit ids=[] source={}", source),
+    );
     if let Ok(body) = serde_json::to_string_pretty(&record) {
         match std::fs::write(&path, format!("{}\n", body)) {
             Ok(()) => {
@@ -25826,19 +25836,12 @@ fn record_skip_worklist_authorization<R: tauri::Runtime>(app: &AppHandle<R>, tur
                         "direct-edit",
                         &[] as &[String],
                         false,
-                        "host-skip-worklist-prefix",
+                        source,
                         issued_at_ms,
                     )
                 });
-                let provider = current_provider(app)
-                    .map(session_provider_label)
-                    .unwrap_or_default();
-                let mut rec = audit_authorization_record(
-                    "direct-edit",
-                    &[] as &[String],
-                    "host-skip-worklist-prefix",
-                    false,
-                );
+                let mut rec =
+                    audit_authorization_record("direct-edit", &[] as &[String], source, false);
                 if let Some(obj) = rec.as_object_mut() {
                     obj.insert("provider".to_string(), serde_json::json!(provider));
                 }
@@ -94306,66 +94309,7 @@ fn record_codex_direct_edit_authorization<R: tauri::Runtime>(app: &AppHandle<R>,
     {
         return;
     }
-    // issue-352: same sidecar as the skip-worklist writer — grants and gate
-    // records no longer share a slot.
-    let Some(path) = worklist_direct_edit_file(app) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        if let Err(e) = std::fs::create_dir_all(parent) {
-            eprintln!("[worklist-auth] create {} failed: {}", parent.display(), e);
-            return;
-        }
-    }
-    let issued_at_ms = unix_now_ms();
-    let record = serde_json::json!({
-        "kind": "direct-edit",
-        "issued_at_ms": issued_at_ms,
-        "issuedAtMs": issued_at_ms,
-        "paths": ["*"],
-        "source": "host-to-turn-opt-out",
-    });
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "auth-record",
-            "op=write kind=direct-edit ids=[] source=host-to-turn-opt-out",
-        );
-    }
-    let body = match serde_json::to_string_pretty(&record) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("[worklist-auth] serialize direct-edit failed: {}", e);
-            return;
-        }
-    };
-    if let Err(e) = std::fs::write(&path, format!("{}\n", body)) {
-        eprintln!("[worklist-auth] write {} failed: {}", path.display(), e);
-        return;
-    }
-    // mirror-direct-edit-auth-records: the Codex opt-out writer also
-    // bypasses write_worklist_authorization_record; same gap, same fix.
-    worklist_state_apply(app, "auth-record", move |conn| {
-        worklist_state::mirror_auth_record(
-            conn,
-            issued_at_ms,
-            "direct-edit",
-            &[] as &[String],
-            false,
-            "host-to-turn-opt-out",
-            issued_at_ms,
-        )
-    });
-    let mut rec = audit_authorization_record(
-        "direct-edit",
-        &[] as &[String],
-        "host-to-turn-opt-out",
-        false,
-    );
-    if let Some(obj) = rec.as_object_mut() {
-        obj.insert("provider".to_string(), serde_json::json!("codex"));
-    }
-    append_audit_record(app, rec);
+    write_direct_edit_grant(app, "host-to-turn-opt-out", "codex");
 }
 
 fn read_active_worklist_authorization<R: tauri::Runtime>(

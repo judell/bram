@@ -13439,7 +13439,6 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
     // shows the real banner. Better to emit `state=finished` with no
     // verb than to label the finish with a working-tense word.
     // Refs #187 banner-verb-miss desync.
-    let initial_verb = verb;
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -13448,7 +13447,7 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
                 "op=schedule reason=pty-turn-finished grace_ms={} provider={} verb={}",
                 PTY_TURN_FINISHED_VERB_GRACE_MS,
                 provider,
-                initial_verb.as_deref().unwrap_or("(none)")
+                verb.as_deref().unwrap_or("(none)")
             ),
         );
     }
@@ -13456,24 +13455,9 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
         std::thread::sleep(std::time::Duration::from_millis(
             PTY_TURN_FINISHED_VERB_GRACE_MS,
         ));
-        let last_verb_ms = 0;
-        if last_verb_ms > started_ms {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    &app_handle,
-                    "turn-end-defer",
-                    &format!(
-                        "op=skip reason=verb-refreshed started_ms={} last_verb_ms={}",
-                        started_ms, last_verb_ms
-                    ),
-                );
-            }
-            return;
-        }
         // Defer to JSONL at FIRE time (fix-mid-turn-false-finished-banner): the
         // grace window can straddle a brief end_turn that subsequent work
-        // supersedes, and the sticky-verb check above misses working that is
-        // carried by the fallback (no fresh scrape). Re-read the live session
+        // supersedes. Re-read the live session
         // JSONL; if it no longer shows a fresh completion (non-final, or the
         // Claude end record now predates the current turn), the agent is still
         // working -- skip the finish. Mirrors the pty-activity-stop guard.
@@ -13506,17 +13490,14 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
             }
             return;
         }
-        // Same no-fallback policy at fire time as at schedule time.
-        let final_verb = initial_verb;
         if bram_trace_enabled() {
             append_bram_trace_line(
                 &app_handle,
                 "turn-end-defer",
                 &format!(
-                    "op=fire reason=quiet started_ms={} last_verb_ms={} verb={}",
+                    "op=fire reason=quiet started_ms={} verb={}",
                     started_ms,
-                    last_verb_ms,
-                    final_verb.as_deref().unwrap_or("(none)")
+                    verb.as_deref().unwrap_or("(none)")
                 ),
             );
         }
@@ -13526,7 +13507,7 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
         if agent_status_emit_finished(
             &app_handle,
             &provider,
-            final_verb,
+            verb,
             elapsed_text,
             "pty-turn-finished",
         ) {
@@ -55662,8 +55643,7 @@ mod subagent_discovery_tests {
 // taskId); a referenced agent with no discoverable transcript means a
 // layout change or cleanup we can't see through. One op=orphan line per
 // (session, agent) — the next Claude Code layout shift names itself in
-// the trace instead of rendering a silently empty pane. Same doctrine as
-// the grid detector's op=gap coverage signal.
+// the trace instead of rendering a silently empty pane.
 fn st_report_orphan_subagents<R: tauri::Runtime>(
     app: &AppHandle<R>,
     session_path: &Path,

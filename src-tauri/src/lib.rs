@@ -38733,6 +38733,8 @@ fn opencode_tool_as_claude(name: &str, input: &serde_json::Value) -> (String, se
             "Grep".into(),
             serde_json::json!({ "pattern": field("pattern"), "path": field("path"), "glob": field("include") }),
         ),
+        // Codex's apply_patch envelope, as the text Codex's own call carries.
+        "patch" => ("apply_patch".into(), field("patchText")),
         other => (other.to_string(), input.clone()),
     }
 }
@@ -41733,6 +41735,17 @@ mod opencode_export_tests {
             (true.into(), "interrupted".into())
         );
         assert_eq!(empty, 1, "m4 is empty; m3's error finish is not counted");
+    }
+
+    #[test]
+    fn an_opencode_patch_shows_its_file_and_diff() {
+        let patch = "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-old\n+new\n*** End Patch";
+        let (name, input) =
+            super::opencode_tool_as_claude("patch", &serde_json::json!({ "patchText": patch }));
+        assert_eq!(name, "apply_patch");
+        assert_eq!(super::st_tool_summary(&name, &input), "src/a.rs patch");
+        let diff = super::st_tool_command_display(&name, &input);
+        assert!(diff.contains("+new") && diff.contains("src/a.rs"), "{diff}");
     }
 
     #[test]
@@ -51940,10 +51953,8 @@ fn st_codex_tool_summary(payload: &serde_json::Value) -> String {
         };
         return format!("{} ← {}", session, label_clipped);
     }
-    if raw_name == "apply_patch" {
-        if let Some(s) = input.as_str() {
-            return st_patch_summary(s);
-        }
+    if raw_name == "apply_patch" && input.is_string() {
+        return st_tool_summary(raw_name, &input);
     }
     if full_name.starts_with("filesystem.") {
         if let Some(p) = input.get("path").and_then(|v| v.as_str()) {
@@ -52244,6 +52255,9 @@ fn st_tool_command_display(name: &str, input: &serde_json::Value) -> String {
             }
             return st_line_oriented_command_display(cmd);
         }
+    }
+    if let ("apply_patch", Some(patch)) = (name, input.as_str()) {
+        return st_apply_patch_to_unified_diff(patch);
     }
     // write-tool-show-content-hifi: show what got written as a syntax-
     // highlighted fenced code block (same host-emits-fence path execute_sql
@@ -53732,9 +53746,7 @@ fn st_codex_tool_command_display(payload: &serde_json::Value) -> String {
         return st_line_oriented_command_display(&cmd);
     }
     if name == "apply_patch" {
-        if let Some(patch) = input.as_str() {
-            return st_apply_patch_to_unified_diff(patch);
-        }
+        return st_tool_command_display(name, &input);
     }
     // Unified exec (custom_tool_call, name="exec"): show the embedded shell
     // commands one per line; fall back to the raw JS script when extraction

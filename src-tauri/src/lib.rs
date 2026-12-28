@@ -56295,9 +56295,23 @@ fn codex_child_label(child: &CodexChildMeta) -> String {
         .to_string()
 }
 
+// The chip's own verdict on one child: (state, waitReason), empty when the
+// roster has no such row. A transcript's tail can't tell a finished agent from
+// one that ended a turn to wait on its background work.
+fn subagent_chip_state<R: tauri::Runtime>(app: &AppHandle<R>, agent_id: &str) -> (String, String) {
+    refresh_subagent_spine(app, "fetch");
+    app.try_state::<SubagentSpineState>()
+        .and_then(|state| {
+            let spine = state.0.lock().unwrap_or_else(|e| e.into_inner());
+            let row = spine.agents.iter().find(|a| a.agent_id == agent_id)?;
+            Some((row.state.clone(), row.wait_reason.clone()))
+        })
+        .unwrap_or_default()
+}
+
 // /__turns?agent=<agentId> — project one subagent's transcript under the
 // ACTIVE session. Same parse + projection pass as the main route; the
-// response adds the meta.json label fields and a `finished` flag. No
+// response adds the meta.json label fields and the roster's state. No
 // mtime cache: subagent files are small and fetched only while a peek or
 // chip view is open.
 fn read_subagent_turns<R: tauri::Runtime>(
@@ -56309,13 +56323,14 @@ fn read_subagent_turns<R: tauri::Runtime>(
     }
     let empty = || {
         serde_json::to_vec(&serde_json::json!({
-            "sid": "", "agentId": agent_id, "turns": [], "finished": false,
+            "sid": "", "agentId": agent_id, "turns": [], "state": "", "waitReason": "",
         }))
         .map_err(|e| e.to_string())
     };
     let Some(session_path) = active_session_path(app)? else {
         return empty();
     };
+    let (state, wait_reason) = subagent_chip_state(app, agent_id);
     if jsonl_completion_provider_for_path(&session_path) == Some(JsonlCompletionProvider::Codex) {
         let Some((_, path, child)) = codex_child_rollouts(&session_path)
             .into_iter()
@@ -56327,7 +56342,6 @@ fn read_subagent_turns<R: tauri::Runtime>(
             return empty();
         };
         let mut turns = st_parse_lines_to_turns(codex_child_own_records(&text));
-        let finished = codex_child_is_idle(&text);
         project_user_turns(app, &mut turns);
         apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
         apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
@@ -56339,7 +56353,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
             "toolUseId": "",
             "model": st_last_session_model(&path),
             "turns": turns,
-            "finished": finished,
+            "state": state,
+            "waitReason": wait_reason,
         });
         return serde_json::to_vec(&body).map_err(|e| e.to_string());
     }
@@ -56373,21 +56388,6 @@ fn read_subagent_turns<R: tauri::Runtime>(
         apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
         apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
         let sidecar = antigravity_child_sidecar(&parent_id, &child.id);
-        let parent_text = antigravity_conversation_transcript(&parent_id)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let updated_at_ms = antigravity_conversation_transcript(&child.id)
-            .and_then(|path| std::fs::metadata(path).ok())
-            .and_then(|md| md.modified().ok())
-            .and_then(system_time_ms)
-            .unwrap_or(child.updated_ms);
-        let finished = antigravity_child_finished_via(
-            antigravity_parent_heard_from(&parent_text, &child.id),
-            child.killed,
-            antigravity_parent_restart_stopped_ms(&parent_text),
-            updated_at_ms,
-        )
-        .is_some();
         let body = serde_json::json!({
             "sid": parent_id,
             "agentId": agent_id,
@@ -56396,7 +56396,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
             "toolUseId": "",
             "model": st_last_session_model(&export),
             "turns": turns,
-            "finished": finished,
+            "state": state,
+            "waitReason": wait_reason,
         });
         return serde_json::to_vec(&body).map_err(|e| e.to_string());
     }
@@ -56437,8 +56438,6 @@ fn read_subagent_turns<R: tauri::Runtime>(
         project_user_turns(app, &mut turns);
         apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
         apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
-        let own_job = opencode_child_busy(&conn, &child.id);
-        let (state, _) = opencode_child_state(&child, own_job, false, unix_now_ms());
         let body = serde_json::json!({
             "sid": parent_id,
             "agentId": agent_id,
@@ -56447,7 +56446,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
             "toolUseId": "",
             "model": opencode_child_model_label(&child.model),
             "turns": turns,
-            "finished": state == "finished",
+            "state": state,
+            "waitReason": wait_reason,
         });
         return serde_json::to_vec(&body).map_err(|e| e.to_string());
     }
@@ -56472,16 +56472,6 @@ fn read_subagent_turns<R: tauri::Runtime>(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let meta = st_read_subagent_meta(&dir, agent_id).unwrap_or(serde_json::Value::Null);
-    // The chip's own verdict. The transcript's tail can't tell a finished
-    // agent from one that ended a turn to wait on its background work.
-    refresh_subagent_spine(app, "fetch");
-    let finished = app.try_state::<SubagentSpineState>().is_some_and(|state| {
-        let spine = state.0.lock().unwrap_or_else(|e| e.into_inner());
-        spine
-            .agents
-            .iter()
-            .any(|a| a.agent_id == agent_id && a.finished)
-    });
     let body = serde_json::json!({
         "sid": sid,
         "agentId": agent_id,
@@ -56490,7 +56480,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
         "toolUseId": meta.get("toolUseId").and_then(|v| v.as_str()).unwrap_or(""),
         "model": st_subagent_model(&jsonl_path),
         "turns": turns,
-        "finished": finished,
+        "state": state,
+        "waitReason": wait_reason,
     });
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
@@ -57258,9 +57249,9 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
     // An open child transcript reloads on `subagents-changed`. Claude's comes
     // from the watcher and Codex's from its poll; OpenCode's children are
     // database rows and Antigravity's write while no watcher runs, so for
-    // those two a moved row is the signal. A finish is one for every provider:
-    // the open transcript's header says it, and Claude's arrives in the
-    // parent's file, after the child's last write.
+    // those two a moved row is the signal. A state change is one for every
+    // provider: the open transcript's header says it, and Claude's finish
+    // arrives in the parent's file, after the child's last write.
     let moved_rows_signal = session_path.as_deref().is_some_and(|p| {
         matches!(
             projected_turns_provider_label(p),
@@ -57271,7 +57262,7 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
         && rows.iter().any(|r| {
             spine.agents.iter().any(|o| {
                 o.agent_id == r.agent_id
-                    && (o.finished != r.finished
+                    && ((&o.state, &o.wait_reason) != (&r.state, &r.wait_reason)
                         || moved_rows_signal && o.updated_at_ms != r.updated_at_ms)
             })
         });

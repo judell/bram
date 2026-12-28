@@ -16836,7 +16836,15 @@ window.__bramSubagentHeaderLine = function (payload) {
   if (payload.agentType) qual.push(payload.agentType);
   if (payload.model) qual.push(payload.model);
   var type = qual.length ? " (" + qual.join(" · ") + ")" : "";
-  return "Subagent" + type + ": " + label + " — " + (payload.finished ? "finished" : "running…");
+  // The chip's states; none when the roster no longer lists the agent.
+  var states = {
+    finished: " — finished",
+    running: " — running…",
+    waiting: payload.waitReason === "background-work"
+      ? " — waiting on its own background work"
+      : " — stopped with no completion recorded",
+  };
+  return "Subagent" + type + ": " + label + (states[payload.state] || "");
 };
 
 // The ledger entry a notice would be about: latest resolved. Shared by

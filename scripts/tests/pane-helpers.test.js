@@ -35,6 +35,17 @@ test("a dismissal the host couldn't save is said, not shown as done", async () =
   same(await dismiss(false), ["toast"]);
 });
 
+test("a subagent's header names the state its chip shows", () => {
+  const w = loadHelpers();
+  const line = (state, waitReason) =>
+    w.__bramSubagentHeaderLine({ agentId: "a1", description: "Look", state, waitReason });
+  assert.strictEqual(line("running", ""), "Subagent: Look — running…");
+  assert.strictEqual(line("finished", ""), "Subagent: Look — finished");
+  assert.strictEqual(line("waiting", "background-work"), "Subagent: Look — waiting on its own background work");
+  assert.strictEqual(line("waiting", "no-record"), "Subagent: Look — stopped with no completion recorded");
+  assert.strictEqual(line("", ""), "Subagent: Look");
+});
+
 test("an approval with nothing left to name approves nothing", () => {
   const w = loadHelpers();
   const items = [{ id: "started", status: "applied" }, { id: "waiting", status: "applied" }];

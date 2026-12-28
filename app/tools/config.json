@@ -14,16 +14,8 @@
   "defaultTheme": "bram",
   "resources": {
     "logo": "resources/xmlui-logo.svg",
-    "icon.code": "resources/code.svg",
-    "icon.down": "resources/down.svg",
-    "icon.up": "resources/up.svg",
-    "icon.wrench": "resources/wrench.svg",
-    "icon.hat-glasses": "resources/hat-glasses.svg",
-    "icon.circle-dashed": "resources/circle-dashed.svg",
-    "icon.circle-dot": "resources/circle-dot.svg",
     "icon.circle-pause": "resources/circle-pause.svg",
     "icon.checkbox-checked": "resources/checkbox-checked.svg",
-    "icon.external-link": "resources/external-link.svg",
     "icon.info": "resources/info.svg"
   }
 }

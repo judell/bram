@@ -7434,11 +7434,6 @@ fn emit_terminal_suspicious_silence<R: tauri::Runtime>(
             "thresholdMs": tracker.threshold_ms(),
             "gapP95Ms": tracker.gap_p95_ms(),
             "gapsN": tracker.gaps.len(),
-            "menuDisplayed": input.menu_displayed,
-            "postEscape": input.post_escape,
-            "cancelled": input.cancelled,
-            "authoritativeOpen": input.authoritative_open,
-            "atMs": input.now_ms,
         }),
     );
 }
@@ -10789,11 +10784,6 @@ struct TurnState {
     last_non_final_assistant_at_ms: i64,
     #[serde(rename = "lastCompletionAtMs")]
     last_completion_at_ms: i64,
-    #[serde(
-        rename = "lastCompletionSource",
-        skip_serializing_if = "Option::is_none"
-    )]
-    last_completion_source: Option<String>,
     #[serde(rename = "pendingMenu", skip_serializing_if = "Option::is_none")]
     pending_menu: Option<PtyMenu>,
     source: String,
@@ -10813,7 +10803,6 @@ impl TurnState {
             last_jsonl_reason: None,
             last_non_final_assistant_at_ms: 0,
             last_completion_at_ms: 0,
-            last_completion_source: None,
             pending_menu: None,
             source: "startup".to_string(),
             reason: "initial".to_string(),
@@ -13590,7 +13579,6 @@ fn agent_status_emit_finished<R: tauri::Runtime>(
         s.provider = Some(provider.to_string());
         s.phase = "finished".to_string();
         s.last_completion_at_ms = next.updated_at_ms;
-        s.last_completion_source = next.source.clone();
         s.pending_menu = None;
     });
     // issue-214-tranche-3b: completion flips /__send-ledger's awaitingTurn

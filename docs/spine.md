@@ -82,7 +82,7 @@ The payload is intentionally small. The important fields are:
   two main signal families.
 - `lastJsonlReason`: the latest JSONL classifier result, such as
   `task_complete`, `active-tool-call`, or `next-task-started`.
-- `lastCompletionAtMs` and `lastCompletionSource`: the completion
+- `lastCompletionAtMs`: the completion
   cursor that prevents older PTY activity from relighting `working`.
 - `source` and `reason`: why this version of the spine changed.
 

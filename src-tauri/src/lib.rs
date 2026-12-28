@@ -697,11 +697,36 @@ fn encode_path_for_filename_ascii_lossy(p: &std::path::Path) -> String {
         .collect()
 }
 
+// issue-414: launch flags may come before or after PROJECT_DIR, so the project
+// is the first argument that is neither a flag nor `--placement`'s value.
+fn project_dir_arg(args: &[String]) -> Option<&String> {
+    (1..args.len())
+        .find(|&i| !args[i].starts_with('-') && args[i - 1] != "--placement")
+        .map(|i| &args[i])
+}
+
+#[cfg(test)]
+mod project_dir_arg_tests {
+    #[test]
+    fn placements_value_is_not_the_project() {
+        let dir = |line: &str| {
+            let args: Vec<String> = line.split(' ').map(str::to_string).collect();
+            super::project_dir_arg(&args).cloned()
+        };
+        assert_eq!(dir("bram --placement left"), None);
+        assert_eq!(dir("bram --placement left /p"), Some("/p".to_string()));
+        assert_eq!(dir("bram /p --placement left"), Some("/p".to_string()));
+        assert_eq!(
+            dir("bram --placement=left --minimized /p"),
+            Some("/p".to_string())
+        );
+        assert_eq!(dir("bram"), None);
+    }
+}
+
 fn determine_project_root() -> PathBuf {
     let args: Vec<String> = std::env::args().collect();
-    // issue-414: launch flags may come before or after PROJECT_DIR, so the
-    // project is the first argument that isn't a flag.
-    let candidate: PathBuf = match args.iter().skip(1).find(|a| !a.starts_with('-')) {
+    let candidate: PathBuf = match project_dir_arg(&args) {
         Some(dir) => PathBuf::from(dir),
         None => std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
     };

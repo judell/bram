@@ -27997,7 +27997,7 @@ fn session_title_by_id<R: tauri::Runtime>(
 fn main_session_model<R: tauri::Runtime>(app: &AppHandle<R>, session_path: &Path) -> String {
     let is_opencode = opencode_export_dir(app)
         .ok()
-        .is_some_and(|dir| is_opencode_export_path(session_path, &dir));
+        .is_some_and(|dir| session_path.starts_with(dir));
     if is_opencode {
         let sid = session_path
             .file_stem()
@@ -38208,13 +38208,6 @@ fn opencode_open_db_rw() -> Option<rusqlite::Connection> {
     Some(conn)
 }
 
-// search-index-opencode-sessions: whether an indexed session path is one of
-// Bram's OpenCode exports. Compared by path components (Path::starts_with),
-// not a "/"-joined substring, so it holds on Windows too.
-fn is_opencode_export_path(path: &std::path::Path, export_dir: &std::path::Path) -> bool {
-    path.starts_with(export_dir)
-}
-
 fn opencode_export_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
     project_cache_path(app, OPENCODE_EXPORT_DIR, "")
 }
@@ -39694,10 +39687,6 @@ fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
     }
 }
 
-fn antigravity_export_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    project_cache_path(app, ANTIGRAVITY_EXPORT_DIR, "")
-}
-
 fn format_unknown_antigravity_types(unknown: &[String]) -> String {
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     for raw in unknown {
@@ -40429,32 +40418,27 @@ mod antigravity_transcript_tests {
     fn antigravity_exports_resolve_provider_and_retire_v1_cache() {
         use super::{
             projected_turns_provider_label, retire_stale_antigravity_exports,
-            search_session_hit_provider_and_id, ANTIGRAVITY_EXPORT_DIR,
+            search_session_hit_provider_and_id, ANTIGRAVITY_EXPORT_DIR, OPENCODE_EXPORT_DIR,
         };
         use std::path::Path;
 
-        let oc_dir = Path::new("/cache/opencode-sessions/-Users-me-bram");
+        let oc_file = Path::new("/cache")
+            .join(OPENCODE_EXPORT_DIR)
+            .join("-Users-me-bram")
+            .join("ses_1.jsonl");
         let agy_dir = Path::new("/cache")
             .join(ANTIGRAVITY_EXPORT_DIR)
             .join("-Users-me-bram");
         let agy_file = agy_dir.join("3c7851eb-302c-46d7-9da4-19880140bd99.jsonl");
         assert_eq!(
-            search_session_hit_provider_and_id(
-                &agy_file.to_string_lossy(),
-                Some(oc_dir),
-                Some(&agy_dir)
-            ),
+            search_session_hit_provider_and_id(&agy_file.to_string_lossy()),
             (
                 "antigravity".to_string(),
                 "3c7851eb-302c-46d7-9da4-19880140bd99".to_string()
             )
         );
         assert_eq!(
-            search_session_hit_provider_and_id(
-                "/cache/opencode-sessions/-Users-me-bram/ses_1.jsonl",
-                Some(oc_dir),
-                Some(&agy_dir)
-            ),
+            search_session_hit_provider_and_id(&oc_file.to_string_lossy()),
             ("opencode".to_string(), "ses_1".to_string())
         );
         assert_eq!(projected_turns_provider_label(&agy_file), "antigravity");
@@ -42621,20 +42605,6 @@ mod opencode_search_index_tests {
             assert_eq!(opencode_session_search_data(&path), cold);
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn export_paths_are_recognized_by_component() {
-        let dir = Path::new("/cache/opencode-sessions/-Users-me-proj");
-        assert!(is_opencode_export_path(&dir.join("ses_1.jsonl"), dir));
-        assert!(!is_opencode_export_path(
-            Path::new("/cache/opencode-sessions/-Users-me-proj-other/ses_1.jsonl"),
-            dir
-        ));
-        assert!(!is_opencode_export_path(
-            Path::new("/home/me/.claude/projects/x/abc.jsonl"),
-            dir
-        ));
     }
 }
 
@@ -64878,32 +64848,22 @@ fn projected_turns_provider_label(path: &Path) -> &'static str {
     }
 }
 
-fn search_session_hit_provider_and_id(
-    key: &str,
-    opencode_dir: Option<&Path>,
-    antigravity_dir: Option<&Path>,
-) -> (String, String) {
+fn search_session_hit_provider_and_id(key: &str) -> (String, String) {
     let path = std::path::Path::new(key);
-    let stem_id = || {
+    let provider = projected_turns_provider_label(path);
+    let id = if provider == "codex" {
+        codex_session_meta(path)
+            .ok()
+            .flatten()
+            .map(|(id, _)| id)
+            .unwrap_or_default()
+    } else {
         path.file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("")
             .to_string()
     };
-    if opencode_dir.is_some_and(|dir| is_opencode_export_path(path, dir)) {
-        ("opencode".to_string(), stem_id())
-    } else if antigravity_dir.is_some_and(|dir| is_opencode_export_path(path, dir)) {
-        ("antigravity".to_string(), stem_id())
-    } else if key.contains("/.codex/") || path.components().any(|c| c.as_os_str() == ".codex") {
-        let id = codex_session_meta(path)
-            .ok()
-            .flatten()
-            .map(|(id, _)| id)
-            .unwrap_or_default();
-        ("codex".to_string(), id)
-    } else {
-        ("claude".to_string(), stem_id())
-    }
+    (provider.to_string(), id)
 }
 
 // /__turns[?provider=claude|codex][&id=<session-id>][&latest=N] — the
@@ -96904,12 +96864,6 @@ fn handle_search_query<R: tauri::Runtime>(
         .unwrap_or_default()
     };
     let enrich_started = std::time::Instant::now();
-    // search-index-opencode-sessions: OpenCode and Antigravity sessions are
-    // indexed from Bram's exports of them, which live in its cache, not
-    // under ~/.codex/, so without export-dir matching they fall through to
-    // Claude (breaking modal detail and Switch).
-    let opencode_dir = opencode_export_dir(app).ok();
-    let antigravity_dir = antigravity_export_dir(app).ok();
     let enriched_hits = hits
         .iter()
         .map(|h| {
@@ -96919,11 +96873,7 @@ fn handle_search_query<R: tauri::Runtime>(
             // needs: Claude's, OpenCode's and Antigravity's is the file
             // stem, while a Codex id lives inside the file (codex_session_meta).
             let (provider, id) = if h.kind == "session" {
-                search_session_hit_provider_and_id(
-                    &h.key,
-                    opencode_dir.as_deref(),
-                    antigravity_dir.as_deref(),
-                )
+                search_session_hit_provider_and_id(&h.key)
             } else {
                 (String::new(), String::new())
             };

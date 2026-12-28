@@ -114,7 +114,7 @@ Then stop and wait for **Start**.
     once in the overview that links can't be built.
 
   On the site, a GitHub or GitLab citation opens in place: a dialog shows the
-  cited lines, fetched raw at the pin, so a citation into a file too large for
+  cited lines, fetched raw at the commit it cites, so a citation into a file too large for
   the forge to render (a big `lib.rs`) still works. Write the link in the
   forge form above; the site rewrites it. Other external links open in a new
   tab.

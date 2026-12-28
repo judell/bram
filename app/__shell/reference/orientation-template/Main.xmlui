@@ -43,7 +43,7 @@
       <DataSource id="start" url="START.md" />
       <Markdown when="{start.loaded}" content="{start.value}" openLinkInNewTab="{true}" />
     </VStack>
-    <!-- Shared by the Diagrams and Overview pages. A citation: the cited lines of one file, fetched raw at the pin.
+    <!-- Shared by the Diagrams and Overview pages. A citation: the cited lines of one file, fetched raw at the commit it cites.
          State-driven: it follows ?cite= in the URL, set by a citation link
          in a detail, and clears it on close so the next click reopens it.
          https://www.xmlui.org/docs/howto/choose-between-imperative-and-state-driven-modal-dialogs
@@ -54,8 +54,8 @@
       width="70vw" maxWidth="70vw"
       title="{Arch.cite($queryParams.cite)?.label}">
       <VStack gap="$space-3" padding="$space-2" paddingTop="0">
-        <DataSource id="citeDoc" when="{Arch.cite($queryParams.cite)}" url="{Arch.rawUrl(Arch.cite($queryParams.cite).path)}" />
-        <Text when="{!citeDoc.loaded}" variant="caption">Fetching from the repo at this site's pin…</Text>
+        <DataSource id="citeDoc" when="{Arch.cite($queryParams.cite)}" url="{Arch.cite($queryParams.cite).raw}" />
+        <Text when="{!citeDoc.loaded}" variant="caption">Fetching from the repo at the cited commit…</Text>
         <Markdown when="{citeDoc.loaded}" content="{Arch.citeExcerpt(citeDoc.value, $queryParams.cite)}" />
         <HStack><Button label="Close" onClick="navigate($pathname)" /></HStack>
       </VStack>

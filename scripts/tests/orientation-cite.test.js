@@ -1,0 +1,40 @@
+// The orientation site's citation links, on the REAL engine files.
+// Run: node scripts/tests/orientation-cite.test.js
+const assert = require("node:assert");
+const fs = require("node:fs");
+const path = require("node:path");
+const vm = require("node:vm");
+
+const root = path.join(__dirname, "../..");
+const load = (file) => {
+  const src = fs.readFileSync(path.join(root, file), "utf8");
+  const win = { location: { pathname: "/", hash: "", search: "" }, addEventListener() {} };
+  const document = { addEventListener() {}, querySelector: () => null, documentElement: {} };
+  vm.runInNewContext(src, Object.assign(win, { window: win, document, console, fetch: () => new Promise(() => {}), setTimeout }));
+  return win.Arch;
+};
+const specOf = (md) => decodeURIComponent(/\?cite=([^)]*)/.exec(md)[1]);
+
+const Arch = load("orientation/arch.js");
+const pin = Arch.site.commitFull;
+const other = "f5f4078303b5f5f4078303b5f5f4078303b5aaaa";
+const link = (repo, sha) => `[x](https://github.com/${repo}/blob/${sha}/src/a.rs?plain=1#L10-L20)`;
+
+// At the site's pin: as before.
+let spec = specOf(Arch.pageLinks(link("judell/bram", pin)));
+assert.strictEqual(spec, "src/a.rs:10-20");
+assert.strictEqual(Arch.cite(spec).label, "src/a.rs:10-20");
+assert.ok(Arch.cite(spec).raw.endsWith(`/judell/bram/${pin}/src/a.rs`));
+// At another commit: the dialog reads that commit and says which.
+spec = specOf(Arch.pageLinks(link("judell/bram", other)));
+assert.ok(Arch.cite(spec).raw.endsWith(`/judell/bram/${other}/src/a.rs`));
+assert.ok(Arch.cite(spec).link.includes(`/blob/${other}/src/a.rs?plain=1#L10-L20`));
+assert.strictEqual(Arch.cite(spec).label, "src/a.rs:10-20 at f5f40783");
+assert.strictEqual(Arch.citeExcerpt("a\nb", spec), "*Line 10 is past the end of src/a.rs (2 lines) at the cited commit.*");
+// In another repo: left on the forge.
+assert.ok(!Arch.pageLinks(link("someone/else", other)).includes("?cite="));
+
+// The site is a copy of the template: same engine below the SITE block.
+const engine = (f) => fs.readFileSync(path.join(root, f), "utf8").split("// ---- Reading the real doc")[1];
+assert.strictEqual(engine("orientation/arch.js"), engine("app/__shell/reference/orientation-template/arch.js"));
+console.log("orientation-cite: passed");

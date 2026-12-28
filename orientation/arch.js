@@ -107,12 +107,13 @@
   // here and keep the code citations as the "where it lives" footnote.
   const READ_RE = /^<!--\s*read:\s*([^#\s]+)(?:#(.+?))?\s*-->\s*$/;
   const forgeBase = () => "https://" + (SITE.forgeHost || "github.com") + "/" + SITE.repo;
-  const rawUrl = (path) => (SITE.forgeHost || "github.com") === "github.com"
-    ? "https://raw.githubusercontent.com/" + SITE.repo + "/" + SITE.commitFull + "/" + path
-    : forgeBase() + "/-/raw/" + SITE.commitFull + "/" + path;
-  const blobUrl = (path) => (SITE.forgeHost || "github.com") === "github.com"
-    ? forgeBase() + "/blob/" + SITE.commitFull + "/" + path
-    : forgeBase() + "/-/blob/" + SITE.commitFull + "/" + path;
+  // At the site's pin, unless a citation names its own commit.
+  const rawUrl = (path, commit) => (SITE.forgeHost || "github.com") === "github.com"
+    ? "https://raw.githubusercontent.com/" + SITE.repo + "/" + (commit || SITE.commitFull) + "/" + path
+    : forgeBase() + "/-/raw/" + (commit || SITE.commitFull) + "/" + path;
+  const blobUrl = (path, commit) => (SITE.forgeHost || "github.com") === "github.com"
+    ? forgeBase() + "/blob/" + (commit || SITE.commitFull) + "/" + path
+    : forgeBase() + "/-/blob/" + (commit || SITE.commitFull) + "/" + path;
   const anchorOf = (heading) => heading.toLowerCase().replace(/[`*_]/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
   // The lines under `heading` (any level) up to the next heading of the same
   // or a higher level; the whole file when no heading is given.
@@ -211,11 +212,16 @@
   // ?cite=<path>:<from>-<to> link, which the
   // Markdown component routes in-app; Main.xmlui's citation dialog follows
   // $queryParams.cite and shows the cited lines, fetched raw at the pin. (The
-  // forge won't render very large files such as lib.rs at all.)
-  const CITE_LINK = /\]\(https?:\/\/[^)\s]*?\/blob\/[0-9a-f]{40}\/([^?#)\s]+)(?:\?plain=1)?#L(\d+)(?:-L?(\d+))?\)/g;
+  // forge won't render very large files such as lib.rs at all.) A citation at
+  // another commit keeps it, as <path>@<sha>:<from>-<to>; one into another
+  // repo stays a forge link, since the dialog reads only this site's repo.
+  const CITE_LINK = /\]\((https?:\/\/[^)\s]*?)(?:\/-)?\/blob\/([0-9a-f]{40})\/([^?#)\s]+)(?:\?plain=1)?#L(\d+)(?:-L?(\d+))?\)/g;
   function citeLinks(md) {
-    return md.replace(CITE_LINK, (m, path, from, to) =>
-      "](?cite=" + encodeURIComponent(path + ":" + from + "-" + (to || from)) + ")");
+    return md.replace(CITE_LINK, (m, base, sha, path, from, to) => {
+      const pinned = sha === SITE.commitFull;
+      if (!pinned && base.toLowerCase() !== forgeBase().toLowerCase()) return m;
+      return "](?cite=" + encodeURIComponent(path + (pinned ? "" : "@" + sha) + ":" + from + "-" + (to || from)) + ")";
+    });
   }
   // For a page or a detail section: citations as above, and every other
   // external link opens in a new tab. That needs Markdown's per-link
@@ -227,10 +233,12 @@
     return citeLinks(String(md)).replace(EXTERNAL_LINK, (m, label, url) => "[" + label + "|target=_blank](" + url + ")");
   }
   function cite(spec) {
-    const m = /^(.+):(\d+)-(\d+)$/.exec(spec || "");
+    const m = /^(.+?)(?:@([0-9a-f]{40}))?:(\d+)-(\d+)$/.exec(spec || "");
     if (!m) return null;
-    return {path: m[1], from: +m[2], to: +m[3], label: m[1] + ":" + m[2] + (m[3] !== m[2] ? "-" + m[3] : ""),
-      link: blobUrl(m[1]) + "?plain=1#L" + m[2] + "-L" + m[3]};
+    const [, path, commit, from, to] = m;
+    return {path, from: +from, to: +to,
+      label: path + ":" + from + (to !== from ? "-" + to : "") + (commit ? " at " + commit.slice(0, 8) : ""),
+      raw: rawUrl(path, commit), link: blobUrl(path, commit) + "?plain=1#L" + from + "-L" + to};
   }
   const FENCE_LANG = {rs: "rust", js: "js", ts: "ts", md: "markdown", json: "json", toml: "toml",
     xmlui: "xml", xml: "xml", html: "html", sh: "bash", py: "python", ps1: "powershell", yml: "yaml", yaml: "yaml"};
@@ -240,7 +248,7 @@
     const c = cite(spec);
     if (!c || text == null) return "";
     const lines = (typeof text === "string" ? text : String(text)).split("\n");
-    if (c.from > lines.length) return "*Line " + c.from + " is past the end of " + c.path + " (" + lines.length + " lines) at this site's pin.*";
+    if (c.from > lines.length) return "*Line " + c.from + " is past the end of " + c.path + " (" + lines.length + " lines) at the cited commit.*";
     const last = Math.min(c.to, lines.length);
     const width = String(last).length;
     const body = lines.slice(c.from - 1, last).map((l, i) => String(c.from + i).padStart(width) + "  " + l).join("\n");

@@ -40588,6 +40588,9 @@ mod antigravity_transcript_tests {
         );
         assert!(!super::antigravity_parent_heard_from(&spawn, CHILD_ID));
         assert!(!super::antigravity_parent_heard_from("", CHILD_ID));
+        // The spine's scan of the parent keeps the message and little else.
+        let scan = super::ParentScan::of(&format!("{spawn}\n{parent_step}\n"));
+        assert_eq!(scan.messages.trim_end(), parent_step);
     }
 
     #[test]
@@ -56959,6 +56962,8 @@ struct ParentScan {
     // Per workflow run directory.
     journals: std::collections::HashMap<PathBuf, WorkflowJournal>,
     agents: std::collections::HashMap<String, ParentRecord>,
+    // Antigravity: the parent's records of messages it received.
+    messages: String,
     // Each transcript's model, with the length it was read at.
     models: std::collections::HashMap<PathBuf, (u64, String)>,
 }
@@ -56983,6 +56988,7 @@ impl ParentScan {
         if let Some((first, text)) = self.file.new_lines(path) {
             if first {
                 self.agents.clear();
+                self.messages.clear();
             }
             self.add_lines(&text);
         }
@@ -56998,6 +57004,10 @@ impl ParentScan {
             }
             if line.contains(".output</output-file>") {
                 self.add_output_dirs(line);
+            }
+            if line.contains("SYSTEM_MESSAGE") && line.contains("sender=") {
+                self.messages.push_str(line);
+                self.messages.push('\n');
             }
         }
     }
@@ -57267,10 +57277,10 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let parent_text = antigravity_conversation_transcript(parent_id)
-            .and_then(|path| std::fs::read_to_string(path).ok())
-            .unwrap_or_default();
-        let restart_stopped_ms = antigravity_parent_restart_stopped_ms(&parent_text);
+        if let Some(parent) = antigravity_conversation_transcript(parent_id) {
+            scan.sync(&parent);
+        }
+        let restart_stopped_ms = antigravity_parent_restart_stopped_ms(&scan.messages);
         for child in antigravity_child_rows(parent_id)? {
             let Some(path) = antigravity_conversation_transcript(&child.id) else {
                 continue;
@@ -57279,7 +57289,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
                 continue;
             };
             let updated_at_ms = md.modified().map(to_ms).unwrap_or(child.updated_ms);
-            let heard = antigravity_parent_heard_from(&parent_text, &child.id);
+            let heard = antigravity_parent_heard_from(&scan.messages, &child.id);
             let finished_via = antigravity_child_finished_via(
                 heard,
                 child.killed,

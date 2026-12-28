@@ -23244,9 +23244,16 @@ window.__bramTokenM = function (n) {
   if (typeof n !== "number" || !isFinite(n)) return "—";
   return (n / 1e6).toFixed(1) + "M";
 };
+// The UTC day, which the rates file's `from` dates are in.
 window.__bramTokenDate = function (ms) {
   if (typeof ms !== "number" || !isFinite(ms) || ms <= 0) return "";
   return new Date(ms).toISOString().slice(0, 10);
+};
+// The user's own day.
+var __bramLocalDay = function (ms) {
+  if (!(ms > 0)) return "";
+  var d = new Date(ms);
+  return window.__bramTokenDate(ms - d.getTimezoneOffset() * 60000);
 };
 window.__bramTokenUsd = function (d) {
   if (typeof d !== "number" || !isFinite(d)) return "—";
@@ -23956,7 +23963,7 @@ window.__bramCostSessionRows = function (report, sessionsList, rates, settings, 
   return (showAll ? folds : folds.slice(0, COST_ROWS_CAP)).map(function (f) {
     return {
       key: f.key,
-      when: window.__bramTokenDate(f.firstMs),
+      when: __bramLocalDay(f.firstMs),
       title: __bramCostTitleOf(sessionsList, f),
       hours: __bramCostHours(f),
       calls: I(f.calls),

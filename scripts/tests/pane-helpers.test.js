@@ -274,6 +274,15 @@ test("a dated price applies to calls made on or after its day, and only those", 
   same(/\$2\.00 at list prices/.test(w.__bramSessionContextLead("context", ctx, rates)), true);
 });
 
+test("the Cost table's When is the user's day", () => {
+  const w = loadHelpers();
+  const evening = new Date(2026, 11, 27, 23, 30).getTime();
+  const morning = new Date(2026, 11, 27, 0, 30).getTime();
+  const row = (id, ms) => ({ provider: "claude", id, thread: "main", calls: 1, models: [], firstMs: ms, lastMs: ms });
+  const rows = w.__bramCostSessionRows({ sessions: [row("a", evening), row("b", morning)] }, [], rates, {}, true);
+  same(rows.map((r) => r.when), ["2026-12-27", "2026-12-27"]);
+});
+
 test("Claude's cache writes: one-hour in the main thread, five-minute in subagents", () => {
   const w = loadHelpers();
   const s = (provider, thread) => ({ provider, id: "s", thread, calls: 1, cacheCreation: 1e6, models: ["claude-opus-5"], firstMs: 1, lastMs: 1 });

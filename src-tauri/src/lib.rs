@@ -42219,6 +42219,25 @@ fn run_search_index_prune<R: tauri::Runtime>(app: &AppHandle<R>) {
         return;
     };
     let started = std::time::Instant::now();
+    // Sessions a rebuild set aside because their files are gone.
+    match search_index::restore_gone_sources(&conn) {
+        Ok(0) => {}
+        Ok(n) => append_bram_trace_line(
+            app,
+            "search-index",
+            &format!(
+                "op=source-gone-restored docs={} ms={}",
+                n,
+                started.elapsed().as_millis()
+            ),
+        ),
+        Err(e) => append_bram_trace_line(
+            app,
+            "search-index",
+            &format!("op=source-gone-error detail={}", e),
+        ),
+    }
+    let started = std::time::Instant::now();
     match search_index::mark_missing_sources(&conn) {
         Ok((marked, cleared)) => {
             if bram_trace_enabled() {

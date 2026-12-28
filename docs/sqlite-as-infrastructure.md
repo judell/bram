@@ -98,8 +98,10 @@ Unchanged inputs skip extraction and writes.
 
 The index opens in WAL mode so readers can query while the single background
 indexer writes. On a search schema-version mismatch, Bram drops its search
-tables and recreates them. That is safe precisely because every row is a
-projection and the indexer can repopulate it.
+tables and recreates them. That is safe because every row is a projection the
+indexer can repopulate, except a session whose source file is gone: those rows
+are set aside in `gone_sources` in the same transaction, and the session pass
+indexes them again.
 
 ### Refresh and recovery
 
@@ -116,8 +118,9 @@ Startup waits until the project is acknowledged as managed, then indexes in
 cheap-first order: Worklist history, sessions, commits, and issues. Local
 watcher requests go to one indexer thread, where bursts coalesce into at most
 one pass per requested bucket. Periodic issue refresh covers remote activity
-that has no local filesystem event. Deleted transcript files are pruned because
-an incremental walk of existing files would otherwise leave phantom hits.
+that has no local filesystem event. A session whose transcript file was
+deleted is marked (`source_gone_at`) and keeps its text, since the index may be
+the only copy left.
 
 Rebuildability does not excuse stale-state blindness. Git history can be
 rewritten, forge snapshots can race updates, and events can arrive while Bram
@@ -483,8 +486,8 @@ route is designed to preserve.
 | Invariant | Owner | Failure if broken | Recovery or evidence |
 |---|---|---|---|
 | Keep all three database roles and authority models distinct | architecture and route boundaries | a cache, mirror, or project database is trusted for the wrong decision | separate paths/modules; explicit `db`; this guide's role table |
-| Keep search rebuildable | unified search | a schema bump or stale row becomes an unrecoverable product-state loss | `search_index::ensure_schema`; full startup indexing |
-| Use source-specific change tokens and idempotent replacement | search indexer | repeated scans are expensive or duplicate results | `needs_index`; transactional `index_doc`; missing-file prune |
+| Keep search rebuildable | unified search | a schema bump or stale row becomes an unrecoverable product-state loss | `search_index::ensure_schema`; full startup indexing; `restore_gone_sources` for sessions with no source left |
+| Use source-specific change tokens and idempotent replacement | search indexer | repeated scans are expensive or duplicate results | `needs_index`; transactional `index_doc`; `mark_missing_sources` |
 | Never expose private Bram databases through `/query` | query route | transcript or lifecycle state leaks into target markup | explicit project-relative `db`; canonical inside-root check |
 | Enforce `/query` read-only in SQLite, not with SQL text heuristics | query route | unfamiliar syntax bypasses a hand-written allowlist | read-only open flag plus `PRAGMA query_only`; mutation refusal tests |
 | Keep lifecycle files authoritative during phase A | state mirror | a failed secondary write changes or blocks Worklist behavior | file-first call order; trace-only `worklist_state_apply` errors |

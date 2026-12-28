@@ -30,6 +30,11 @@ use rusqlite::{
 /// was one knob, so the destructive path was not a choice — this comment is
 /// most of the point of the change.
 ///
+/// One thing a rebuild can't read again: a session whose source file is gone.
+/// `stash_gone_sources` sets those rows aside and `restore_gone_sources`
+/// indexes them again, redacted afresh but otherwise as they were stored. A
+/// bump that renames a `search_index` column must update the stash's SELECT.
+///
 /// The cost is tokenization, not reading: across eight real indexing passes,
 /// extraction ran 23-66 ms against FTS writes of 17.9-73.5 s, roughly 1000:1.
 /// That is why the FTS table has no cheap path and a content-preserving copy
@@ -132,9 +137,20 @@ const BOOKKEEPING_VERSION_KEY: &str = "bookkeeping_version";
 /// Another `SCHEMA_VERSION` drops and recreates everything; see its comment for
 /// what that costs and when to bump it.
 fn ensure_schema(conn: &Connection) -> Result<()> {
-    let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-    let rebuilding = version != SCHEMA_VERSION;
+    let stored_version = || conn.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0));
+    let mut rebuilding = stored_version()? != SCHEMA_VERSION;
+    // One transaction, so a rebuild that stops partway has dropped nothing.
+    let mut tx = None;
     if rebuilding {
+        tx = Some(Transaction::new_unchecked(
+            conn,
+            TransactionBehavior::Immediate,
+        )?);
+        // Another connection may have rebuilt while this one waited.
+        rebuilding = stored_version()? != SCHEMA_VERSION;
+    }
+    if rebuilding {
+        stash_gone_sources(conn)?;
         conn.execute_batch(
             "DROP TABLE IF EXISTS search_index; \
              DROP TABLE IF EXISTS indexed_files; \
@@ -162,8 +178,90 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     if rebuilding {
         conn.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
     }
+    if let Some(tx) = tx {
+        tx.commit()?;
+    }
     migrate_bookkeeping(conn, rebuilding);
     Ok(())
+}
+
+/// Before a rebuild drops the tables: copy the rows whose source file is gone
+/// into an ordinary table, which costs no tokenizing. An index with no
+/// `source_gone_at` column (or a new file) has none to keep. An error stops
+/// the rebuild rather than losing them.
+fn stash_gone_sources(conn: &Connection) -> Result<()> {
+    if !has_column(conn, "indexed_files", "source_gone_at")? {
+        return Ok(());
+    }
+    // Files that went since the last pass count too.
+    mark_missing_sources(conn)?;
+    conn.execute_batch(&format!(
+        "{GONE_SOURCES_TABLE} \
+         INSERT OR REPLACE INTO gone_sources \
+         SELECT f.path, f.mtime, f.size, f.source_gone_at, \
+                s.type, s.source, s.date, s.link, s.content, s.intent, s.extra \
+         FROM indexed_files f JOIN search_index s ON s.rowid = f.rowid_ref \
+         WHERE f.source_gone_at IS NOT NULL;"
+    ))
+}
+
+const GONE_SOURCES_TABLE: &str = "CREATE TABLE IF NOT EXISTS gone_sources( \
+     path TEXT PRIMARY KEY, mtime INTEGER, size INTEGER, source_gone_at INTEGER, \
+     type TEXT, source TEXT, date TEXT, link TEXT, content TEXT, intent TEXT, extra TEXT);";
+
+/// Index again what `stash_gone_sources` set aside, one document at a time;
+/// the indexer's session pass calls it. A source that came back and was
+/// indexed from its file keeps that row. Returns how many were restored.
+pub fn restore_gone_sources(conn: &Connection) -> Result<usize> {
+    if !has_column(conn, "gone_sources", "path")? {
+        return Ok(0);
+    }
+    let mut stmt = conn.prepare("SELECT path FROM gone_sources")?;
+    let paths = stmt
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<Result<Vec<_>>>()?;
+    drop(stmt);
+    let mut restored = 0;
+    for path in &paths {
+        if indexed_meta(conn, path)?.is_none() {
+            let (row, mtime, size, gone_at) = conn.query_row(
+                "SELECT type, source, date, link, content, intent, extra, mtime, size, \
+                        source_gone_at FROM gone_sources WHERE path = ?1",
+                params![path],
+                |r| {
+                    let row = IndexRow {
+                        kind: r.get(0)?,
+                        source: r.get(1)?,
+                        date: r.get(2)?,
+                        link: r.get(3)?,
+                        content: r.get(4)?,
+                        intent: r.get(5)?,
+                        file: path.clone(),
+                        tool_ids: None,
+                        extra: r.get(6)?,
+                    };
+                    Ok((row, r.get(7)?, r.get(8)?, r.get::<_, i64>(9)?))
+                },
+            )?;
+            index_doc(conn, &row, mtime, size)?;
+            conn.execute(
+                "UPDATE indexed_files SET source_gone_at = ?2 WHERE path = ?1",
+                params![path, gone_at],
+            )?;
+            restored += 1;
+        }
+        conn.execute("DELETE FROM gone_sources WHERE path = ?1", params![path])?;
+    }
+    Ok(restored)
+}
+
+/// False when the table doesn't exist either.
+fn has_column(conn: &Connection, table: &str, column: &str) -> Result<bool> {
+    conn.query_row(
+        "SELECT count(*) > 0 FROM pragma_table_info(?1) WHERE name = ?2",
+        params![table, column],
+        |r| r.get(0),
+    )
 }
 
 /// Bring the ordinary tables to `BOOKKEEPING_VERSION` without touching the FTS
@@ -280,14 +378,7 @@ fn apply_bookkeeping_migration(conn: &Connection, step: i64) -> Result<()> {
 /// `ALTER TABLE indexed_files ADD COLUMN source_gone_at`, only when absent, so
 /// the migration arm, the seed path and a fresh build all converge.
 fn ensure_source_gone_column(conn: &Connection) -> Result<()> {
-    let mut stmt = conn.prepare("PRAGMA table_info(indexed_files)")?;
-    let has = stmt
-        .query_map([], |r| r.get::<_, String>(1))?
-        .collect::<Result<Vec<_>>>()?
-        .iter()
-        .any(|c| c == "source_gone_at");
-    drop(stmt);
-    if !has {
+    if !has_column(conn, "indexed_files", "source_gone_at")? {
         conn.execute_batch("ALTER TABLE indexed_files ADD COLUMN source_gone_at INTEGER")?;
     }
     Ok(())
@@ -1317,5 +1408,43 @@ mod tests {
             let _ = std::fs::remove_file(format!("{p}{ext}"));
         }
         got.unwrap();
+    }
+
+    #[test]
+    fn a_rebuild_keeps_sessions_whose_source_is_gone() {
+        let conn = open_in_memory().unwrap();
+        let gone = std::env::temp_dir().join(format!("bram-gone-{}.jsonl", uuid::Uuid::new_v4()));
+        let gone = gone.to_string_lossy().to_string();
+        // Gone since the last pass, so not marked yet when the bump arrives.
+        index_doc(
+            &conn,
+            &row("session", &gone, "gone", "the lost aardvark plan"),
+            5,
+            6,
+        )
+        .unwrap();
+        index_doc(
+            &conn,
+            &row("commit", "commit:1", "c", "aardvark commit"),
+            1,
+            0,
+        )
+        .unwrap();
+        let bump = || {
+            conn.execute_batch(&format!("PRAGMA user_version = {};", SCHEMA_VERSION - 1))
+                .unwrap();
+            ensure_schema(&conn).unwrap();
+        };
+        bump();
+        // A second bump before the indexer has put them back.
+        bump();
+        assert_eq!(row_count(&conn).unwrap(), 0, "the open tokenizes nothing");
+        assert_eq!(restore_gone_sources(&conn).unwrap(), 1);
+        let hits = query(&conn, "aardvark", 10, &[]).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].key, gone);
+        assert!(hits[0].source_gone_at.is_some());
+        assert!(!needs_index(&conn, &gone, 5, 6).unwrap());
+        assert_eq!(restore_gone_sources(&conn).unwrap(), 0);
     }
 }

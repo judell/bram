@@ -240,16 +240,6 @@ struct PendingIssueClose {
     last_reason: Option<String>,
 }
 
-// Single opt-out phrase (opt-out-single-phrase-and-audit): narrowed from a
-// seven-phrase list to the one explicit phrase, mirrored verbatim in
-// claude-worklist-guard.py's and codex-worklist-guard.py's
-// _OPT_OUT_PATTERNS. The Skip worklist button / `skip-worklist:` prefix
-// remain a separate, non-verbal route unaffected by this function.
-fn turn_text_has_direct_edit_opt_out(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("just do it")
-}
-
 // Cross-platform home directory: $HOME on Unix, %USERPROFILE% on Windows.
 // Returned as PathBuf so callers can .join() directly without re-parsing.
 fn home_dir() -> Option<PathBuf> {
@@ -91703,8 +91693,8 @@ fn record_codex_direct_edit_authorization<R: tauri::Runtime>(app: &AppHandle<R>,
     ) {
         return;
     }
-    if !turn_text_has_direct_edit_opt_out(turn_text)
-        && !turn_text_has_direct_edit_opt_out(&iterate_feedback_draft_text(app, turn_text))
+    if !guard_policy::has_opt_out(turn_text)
+        && !guard_policy::has_opt_out(&iterate_feedback_draft_text(app, turn_text))
     {
         return;
     }
@@ -107907,11 +107897,10 @@ mod worklist_authorization_tests {
         inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_payload,
         read_json_list, resource_relative_path, retire_worklist_authorization_record,
         split_diff_by_file, staged_path_covered_by, staged_paths_left_behind,
-        turn_text_has_direct_edit_opt_out, validate_post_commit_prune_status,
-        validate_worklist_advance_status, validate_worklist_mutate_authorization,
-        work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
-        worklist_commit_consumed_retry_message, worklist_commit_files_for_ids,
-        worklist_item_display_name, worklist_iteration_comment_body,
+        validate_post_commit_prune_status, validate_worklist_advance_status,
+        validate_worklist_mutate_authorization, work_ended_applies, worklist_auth_feedback_for_ids,
+        worklist_commit_add_args, worklist_commit_consumed_retry_message,
+        worklist_commit_files_for_ids, worklist_item_display_name, worklist_iteration_comment_body,
         worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
         worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
         worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
@@ -108177,15 +108166,16 @@ mod worklist_authorization_tests {
 
     #[test]
     fn direct_edit_opt_out_matches_explicit_phrase_only() {
-        assert!(turn_text_has_direct_edit_opt_out(
+        assert!(crate::guard_policy::has_opt_out(
             "create foo.bar on the Desktop. just do it."
         ));
         // Retired phrases (opt-out-single-phrase-and-audit) no longer opt out.
-        assert!(!turn_text_has_direct_edit_opt_out("Skip the worklist"));
-        assert!(!turn_text_has_direct_edit_opt_out("commit this directly"));
-        assert!(!turn_text_has_direct_edit_opt_out("no worklist here"));
-        assert!(!turn_text_has_direct_edit_opt_out("looks good"));
-        assert!(!turn_text_has_direct_edit_opt_out("go ahead"));
+        assert!(!crate::guard_policy::has_opt_out("Skip the worklist"));
+        assert!(!crate::guard_policy::has_opt_out("commit this directly"));
+        assert!(!crate::guard_policy::has_opt_out("no worklist here"));
+        assert!(!crate::guard_policy::has_opt_out("looks good"));
+        assert!(!crate::guard_policy::has_opt_out("go ahead"));
+        assert!(!crate::guard_policy::has_opt_out("just do item 2"));
     }
 
     #[test]

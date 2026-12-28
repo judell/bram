@@ -3917,7 +3917,7 @@ fn last_user_text(transcript_path: &str) -> String {
 }
 
 /// `\bjust do it\b`, case-insensitive — the single documented opt-out phrase.
-fn has_opt_out(msg: &str) -> bool {
+pub(crate) fn has_opt_out(msg: &str) -> bool {
     let lower = msg.to_lowercase();
     let c: Vec<char> = lower.chars().collect();
     let needle: Vec<char> = "just do it".chars().collect();

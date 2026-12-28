@@ -1120,10 +1120,9 @@ fn antigravity_stack(text: &str, session_id: &str) -> Stack {
                     call,
                 );
             }
-            // What agy sends in place of the conversation before it. No
-            // checkpoint was among this machine's transcripts; the reading
-            // follows the Transcript's ("Antigravity compacted this
-            // conversation") and token accounting's compaction count.
+            // What agy sends in place of the conversation before it: "#
+            // Resuming from a compaction" and its summary. Token accounting
+            // counts it, too.
             "CHECKPOINT" => {
                 pending.clear();
                 stack.measured.compactions += 1;

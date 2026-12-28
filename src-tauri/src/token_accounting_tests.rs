@@ -1933,6 +1933,16 @@ fn an_antigravity_transcript_records_what_it_read_wrote_and_where_it_compacted()
     let whole = parse_antigravity_text(&lines.join("\n"), "c1", None, &[]);
     check(&whole);
     assert_eq!(whole.compaction_points[0].before, 501);
+    // A second message seconds later starts its own turn.
+    let mut quick = lines.clone();
+    quick.push(rec(
+        10,
+        "USER_INPUT",
+        serde_json::json!({"content": "more"}),
+    ));
+    quick.push(reply(11, 30, serde_json::json!([])));
+    let quick = parse_antigravity_text(&quick.join("\n"), "c1", None, &[]);
+    assert_eq!(last_turn_start(&quick), (3, t("2026-12-15T20:34:10.000Z")));
     // The ledger's passes can end between a call and its result.
     let dir = ledger_dir("agy-activity");
     let path = dir.join("transcript_full.jsonl");

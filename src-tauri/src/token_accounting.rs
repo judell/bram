@@ -7501,9 +7501,12 @@ fn compaction_points_cell() -> &'static Mutex<Option<Arc<CompactionPoints>>> {
 }
 
 /// Rebuild the project's compaction ceilings from the cached per-file parses
-/// and store them. Main-thread files only.
+/// and OpenCode's database, and store them. Main-thread sessions only.
 pub fn refresh_compaction_points(root: &Path) -> Arc<CompactionPoints> {
-    let files: Vec<Arc<ParsedFile>> = discover(root).iter().filter_map(parse_source).collect();
+    let mut files: Vec<Arc<ParsedFile>> = discover(root).iter().filter_map(parse_source).collect();
+    if let Some(conn) = crate::opencode_open_db() {
+        files.extend(opencode_parse(&conn, root).into_iter().map(Arc::new));
+    }
     let mut points: Vec<(&str, &str, u64, Option<u64>)> = Vec::new();
     for pf in &files {
         if pf.thread != Some(Thread::Main) {
@@ -7526,8 +7529,7 @@ pub fn compaction_points_cached() -> Option<Arc<CompactionPoints>> {
 }
 
 /// `GET /__compaction-points`: where agents compacted on their own, from the
-/// cache (built synchronously only when empty). Antigravity and OpenCode
-/// detect no compactions.
+/// cache (built synchronously only when empty).
 pub fn compaction_points_route<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     _query: &str,
@@ -7546,8 +7548,8 @@ pub fn compaction_points_route<R: tauri::Runtime>(
 
 /// Shipped per-provider compaction points, used when this project has none
 /// measured and the provider records no window. Claude's and Codex's are
-/// measured ceilings. Antigravity and OpenCode detect no compactions, so
-/// theirs is the 1M window of the models each has run (Gemini 4 neon and
+/// measured ceilings. Antigravity and OpenCode had recorded no compaction when
+/// these shipped, so theirs is the 1M window of the models each has run (Gemini 4 neon and
 /// hydrogen; OpenCode's seaglass-alpha-free), per the models.dev catalog
 /// OpenCode caches (compaction-fallbacks-antigravity-opencode).
 pub const SHIPPED_COMPACTION_POINT: &[(&str, u64)] = &[
@@ -8041,7 +8043,9 @@ fn read_opencode_live(at: &LiveAt) -> Option<LiveCalls> {
     let mut stmt = conn
         .prepare(
             "SELECT type, data, time_created FROM session_message \
-             WHERE session_id = ?1 AND type IN ('assistant', 'user') ORDER BY seq",
+             WHERE session_id = ?1 AND (type IN ('assistant', 'user') \
+               OR (type = 'compaction' AND json_extract(data, '$.status') = 'completed')) \
+             ORDER BY seq",
         )
         .ok()?;
     let rows = stmt
@@ -8055,9 +8059,12 @@ fn read_opencode_live(at: &LiveAt) -> Option<LiveCalls> {
         .ok()?;
     let mut calls: Vec<RawCall> = Vec::new();
     let mut turn_start = (0, 0);
+    let mut compactions = 0;
     for (kind, data, created) in rows.flatten() {
         if kind == "user" {
             turn_start = (calls.len(), created);
+        } else if kind == "compaction" {
+            compactions += 1;
         } else if let Ok(Some(c)) = opencode_call(&data, created) {
             calls.push(c);
         }
@@ -8065,7 +8072,7 @@ fn read_opencode_live(at: &LiveAt) -> Option<LiveCalls> {
     Some(LiveCalls {
         session: sid.clone(),
         calls,
-        compactions: 0,
+        compactions,
         turn_start,
         quota: None,
         context_window: None,
@@ -8087,24 +8094,23 @@ fn agy_live_source<'a>(sources: &'a [Source], named: Option<&str>) -> Option<&'a
         .map(|(_, s)| s)
 }
 
-/// Antigravity's transcript has no user-message cue, so a turn is the
-/// trailing run of calls with gaps under `TURN_GAP_MS`.
+/// (index of the first call, time) of the turn the last user message started.
+fn last_turn_start(pf: &ParsedFile) -> (usize, i64) {
+    let at_ms = pf.turns.last().map(|t| t.at_ms).unwrap_or(0);
+    (pf.calls.partition_point(|c| c.at_ms < at_ms), at_ms)
+}
+
 fn read_antigravity_live(at: &LiveAt) -> Option<LiveCalls> {
     let LiveAt::Project(root, named) = at else {
         return None;
     };
     let sources = antigravity_sources(root);
     let pf = parse_source(agy_live_source(&sources, named.as_deref())?)?;
-    let mut start = pf.calls.len().saturating_sub(1);
-    while start > 0 && pf.calls[start].at_ms - pf.calls[start - 1].at_ms <= TURN_GAP_MS {
-        start -= 1;
-    }
-    let turn_at = pf.calls.get(start).map(|c| c.at_ms).unwrap_or(0);
     Some(LiveCalls {
         session: pf.session_id.clone(),
         calls: pf.calls.clone(),
         compactions: pf.compactions,
-        turn_start: (start, turn_at),
+        turn_start: last_turn_start(&pf),
         quota: pf.quota.clone(),
         context_window: pf.context_window,
     })
@@ -8492,7 +8498,7 @@ pub fn sample_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>, provider: &
         return;
     }
     ledger_session_turn_end(app, provider, path);
-    refresh_ceilings_on_compaction(app, provider, path);
+    refresh_ceilings_on_compaction(app, provider, &LiveAt::File(path.to_path_buf()));
     if !crate::bram_trace_enabled() {
         return;
     }
@@ -8506,16 +8512,12 @@ pub fn sample_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>, provider: &
 fn refresh_ceilings_on_compaction<R: tauri::Runtime>(
     app: &tauri::AppHandle<R>,
     provider: &str,
-    path: &Path,
+    at: &LiveAt,
 ) {
-    let Some(lc) = live_calls(provider, &LiveAt::File(path.to_path_buf())) else {
+    let Some(lc) = live_calls(provider, at) else {
         return;
     };
-    let key = format!(
-        "{provider}:{}",
-        path.file_stem().and_then(|s| s.to_str()).unwrap_or("")
-    );
-    if !compactions_rose(&key, lc.compactions) {
+    if !compactions_rose(&format!("{provider}:{}", lc.session), lc.compactions) {
         return;
     }
     if let Some(root) = crate::project_root(Some(app)) {
@@ -8641,13 +8643,14 @@ pub fn sample_opencode_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>, si
             ledger.ingest_opencode(&conn, &root, Some(sid), wc)
         });
     }
-    trace_live_sample(app, "opencode", LiveAt::SessionId(sid.to_string()));
+    let at = LiveAt::SessionId(sid.to_string());
+    refresh_ceilings_on_compaction(app, "opencode", &at);
+    trace_live_sample(app, "opencode", at);
 }
 
 /// Antigravity's turn end. The finished cue names no conversation, so this
 /// ingests every conversation of the project that changed (sources keep byte
-/// offsets, so unchanged ones cost a stat) and samples the live one. A turn is its trailing run of calls with gaps
-/// under `TURN_GAP_MS`; agy's transcript has no user-message cue to cut on.
+/// offsets, so unchanged ones cost a stat) and samples the live one.
 pub fn sample_antigravity_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Some(root) = crate::project_root(Some(app)) else {
         return;
@@ -8658,6 +8661,7 @@ pub fn sample_antigravity_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>)
     }
     ingest_turn_end(app, &root, |ledger, wc| ledger.ingest_sources(&sources, wc));
     if let Some(at) = crate::live_at_for(app, "antigravity") {
+        refresh_ceilings_on_compaction(app, "antigravity", &at);
         trace_live_sample(app, "antigravity", at);
     }
 }

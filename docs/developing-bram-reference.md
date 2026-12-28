@@ -1839,8 +1839,10 @@ bytes a token; the remainder stays unaccounted, as with Codex. Neither
 record holds the CLI's own system prompt or tool schemas, so those tokens
 are always unaccounted (on Antigravity about the first call's floor,
 22–23k). OpenCode stores no reasoning text for Anthropic models, so their
-hidden reasoning is unaccounted too. An Antigravity `CHECKPOINT` is read as
-a compaction summary by inference: no local transcript had one. Probes:
+hidden reasoning is unaccounted too. An Antigravity `CHECKPOINT` is a
+compaction summary: the one on this machine (2026-12-15) opens "# Resuming
+from a compaction", with 509,710 tokens of context before it and 25,374
+after. Probes:
 `probe_a_real_opencode_session` (`BRAM_OPENCODE_SESSION`) and
 `probe_a_real_antigravity_session` (`BRAM_AGY_SESSION`), both ignored.
 

@@ -541,7 +541,7 @@ class BareReplaceTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name).resolve()
-        self.repo = root / "project"
+        self.repo = root / "p5.js"
         home = root / "home"
         home.mkdir()
         old = os.environ.get("HOME")
@@ -572,12 +572,30 @@ class BareReplaceTests(unittest.TestCase):
         (self.repo / demo.MARKER).write_text(json.dumps({"kind": "bram-synthetic-demo"}))
         self.assert_refused_and_kept()
 
+    def test_claude_folder_names_match_claudes(self) -> None:
+        for path, name in (
+            ("/Users/jon/p5.js", "-Users-jon-p5-js"),
+            ("C:\\Users\\jon\\my_x y", "C--Users-jon-my-x-y"),
+            ("/a/\u00e9\U0001f600", "-a----"),
+        ):
+            self.assertEqual(demo._claude_project_name(path), name)
+
     def test_a_bare_fixture_is_replaced(self) -> None:
         demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0])
         stray = self.repo / demo.BARE_STATE_DIR / "stray"
         stray.parent.mkdir(exist_ok=True)
         stray.write_text("old")
+        self.assertIn("p5-js", demo._claude_project_dir(self.repo).name)
+        sessions = demo._claude_project_dir(self.repo)
+        sessions.mkdir(parents=True)
+        session = sessions / "a.jsonl"
+        session.write_text(json.dumps({"cwd": str(self.repo)}) + "\n")
         self.replace()
+        self.assertFalse(sessions.exists(), "the fixture's own sessions go too")
+        sessions.mkdir()
+        session.write_text(json.dumps({"cwd": str(self.repo.with_name("p5-js"))}) + "\n")
+        self.replace()
+        self.assertTrue(session.is_file(), "another folder's sessions stay")
         self.assertFalse(stray.exists())
         self.assertTrue(demo.is_bare(self.repo))
 

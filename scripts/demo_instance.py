@@ -1493,9 +1493,35 @@ def _git_init_bare(repo: Path) -> None:
     run_git(repo, "commit", "-q", "-m", "Survey folder", env=_fixed_git_env(50))
 
 
+def _claude_project_name(path: str) -> str:
+    """Claude Code's folder name for a path: every UTF-16 unit that isn't an
+    ASCII letter or digit as `-` (the host's `encode_claude_project_dir`)."""
+    return "".join(
+        c if c.isascii() and c.isalnum() else "-" * (len(c.encode("utf-16-le", "surrogatepass")) // 2)
+        for c in path
+    )
+
+
 def _claude_project_dir(repo: Path) -> Path:
-    """Claude Code's per-path session folder: the absolute path, `/` as `-`."""
-    return Path.home() / ".claude" / "projects" / str(repo.resolve()).replace("/", "-")
+    """Claude Code's per-path session folder."""
+    return Path.home() / ".claude" / "projects" / _claude_project_name(str(repo.resolve()))
+
+
+def _holds_other_sessions(folder: Path, repo: Path) -> bool:
+    """Does Claude's folder hold a session started elsewhere? `my_app` and
+    `my-app` share one."""
+    for file in folder.glob("*.jsonl"):
+        with file.open(encoding="utf-8", errors="replace") as lines:
+            for line in lines:
+                try:
+                    cwd = json.loads(line).get("cwd")
+                except (ValueError, AttributeError):
+                    continue
+                if cwd:
+                    if Path(cwd).resolve() != repo.resolve():
+                        return True
+                    break
+    return False
 
 
 def _claude_session_count(repo: Path) -> int | None:
@@ -1533,9 +1559,12 @@ def _replace_bare_folder(repo: Path) -> None:
     """Delete the folder and Claude's project folder for it, nothing else."""
     _refuse_running(repo)
     claude = _claude_project_dir(repo)
+    shared = claude.is_dir() and _holds_other_sessions(claude, repo)
     shutil.rmtree(repo)
     print(f"deleted folder {repo}")
-    if claude.is_dir():
+    if shared:
+        print(f"kept Claude project folder {claude}: it holds another folder's sessions too")
+    elif claude.is_dir():
         shutil.rmtree(claude)
         print(f"deleted Claude project folder {claude}")
 

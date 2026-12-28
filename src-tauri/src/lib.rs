@@ -75145,26 +75145,6 @@ fn claim_intervals_partition(
     (keep, retire)
 }
 
-// joint-interval-files-disambiguation: per-(interval, path) ownership for
-// multi-id claims. A one-click plural approval writes ONE claim covering all
-// its ids, so edits in that window land in a JOINT interval; ownership used
-// to leave every such line unowned ("no item"). Mined history (2026-09-05,
-// full trace archives + worklist-history): 78 of 1,563 sentinel claims were
-// multi-id, and 71% of their declared-file slots have exactly one declaring
-// id. So, per path: declared by exactly ONE of the claim's ids → attributed
-// to it (declaration + set membership is a fact, not a guess); declared by
-// several → a first-class JOINT state naming the live candidate set
-// (display-only — never an item's totals, never a staged patch); declared by
-// none → unowned as before. A joint set whose members ghost away is NOT
-// promoted to the survivor — that is the display-only inflation lie of
-// 2026-09-04 (see the ghost rules above).
-
-enum IntervalPathOwner {
-    Single(String),
-    Joint(Vec<String>),
-    Unowned,
-}
-
 fn worklist_declared_files<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> std::collections::HashMap<String, Vec<String>> {
@@ -75185,22 +75165,7 @@ fn worklist_declared_files<R: tauri::Runtime>(
         let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
-        let mut files: Vec<String> = item
-            .get("files")
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|f| f.as_str())
-                    .map(String::from)
-                    .collect()
-            })
-            .unwrap_or_default();
-        if files.is_empty() {
-            if let Some(f) = item.get("file").and_then(|v| v.as_str()) {
-                files.push(f.to_string());
-            }
-        }
-        map.insert(id.to_string(), files);
+        map.insert(id.to_string(), worklist_item_files(item));
     }
     map
 }
@@ -75215,32 +75180,6 @@ fn declared_covers(declared: &str, path: &str) -> bool {
         .unwrap_or(path);
     let d = declared.trim_end_matches('/');
     path == d || path.starts_with(&format!("{}/", d))
-}
-
-fn resolve_interval_path_owner(
-    ids: &[String],
-    path: &str,
-    declared: &std::collections::HashMap<String, Vec<String>>,
-) -> IntervalPathOwner {
-    match ids.len() {
-        0 => IntervalPathOwner::Unowned,
-        1 => IntervalPathOwner::Single(ids[0].clone()),
-        _ => {
-            let declarers: Vec<&String> = ids
-                .iter()
-                .filter(|id| {
-                    declared
-                        .get(*id)
-                        .map(|fs| fs.iter().any(|f| declared_covers(f, path)))
-                        .unwrap_or(false)
-                })
-                .collect();
-            match declarers.len() {
-                1 => IntervalPathOwner::Single(declarers[0].clone()),
-                _ => IntervalPathOwner::Joint(ids.to_vec()),
-            }
-        }
-    }
 }
 
 // issue-395-attribution-diffs-scoped-to-declared-paths: the pathspec of every
@@ -75362,9 +75301,8 @@ fn untracked_declared_paths(root: &std::path::Path, declared: &[String]) -> Vec<
 // Owner assignment (the line rule, `membership_line_credit`): the claim store
 // is a linear history of boundary trees, and each line that differs from HEAD
 // is credited to the step that last wrote it (a removed HEAD line, to the step
-// that last removed it). A step's holders — the ids of the record before it,
-// resolved per path exactly as `resolve_interval_path_owner` does — take its
-// lines, so a holder that wrote nothing earns nothing. Credit is positional:
+// that last removed it). A step's holders — the ids of the record before it
+// that are begun and declare the path — take its lines, so a holder that wrote nothing earns nothing. Credit is positional:
 // a line's origin is the step that wrote that position, never a content
 // match, so there is no placement ambiguity (the lib.rs positional-not-content
 // discipline, see the warning above `parse_attr_diff`; `ambiguous` stays
@@ -76154,7 +76092,7 @@ fn membership_budget_check<R: tauri::Runtime>(
 // item's own lines broke it (17 of 19 observed cases).
 //
 // `allow_compute` is the structural half of the invariant this item exists
-// to establish: when false (the board serve, via `membership_partition`),
+// to establish: when false (the board serve, via `membership_partition_keyed`),
 // EVERY branch below that would otherwise reach the probe loop returns
 // first — there is no path from a serve into the expensive section. When
 // true (only `membership_precompute`, always off the request path, always
@@ -76646,7 +76584,6 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
             .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
             .unwrap_or_default()
     };
-    let declared = worklist_declared_files(app);
     let mut per_path: std::collections::BTreeMap<String, MembershipPathBuckets> =
         Default::default();
     for path in universe.keys() {
@@ -76737,25 +76674,21 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
             if added == 0 && removed == 0 {
                 continue;
             }
-            // Holders resolve to MEMBERS exactly as the replay resolves a
-            // multi-id (same-click) record per path
-            // (`resolve_interval_path_owner`), then keep only live begun
-            // items that declare the path. No members: the lines are
-            // unowned, which `membership_unowned` computes by subtraction.
+            // A step's MEMBERS are its holders that are live begun items
+            // declaring the path. A one-click plural approval writes one
+            // claim for all its ids, so several can remain: the lines are
+            // joint. No members: the lines are unowned, which
+            // `membership_unowned` computes by subtraction.
             let ids: &[String] = holders.get(*step).map(|v| v.as_slice()).unwrap_or(&[]);
-            let resolved = match resolve_interval_path_owner(ids, path, &declared) {
-                IntervalPathOwner::Unowned => Vec::new(),
-                IntervalPathOwner::Single(id) => vec![id],
-                IntervalPathOwner::Joint(set) => set,
-            };
-            let mut members: Vec<String> = resolved
-                .into_iter()
+            let mut members: Vec<String> = ids
+                .iter()
                 .filter(|m| {
-                    begun_ids.contains(m)
+                    begun_ids.contains(*m)
                         && begun_files
                             .iter()
-                            .any(|(id, fs)| id == m && fs.iter().any(|f| declared_covers(f, path)))
+                            .any(|(id, fs)| id == *m && fs.iter().any(|f| declared_covers(f, path)))
                 })
+                .cloned()
                 .collect();
             members.sort();
             members.dedup();
@@ -76809,23 +76742,12 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
     Some((per_path, true, state_key))
 }
 
-// Read-only entry point for the board serve. Delegates to
-// `membership_partition_engine` with `allow_compute=false`, hard-coded here
-// and nowhere else — the serve calls only this function, never the engine
-// directly, so it structurally cannot reach the probe loop. `fresh` in the
-// returned tuple distinguishes a live result from a carried-over previous
-// partition; pass it straight through to `membership_report`.
-fn membership_partition<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> Option<(
-    std::collections::BTreeMap<String, MembershipPathBuckets>,
-    bool,
-)> {
-    membership_partition_keyed(app).map(|(p, f, _)| (p, f))
-}
-
-// The serve entry point with the state key of this read (see
-// `membership_partition_engine_keyed`).
+// Read-only entry point for the board serve, with the state key of this read.
+// Delegates to `membership_partition_engine_keyed` with `allow_compute=false`,
+// hard-coded here and nowhere else — the serve calls only this function, never
+// the engine directly, so it structurally cannot reach the probe loop. `fresh`
+// in the returned tuple distinguishes a live result from a carried-over
+// previous partition; pass it straight through to `membership_report`.
 fn membership_partition_keyed<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> Option<(
@@ -99631,19 +99553,9 @@ fn route_request<R: tauri::Runtime>(
         {
             let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
             if let Some(items) = doc.get("items").and_then(|v| v.as_array()) {
-                for item in items {
-                    if let Some(arr) = item.get("files").and_then(|v| v.as_array()) {
-                        for v in arr {
-                            if let Some(f) = v.as_str().filter(|f| !f.is_empty()) {
-                                if seen.insert(f.to_string()) {
-                                    union_paths.push(f.to_string());
-                                }
-                            }
-                        }
-                    } else if let Some(f) = item.get("file").and_then(|v| v.as_str()) {
-                        if !f.is_empty() && seen.insert(f.to_string()) {
-                            union_paths.push(f.to_string());
-                        }
+                for f in items.iter().flat_map(worklist_item_files) {
+                    if seen.insert(f.clone()) {
+                        union_paths.push(f);
                     }
                 }
             }
@@ -99671,23 +99583,7 @@ fn route_request<R: tauri::Runtime>(
         }
         if let Some(items) = doc.get_mut("items").and_then(|v| v.as_array_mut()) {
             for item in items {
-                // Item scope: prefer `files: [...]` array, fall back to the
-                // legacy single `file: <string>` for backward compat.
-                let file_paths: Vec<String> =
-                    if let Some(arr) = item.get("files").and_then(|v| v.as_array()) {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                            .filter(|s| !s.is_empty())
-                            .collect()
-                    } else if let Some(s) = item.get("file").and_then(|v| v.as_str()) {
-                        if s.is_empty() {
-                            Vec::new()
-                        } else {
-                            vec![s.to_string()]
-                        }
-                    } else {
-                        Vec::new()
-                    };
+                let file_paths = worklist_item_files(item);
                 if file_paths.is_empty() {
                     continue;
                 }
@@ -100037,7 +99933,8 @@ fn route_request<R: tauri::Runtime>(
             // `commitDependsOn` below.
             // Display tolerates a stale partition; with none, no take is
             // served and the pane says ownership is pending.
-            let wc_partition = membership_partition(app).map(|(p, _)| p);
+            let membership_read = membership_partition_keyed(app);
+            let wc_partition = membership_read.as_ref().map(|(p, _, _)| p);
             // issue-430: the HEAD the precheck cache and refusal records key on.
             let wc_head = git_run(app, &["rev-parse", "HEAD"])
                 .map(|s| s.trim().to_string())
@@ -100063,26 +99960,30 @@ fn route_request<R: tauri::Runtime>(
                         continue;
                     }
                     let declared = worklist_item_files(item);
-                    let item_entangled: Option<bool> = wc_partition.as_ref().map(|p| {
-                        let outside: std::collections::HashSet<String> =
-                            begun.iter().filter(|b| **b != id).cloned().collect();
-                        !membership_entangling_owners(p, &declared, &[id.clone()], &outside)
-                            .is_empty()
-                    });
-                    let unowned_whole: Vec<(String, usize, usize)> =
-                        match (&wc_partition, item_entangled) {
-                            (Some(p), Some(false)) => {
-                                let paths: Vec<String> = p
-                                    .keys()
-                                    .filter(|path| {
-                                        declared.iter().any(|d| declared_covers(d, path))
-                                    })
-                                    .cloned()
-                                    .collect();
-                                membership_unowned_taken(p, &paths)
-                            }
-                            _ => Vec::new(),
-                        };
+                    // The started items that own lines in this item's files:
+                    // the gate refuses a commit of one without them, so the
+                    // pane withholds the single-item Commit and names them.
+                    let depends_on: std::collections::BTreeSet<String> = wc_partition
+                        .map(|p| {
+                            let outside: std::collections::HashSet<String> =
+                                begun.iter().filter(|b| **b != id).cloned().collect();
+                            membership_entangling_owners(p, &declared, &[id.clone()], &outside)
+                                .into_iter()
+                                .map(|(_path, owner)| owner)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let unowned_whole: Vec<(String, usize, usize)> = match wc_partition {
+                        Some(p) if depends_on.is_empty() => {
+                            let paths: Vec<String> = p
+                                .keys()
+                                .filter(|path| declared.iter().any(|d| declared_covers(d, path)))
+                                .cloned()
+                                .collect();
+                            membership_unowned_taken(p, &paths)
+                        }
+                        _ => Vec::new(),
+                    };
                     let Some(records) = item.get_mut("changedFiles").and_then(|v| v.as_array_mut())
                     else {
                         continue;
@@ -100109,30 +100010,6 @@ fn route_request<R: tauri::Runtime>(
                             }
                         }
                     }
-                    // The started items that own lines in this item's files:
-                    // the gate refuses a commit of one without them, so the
-                    // pane withholds the single-item Commit and names them.
-                    let depends_on: Vec<String> = if item_entangled == Some(true) {
-                        wc_partition
-                            .as_ref()
-                            .map(|p| {
-                                let outside: std::collections::HashSet<String> =
-                                    begun.iter().filter(|b| **b != id).cloned().collect();
-                                let mut o: std::collections::BTreeSet<String> = Default::default();
-                                for (_path, owner) in membership_entangling_owners(
-                                    p,
-                                    &declared,
-                                    &[id.clone()],
-                                    &outside,
-                                ) {
-                                    o.insert(owner);
-                                }
-                                o.into_iter().collect()
-                            })
-                            .unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
                     let refusal = last_commit_refusal_for(&id, &wc_head);
                     if let Some(obj) = item.as_object_mut() {
                         if !depends_on.is_empty() {
@@ -100181,7 +100058,7 @@ fn route_request<R: tauri::Runtime>(
             // (issue-425-retire-replay).
             //
             // membership-precomputed-off-the-render-path: the serve now only
-            // READS the memo (`membership_partition`, `allow_compute=false`)
+            // READS the memo (`membership_partition_keyed` above)
             // — the probe loop that fills it runs off the request path, on
             // `membership_precompute`'s invalidating-event triggers and at
             // startup. `membership_report` runs the conservation check against
@@ -100191,14 +100068,13 @@ fn route_request<R: tauri::Runtime>(
             // — see membership_report's header for why a stale check would
             // manufacture a false breach. `membershipStale` below is the
             // payload's observation of that same fact.
-            let (membership_stale, membership_payload, membership_key) =
-                match membership_partition_keyed(app) {
-                    Some((partition, fresh, key)) => {
-                        membership_report(app, &partition, fresh);
-                        (!fresh, membership_payload_json(&partition), key)
-                    }
-                    None => (false, serde_json::Value::Null, String::new()),
-                };
+            let (membership_stale, membership_payload, membership_key) = match membership_read {
+                Some((partition, fresh, key)) => {
+                    membership_report(app, &partition, fresh);
+                    (!fresh, membership_payload_json(&partition), key)
+                }
+                None => (false, serde_json::Value::Null, String::new()),
+            };
             if let Some(obj) = doc.as_object_mut() {
                 obj.insert(
                     "membershipStale".to_string(),
@@ -125628,51 +125504,18 @@ mod claim_interval_prune_tests {
 }
 
 #[cfg(test)]
-mod claim_attribution_tests {
-    // joint-interval-files-disambiguation: per-(interval, path) resolution.
+mod declared_covers_tests {
     #[test]
-    fn joint_interval_resolves_by_sole_declarer_and_stays_joint_otherwise() {
-        use super::{resolve_interval_path_owner, IntervalPathOwner};
-        let mut declared = std::collections::HashMap::new();
-        declared.insert("a".to_string(), vec!["src/lib.rs".to_string()]);
-        declared.insert(
-            "b".to_string(),
-            vec!["docs/x.md".to_string(), "docs/".to_string()],
-        );
-        let ids = vec!["a".to_string(), "b".to_string()];
-        // Declared by exactly one of the joint ids → that id.
-        assert!(matches!(
-            resolve_interval_path_owner(&ids, "src/lib.rs", &declared),
-            IntervalPathOwner::Single(ref s) if s == "a"
+    fn covers_the_file_a_directory_and_a_worktree_twin() {
+        use super::declared_covers;
+        assert!(declared_covers("src/lib.rs", "src/lib.rs"));
+        assert!(declared_covers("docs/", "docs/deep/y.md"));
+        // #309: a worktree-prefixed path is the real path's twin.
+        assert!(declared_covers(
+            "src/lib.rs",
+            ".claude/worktrees/agent-a/src/lib.rs"
         ));
-        // Directory declaration covers nested paths.
-        assert!(matches!(
-            resolve_interval_path_owner(&ids, "docs/deep/y.md", &declared),
-            IntervalPathOwner::Single(ref s) if s == "b"
-        ));
-        // Worktree-prefixed twin resolves like the real path (#309).
-        assert!(matches!(
-            resolve_interval_path_owner(&ids, ".claude/worktrees/agent-a/src/lib.rs", &declared),
-            IntervalPathOwner::Single(ref s) if s == "a"
-        ));
-        // Declared by NONE of them: the window's id-set is still the honest
-        // candidate list ("made while a+b were claimed"), so it stays joint
-        // rather than collapsing to bare unowned.
-        match resolve_interval_path_owner(&ids, "README.md", &declared) {
-            IntervalPathOwner::Joint(set) => assert_eq!(set, ids),
-            _ => panic!("zero-declarer multi-id path must stay with the joint set"),
-        }
-        // Declared by both → joint, the honest shared state.
-        declared.insert("a".to_string(), vec!["docs/x.md".to_string()]);
-        match resolve_interval_path_owner(&ids, "docs/x.md", &declared) {
-            IntervalPathOwner::Joint(set) => assert_eq!(set, ids),
-            _ => panic!("multi-declarer path must stay joint"),
-        }
-        // Single-id claims resolve as before, declaration or not.
-        assert!(matches!(
-            resolve_interval_path_owner(&ids[..1], "anything.txt", &declared),
-            IntervalPathOwner::Single(ref s) if s == "a"
-        ));
+        assert!(!declared_covers("src/lib.rs", "README.md"));
     }
 }
 

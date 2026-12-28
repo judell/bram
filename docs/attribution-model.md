@@ -61,7 +61,7 @@ authorship of its diff). **R** = replay-positional interval attribution
 |---|---|---|
 | Boundary capture | `capture_claim_tree` (`src-tauri/src/lib.rs:39712`), `record_claim_interval` (`lib.rs:39757`) | substrate for R. Temp-index tree snapshots at claim transitions, refs at `refs/bram/claims/<atMs>`, ordered records in `resources/.claim-intervals.json`. Since [4158cc1](https://github.com/judell/bram/commit/4158cc17b9687ca044a43cdc3792abea1d79aa72), clear/shrink of the inflight claim also cut boundaries (kinds `cleared`/`shrunk`, outgoing id-set; a full clear records empty ids — the honest "nobody owns what follows" marker) |
 | Replay engine | `parse_attr_diff` (`lib.rs:39907`), `apply_attr_hunks` (`lib.rs:39981`), `attribution_runs_for_path` (`lib.rs:40039`), `attr_runs` (`lib.rs:40059`), driven by `claim_attribution_runs` (`lib.rs:40311`) | R. Positional by design, never content-keyed — a content lookup misattributes duplicate lines (`lib.rs:39896`). Unowned lines are first-class (`lib.rs:40056`) |
-| Joint-interval disambiguation | `JOINT_RUN_SEP` / `IntervalPathOwner` / `resolve_interval_path_owner` (`lib.rs:40101`–`40213`) | R + D hybrid. One-click plural approvals write ONE claim; per path, declared by exactly one member id → that id; several → a JOINT run; none → unowned ([e4c408f](https://github.com/judell/bram/commit/e4c408fe8534133a9a357e6fec36d21a37a904d0)) |
+| Joint-interval disambiguation | the `members` filter in `membership_partition_engine_keyed` | R + D hybrid. One-click plural approvals write ONE claim; per path, declared by exactly one member id → that id; several → a JOINT run; none → unowned ([e4c408f](https://github.com/judell/bram/commit/e4c408fe8534133a9a357e6fec36d21a37a904d0)) |
 | Ghost rule | `GhostOwnerIndex` (`lib.rs:40257`) | R. An interval whose owner left the board strips to unowned in every consumer; traced `op=ghost-owner-reassigned` |
 | Board attribution payload (`attribution`, `attributionTotals`, Ownership tab, diff run-marking) | `lib.rs:54242`–`54291` | R |
 | `willCommit` headline numbers | `lib.rs:54292`–`54381` | D decides the mode (declared-overlap entanglement, `owners_by_path` from runs), R supplies the entangled paths' interval take, whole-file `git diff HEAD` stat supplies the exclusive paths — three definitions in one number |
@@ -338,7 +338,7 @@ working tree (a plain `git diff <ref>`, which cannot represent untracked
 files exactly; a known diagnostic boundary, per `git-as-infrastructure.md`).
 
 **Owner assignment:** each interval's owner is its claim's id-set, resolved
-per path by `resolve_interval_path_owner` (single / joint / unowned), with
+per path by which ids declare it (single / joint / unowned), with
 ghosts stripped to unowned. Per-line ownership is the positional replay of
 every interval's edit script (`apply_attr_hunks`), oldest first, over an
 ownership vector seeded from the base tree's line count.
@@ -392,8 +392,8 @@ step (work present before the first boundary). Every line of the universe
 is credited to one step: an added line to the step that last wrote it, a
 removed HEAD line to the step that removed it. The step's lines go to its
 holder only if the holder is a *live, begun* item that declares the path.
-Joint holders (same-click boundaries) yield joint membership, disambiguated
-per path by declaration exactly as `resolve_interval_path_owner` does.
+Joint holders (same-click boundaries) yield joint membership, narrowed
+per path to the ones that declare it.
 Ghost holders take nothing (only live begun items are consulted — the ghost
 rule's answer, without the strip machinery). Everything else in the
 universe is **unowned — by subtraction, not by error term**.

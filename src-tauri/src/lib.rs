@@ -33574,6 +33574,65 @@ fn kill_server_group(pid: u32, root: Option<&Path>) {
     }
 }
 
+// Does `running`, a live process's command line, look like the configured
+// server command? The reasons are at the call below. The shell Bram spawns
+// it through (`cmd /S /C "start.cmd"` on Windows) is not the program.
+fn command_line_is_server(running: &str, command: &str) -> bool {
+    let mut parts = command.splitn(2, char::is_whitespace);
+    let token = parts.next().unwrap_or("");
+    let args = parts.next().unwrap_or("").trim();
+    if !args.is_empty() {
+        return running.contains(args);
+    }
+    let base = |word: &str| {
+        let word = word.trim_matches('"').to_lowercase();
+        word.rsplit(['/', '\\']).next().unwrap_or("").to_string()
+    };
+    let token = base(token);
+    !token.is_empty()
+        && running
+            .split_whitespace()
+            .skip_while(|word| {
+                matches!(base(word).as_str(), "cmd" | "cmd.exe" | "sh")
+                    || matches!(word.to_lowercase().as_str(), "/s" | "/c" | "-c")
+            })
+            .next()
+            .is_some_and(|program| base(program).contains(&token))
+}
+
+#[cfg(test)]
+mod command_line_is_server_tests {
+    use super::command_line_is_server as is_server;
+
+    #[test]
+    fn a_one_word_command_is_recognized_through_its_shell() {
+        let cmd = r"C:\Windows\System32\cmd.exe";
+        assert!(is_server(&format!("{cmd} /C start.cmd"), "start.cmd"));
+        assert!(is_server(
+            &format!("\"{cmd}\" /S /C \"start.cmd\""),
+            "start.cmd"
+        ));
+        assert!(is_server(
+            r#"cmd /S /C "tools\Start.cmd""#,
+            r"tools\start.cmd"
+        ));
+        assert!(is_server("./server", "./server"));
+        assert!(is_server("/opt/app/server", "server"));
+    }
+
+    #[test]
+    fn another_process_is_not() {
+        assert!(!is_server("", "start.cmd"));
+        assert!(!is_server("cmd /S /C", "start.cmd"));
+        assert!(!is_server(r#"cmd /S /C "other.cmd""#, "start.cmd"));
+        assert!(!is_server("/usr/bin/vim server.log", "server"));
+        assert!(is_server(
+            "Python -m http.server 8765",
+            "python3 -m http.server 8765"
+        ));
+    }
+}
+
 // issue-341: when the port probe finds a wedged (or lingering) listener,
 // reap it — but only after verifying the sidecar's recorded pid still runs
 // the recorded command (pid-reuse guard). Returns true when the port was
@@ -33599,28 +33658,7 @@ fn try_reap_orphan_server(cfg: &ServerConfig, root: &Path) -> bool {
     // exec verbatim, so they are the identity: everything after the leading
     // token must appear in the running command line; a single-token command
     // falls back to a case-insensitive basename match.
-    let mut parts = cfg.command.splitn(2, char::is_whitespace);
-    let token = parts.next().unwrap_or("");
-    let args = parts.next().unwrap_or("").trim();
-    let verified = if running.is_empty() {
-        false
-    } else if !args.is_empty() {
-        running.contains(args)
-    } else {
-        running
-            .to_lowercase()
-            .split_whitespace()
-            .next()
-            .map(|first| {
-                first
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(first)
-                    .contains(&token.to_lowercase())
-            })
-            .unwrap_or(false)
-    };
-    if !verified {
+    if !command_line_is_server(&running, &cfg.command) {
         eprintln!(
             "[server] op=orphan-unverified pid={} running={:?}",
             pid,

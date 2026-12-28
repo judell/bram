@@ -41905,10 +41905,9 @@ fn sessions_for_provider<R: tauri::Runtime>(
     Ok((provider, sessions))
 }
 
-fn count_claude_sessions<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<usize, String> {
-    let lookup = claude_sessions_dir_lookup(app)?;
+fn count_claude_sessions(dir: &Path) -> Result<usize, String> {
     let mut count = 0usize;
-    match std::fs::read_dir(&lookup.chosen) {
+    match std::fs::read_dir(dir) {
         Ok(entries) => {
             for entry in entries {
                 let Ok(entry) = entry else { continue };
@@ -41920,34 +41919,6 @@ fn count_claude_sessions<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<usize,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.to_string()),
     }
-    // Same already-listed-aware pending bump count_codex_sessions has: the
-    // queued session counts until its JSONL is discoverable. The Claude
-    // record carries a pre-allocated sid (#274), so listed-ness is a direct
-    // file-existence check.
-    if let Some(rec) = read_pending_session_title(app, SessionProvider::Claude) {
-        let already_listed = rec
-            .session_id
-            .as_deref()
-            .is_some_and(|id| lookup.chosen.join(format!("{}.jsonl", id)).exists());
-        if !already_listed {
-            count += 1;
-        }
-    }
-    Ok(count)
-}
-
-fn count_codex_sessions<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<usize, String> {
-    let sessions = discover_codex_sessions(app, None)?;
-    let mut count = sessions.len();
-    if let Some(rec) = read_pending_session_title(app, SessionProvider::Codex) {
-        let already_listed = rec
-            .session_id
-            .as_deref()
-            .is_some_and(|id| sessions.iter().any(|session| session.id == id));
-        if !already_listed {
-            count += 1;
-        }
-    }
     Ok(count)
 }
 
@@ -41958,12 +41929,24 @@ fn session_meta<R: tauri::Runtime>(
     let provider = preferred
         .or_else(|| current_provider(app))
         .unwrap_or_else(|| freshest_session_provider(app));
-    let count = match provider {
-        SessionProvider::Claude => count_claude_sessions(app)?,
-        SessionProvider::Codex => count_codex_sessions(app)?,
-        SessionProvider::Opencode => discover_opencode_sessions(app, None)?.len(),
-        SessionProvider::Antigravity => discover_antigravity_sessions(app, None)?.len(),
+    // A queued New session is a row in the list (pending_session_entry), so it
+    // counts until its own session is listed.
+    let pending = read_pending_session_title(app, provider);
+    let pending_id = pending.as_ref().and_then(|rec| rec.session_id.as_deref());
+    let (listed, pending_listed) = if provider == SessionProvider::Claude {
+        let dir = claude_sessions_dir_lookup(app)?.chosen;
+        (
+            count_claude_sessions(&dir)?,
+            pending_id.is_some_and(|id| dir.join(format!("{}.jsonl", id)).exists()),
+        )
+    } else {
+        let (_, sessions) = sessions_for_provider(app, Some(provider), None)?;
+        (
+            sessions.len(),
+            pending_id.is_some_and(|id| sessions.iter().any(|s| s.id == id)),
+        )
     };
+    let count = listed + usize::from(pending.is_some() && !pending_listed);
     let discovery_notes = if provider == SessionProvider::Claude && count == 0 {
         claude_sessions_dir_lookup(app)
             .map(|lookup| claude_discovery_notes(&lookup))

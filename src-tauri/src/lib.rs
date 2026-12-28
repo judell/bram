@@ -50532,33 +50532,28 @@ fn st_codex_tool_name(payload: &serde_json::Value) -> String {
     }
 }
 
-fn st_parse_json_string(s: &str) -> Option<serde_json::Value> {
-    serde_json::from_str(s).ok()
+// "<first file> patch", from an apply_patch body.
+fn st_patch_summary(patch: &str) -> String {
+    let headers = ["*** Add File: ", "*** Update File: ", "*** Delete File: "];
+    patch
+        .lines()
+        .find_map(|line| headers.iter().find_map(|h| line.strip_prefix(h)))
+        .map_or_else(|| "patch".to_string(), |path| format!("{} patch", path))
 }
 
 fn st_codex_tool_input(payload: &serde_json::Value) -> serde_json::Value {
-    let typ = payload.get("type").and_then(|v| v.as_str()).unwrap_or("");
-    if typ == "function_call" {
-        if let Some(args) = payload.get("arguments") {
-            if let Some(s) = args.as_str() {
-                return st_parse_json_string(s)
-                    .unwrap_or_else(|| serde_json::Value::String(s.to_string()));
-            }
-            return args.clone();
+    let (field, missing) = match payload.get("type").and_then(|v| v.as_str()) {
+        Some("function_call") => ("arguments", serde_json::json!({})),
+        Some("custom_tool_call") => ("input", serde_json::json!("")),
+        _ => return serde_json::json!({}),
+    };
+    match payload.get(field) {
+        Some(serde_json::Value::String(s)) => {
+            serde_json::from_str(s).unwrap_or_else(|_| serde_json::json!(s))
         }
-        return serde_json::json!({});
+        Some(value) => value.clone(),
+        None => missing,
     }
-    if typ == "custom_tool_call" {
-        if let Some(inp) = payload.get("input") {
-            if let Some(s) = inp.as_str() {
-                return st_parse_json_string(s)
-                    .unwrap_or_else(|| serde_json::Value::String(s.to_string()));
-            }
-            return inp.clone();
-        }
-        return serde_json::Value::String(String::new());
-    }
-    serde_json::json!({})
 }
 
 fn st_codex_js_string_at(script: &str, start: usize) -> Option<(String, usize)> {
@@ -50600,6 +50595,22 @@ fn st_codex_js_string_at(script: &str, start: usize) -> Option<(String, usize)> 
     None
 }
 
+fn st_codex_js_comment_at(bytes: &[u8], index: usize) -> bool {
+    matches!(bytes.get(index + 1), Some(b'/' | b'*'))
+}
+
+// The index after the `//` or `/* */` comment at `start` (a line comment ends
+// before its newline); None for a block comment that never closes.
+fn st_codex_js_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
+    let body = bytes.get(start + 2..)?;
+    if bytes[start + 1] == b'/' {
+        let len = body.iter().position(|b| *b == b'\n');
+        return Some(len.map_or(bytes.len(), |n| start + 2 + n));
+    }
+    let len = body.windows(2).position(|pair| pair == b"*/")?;
+    Some(start + 2 + len + 2)
+}
+
 fn st_codex_js_object_end(script: &str, start: usize) -> Option<usize> {
     let bytes = script.as_bytes();
     if bytes.get(start) != Some(&b'{') {
@@ -50613,23 +50624,8 @@ fn st_codex_js_object_end(script: &str, start: usize) -> Option<usize> {
                 index = st_codex_js_string_at(script, index)?.1;
                 continue;
             }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                if index + 1 >= bytes.len() {
-                    return None;
-                }
-                index += 2;
+            b'/' if st_codex_js_comment_at(bytes, index) => {
+                index = st_codex_js_comment_end(bytes, index)?;
                 continue;
             }
             b'{' => closers.push(b'}'),
@@ -50650,6 +50646,27 @@ fn st_codex_js_object_end(script: &str, start: usize) -> Option<usize> {
     None
 }
 
+// What follows an object key ending at `index`: None when no colon does, else
+// the string literal after it (None inside for a template or anything else).
+fn st_codex_js_value_after_key(object: &str, index: usize) -> Option<Option<String>> {
+    let bytes = object.as_bytes();
+    let skip_spaces = |mut at: usize| {
+        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
+            at += 1;
+        }
+        at
+    };
+    let colon = skip_spaces(index);
+    if bytes.get(colon) != Some(&b':') {
+        return None;
+    }
+    let value_start = skip_spaces(colon + 1);
+    if bytes.get(value_start) == Some(&b'`') {
+        return Some(None);
+    }
+    Some(st_codex_js_string_at(object, value_start).map(|(value, _)| value))
+}
+
 fn st_codex_js_object_string_field(object: &str, key: &str) -> Option<String> {
     let bytes = object.as_bytes();
     if bytes.first() != Some(&b'{') {
@@ -50661,42 +50678,16 @@ fn st_codex_js_object_string_field(object: &str, key: &str) -> Option<String> {
         match bytes[index] {
             b'"' | b'\'' | b'`' => {
                 let (candidate, end) = st_codex_js_string_at(object, index)?;
-                if depth == 1 {
-                    let mut colon = end;
-                    while bytes.get(colon).is_some_and(u8::is_ascii_whitespace) {
-                        colon += 1;
-                    }
-                    if bytes.get(colon) == Some(&b':') && candidate == key {
-                        let mut value_start = colon + 1;
-                        while bytes.get(value_start).is_some_and(u8::is_ascii_whitespace) {
-                            value_start += 1;
-                        }
-                        if bytes.get(value_start) == Some(&b'`') {
-                            return None;
-                        }
-                        return st_codex_js_string_at(object, value_start).map(|(value, _)| value);
+                if depth == 1 && candidate == key {
+                    if let Some(value) = st_codex_js_value_after_key(object, end) {
+                        return value;
                     }
                 }
                 index = end;
                 continue;
             }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                if index + 1 >= bytes.len() {
-                    return None;
-                }
-                index += 2;
+            b'/' if st_codex_js_comment_at(bytes, index) => {
+                index = st_codex_js_comment_end(bytes, index)?;
                 continue;
             }
             b'{' | b'[' | b'(' => depth += 1,
@@ -50710,20 +50701,10 @@ fn st_codex_js_object_string_field(object: &str, key: &str) -> Option<String> {
                 {
                     index += 1;
                 }
-                let candidate = object.get(start..index)?;
-                let mut colon = index;
-                while bytes.get(colon).is_some_and(u8::is_ascii_whitespace) {
-                    colon += 1;
-                }
-                if bytes.get(colon) == Some(&b':') && candidate == key {
-                    let mut value_start = colon + 1;
-                    while bytes.get(value_start).is_some_and(u8::is_ascii_whitespace) {
-                        value_start += 1;
+                if object.get(start..index)? == key {
+                    if let Some(value) = st_codex_js_value_after_key(object, index) {
+                        return value;
                     }
-                    if bytes.get(value_start) == Some(&b'`') {
-                        return None;
-                    }
-                    return st_codex_js_string_at(object, value_start).map(|(value, _)| value);
                 }
                 continue;
             }
@@ -50756,23 +50737,11 @@ fn st_codex_exec_cmds(input: &str) -> Vec<String> {
                 index = end;
                 continue;
             }
-            b'/' if bytes.get(index + 1) == Some(&b'/') => {
-                index += 2;
-                while index < bytes.len() && bytes[index] != b'\n' {
-                    index += 1;
-                }
-                continue;
-            }
-            b'/' if bytes.get(index + 1) == Some(&b'*') => {
-                index += 2;
-                while index + 1 < bytes.len() && !(bytes[index] == b'*' && bytes[index + 1] == b'/')
-                {
-                    index += 1;
-                }
-                if index + 1 >= bytes.len() {
+            b'/' if st_codex_js_comment_at(bytes, index) => {
+                let Some(end) = st_codex_js_comment_end(bytes, index) else {
                     return Vec::new();
-                }
-                index += 2;
+                };
+                index = end;
                 continue;
             }
             _ => {}
@@ -50946,18 +50915,7 @@ fn st_codex_tool_summary(payload: &serde_json::Value) -> String {
             // codex-exec-wrapped-apply-patch-diff: summarize a wrapped
             // apply_patch by its target file, like the direct apply_patch case.
             if let Some(patch) = exec_wrapped_apply_patch(script) {
-                for line in patch.lines() {
-                    if let Some(rest) = line.strip_prefix("*** Add File: ") {
-                        return format!("{} patch", rest);
-                    }
-                    if let Some(rest) = line.strip_prefix("*** Update File: ") {
-                        return format!("{} patch", rest);
-                    }
-                    if let Some(rest) = line.strip_prefix("*** Delete File: ") {
-                        return format!("{} patch", rest);
-                    }
-                }
-                return "patch".to_string();
+                return st_patch_summary(&patch);
             }
             if let Some(name) = st_codex_exec_nested_mcp_name(script) {
                 for key in &["query", "path", "file_path", "component", "pattern", "url"] {
@@ -51010,18 +50968,7 @@ fn st_codex_tool_summary(payload: &serde_json::Value) -> String {
     }
     if raw_name == "apply_patch" {
         if let Some(s) = input.as_str() {
-            for line in s.lines() {
-                if let Some(rest) = line.strip_prefix("*** Add File: ") {
-                    return format!("{} patch", rest);
-                }
-                if let Some(rest) = line.strip_prefix("*** Update File: ") {
-                    return format!("{} patch", rest);
-                }
-                if let Some(rest) = line.strip_prefix("*** Delete File: ") {
-                    return format!("{} patch", rest);
-                }
-            }
-            return "patch".to_string();
+            return st_patch_summary(s);
         }
     }
     if full_name.starts_with("filesystem.") {
@@ -51160,24 +51107,31 @@ fn st_line_oriented_command_display(command: &str) -> String {
     out
 }
 
+// A tool body cut to what the Transcript shows, with the note to put after it
+// (empty when nothing was cut).
+fn st_cap_body(content: &str) -> (String, String) {
+    const MAX_LINES: usize = 200;
+    const MAX_BYTES: usize = 16_000;
+    let all: Vec<&str> = content.lines().collect();
+    let shown = all.len().min(MAX_LINES);
+    let mut body = all[..shown].join("\n");
+    let mut note = String::new();
+    if body.len() > MAX_BYTES {
+        body.truncate(body.floor_char_boundary(MAX_BYTES));
+        note = "\n… (truncated)".to_string();
+    } else if all.len() > shown {
+        note = format!("\n… ({} more lines)", all.len() - shown);
+    }
+    (body, note)
+}
+
 // write-tool-show-content-hifi: fence a body for the transcript command box —
 // line/byte capped with a truncation footer, fence longer than any backtick
 // run in the body so an embedded ``` (e.g. a written Markdown file) can't
 // break out. The client's __bramFormatToolCommand passes any leading-```
 // block through verbatim.
 fn st_fenced_code_block(lang: &str, content: &str) -> String {
-    const MAX_LINES: usize = 200;
-    const MAX_BYTES: usize = 16_000;
-    let all: Vec<&str> = content.lines().collect();
-    let shown = all.len().min(MAX_LINES);
-    let mut body = all[..shown].join("\n");
-    let mut footer = String::new();
-    if body.len() > MAX_BYTES {
-        body.truncate(body.floor_char_boundary(MAX_BYTES));
-        footer = "\n… (truncated)".to_string();
-    } else if all.len() > shown {
-        footer = format!("\n… ({} more lines)", all.len() - shown);
-    }
+    let (body, footer) = st_cap_body(content);
     let mut longest = 0usize;
     let mut run = 0usize;
     for ch in body.chars() {
@@ -51193,16 +51147,10 @@ fn st_fenced_code_block(lang: &str, content: &str) -> String {
 }
 
 fn st_capped_markdown(content: &str) -> String {
-    const MAX_LINES: usize = 200;
-    const MAX_BYTES: usize = 16_000;
-    let all: Vec<&str> = content.lines().collect();
-    let shown = all.len().min(MAX_LINES);
-    let mut body = all[..shown].join("\n");
-    if body.len() > MAX_BYTES {
-        body.truncate(body.floor_char_boundary(MAX_BYTES));
-        body.push_str("\n\n… (truncated)");
-    } else if all.len() > shown {
-        body.push_str(&format!("\n\n… ({} more lines)", all.len() - shown));
+    let (mut body, note) = st_cap_body(content);
+    if !note.is_empty() {
+        body.push('\n');
+        body.push_str(&note);
     }
     body
 }

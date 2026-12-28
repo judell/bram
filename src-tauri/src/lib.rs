@@ -116049,19 +116049,33 @@ fn agent_turn_working<R: tauri::Runtime>(
 }
 
 // The claim's fate when an OpenCode or Antigravity turn ends. `times` is the
-// skip line's own timestamps.
+// skip line's own timestamps. Status's Turn completion row reads the decision,
+// as check_jsonl_for_turn_end records it for Claude and Codex.
 fn retire_claim_at_turn_end<R: tauri::Runtime>(
     app: &AppHandle<R>,
+    provider: &str,
     source: &str,
     clear_reason: &str,
     last_input: Option<i64>,
     ended_at: i64,
     times: &str,
 ) {
+    let record = |reason: &str, claimed_after: bool| {
+        record_turn_completion_monitor(
+            "turn-end",
+            provider,
+            reason,
+            "the agent reported its turn's end".to_string(),
+            ended_at,
+            claimed_after,
+        );
+    };
     let Some((claimed_ids, claimed_at)) = inflight_claim_ids_and_claimed_at(app) else {
+        record("no-active-sentinel", false);
         return;
     };
     if claimed_ids.is_empty() {
+        record("empty-sentinel", false);
         return;
     }
     let ids_json = serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string());
@@ -116079,9 +116093,11 @@ fn retire_claim_at_turn_end<R: tauri::Runtime>(
                     ),
                 );
             }
+            record(clear_reason, true);
             clear_inflight_claim_sentinel(app, &claimed_ids, clear_reason);
         }
         Err(reason) => {
+            record(reason, false);
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app,
@@ -116272,6 +116288,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
     end_turn_context_unless_fresh(app, "opencode-turn-end");
     retire_claim_at_turn_end(
         app,
+        "opencode",
         "opencode-event",
         "opencode-turn-end",
         last_input,
@@ -118889,6 +118906,7 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
     // and the claim waits for its own turn's end.
     retire_claim_at_turn_end(
         app,
+        "antigravity",
         "osc7501 provider=antigravity",
         "antigravity-turn-end",
         Some(last_working_at),

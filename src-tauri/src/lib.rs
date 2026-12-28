@@ -9648,9 +9648,10 @@ struct CompactionTracker {
     phase: CompactionPhase,
     completed_windows: std::collections::HashSet<String>,
     last_window_id: Option<String>,
-    /// Episode completed by the fallback bound, kept just long enough for a
-    /// late structured record to attach its identity without re-arming.
-    recently_completed: Option<i64>,
+    /// The last episode the fallback bound completed, as (started, completed),
+    /// so its late structured record attaches without re-arming. A record from
+    /// after the completion belongs to a later episode.
+    recently_completed: Option<(i64, i64)>,
 }
 
 impl CompactionTracker {
@@ -9753,9 +9754,10 @@ impl CompactionTracker {
             self.last_window_id = Some(record.window_id.clone());
             self.completed_windows.insert(record.window_id.clone());
 
-            if let Some(completed_started_at) = self.recently_completed {
-                if record.ts_ms + COMPACTION_TS_SKEW_MS >= completed_started_at {
-                    self.recently_completed = None;
+            if let Some((completed_started_at, completed_at)) = self.recently_completed.take() {
+                if record.ts_ms + COMPACTION_TS_SKEW_MS >= completed_started_at
+                    && record.ts_ms <= completed_at + COMPACTION_TS_SKEW_MS
+                {
                     out.push(CompactionTransition::Attach {
                         window_id: record.window_id.clone(),
                     });
@@ -9782,7 +9784,7 @@ impl CompactionTracker {
         {
             if now_ms >= deadline_ms {
                 self.phase = CompactionPhase::Idle;
-                self.recently_completed = Some(started_at_ms);
+                self.recently_completed = Some((started_at_ms, now_ms));
                 out.push(CompactionTransition::Complete {
                     reason: "progress-fallback",
                     progress_seen: true,
@@ -10160,6 +10162,27 @@ mod compaction_shape_tests {
             completions(&late).is_empty(),
             "exactly one re-arm per episode, ever"
         );
+    }
+
+    #[test]
+    fn a_compaction_hours_after_a_fallback_completes_as_its_own() {
+        let mut tracker = CompactionTracker::new();
+        tracker.step(64, || "Compacting conversation…".to_string(), NO_RECORDS, 0);
+        tracker.step(32, || "done".to_string(), NO_RECORDS, 500);
+        tracker.step(
+            0,
+            || unreachable!(),
+            NO_RECORDS,
+            500 + COMPACTION_PENDING_MS,
+        );
+        let hours_later = 7 * 60 * 60 * 1_000;
+        let out = tracker.step(
+            16,
+            || "…".to_string(),
+            &[record("w9", None, 42, hours_later)],
+            hours_later + 100,
+        );
+        assert_eq!(completions(&out).len(), 1, "{out:?}");
     }
 
     #[test]

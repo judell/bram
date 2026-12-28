@@ -105,6 +105,7 @@ def gauge(cat, rest):
 def report(paths):
     hb = collections.defaultdict(list)
     stalls, longtasks, inputs, writes, subscribe, tick = [], [], [], [], [], []
+    hidden_stalls = []
     input_routes = collections.defaultdict(list)
     routes = collections.defaultdict(list)
     spikes_by_hour = collections.Counter()
@@ -164,7 +165,7 @@ def report(paths):
                             for k in {k for _, k in recent}:
                                 before_idle[k] += 1
                 elif kind == "xterm-liveness" and d.get("op") == "stall":
-                    stalls.append(d.get("gap_ms", 0))
+                    (hidden_stalls if d.get("hidden") else stalls).append(d.get("gap_ms", 0))
                 elif kind == "long-task":
                     longtasks.append(d.get("ms", 0))
                 elif kind == "input-latency":
@@ -190,6 +191,7 @@ def report(paths):
         print(row(f"   input-latency {r}", xs, 200))
     print("-- parent window / terminal --")
     print(row("xterm-liveness stall", stalls, 1000))
+    print(row("xterm-liveness stall [hidden]", hidden_stalls, 1000))
     print(row("terminal-write-batch slow parse", writes, 250))
     print("-- transcript projection --")
     print(row("projected-turns subscribe", subscribe, 500))

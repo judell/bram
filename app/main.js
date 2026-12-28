@@ -29,6 +29,8 @@ const { invoke, Channel } = window.__TAURI__.core;
         context: "parent",
         op: "stall",
         gap_ms: gap,
+        // A hidden window's timers are slowed, which reads as a gap too.
+        hidden: document.hidden,
         at: new Date().toISOString(),
       },
     }).catch(() => {});

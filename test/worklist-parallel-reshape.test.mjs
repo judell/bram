@@ -58,6 +58,8 @@ test("two unstarted proposals sharing a file get the offer, naming the file and 
 
 test("a disjoint selection, or one item, gets no offer", () => {
   assert.equal(offer(board([limits, docs]), ["limits", "docs"]), null);
+  // An unticked item sharing a file with a ticked one makes no offer.
+  assert.equal(offer(board([limits, context2, docs]), ["limits", "docs"]), null);
   assert.equal(offer(board([limits, context2]), ["limits"]), null);
   assert.equal(window.__bramNextMoveSlot(board([limits, docs]), ["limits", "docs"], {}, null, ""), "own");
 });
@@ -71,13 +73,6 @@ test("an independent item beside a sharing pair is sent too, and named in no sha
 test("a directory covers the files under it", () => {
   const dir = item("dir", ["app/"]);
   assert.deepEqual(offer(board([dir, limits]), ["dir", "limits"]).shares[0].path, "app/helpers.js");
-});
-
-test("the offer follows the selection", () => {
-  const b = board([limits, context2, docs]);
-  assert.ok(offer(b, ["limits", "context"]));
-  assert.equal(offer(b, ["limits", "docs"]), null);
-  assert.ok(offer(b, ["limits", "context"]));
 });
 
 test("a plan that answers the selection wins; a plan for other items does not", () => {

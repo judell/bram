@@ -870,14 +870,12 @@ class StarterBuilder:
         # file and also changed a tracked file. A neighbour item edited that
         # same file during its own claim window WITHOUT declaring it, as
         # issue-406-chat-commit-everything-ready did with helpers.js. That
-        # omission is load-bearing: the pane sees no shared declared path, so
-        # it sends no isolate instruction with the Commit click, while
-        # membership still credits the neighbour with lines there. The author
-        # alone is now refused, naming the neighbour (commit together, #504);
-        # the gate once built this commit from the author's hunks alone, where a
-        # new file was silently left out of commits 30aa4d0 and fe84674. The
-        # author's second window re-edits the new file so it carries two
-        # windows of evidence, as in the real case.
+        # omission is load-bearing: membership credits only started items that
+        # declare the path, so the neighbour's lines there are unowned and the
+        # author commits alone, with its new file. The gate once built this
+        # commit from the author's hunks alone and silently left the new file
+        # out (30aa4d0 and fe84674). The author's second window re-edits the new
+        # file so it carries two windows of evidence, as in the real case.
         new = f"demo/{prefix}-new.txt"
         shared = f"demo/{prefix}-shared.txt"
         own = f"demo/{prefix}-own.txt"
@@ -1285,14 +1283,6 @@ def _merge_move(src: Path, dst: Path) -> None:
     os.replace(src, dst)
 
 
-def _asks_unmarked_bram(repo: Path) -> bool:
-    try:
-        meta = read_json(repo / SCENARIO_META)
-    except (OSError, json.JSONDecodeError):
-        return False
-    return "unmarked-bram" in (meta.get("starters") or [])
-
-
 def _settle_state_folder(repo: Path, layout: str) -> None:
     """Put the hydrated board (always checked out under `resources/`) and the
     live port and traces into the layout's state folder.
@@ -1318,7 +1308,7 @@ def _settle_state_folder(repo: Path, layout: str) -> None:
         raise DemoError("refusing to move a state folder with tracked files")
     # judell/bram#522: the unmarked-bram starter keeps its board in `.bram/`
     # with no marker and no resources/, whichever layout was asked for.
-    if _asks_unmarked_bram(repo):
+    if "unmarked-bram" in (read_json(repo / SCENARIO_META).get("starters") or []):
         new.mkdir(exist_ok=True)
         if legacy.is_dir():
             for entry in sorted(legacy.iterdir()):
@@ -1607,13 +1597,7 @@ def new_bare(
     )
     if git:
         _git_init_bare(repo)
-    marker_path = repo / BARE_STATE_DIR / BARE_STATE_MARKER
-    if not marker_path.exists():
-        marker_path.parent.mkdir(parents=True, exist_ok=True)
-        marker_path.write_text("*\n")
-    write_json(
-        repo / BARE_STATE_DIR / RUNTIME_DIR / "active.json", {"name": name, "starter": starter}
-    )
+    write_json(_runtime_root(repo) / "active.json", {"name": name, "starter": starter})
     return repo
 
 
@@ -1756,11 +1740,8 @@ def newest_rust_source(root: Path) -> tuple[float, str]:
 def assert_binary_current(binary: Path) -> None:
     """Refuse evidence from a debug binary older than its Rust sources.
 
-    The test used to be "older than HEAD's commit time", which was wrong both
-    ways: any commit tripped it, scripts- and docs-only ones included, and an
-    uncommitted Rust edit, which never moves HEAD, slipped through. Comparing
-    against the newest tracked file under src-tauri/ catches committed and
-    uncommitted Rust changes and ignores everything else."""
+    Not HEAD's commit time: every commit moves that, scripts- and docs-only
+    ones included, and an uncommitted Rust edit doesn't."""
     newest_mtime, newest_path = newest_rust_source(SOURCE_ROOT)
     if binary.stat().st_mtime < newest_mtime:
         changed = time.strftime("%Y-%m-%d %H:%M", time.localtime(newest_mtime))
@@ -1777,14 +1758,8 @@ def _process_alive(pid: int) -> bool:
     queried; False when it does not. Both branches keep that contract, because
     callers treat False as "safe to proceed without stopping anything".
 
-    demo-instance-liveness-on-windows: signal 0 has no meaning on Windows, so
-    the POSIX probe below raised OSError [WinError 87] there — neither of the
-    exceptions it catches — and propagated. Both `stop` and `launch` call this
-    before doing anything useful, so each died before acting; `stop` failed
-    *without stopping anything*, which read as a broken verb rather than a
-    broken check. The rest of the file already branches on os.name (the SIGKILL
-    escalation in _stop_recorded is guarded that way for the same reason); this
-    call site was missed.
+    Signal 0 has no meaning on Windows (os.kill raises WinError 87), so there
+    the process handle is queried instead.
     """
     if os.name == "nt":
         import ctypes

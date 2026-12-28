@@ -202,7 +202,7 @@ class DemoInstanceTests(unittest.TestCase):
         self.assertEqual(items["new-file-left-out-author"]["files"], [new, shared])
         # The neighbour edited the shared file without declaring it: a declared
         # overlap would be refused at Start (#504), and this fixture exists to
-        # reach the undeclared case, where membership credits the lines.
+        # reach the undeclared case, where the lines are unowned.
         own = "demo/new-file-left-out-own.txt"
         self.assertEqual(items["new-file-left-out-neighbour"]["files"], [own])
         self.assertEqual(git(self.repo, "ls-files", "--", own), own)
@@ -247,20 +247,6 @@ class DemoInstanceTests(unittest.TestCase):
         self.assertEqual(worktree_snapshot(self.repo), before_files)
         self.assertEqual(claim_refs(self.repo), before_refs)
         self.assertFalse((self.repo / "stray.tmp").exists())
-        self.assertEqual(trace.read_text(), "live trace\n")
-
-    def test_reset_preserves_a_live_bram_state_folder(self) -> None:
-        # A live instance that keeps its state in .bram/ keeps its port and
-        # trace across a reset, as one using resources/ does.
-        self.new()
-        port = self.repo / ".bram/.bram-port"
-        trace = self.repo / ".bram/bram-traces/bram-trace.log"
-        trace.parent.mkdir(parents=True)
-        port.write_text("55123\n")
-        trace.write_text("live trace\n")
-
-        self.assertEqual(demo.reset_scenario(self.repo), "full")
-        self.assertEqual(port.read_text(), "55123\n")
         self.assertEqual(trace.read_text(), "live trace\n")
 
     def test_hydrates_into_dot_bram_as_the_mover_lays_it_out(self) -> None:

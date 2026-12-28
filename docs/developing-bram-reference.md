@@ -1117,8 +1117,8 @@ judell/bram#367's double-count shape, kept as its regression fixture), `multi-fi
 one listed but untouched, so its files table shows every row state),
 `new-file-left-out` (judell/bram#419: one started item with a new file and
 a tracked file, a second started item that edited that tracked file without
-declaring it; committing the first alone is refused, naming the second, because
-it owns lines in the tracked file),
+declaring it; those lines are unowned, so the first commits alone, and its new
+file must be in the commit),
 `chat-edit-in-item-file` (judell/bram#273 — one item edits a file in two
 claim windows with a chat-turn edit to the same file in between, so the
 item's lines and the unowned chat lines sit side by side), and
@@ -1154,9 +1154,10 @@ scripts/demo-instance.sh stop
 
 On Windows, use the same verbs through
 `scripts\demo-instance.ps1`. Build first with `scripts\build.ps1`, which
-sets up the VS developer environment itself. The launcher refuses a debug binary older
-than its Rust sources (see below) or a half-build where `bram-guard.exe`
-is newer than a locked `bram.exe`; it names existing Bram PIDs rather than killing them. On
+sets up the VS developer environment itself. The launcher refuses a
+half-build where `bram-guard.exe` is newer than a locked `bram.exe`,
+naming existing Bram PIDs rather than killing them; the shared engine
+refuses a stale binary (see below). On
 every launch it verifies a directory junction named `app` beside the
 target-triple debug executable, pointing at this checkout's `app/`.
 That is the Windows disk-serving equivalent of Unix's repo-root

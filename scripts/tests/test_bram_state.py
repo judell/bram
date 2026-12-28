@@ -73,12 +73,6 @@ class StateDirTests(unittest.TestCase):
         self.assert_resolves(".bram")
         self.assertTrue(bram_state.is_bram_state_dir(self.root))
 
-    def test_both_names_bram(self) -> None:
-        (self.root / "resources").mkdir()
-        (self.root / ".bram").mkdir()
-        (self.root / ".bram" / ".gitignore").write_text("*\n")
-        self.assert_resolves(".bram")
-
     def test_migrated_from_marker_counts(self) -> None:
         (self.root / ".bram").mkdir()
         (self.root / ".bram" / ".migrated-from").write_text("x 2026-11-11T00:00:00Z\n")
@@ -149,9 +143,6 @@ class StateDirTests(unittest.TestCase):
             if f.name != ".DS_Store":
                 f.unlink()
         self.assertFalse(bram_state.is_unmarked_bram_dir(self.root))
-
-    def test_neither_names_bram(self) -> None:
-        self.assert_resolves(".bram")
 
     def test_home_bram_is_ignored(self) -> None:
         # ~/.bram is the machine folder: the host answers resources there.

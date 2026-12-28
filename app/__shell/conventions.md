@@ -490,10 +490,12 @@ groveling through the tree for a fact a prior session likely
 established, the query was overdue. → read `.claude/bram-reference/diagnostics.md`
 (§Search-first: proactive triggers and caveats).
 
-**The call** (Claude and OpenCode; literal port from `<state>/.bram-port`, allowlisted):
+**The call** (Claude and OpenCode; literal port from `<state>/.bram-port`). Setup
+doesn't pre-approve it, so it can ask for permission:
 
 ```
-curl -4 -sS "http://127.0.0.1:61455/__search?q=<urlencoded>&limit=20&types=commit,issue"
+curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \
+  "http://127.0.0.1:61455/__search?q=<urlencoded>&limit=20&types=commit,issue"
 ```
 
 - **Codex and Antigravity:** write a `search` (or `search-doc`) intent to

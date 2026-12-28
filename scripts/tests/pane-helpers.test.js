@@ -439,6 +439,14 @@ test("files more than one agent reads aren't listed as one agent's", () => {
   same(groups.map((g) => [g.label, g.files.length]), [["Shared", 3], ["Claude", 2], ["Codex", 1]]);
 });
 
+test("an agent not known yet isn't taken for Claude", () => {
+  const w = loadHelpers();
+  assert.match(w.__bramOrientOfferText({ activeProvider: null }), /If the agent is new/);
+  assert.match(w.__bramOrientOfferText({ activeProvider: "opencode" }), /If OpenCode is new/);
+  const offers = (activeProvider) => w.__bramSetupBannerOffersNewSession({ activeProvider, lastSetup: { source: "mode" } });
+  same([offers(null), offers("codex")], [false, true]);
+});
+
 test("Show my app is used up only when the setting is saved", async () => {
   const click = async (ok) => {
     const marks = [];

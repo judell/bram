@@ -7972,14 +7972,15 @@ window.__bramSetupNotices = function (status, dismissedAt) {
 // argument.
 window.__bramSetupBannerOffersNewSession = function (status) {
   var s = status || {};
-  return !!(s.lastSetup && s.lastSetup.source === "mode");
+  // While the launch hasn't named the agent yet, a click couldn't say which
+  // one to start.
+  return !!(s.lastSetup && s.lastSetup.source === "mode" && s.activeProvider);
 };
 // The button's click: the same path as the Sessions tab's Create, with a
 // stock title and no brief (the host clears the banner when the new agent
 // launches, via enhance-status-changed).
 window.__bramSetupBannerNewSession = function (status, toastApi) {
-  var s = status || {};
-  var provider = s.activeProvider || "claude";
+  var provider = status.activeProvider;
   window.__bramIframeTrace("setup-banner", { op: "new-session-click", provider: provider });
   return window.__bramCreateNewSessionClick(provider, "after setup", toastApi, "", null);
 };
@@ -8192,7 +8193,7 @@ window.__bramModeInfo = function (key) {
 // The Orient me row's sentence names the agent that will answer (Jon,
 // 2026-11-22: cite the actual agent, not "Claude"). Reads only its argument.
 window.__bramOrientOfferText = function (status) {
-  var who = window.__bramProviderLabel((status && status.activeProvider) || "claude");
+  var who = window.__bramAppOfferAgent(status);
   return "New here? Get an overview and architecture diagrams of this repo, every claim cited to the code. " +
     "It starts as a Worklist item, so nothing is written until you click Start. If " + who +
     " is new to this repo, open the terminal first and answer its trust prompt.";

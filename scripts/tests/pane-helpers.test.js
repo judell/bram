@@ -171,6 +171,13 @@ test("the inspector tap keeps following after XMLUI trims its buffer", () => {
   same(seen, [1, 2, 3, 4, 5, 6]);
 });
 
+// XMLUI's module collector takes only var and function statements; a top-level
+// const or let is dropped without a word, and reads as undefined.
+test("Globals.xs declares nothing the xs engine drops", () => {
+  const src = require("node:fs").readFileSync(require("node:path").join(__dirname, "../../app/tools/Globals.xs"), "utf8");
+  same(src.match(/^(const|let)\b.*$/gm), null);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

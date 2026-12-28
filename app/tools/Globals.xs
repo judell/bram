@@ -355,7 +355,6 @@ function isWorklistVoiceProcessingTarget(target) {
   return !!worklistVoiceProcessing && (p === t || (t === 'feedback' && p.indexOf('feedback:') === 0));
 }
 
-const ESC_TOOLBAR_DEDUPE_MS = 200;
 var lastEscToolbarClickAtMs = 0;
 
 // Toolbar Esc — always interrupts. The #210 hold-gate was reverted: every gating
@@ -365,9 +364,11 @@ var lastEscToolbarClickAtMs = 0;
 // interrupt, which matters more than the recoverable send-strand it prevented.
 // #210 stays open for a non-Esc-blocking approach (detect + clear the bounce-back).
 function escToolbarClick() {
+  // Local: a top-level const in this file is dropped by the xs engine.
+  const dedupeMs = 200;
   const now = Date.now();
   const deltaMs = lastEscToolbarClickAtMs ? now - lastEscToolbarClickAtMs : -1;
-  if (deltaMs >= 0 && deltaMs < ESC_TOOLBAR_DEDUPE_MS) {
+  if (deltaMs >= 0 && deltaMs < dedupeMs) {
     window.__bramTraceToolbarKey('esc', { suppressed: 1, reason: 'dedupe', deltaMs });
     return;
   }

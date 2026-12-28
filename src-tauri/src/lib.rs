@@ -38553,23 +38553,25 @@ fn opencode_export_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf,
     project_cache_path(app, OPENCODE_EXPORT_DIR, "")
 }
 
-// opencode-replies-from-session-part: exports written before the reader knew
-// `session_part` have empty replies. `dir` is this project's current folder.
+// Exports an older projection wrote. `dir` is this project's current folder.
 fn retire_stale_opencode_exports(dir: &Path) {
     let (Some(project), Some(cache)) = (dir.file_name(), dir.parent().and_then(|p| p.parent()))
     else {
         return;
     };
-    let stale = cache.join(OPENCODE_RETIRED_EXPORT_DIR).join(project);
-    if stale.exists() {
-        let _ = std::fs::remove_dir_all(&stale);
+    for retired in OPENCODE_RETIRED_EXPORT_DIRS {
+        let stale = cache.join(retired).join(project);
+        if stale.exists() {
+            let _ = std::fs::remove_dir_all(&stale);
+        }
     }
 }
 
 // opencode-replies-from-session-part: raise the suffix when the projection
 // changes, as for ANTIGRAVITY_EXPORT_DIR. v2: replies read from `session_part`.
-const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v2";
-const OPENCODE_RETIRED_EXPORT_DIR: &str = "opencode-sessions";
+// v3: compactions, subagents' reports, patches, and a call's subagent.
+const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v3";
+const OPENCODE_RETIRED_EXPORT_DIRS: &[&str] = &["opencode-sessions", "opencode-sessions-v2"];
 
 fn opencode_directory_spellings(canonical: &str, raw: &str) -> [String; 4] {
     let normalized = |path: &str| {
@@ -38921,6 +38923,18 @@ fn opencode_session_jsonl(
                         msg.insert("stop_reason".into(), serde_json::json!("end_turn"));
                     }
                 }
+            }
+            // As Claude writes a compaction: the boundary, then the summary.
+            "compaction" if d["status"] == "completed" => {
+                lines.push(serde_json::json!({
+                    "type": "system", "subtype": "compact_boundary", "timestamp": timestamp,
+                    "compactMetadata": { "trigger": d["reason"] },
+                }));
+                lines.push(serde_json::json!({
+                    "type": "user", "uuid": id, "sessionId": sid, "timestamp": timestamp,
+                    "isCompactSummary": true,
+                    "message": { "role": "user", "content": d["summary"] },
+                }));
             }
             _ => skipped += 1,
         }
@@ -41564,6 +41578,12 @@ mod opencode_export_tests {
                 r#"{"time":{"created":1792788706671},"content":[{"type":"text","text":"partial"}]}"#,
             ),
             ("m7", "mystery", 7, r#"{"time":{"created":1}}"#),
+            (
+                "m8",
+                "compaction",
+                8,
+                r#"{"time":{"created":1797752290837},"status":"completed","reason":"auto","summary":"Objective\n- Review the item"}"#,
+            ),
         ];
         for (id, kind, seq, data) in rows {
             conn.execute(
@@ -41595,6 +41615,8 @@ mod opencode_export_tests {
                 "user",
                 "assistant",
                 "user",
+                "system",
+                "user",
                 "custom-title"
             ]
         );
@@ -41607,7 +41629,7 @@ mod opencode_export_tests {
         assert_eq!(result["tool_use_id"], "call_1");
         assert_eq!(result["is_error"], true);
         assert_eq!(lines[3]["message"]["stop_reason"], "end_turn");
-        assert_eq!(lines[5]["customTitle"], "Notes test");
+        assert_eq!(lines[7]["customTitle"], "Notes test");
         // And the Transcript's parser reads it as turns.
         let turns = st_parse_lines_to_turns(&text);
         let roles: Vec<&str> = turns.iter().filter_map(|t| t["role"].as_str()).collect();
@@ -41615,6 +41637,10 @@ mod opencode_export_tests {
             roles.contains(&"user") && roles.contains(&"assistant"),
             "roles: {roles:?}"
         );
+        let compacted = turns.last().unwrap();
+        assert_eq!(compacted["compactSummary"], true);
+        assert_eq!(compacted["compactTrigger"], "auto");
+        assert_eq!(compacted["text"], "Objective\n- Review the item");
     }
 
     // opencode-replies-from-session-part: the 2.4.3 shape, content in
@@ -54543,6 +54569,14 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                         .unwrap_or(serde_json::Value::Null),
                 );
             }
+            continue;
+        }
+        // Codex writes one `compacted` record per compaction, and its message
+        // is empty, so there is no summary to unfold: a note, like Antigravity's.
+        if typ == "compacted" {
+            turns.extend(st_notification_turn(
+                "[SYSTEM NOTIFICATION] Codex compacted this conversation.",
+            ));
             continue;
         }
         if typ == "event_msg" && r["payload"]["type"] == "item_completed" {
@@ -90038,6 +90072,16 @@ mod session_turn_tests {
         // The metadata is used once: an ordinary turn after it gets none.
         assert!(turns[1].get("compactSummary").is_none());
         assert!(turns[1].get("compactTrigger").is_none());
+    }
+
+    #[test]
+    fn a_codex_compaction_is_one_quiet_note() {
+        let compacted = r#"{"timestamp":"2026-12-17T04:44:03.213Z","type":"compacted","payload":{"message":"","window_id":"w2","replacement_history":[]}}"#;
+        let twin = r#"{"timestamp":"2026-12-17T04:44:03.300Z","type":"event_msg","payload":{"type":"context_compacted"}}"#;
+        let turns = st_parse_lines_to_turns(&format!("{compacted}\n{twin}"));
+        assert_eq!(turns.len(), 1);
+        assert_eq!(turns[0]["role"], "system");
+        assert_eq!(turns[0]["text"], "Codex compacted this conversation.");
     }
 
     #[test]

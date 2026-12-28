@@ -5140,11 +5140,9 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 //   "anchored at cwd"), so there is no `find_project_root`, no `resolve_
 //   session_root`, and no issue-262 cross-root bypass. A cwd with no
 //   `.bram/.worklist-authorization.json` allows unconditionally.
-// - **No transcript, no prose opt-out at PreToolUse.** `has_opt_out` runs on
-//   the UserPromptSubmit surface only, where the Python guard WRITES a
-//   `direct-edit` record; PreToolUse then reads that record through
-//   `fresh_bypass()`. The shadow never writes, so the write half is
-//   deliberately not ported (see `codex_user_prompt_branch`).
+// - **No transcript, no prose opt-out at PreToolUse.** The host writes a
+//   `direct-edit` record for the opt-out phrase, and PreToolUse reads that
+//   record through `codex_fresh_bypass()`. Codex registers no prompt hook.
 // - **`apply_patch`, not Write/Edit.** Targets come out of the patch body
 //   (`*** Update File:` / `+++ b/`), and the worklist-json validators work on
 //   a reconstructed post-patch file.
@@ -5950,153 +5948,10 @@ and other agents or the /__worklist/mutate route.",
     )
 }
 
-// --- UserPromptSubmit --------------------------------------------------------
-
-/// `_CHANGE_KEYWORDS`, expanded. The Python regex is one `\b(a|b|...)\b`
-/// alternation, so a per-alternative `\b<literal>\b` scan is equivalent.
-const CHANGE_KEYWORDS: &[&str] = &[
-    "fix",
-    "fixes",
-    "fixed",
-    "fixing",
-    "add",
-    "adds",
-    "added",
-    "adding",
-    "change",
-    "changes",
-    "changed",
-    "changing",
-    "update",
-    "updates",
-    "updated",
-    "updating",
-    "modify",
-    "modifies",
-    "modified",
-    "modifying",
-    "implement",
-    "implements",
-    "implemented",
-    "implementing",
-    "create",
-    "creates",
-    "created",
-    "creating",
-    "build",
-    "builds",
-    "building",
-    "buildt",
-    "rewrite",
-    "rewrites",
-    "rewriting",
-    "refactor",
-    "refactors",
-    "refactored",
-    "refactoring",
-    "edit",
-    "edits",
-    "edited",
-    "editing",
-    "delete",
-    "deletes",
-    "deleted",
-    "deleting",
-    "remove",
-    "removes",
-    "removed",
-    "removing",
-    "rename",
-    "renames",
-    "renamed",
-    "renaming",
-    "patch",
-    "patches",
-    "patched",
-    "patching",
-    "improve",
-    "improves",
-    "improved",
-    "improving",
-    "convert",
-    "converts",
-    "converted",
-    "converting",
-    "migrate",
-    "migrates",
-    "migrated",
-    "migrating",
-    "extend",
-    "extends",
-    "extended",
-    "extending",
-    "integrate",
-    "integrates",
-    "integrated",
-    "integrating",
-    "replace",
-    "replaces",
-    "replaced",
-    "replacing",
-    "tweak",
-    "tweaks",
-    "tweaked",
-    "tweaking",
-    "adjust",
-    "adjusts",
-    "adjusted",
-    "adjusting",
-    "broken",
-    "missing",
-    "wrong",
-    "lets",
-    "let's",
-    "please",
-    "i want",
-    "id like",
-    "i'd like",
-    "can you",
-    "could you",
-    "make it",
-    "make the",
-    "make a",
-    "make an",
-    "should be",
-    "should have",
-    "should use",
-];
-
-fn looks_like_change_request(prompt: &str) -> bool {
-    if prompt.trim().chars().count() < 30 {
-        return false;
-    }
-    let lower = prompt.to_lowercase();
-    let c: Vec<char> = lower.chars().collect();
-    for i in 0..c.len() {
-        if !word_start(&c, i) {
-            continue;
-        }
-        for kw in CHANGE_KEYWORDS {
-            if let Some(e) = lit(&c, i, kw) {
-                if word_end(&c, e) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 // --- the codex pipeline -------------------------------------------------------
 
 fn codex_decision(payload: &Value) -> ShadowVerdict {
     let cwd = payload_cwd(payload);
-    let event = str_field(payload, "hook_event_name");
-
-    if event == "UserPromptSubmit" {
-        return codex_user_prompt_branch(payload, &cwd);
-    }
-
     // PreToolUse path: the managed-repo marker is required, and unlike the
     // Claude guard there is no walk — cwd is the root or nothing is.
     if !state_path(&cwd, AUTH_LEAF).exists() {
@@ -6199,26 +6054,6 @@ fn codex_subagent_verdict(
         }
     }
     None
-}
-
-/// The Python guard WRITES a `direct-edit` authorization record on the opt-out
-/// path (`write_direct_edit_record`). The shadow is read-only by contract, so
-/// only the decision is reproduced; the record is deliberately not written and
-/// the reason is unchanged either way (`passed-checks`). The reminder-injection
-/// ending emits no `[worklist-guard]` line at all, so it records here with the
-/// `no-trace:` prefix the Claude port uses for the same situation.
-fn codex_user_prompt_branch(payload: &Value, cwd: &Path) -> ShadowVerdict {
-    if !state_path(cwd, AUTH_LEAF).exists() {
-        return codex_allow("passed-checks", "-");
-    }
-    let prompt = str_field(payload, "prompt");
-    if has_opt_out(&prompt) {
-        return codex_allow("passed-checks", "-");
-    }
-    if !looks_like_change_request(&prompt) {
-        return codex_allow("passed-checks", "-");
-    }
-    codex_allow("no-trace:gate-reminder", "-")
 }
 
 /// Best-effort trace target, mirroring `_HOOK_CTX["target"]`. The breadcrumb's
@@ -10004,10 +9839,9 @@ mod guard_policy_tests {
 //
 // A port of `self_test()` in app/provider-hooks/codex-worklist-guard.py
 // (lines 973-1198). Every Python assertion has a twin here, in source order,
-// except the four covering `write_direct_edit_record` (lines 1098-1103): the
-// shadow never writes, so that surface is replaced by a test asserting the
-// decision is reproduced AND the record is NOT written. The judell/bram#299
-// cases assert the NEW classification and are labelled.
+// except the four covering `write_direct_edit_record` (lines 1098-1103): this
+// policy never writes. The judell/bram#299 cases assert the NEW classification
+// and are labelled.
 
 #[cfg(test)]
 mod codex_guard_policy_tests {
@@ -10249,7 +10083,7 @@ mod codex_guard_policy_tests {
         assert!(patch_targets(&serde_json::json!({})).is_empty());
     }
 
-    // --- opt-out parity (python lines 1087-1103) -------------------------------
+    // --- opt-out parity (python lines 1087-1097) -------------------------------
 
     #[test]
     fn codex_opt_out_phrase_parity() {
@@ -10259,104 +10093,6 @@ mod codex_guard_policy_tests {
         assert!(!has_opt_out("looks good"));
         assert!(!has_opt_out("go ahead and merge"));
         assert!(!has_opt_out(""));
-    }
-
-    /// Replaces the Python self-test's four `write_direct_edit_record`
-    /// assertions (lines 1098-1103). The shadow reproduces the DECISION on the
-    /// opt-out path and writes nothing: the record the Python guard would have
-    /// created is the one side effect this port must not have.
-    #[test]
-    fn user_prompt_opt_out_decides_without_writing_the_record() {
-        let root = scratch("prompt");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        std::fs::write(root.join(AUTH_REL), "{}").unwrap();
-
-        let v = shadow_worklist_decision(
-            "codex-rs",
-            &serde_json::json!({
-                "hook_event_name": "UserPromptSubmit",
-                "prompt": "patch the tooltip, just do it",
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "passed-checks")
-        );
-        assert_eq!(
-            std::fs::read_to_string(root.join(AUTH_REL)).unwrap(),
-            "{}",
-            "shadow wrote a direct-edit record"
-        );
-
-        // A change-shaped prompt injects the reminder, which the Python guard
-        // emits with NO trace line at all.
-        let v = shadow_worklist_decision(
-            "codex-rs",
-            &serde_json::json!({
-                "hook_event_name": "UserPromptSubmit",
-                "prompt": "please fix the tooltip so it stops clipping in the footer",
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "no-trace:gate-reminder")
-        );
-
-        // Short / non-change prompts pass through.
-        let v = shadow_worklist_decision(
-            "codex-rs",
-            &serde_json::json!({
-                "hook_event_name": "UserPromptSubmit",
-                "prompt": "what is in the worklist",
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "passed-checks")
-        );
-
-        // Unmanaged cwd: never inspected.
-        let bare = scratch("prompt-bare");
-        let v = shadow_worklist_decision(
-            "codex-rs",
-            &serde_json::json!({
-                "hook_event_name": "UserPromptSubmit",
-                "prompt": "please fix the tooltip so it stops clipping in the footer",
-                "cwd": bare.to_string_lossy(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "passed-checks")
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&bare);
-    }
-
-    #[test]
-    fn change_request_heuristic_mirrors_the_keyword_regex() {
-        assert!(!looks_like_change_request("fix it")); // < 30 chars
-        assert!(looks_like_change_request(
-            "could you take a look at the footer alignment there"
-        ));
-        assert!(looks_like_change_request(
-            "the tooltip is broken on the second row of the table"
-        ));
-        assert!(!looks_like_change_request(
-            "where does the projection broadcast happen in this codebase"
-        ));
-        // `\b` on both ends: an embedded stem does not match.
-        assert!(!looks_like_change_request(
-            "the address book listing shows nothing at all for me here"
-        ));
     }
 
     // --- signature gates (python lines 1105-1158) ------------------------------

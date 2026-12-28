@@ -829,7 +829,7 @@ window.recordWorklistActionAuthorization = function (payload) {
 // Notably: occurrence 1 left a host-side auth record with no sentinel —
 // under these brackets that reads as submit-begin + missing auth-recorded,
 // pinning the death to the invoke continuation.
-window.submitAuthorizedWorklistTurn = function (result, onFailure) {
+window.submitAuthorizedWorklistTurn = function (result) {
   result = result || {};
   var payload = result.authorizationPayload || null;
   var turnText = result.turnText || "";
@@ -846,7 +846,6 @@ window.submitAuthorizedWorklistTurn = function (result, onFailure) {
   window.recordWorklistActionAuthorization(payload).then(function (ok) {
     window.__bramIframeTrace("gate-click", { stage: ok ? "auth-recorded" : "auth-failed" });
     if (ok && turnText) window.toTurn(turnText);
-    if (!ok && typeof onFailure === "function") onFailure();
     window.__bramIframeTrace("gate-click", { stage: "submit-end", via: ok ? "auth" : "auth-failed" });
   });
 };
@@ -3908,7 +3907,7 @@ window.__bramDoRecommended = function (board, claim) {
       });
       window.__bramW2SetSelection(startIds);
       if (words) window.__bramClearComposer();
-      window.__bramWorklistActApply(r);
+      window.submitAuthorizedWorklistTurn(r);
       window.__bramGateGoTranscript();
       return;
     }
@@ -4202,7 +4201,7 @@ window.__bramGateAct = function (kind, items, sel, claim, opt) {
     // A queued click delivered at turn end: the user may have typed or
     // ticked something else meanwhile, so leave the composer, selection and
     // tab alone.
-    window.__bramWorklistActApply(r);
+    window.submitAuthorizedWorklistTurn(r);
     return;
   }
   var keep = (kind === "start") ? ids : [];
@@ -4211,7 +4210,7 @@ window.__bramGateAct = function (kind, items, sel, claim, opt) {
     target: "gatebar-" + kind, op: "selection-after", keptSelection: keep,
   });
   window.__bramClearComposer();
-  window.__bramWorklistActApply(r);
+  window.submitAuthorizedWorklistTurn(r);
   window.__bramGateGoTranscript();
 };
 
@@ -8852,91 +8851,6 @@ window.__bramBuildBatchDropItems = function (items, feedback, selectedIds) {
   });
 };
 
-// worklist-action-state-store: submission state (the eight fields the
-// worklist action handlers used to juggle as Workspace component vars)
-// moves into this helpers-owned store. Workspace subscribes and mirrors
-// the fields into its legacy vars via one ChangeListener, so the ~150
-// reader bindings stay untouched; every WRITER routes through here.
-// __bramWorklistActApply absorbs the shared handler tail (publish the
-// prepared submission, submit the turn, reset on completion), leaving
-// handlers a prep call plus their UI-state bookkeeping.
-window.__bramWorklistActionState = {
-  submitting: false,
-  actionProgressScope: "",
-  actionProgressKind: "",
-  actionProgressTick: 0,
-  submittedItemId: null,
-  submittedKind: "",
-  awaitingResponse: false,
-  worklistActionResult: null,
-  rev: 0,
-};
-window.__bramWorklistActionSubscribers = new Set();
-window.__bramNotifyWorklistActionState = function () {
-  window.__bramWorklistActionState.rev++;
-  var snap = Object.assign({}, window.__bramWorklistActionState);
-  window.__bramWorklistActionSubscribers.forEach(function (fn) {
-    try {
-      fn(snap);
-    } catch (e) {
-      console.error("[worklist-action-store] subscriber threw:", e);
-    }
-  });
-};
-window.bramSubscribeWorklistActionState = (function () {
-  var factory;
-  return function () {
-    if (factory) return factory;
-    factory = function (emit) {
-      var fire = function (s) {
-        emit(s || Object.assign({}, window.__bramWorklistActionState));
-      };
-      window.__bramWorklistActionSubscribers.add(fire);
-      fire();
-      return function () {
-        window.__bramWorklistActionSubscribers.delete(fire);
-      };
-    };
-    return factory;
-  };
-})();
-window.__bramSetWorklistActionState = function (partial) {
-  Object.assign(window.__bramWorklistActionState, partial || {});
-  window.__bramNotifyWorklistActionState();
-};
-window.__bramWorklistActionTickBump = function () {
-  window.__bramSetWorklistActionState({
-    actionProgressTick: window.__bramWorklistActionState.actionProgressTick + 1,
-  });
-};
-window.__bramWorklistActReset = function () {
-  window.__bramSetWorklistActionState({
-    submitting: false,
-    actionProgressScope: "",
-    actionProgressKind: "",
-    actionProgressTick: 0,
-    submittedItemId: null,
-    submittedKind: "",
-    awaitingResponse: false,
-    worklistActionResult: null,
-  });
-};
-window.__bramWorklistActApply = function (r) {
-  window.__bramSetWorklistActionState({
-    submitting: true,
-    actionProgressScope: r.actionProgressScope || "",
-    actionProgressKind: r.actionProgressKind || "",
-    actionProgressTick: 0,
-    submittedItemId: r.submittedItemId || null,
-    submittedKind: r.submittedKind || "",
-    worklistActionResult: r,
-  });
-  window.submitAuthorizedWorklistTurn(r, function () {
-    window.__bramWorklistActReset();
-  });
-  return r;
-};
-
 // worklist2-remember-expansion: Worklist2 expander state, in SESSION storage
 // (its own key, so the two tabs' states never interfere). Keys are
 // <itemId> for rows, <itemId>::<section> for sections. Prune runs on each
@@ -9084,19 +8998,10 @@ window.__bramWorklist2BatchIterate = function (ids, text) {
         : { id: id, feedback: body };
     });
     window.__bramIframeTrace("gate-click", { stage: "prep-end", scope: "iterate", shared: list.length > 1, draft: !!wroteDraft });
-    var r = {
+    window.submitAuthorizedWorklistTurn({
       turnText: "iterate: " + JSON.stringify({ items: items }),
       authorizationPayload: null,
-      submitting: true,
-      submittedItemId: items.length ? items[0].id : null,
-      submittedKind: "action",
-      actionProgressScope: "batch",
-      actionProgressKind: "iterate",
-      actionProgressTick: 0,
-      expandedItemIds: [],
-      feedbackDraftsById: {},
-    };
-    return window.__bramWorklistActApply(r);
+    });
   });
 };
 
@@ -9177,9 +9082,7 @@ window.__bramPrepareBatchWorklistActionSubmission = function (opts) {
     (kind === "drop" ? "drop" : "approve") + (sel ? "-selection" : "-all");
   var targets = __bramBatchTargets(items, sel);
   window.__bramIframeTrace("click", { target: target, count: targets.length });
-  var submittedItemId = targets.length > 0 ? targets[0].id : null;
-  var submittedKind = "action";
-  window.__bramIframeTrace("inflight-set", { item: submittedItemId, via: "click", target: target });
+  window.__bramIframeTrace("inflight-set", { item: targets.length > 0 ? targets[0].id : null, via: "click", target: target });
   var authItems = kind === "drop"
     ? window.__bramBuildBatchDropItems(items, feedback, sel)
     : window.__bramBuildBatchApproveItems(items, feedback, sel, opts.oneShot, opts.closeMap);
@@ -9191,14 +9094,6 @@ window.__bramPrepareBatchWorklistActionSubmission = function (opts) {
         : window.__bramBuildBatchApprovePayload(items, feedback, sel, opts.oneShot, opts.closeMap)
     ),
     authorizationPayload: { kind: kind, items: authItems },
-    submitting: true,
-    submittedItemId: submittedItemId,
-    submittedKind: submittedKind,
-    actionProgressScope: "batch",
-    actionProgressKind: kind,
-    actionProgressTick: 0,
-    expandedItemIds: [],
-    feedbackDraftsById: {},
   };
 };
 

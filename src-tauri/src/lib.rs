@@ -411,10 +411,10 @@ struct ServerConfig {
     data: Vec<String>,
 }
 
-// Optional shell-startup block. `agent` is the provider (`claude` /
-// `codex`); `args` holds launch-time CLI flags. Older configs may still
-// have flags after `agent` (for example `claude --continue`), so readers
-// preserve that tail as launch args.
+// Optional shell-startup block. `agent` is the provider (one of
+// agent_provider_from_command's labels) or its command; `args` holds
+// launch-time CLI flags. Older configs may still have flags after `agent` (for
+// example `claude --continue`), so readers preserve that tail as launch args.
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
 struct ShellConfig {
     #[serde(default)]
@@ -23089,12 +23089,25 @@ fn pty_spawn(
                         }
                         compaction_records = records;
                     }
-                    let (records, _reset) = if provider == "codex" {
-                        interrupt_observer.poll(path, session_key, observe_codex_interrupt)
-                    } else {
-                        interrupt_observer.poll(path, session_key, observe_claude_interrupt)
+                    // OpenCode reports an interrupt as an event
+                    // (session.execution.interrupted) and Antigravity by its
+                    // OSC 7501 state; neither writes one in its transcript.
+                    // An unnamed provider reads as Claude, as above.
+                    interrupt_records = match SessionProvider::from_str(&provider) {
+                        Some(SessionProvider::Codex) => {
+                            interrupt_observer
+                                .poll(path, session_key, observe_codex_interrupt)
+                                .0
+                        }
+                        Some(SessionProvider::Claude) | None => {
+                            interrupt_observer
+                                .poll(path, session_key, observe_claude_interrupt)
+                                .0
+                        }
+                        Some(SessionProvider::Opencode | SessionProvider::Antigravity) => {
+                            Vec::new()
+                        }
                     };
-                    interrupt_records = records;
                 }
 
                 // structured-interrupt-edge-both-providers: a declarative
@@ -24492,6 +24505,9 @@ fn drain_pty_intents<R: tauri::Runtime>(
         }
         if matches!(kind, "toShell" | "toTurn") {
             if let Some(sid) = intent.get("questionSession").and_then(|s| s.as_str()) {
+                // Only Codex asks a question that a later turn answers
+                // (item_completed, delivery=async); the others' questions are
+                // menus, answered by key.
                 let path = active_session_path(app).ok().flatten();
                 if current_provider_label != "codex"
                     || path
@@ -25760,14 +25776,14 @@ mod worklist_wait_tests {
 }
 
 /// Detect a `skip-worklist:` prefix on the toTurn write path. When
-/// present, write a fresh `direct-edit` authorization record so the
-/// Claude and Codex worklist-guard hooks let tracked-file edits
-/// through for this turn (via their existing `fresh_bypass()` path).
+/// present, write a fresh `direct-edit` authorization record so every
+/// agent's worklist guard lets tracked-file edits through for this turn
+/// (via its existing `fresh_bypass()` path).
 ///
 /// The prefix is intentionally NOT stripped before the PTY write:
 /// the agent receives the literal `skip-worklist: ...` text and reads
 /// the prefix as a directive to skip its own propose-first logic.
-/// This is required for Codex, whose propose-first behavior is
+/// This was required for Codex, whose propose-first behavior is
 /// convention-driven and fires before any tool call (so the auth
 /// record alone is moot — Codex never reaches the hook). Same shape
 /// as how the agent reads `iterate:` / `approved:` / `drop:`
@@ -32820,9 +32836,9 @@ fn settings_view_from_config(config: Option<ProjectConfig>) -> serde_json::Value
     let shell = c.shell.as_ref();
     let ui = c.ui.as_ref();
     let traces = c.traces.as_ref();
-    // Normalize to the launched provider (`claude` / `codex` / `opencode`) so the
-    // box always shows what actually starts, mapping legacy/blank
-    // values (e.g. "agent") to `claude`. Matches the autostart path.
+    // Normalize to the launched provider so the box always shows what actually
+    // starts, mapping legacy/blank values (e.g. "agent") to `claude`. Matches
+    // the autostart path.
     let agent = agent_provider_from_command(shell.and_then(|s| s.agent.as_deref()));
     let args = shell_args_from_config(shell);
     // Default "" when absent (send nothing); preserve an explicit value.
@@ -43045,6 +43061,9 @@ fn extract_codex_search_from(content: &str) -> SessionSearchExtraction {
     out
 }
 
+// Parsed whole each pass, unlike Claude's. A rollout also only grows, but the
+// parse is 1-2% of a Codex pass (32 ms on average against 2.4 s of index
+// writes, 8 traced passes, 2026-12), so a cache would save nothing felt.
 fn codex_session_search_data(path: &Path) -> SessionSearchExtraction {
     std::fs::read_to_string(path)
         .map(|content| extract_codex_search_from(&content))

@@ -12041,7 +12041,8 @@ window.onProjectedTurnsChange = function (fn) {
 // Codex only: no other agent's captured records hold a question asked without
 // blocking the turn (an AgentMessage with delivery "async").
 // The async request is a conversation item. The next user message or a new
-// request supersedes it. A task_complete record leaves it open.
+// request supersedes it. A task_complete record leaves it open. Only Codex
+// writes such a request (item_completed, delivery=async).
 function bramLatestAsyncQuestion(projection) {
   if (!projection || projection.provider !== "codex" || !projection.sid) return null;
   var seen = new Set();

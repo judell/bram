@@ -531,16 +531,7 @@ def initialize_repo(repo: Path) -> Path:
             return validate_demo(repo)
         raise DemoError(f"refusing non-empty, unmarked directory: {repo}")
     repo.mkdir(parents=True, exist_ok=True)
-    proc = subprocess.run(
-        ["git", "init", "-q", "-b", "demo/base", str(repo)],
-        text=True,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=False,
-    )
-    if proc.returncode:
-        run_git(repo, "init", "-q")
-        run_git(repo, "checkout", "-q", "-b", "demo/base")
+    run_git(repo, "init", "-q", "-b", "demo/base")
     run_git(repo, "config", "user.name", "Bram demo")
     run_git(repo, "config", "user.email", "demo@bram.invalid")
 

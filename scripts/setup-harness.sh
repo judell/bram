@@ -28,9 +28,6 @@ set -uo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 . "$REPO_ROOT/scripts/bram-state.sh"
-# The state folder's name under a project (.bram or resources), re-resolved on
-# each call because Setup may create it mid-scenario.
-state_rel() { basename "$(bram_state_dir "$1")"; }
 # Git Bash detection (MINGW/MSYS/Cygwin shells), for Windows-only product behavior.
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) IS_WINDOWS=1 ;; *) IS_WINDOWS=0 ;; esac
 # The default binary is where each platform's build puts it: build.ps1 builds
@@ -234,14 +231,10 @@ assert_session_postdates_setup() {
 
 launch() {
   local dir="$1"
-  # The optional second argument names the state folder to watch for the port
-  # file, for a launch whose answer isn't bram_state_dir's (a foreign .bram/,
-  # #469: the sourced bram-state.sh still adopts any .bram/).
-  local sd="${2:-}"
   spawn_bram "$dir"
   local i
   for i in $(seq 1 80); do
-    local sdir="${sd:+$dir/$sd}"; [ -n "$sdir" ] || sdir="$(bram_state_dir "$dir")"
+    local sdir="$(bram_state_dir "$dir")"
     if [ -f "$sdir/.bram-port" ]; then
       BRAM_PORT="$(cat "$sdir/.bram-port" 2>/dev/null)"
       [ -n "$BRAM_PORT" ] && sleep 1 && return 0
@@ -390,7 +383,7 @@ assert_setup_landed() {
   local dir="$1"
 
   # core_installed keys on this file (lib.rs:33509).
-  assert_file "$dir" "$(state_rel "$dir")/.worklist-authorization.json"
+  assert_file "$dir" ".bram/.worklist-authorization.json"
   assert_file "$dir" ".claude/bram-conventions.md"
   assert_file "$dir" ".claude/settings.json"
   assert_file "$dir" "AGENTS.md"
@@ -847,7 +840,7 @@ scenario_plain_legacy_moves() {
   # A board with nothing but Bram's files moves at startup and runs on .bram/.
   local dir="$WORK_ROOT/plain_legacy_moves"; mkdir -p "$dir"
   legacy_board_project "$dir" plain
-  launch "$dir" .bram || return
+  launch "$dir" || return
   check "resources/ moved away" test ! -e "$dir/resources"
   check ".bram/ carries .migrated-from" test -f "$dir/.bram/.migrated-from"
   check "board moved into .bram/" grep -q live-item "$dir/.bram/worklist.json"

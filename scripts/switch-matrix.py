@@ -39,19 +39,6 @@ _spec = importlib.util.spec_from_file_location("msc", SCRIPTS / "membership-star
 msc = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(msc)  # reuse run() and trace_lines()
 
-def trace_lines(repo: Path) -> list[str]:
-    """The trace the instance is writing. Observed 2026-10-27 22:37Z: after a
-    launch the instance kept writing to a rotated name (bram-trace-<date>-N.log)
-    while bram-trace.log stayed empty, so read the most recently written one."""
-    files = [p for p in bram_state.trace_dir(repo).glob("bram-trace*.log") if p.is_file()]
-    if not files:
-        return []
-    newest = max(files, key=lambda p: p.stat().st_mtime)
-    return newest.read_text(errors="replace").splitlines()
-
-
-msc.trace_lines = trace_lines
-
 
 # Lines that must never appear during a run (each was a 2026-10-27 break).
 NEVER = re.compile(

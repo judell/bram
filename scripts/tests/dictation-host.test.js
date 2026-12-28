@@ -48,7 +48,7 @@ const shell = ({ invoke = async () => undefined, server = async () => ({ ok: tru
         return id;
       },
       clearTimeout: (id) => (long.delete(id) ? undefined : clearTimeout(id)),
-      fetch: server,
+      fetch: async (url) => (String(url).includes(":18080") ? server() : { ok: false, status: 0, json: async () => ({}) }),
       MediaRecorder,
       Blob,
     },
@@ -96,6 +96,30 @@ test("a stop while the mic is opening leaves no mic on", async () => {
   await wait(20);
   assert.strictEqual(g.tracks.length, 0);
 });
+
+// What whisper_status says of a server still loading its model: running on
+// macOS and Linux, not running but with a pid on Windows.
+for (const [os, status] of [["macOS", { running: true, pid: 7 }], ["Windows", { running: false, pid: 7 }]]) {
+  test("a server still loading its model is waited for on " + os, async () => {
+    let requests = 0;
+    const h = shell({
+      invoke: async (cmd) => {
+        if (cmd === "whisper_status") return status;
+        if (cmd === "whisper_start") throw "whisper-server already running";
+      },
+      server: async () => {
+        if (++requests < 3) throw new Error("refused");
+        return { ok: true, status: 200 };
+      },
+    });
+    h.send("voice-start", "v1");
+    await wait(100);
+    assert.strictEqual(h.tracks.length, 0);
+    await wait(500);
+    assert.strictEqual(h.tracks.length, 1);
+    assert.deepStrictEqual(h.notices.filter((n) => n.type === "bram-whisper-unavailable"), []);
+  });
+}
 
 (async () => {
   let failed = 0;

@@ -2618,6 +2618,41 @@ listen("pty-send-sent", (e) => {
     }
   };
 
+  // Null when the server was spawned, else the not-ready result.
+  const startWhisperServer = async () => {
+    // voice-setup-check-and-log: check whisper-server, the model and ffmpeg
+    // before starting (the host traces what it found and where it looked).
+    // Engine or model missing: don't start; the pane opens its setup dialog.
+    // Only ffmpeg missing: the host starts without --convert, so dictation
+    // works, and the pane says the safety pass is off.
+    let setup = null;
+    try {
+      setup = await invoke("whisper_preflight", { modelPath: MODEL_PATH });
+    } catch (e) {
+      voiceLog("setup-check-error", { error: String(e) });
+    }
+    if (setup && setup.checked) {
+      const missing = voiceSetupMissing(setup);
+      voiceLog("setup-check", { missing });
+      if (missing.length) notifyVoiceSetup(setup, missing);
+      if (missing.includes("whisper-server") || missing.includes("model")) {
+        return { ready: false, reason: "setup-missing" };
+      }
+    }
+    try {
+      voiceLog("ensure-server-start-invoked", { modelPath: MODEL_PATH });
+      const pid = await invoke("whisper_start", { modelPath: MODEL_PATH });
+      voiceLog("whisper-started", { pid });
+    } catch (e) {
+      // Another click spawned it since whisper_status: wait for that one.
+      if (String(e).includes("already running")) return null;
+      console.error("whisper_start", e);
+      voiceLog("ensure-server-start-error", { error: String(e) });
+      return { ready: false, reason: "start-failed" };
+    }
+    return null;
+  };
+
   const ensureServerRunning = async () => {
     const startedAt = Date.now();
     let polls = 0;
@@ -2641,37 +2676,11 @@ listen("pty-send-sent", (e) => {
       running: !!(status && status.running),
       pid: status && status.pid ? status.pid : null,
     });
-    // Alive but not answering (the preflight failed): still loading, or stuck.
-    // Starting a second one is refused, so go straight to the wait below.
-    if (!(status && status.running)) {
-      // voice-setup-check-and-log: check whisper-server, the model and ffmpeg
-      // before starting (the host traces what it found and where it looked).
-      // Engine or model missing: don't start; the pane opens its setup dialog.
-      // Only ffmpeg missing: the host starts without --convert, so dictation
-      // works, and the pane says the safety pass is off.
-      let setup = null;
-      try {
-        setup = await invoke("whisper_preflight", { modelPath: MODEL_PATH });
-      } catch (e) {
-        voiceLog("setup-check-error", { error: String(e) });
-      }
-      if (setup && setup.checked) {
-        const missing = voiceSetupMissing(setup);
-        voiceLog("setup-check", { missing });
-        if (missing.length) notifyVoiceSetup(setup, missing);
-        if (missing.includes("whisper-server") || missing.includes("model")) {
-          return { ready: false, reason: "setup-missing" };
-        }
-      }
-      try {
-        voiceLog("ensure-server-start-invoked", { modelPath: MODEL_PATH });
-        const pid = await invoke("whisper_start", { modelPath: MODEL_PATH });
-        voiceLog("whisper-started", { pid });
-      } catch (e) {
-        console.error("whisper_start", e);
-        voiceLog("ensure-server-start-error", { error: String(e) });
-        return { ready: false, reason: "start-failed" };
-      }
+    // A live server that didn't answer is still loading its model: wait for
+    // it below. (Windows reports it as not running, with its pid.)
+    if (!(status && (status.running || status.pid))) {
+      const failed = await startWhisperServer();
+      if (failed) return failed;
     }
     const deadline = Date.now() + READY_TIMEOUT_MS;
     while (Date.now() < deadline) {

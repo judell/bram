@@ -577,8 +577,8 @@ an error; a shell command that writes a named file; each file line of a Codex
 `rg` or `grep -r` with no file) and `turns` (what the user sent: Codex
 `task_started`; a Claude user record with text, less compaction summaries,
 `isMeta` records, interruptions, task notifications and bare system
-reminders). The migration re-reads every Claude and Codex transcript once, as
-v4 did. From them, each `sessions[].items[]` row on a main thread carries a
+reminders). The migration re-reads every Claude and Codex transcript once.
+From them, each `sessions[].items[]` row on a main thread carries a
 `handoff` block: how the session stood when the item's work began *in that
 session* (`fresh`, `resumed` from an earlier session, or `continued` after
 another item; `compactedBefore`), what the draft declared (from the

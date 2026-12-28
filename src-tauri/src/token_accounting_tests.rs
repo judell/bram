@@ -1525,41 +1525,6 @@ fn a_codex_rollout_replaced_by_identical_bytes_is_not_counted_twice() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-#[test]
-fn a_v1_ledger_has_its_codex_keys_rewritten_so_a_reread_does_not_double_count() {
-    let dir = ledger_dir("cxv1");
-    let (path, src) = codex_rollout(&dir, "rollout-x.jsonl");
-    let lines = [
-        CX_META.to_string(),
-        CX_CTX.to_string(),
-        codex_count("2026-11-09T15:00:05.000Z", 2, 1000, 900, 800, 100),
-    ];
-    append(&path, &lines);
-    let db = dir.join("l.db");
-    {
-        let mut ledger = Ledger::open(&db).unwrap();
-        ledger.ingest_sources(&[src.clone()], None);
-        // back to what v1 wrote
-        ledger
-            .conn
-            .execute("UPDATE calls SET call_key = '2'", [])
-            .unwrap();
-        ledger.conn.pragma_update(None, "user_version", 1).unwrap();
-    }
-    let mut ledger = Ledger::open(&db).unwrap();
-    let key: String = ledger
-        .conn
-        .query_row("SELECT call_key FROM calls", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(key, format!("2:{}", t("2026-11-09T15:00:05.000Z")));
-    std::fs::remove_file(&path).unwrap();
-    append(&path, &lines);
-    let st = ledger.ingest_sources(&[src], None);
-    assert_eq!(st.calls_inserted, 0);
-    assert_eq!(count(&ledger, "calls"), 1);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
 fn opencode_db() -> rusqlite::Connection {
     let conn = rusqlite::Connection::open_in_memory().unwrap();
     conn.execute_batch(
@@ -2235,71 +2200,8 @@ fn the_files_row_sums_the_resolved_reads_and_names_the_elsewhere_count() {
 }
 
 #[test]
-fn a_v2_ledger_gains_the_new_columns_and_reads_every_transcript_again() {
-    let dir = ledger_dir("v2to3");
-    let db = dir.join("l.db");
-    {
-        let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE sources (source_key TEXT PRIMARY KEY, provider TEXT NOT NULL,
-               session TEXT NOT NULL, thread TEXT NOT NULL, agent_id TEXT, label TEXT, path TEXT,
-               size INTEGER NOT NULL DEFAULT 0, mtime_ms INTEGER NOT NULL DEFAULT 0,
-               inode INTEGER NOT NULL DEFAULT 0, read_to INTEGER NOT NULL DEFAULT 0,
-               unreadable INTEGER NOT NULL DEFAULT 0, compactions INTEGER NOT NULL DEFAULT 0,
-               quota TEXT, state TEXT, updated_ms INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE reads (id INTEGER PRIMARY KEY, source_key TEXT NOT NULL,
-               read_key TEXT NOT NULL, provider TEXT NOT NULL, session TEXT NOT NULL,
-               thread TEXT NOT NULL, path TEXT NOT NULL, at_ms INTEGER NOT NULL,
-               bytes INTEGER NOT NULL, via_shell INTEGER NOT NULL, lines TEXT,
-               UNIQUE (source_key, read_key));
-             INSERT INTO sources (source_key, provider, session, thread, size, mtime_ms,
-               read_to, unreadable, compactions, state)
-               VALUES ('a', 'claude', 's', 'main', 100, 5, 100, 3, 2, '{}'),
-                      ('b', 'opencode', 'o', 'main', 0, 0, 77, 1, 0, '{}');
-             INSERT INTO reads (source_key, read_key, provider, session, thread, path, at_ms,
-               bytes, via_shell) VALUES ('a', 'k#0', 'claude', 's', 'main', 'x.rs', 1, 5, 1);
-             PRAGMA user_version = 2;",
-        )
-        .unwrap();
-    }
-    let ledger = Ledger::open(&db).unwrap();
-    let (read_to, mtime, unread): (i64, i64, i64) = ledger
-        .conn
-        .query_row(
-            "SELECT read_to, mtime_ms, unreadable FROM sources WHERE source_key = 'a'",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap();
-    assert_eq!((read_to, mtime, unread), (0, -1, 0));
-    // OpenCode is not a transcript file: left as it was.
-    let oc: i64 = ledger
-        .conn
-        .query_row(
-            "SELECT read_to FROM sources WHERE source_key = 'b'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(oc, 77);
-    let (cwd, lines): (Option<String>, Option<String>) = ledger
-        .conn
-        .query_row("SELECT cwd, shell_lines FROM reads", [], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })
-        .unwrap();
-    assert_eq!((cwd, lines), (None, None));
-    let v: i64 = ledger
-        .conn
-        .query_row("PRAGMA user_version", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(v, LEDGER_VERSION);
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_v3_ledger_reads_every_transcript_again() {
-    let dir = ledger_dir("v3to4");
+fn a_v4_ledger_reads_every_transcript_again_and_leaves_opencode_alone() {
+    let dir = ledger_dir("v4to5");
     let db = dir.join("l.db");
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
@@ -2314,7 +2216,7 @@ fn a_v3_ledger_reads_every_transcript_again() {
                read_to, unreadable, compactions, state)
                VALUES ('a', 'claude', 's', 'main', 100, 5, 100, 3, 2, '{}'),
                       ('b', 'opencode', 'o', 'main', 0, 0, 77, 1, 0, '{}');
-             PRAGMA user_version = 3;",
+             PRAGMA user_version = 4;",
         )
         .unwrap();
     }
@@ -2328,6 +2230,7 @@ fn a_v3_ledger_reads_every_transcript_again() {
         )
         .unwrap();
     assert_eq!(a, (0, -1));
+    // OpenCode is not a transcript file: left as it was.
     let oc: i64 = ledger
         .conn
         .query_row(
@@ -2374,7 +2277,7 @@ fn a_read_stored_without_its_folder_gains_it_when_the_transcript_is_read_again()
     let db = dir.join("l.db");
     let mut ledger = Ledger::open(&db).unwrap();
     ledger.ingest_sources(&[src.clone()], None);
-    // Back to what v2 stored.
+    // Back to a row stored without them.
     ledger
         .conn
         .execute("UPDATE reads SET cwd = NULL, shell_lines = NULL", [])

@@ -579,30 +579,24 @@ enum PendingTool {
         default_path: Option<String>,
         /// A Grep with no path, or the session's folder: a search of the tree
         /// as well as a read of what it returns.
-        #[serde(default)]
         search: bool,
     },
     GrepFiles {
-        #[serde(default)]
         search: bool,
     },
     Shell {
         files: Vec<String>,
         /// The command lines, kept only when one names a `lib.rs` (its line
         /// numbers are worked out when the result arrives).
-        #[serde(default)]
         cmds: Vec<String>,
         /// The folder the command ran in when it says so (`cd /abs && ...`,
         /// Codex's `workdir`).
-        #[serde(default)]
         dir: Option<String>,
         /// Files the command writes (`sed -i`, `tee`, a redirect target, a
         /// `cp`/`mv` destination, `rm`), and the file lines of a Codex
         /// `apply_patch` quoted in the call.
-        #[serde(default)]
         writes: Vec<String>,
         /// `history`, `tree`, or None when the command searches nothing.
-        #[serde(default)]
         search: Option<String>,
     },
     /// A Claude Edit, Write, MultiEdit or NotebookEdit.
@@ -5824,9 +5818,7 @@ pub fn conventions_bytes(root: &Path) -> BTreeMap<String, u64> {
 //   and attribute from the windows at report time until a later pass stamps
 //   them (see `stamp_cutoff`).
 
-/// 2: Codex call keys became `<ordinal>:<at_ms>`; `open` rewrites v1 rows.
-/// 4: Windows reads of lib.rs were stored without their lines (backslash
-/// paths); `open` re-reads every transcript so the reads gain them.
+/// 4: the first version a release shipped (v0.8.8).
 /// 5: `writes`, `searches` and `turns` tables (handoff-recovery-instrument);
 /// `open` re-reads every Claude and Codex transcript once so the back
 /// catalogue fills in.
@@ -6085,7 +6077,6 @@ impl Ledger {
                 attribution TEXT,
                 UNIQUE (source_key, call_key)
              );
-             CREATE INDEX IF NOT EXISTS calls_at ON calls (at_ms);
              CREATE INDEX IF NOT EXISTS calls_unstamped ON calls (attribution) WHERE attribution IS NULL;
              CREATE TABLE IF NOT EXISTS reads (
                 id INTEGER PRIMARY KEY,
@@ -6120,43 +6111,14 @@ impl Ledger {
         )
         .map_err(|_| OpenFailed)?;
         if version < LEDGER_VERSION {
-            if version == 1 {
-                // v1 keyed a Codex call by its ordinal alone. The new key adds
-                // the call's own time, which the row already holds, so the
-                // rewrite is exact and loses nothing (the rollout may be gone).
-                let _ = conn.execute(
-                    "UPDATE calls SET call_key = call_key || ':' || at_ms \
-                     WHERE provider = 'codex' AND instr(call_key, ':') = 0",
-                    [],
-                );
-            }
-            if version < 3 {
-                let _ = conn.execute("ALTER TABLE reads ADD COLUMN cwd TEXT", []);
-                let _ = conn.execute("ALTER TABLE reads ADD COLUMN shell_lines TEXT", []);
-            }
-            if version < 4 {
-                // v3 stores where each read ran (to resolve a relative path)
-                // and which lines a shell read returned; v4 fixes the lines of
-                // Windows lib.rs reads. Rows already stored lack them, and the
-                // transcripts still hold them, so read every Claude and Codex
-                // transcript again from the start, once:
-                // reads are upserted on their keys, calls are unchanged, and
-                // the counters (unreadable lines, compactions) are recounted by
-                // the full pass. A transcript that is gone keeps its rows as
-                // they were: relative paths with no folder read as the
-                // project's.
-                let _ = conn.execute(
-                    "UPDATE sources SET read_to = 0, mtime_ms = -1, state = NULL, \
-                       unreadable = 0, compactions = 0 \
-                     WHERE provider IN ('claude', 'codex')",
-                    [],
-                );
-            }
             if version < 5 {
                 // v5 adds writes, searches and turns, read from records the
-                // parsers already walk. The same once-only re-read as v4 fills
-                // the new tables for every transcript still on disk; a
-                // transcript that is gone has none.
+                // parsers already walk. Reading every Claude and Codex
+                // transcript again from the start, once, fills the new tables
+                // for every transcript still on disk; a transcript that is
+                // gone has none. Reads are upserted on their keys, calls are
+                // unchanged, and the counters (unreadable lines, compactions)
+                // are recounted by the full pass.
                 let _ = conn.execute(
                     "UPDATE sources SET read_to = 0, mtime_ms = -1, state = NULL, \
                        unreadable = 0, compactions = 0 \

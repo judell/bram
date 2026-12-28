@@ -8266,11 +8266,14 @@ window.__bramAppShowOfferAllowed = function (status, rp) {
 // 2026-12-08): Show my app is one instant click, where an Orient me left
 // unanswered held it back for good (Codex run in ~/declarelang).
 // Nothing shows while Setup's "Start a new session" banner
-// is asking (the last Setup postdates the running agent). A row the user
+// is asking (the last Setup postdates the running agent). Dismissing that
+// banner (setupDismissedAt, __bramMarkSetupBannerDismissed's stamp) lets Show
+// my app through, which sends no turn; the others still need a session that
+// has the conventions. A row the user
 // clicked or dismissed counts as answered, so the next can come; the
 // clicked row itself stays, dimmed, by its own `clicked` var. Returns the
 // row's key, or "". Reads only its arguments.
-window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked) {
+window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked, setupDismissedAt) {
   var orientDone = !!(orientSent || orientClicked);
   var appSetupDone = !!(appSetupSent || appSetupClicked);
   var appShowDone = !!appShowSent;
@@ -8282,7 +8285,9 @@ window.__bramOfferNow = function (status, rp, orientSent, orientClicked, appSetu
   // running agent, and one that postdates Setup: they start Worklist items,
   // which need the conventions (Jon, 2026-11-22).
   if (launched === 0) return "";
-  if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) return "";
+  if (s.lastSetup && s.lastSetup.atMs && s.lastSetup.atMs > launched) {
+    return setupDismissedAt === s.lastSetup.atMs && !appShowDone && window.__bramAppShowOfferAllowed(s, rp) ? "appShow" : "";
+  }
   if (!appSetupDone && window.__bramAppSetupOfferAllowed(s, rp)) return "appSetup";
   if (!appShowDone && window.__bramAppShowOfferAllowed(s, rp)) return "appShow";
   if (!orientDone && s.startupGreetingOrientMe && window.__bramOrientOfferAllowed(s)) return "orient";

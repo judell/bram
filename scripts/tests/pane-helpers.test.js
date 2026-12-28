@@ -297,6 +297,18 @@ test("Status shows the move's dry run only while state is still in resources/", 
   same(dry({ stateDir: ".bram", migrated: { from: "resources", at: "2026-11-04T00:00:00Z" } }), false);
 });
 
+test("dismissing the Setup banner lets Show my app through, and only that", () => {
+  const w = loadHelpers();
+  const status = {
+    mode: "workflow", activeProvider: "opencode", startupGreetingVisible: true, startupGreetingOrientMe: true,
+    agentLaunchedAtMs: 10, lastSetup: { atMs: 20, source: "mode" },
+  };
+  const now = (hasTargetApp, dismissedAt, appShown) =>
+    w.__bramOfferNow(status, { hasTargetApp }, false, false, false, false, appShown, false, false, dismissedAt);
+  same([now(true, 0), now(true, 20), now(true, 20, true), now(false, 20)], ["", "appShow", "", ""]);
+  same(now(true, 15), ""); // an earlier run's dismissal
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

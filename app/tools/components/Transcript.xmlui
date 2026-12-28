@@ -261,7 +261,7 @@
       listenTo="{offerRestore.value &amp;&amp; offerRestore.value.tick}"
       onDidChange="() => { const k = window.__bramRefusedOfferKey(offerRestore.value); if (k === 'orient' &amp;&amp; orientClicked) { orientClicked = false; window.__bramUnmarkOffer(k); } if (k === 'appSetup' &amp;&amp; appSetupClicked) { appSetupClicked = false; window.__bramUnmarkOffer(k); } if (k === 'firstCommit' &amp;&amp; firstCommitClicked) { firstCommitClicked = false; window.__bramUnmarkOffer(k); } }" />
     <HStack
-      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('orient', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), orientClicked)}"
+      when="{!$props.agentId &amp;&amp; !orientSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('orient', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked, $props.setupDismissedAt), orientClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <!-- width="*": the text takes the row's remainder and wraps, so the
@@ -287,7 +287,7 @@
          gets the no-app line and no button. -->
     <DataSource id="appSetupRp" url="/__right-pane-info" />
     <HStack
-      when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('appSetup', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), appSetupClicked)}"
+      when="{!$props.agentId &amp;&amp; !appSetupSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('appSetup', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked, $props.setupDismissedAt), appSetupClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"
@@ -304,7 +304,7 @@
          index.html counts; Jon, 2026-12-08), so offer to show it, inside
          Bram, as app setup would (decision 2026-12-05). Sends no turn. -->
     <HStack
-      when="{!$props.agentId &amp;&amp; !appShowSent &amp;&amp; window.__bramOfferRowShows('appShow', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), false)}"
+      when="{!$props.agentId &amp;&amp; !appShowSent &amp;&amp; window.__bramOfferRowShows('appShow', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked, $props.setupDismissedAt), false)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"
@@ -325,7 +325,7 @@
          (first-commit-offer-waits-for-user-content, Jon 2026-11-24: in a
          folder with no files of their own the agent proposed Setup's 19). -->
     <HStack
-      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('firstCommit', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked), firstCommitClicked)}"
+      when="{!$props.agentId &amp;&amp; !firstCommitSent &amp;&amp; !window.__bramAgentPromptShowing(offerAttention.value) &amp;&amp; window.__bramOfferRowShows('firstCommit', window.__bramOfferNow(orientStatus.value, appSetupRp.value, orientSent, orientClicked, appSetupSent, appSetupClicked, appShowSent, firstCommitSent, firstCommitClicked, $props.setupDismissedAt), firstCommitClicked)}"
       width="100%" verticalAlignment="center" gap="$space-2" paddingVertical="$space-2"
       paddingHorizontal="$space-4">
       <Text fontSize="$fontSize-sm" width="*"

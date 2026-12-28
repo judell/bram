@@ -24279,7 +24279,7 @@ window.__bramStackKindExplain = function (kind, provider) {
     var oc = {
       harness: "What OpenCode adds to its own prompt for this session: the tool namespaces, the environment and the date. Its base prompt and tool definitions aren't recorded.",
       instructions: "The AGENTS.md files OpenCode loaded for this session, sent on every call.",
-      attachment: "The skills list OpenCode sends beside the instructions.",
+      attachment: "The skills list OpenCode sends beside the instructions, and its notes to the model since: a background agent's result, instructions that changed.",
       thinking: "The model's reasoning before a step, as OpenCode recorded it. It is sent again on later calls, so it takes context room like anything else."
     };
     if (oc[kind]) return oc[kind];
@@ -24297,11 +24297,13 @@ window.__bramStackKindExplain = function (kind, provider) {
       ? "Base instructions and system messages captured in the Codex rollout."
       : "System instructions recorded for this session.";
     if (kind === "instructions") return provider === "codex"
-      ? "Developer messages captured in the Codex rollout."
+      ? "The AGENTS.md text, the environment and the developer messages captured in the Codex rollout."
       : "Instructions recorded for this session.";
     if (kind === "thinking") return provider === "codex"
       ? "Codex's reasoning, which it records encrypted, so only its size is shown. Whether it is sent again on later calls can't be told from the session record."
       : "Reasoning recorded for this session.";
+    if (kind === "attachment" && provider === "codex") return "Tools Codex added mid-session.";
+    if (kind === "image") return "Each screenshot you pasted, or the agent read back. Bram counts one at 1,600 tokens, an estimate, not a measurement.";
   }
   // The texts below are Claude's. Claude Code sends Anthropic's encrypted
   // thinking back on every call; OpenCode's, Antigravity's and Codex's thinking

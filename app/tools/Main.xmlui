@@ -1270,6 +1270,16 @@
 </HStack>
   </VStack>
 
+  <!-- setup-failure-says-so: shown under whichever surface ran Setup (the
+       banner's button, the mode chooser, the Worklist tab's switch) until the
+       next try. A row and not a toast: the reason names a file to go and fix. -->
+  <HStack
+    when="{window.__bramSetupFailedMessage(runEnhanceSetupAct.value)}"
+    backgroundColor="$color-warn-100"
+    padding="$space-2">
+    <Text fontSize="$fontSize-sm" width="*" overflowMode="flow">{window.__bramSetupFailedMessage(runEnhanceSetupAct.value)}</Text>
+  </HStack>
+
   <!-- setup-banner-survives-reload (Jon, 2026-11-22): the banner reads the
        host's own record (status.lastSetup vs status.agentLaunchedAtMs), not
        the click, so a pane reload keeps it while the running session still

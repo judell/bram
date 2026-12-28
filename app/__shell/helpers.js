@@ -7967,6 +7967,14 @@ window.__bramChooseMode = function (mode) {
 window.__bramModeRanOk = function (act) {
   return !!(act && !act.busy && act.ok && act.data && typeof act.data === "object" && act.data.ran);
 };
+// setup-failure-says-so: the line for a Setup run or mode choice that failed,
+// or "" when the last one didn't. The host's reason names the file to put
+// right. The next click publishes busy, which clears it. Reads only its argument.
+window.__bramSetupFailedMessage = function (act) {
+  if (!act || act.busy || act.ok) return "";
+  var why = String(act.error || "no reason given").replace(/^Setup failed: /, "").replace(/[.\s]+$/, "");
+  return "Setup didn't finish: " + why + ". Put that right, then try again.";
+};
 // freestyle-mode-pane: the tabs that have nothing to show in a mode or a
 // folder state say why, in plain words, instead of hiding or showing an
 // empty list (Jon, 2026-11-22: "not hide, convert to mode-appropriate

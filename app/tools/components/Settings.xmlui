@@ -547,8 +547,8 @@
         </HStack>
         <!-- Post-cutover (#267 A2): "Batch commit actions" switch removed —
              batch is selection in the Worklist gate, no setting gates it.
-             The worklist.batchCommitActions config key still deserializes
-             for compat; only the UI row is gone. The "One-click Approve &
+             A leftover worklist.batchCommitActions config key is ignored.
+             The "One-click Approve &
              commit" switch followed in the 0.5.3 run: the offer is always
              available (retire-one-click-approve-commit-setting). -->
         <Switch

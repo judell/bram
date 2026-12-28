@@ -11,7 +11,6 @@
   <ModalDialog id="gateOutsideDialog" title="{$param &amp;&amp; $param.title}">
     <Markdown content="{($param &amp;&amp; $param.body) || ''}" />
   </ModalDialog>
-  <DataSource id="gateConfig" url="/__worklist-config" />
   <DataSource id="gateClaim" url="/__inflight" />
   <!-- delegated-release-warns-while-subagent-runs: the subagent roster, so
        Release can tell a running subagent from one whose stop never arrived.
@@ -81,15 +80,9 @@
        long explainer wordings overflowed the footer edge-to-edge unwrapped.
        Left-justified (Text's default): centered multi-line prose reads
        ragged both sides; the wrapped explainer scans better flush left. -->
-  <!-- worklist.gateExplainer: held in RESERVE, not a product surface. A
-       .bram.json that says nothing about it never produces the explainer,
-       and there is deliberately no Settings toggle — hand-edit .bram.json
-       to bring it back for a debugging/wording exercise (0.5.3 gate run:
-       useful for articulating the messages in context, not wanted as
-       permanent UI). -->
-  <!-- worklist-surface-planned-overlap: the gateExplainer flag gate is
-       REMOVED. The 0.5.3 run retired this line from permanent UI, but the
-       2026-09-03 live case reversed that verdict for the one thing it says:
+  <!-- worklist-surface-planned-overlap: no flag gates this line. The
+       0.5.3 run retired it from permanent UI, but the 2026-09-03 live case
+       reversed that verdict for the one thing it says:
        a user deciding whether to Start two items had a board reading "no
        shared files changed" and nothing naming the planned entanglement at
        the decision point. __bramStartConsequence already returns "" except

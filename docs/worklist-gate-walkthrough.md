@@ -73,8 +73,6 @@ three plain items that each append one line to their own scratch file.
 - Note the demo's commit: `git -C ../bram-demo-instance log --oneline -1`.
 - Note where the demo's trace ends:
   `wc -l < ../bram-demo-instance/resources/bram-traces/bram-trace.log`.
-- For Phase 3, set `worklist.gateExplainer: true` in the demo's
-  `.bram.json` (the explainer line is off by default).
 - Console noise to ignore: the ResizeObserver loop (see
   `developing-bram.md`, "Known noise: the ResizeObserver loop"). Anything
   else in the console is a finding.
@@ -126,7 +124,7 @@ to 2 items** or **Send as chat** before anything goes. The per-message
 - Ticking it: **Commit** enabled, **Start** not lit. Start lit beside
   Commit on a committable row is a regression seen before.
 
-## Phase 3: the explainer (`worklist.gateExplainer: true`)
+## Phase 3: the explainer
 
 The line above the buttons comes from the same predicates that light them
 (`__bramStartConsequence`), so it should never describe an action that
@@ -140,9 +138,6 @@ isn't on screen.
   *"These share <file>. Started together, they'll be committed together. To
   commit them separately, start and commit one before starting the
   other."*
-
-Then set the key back to `false` and confirm the line goes away while
-every button behaves the same.
 
 ## Phase 4: two owners of one file (`entangled-with-unowned`)
 

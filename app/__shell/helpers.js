@@ -12343,7 +12343,7 @@ var __bramDescribeBaseline = { stream: "", initialized: false, complete: false, 
 // its own queue so main-session rotation cannot drop subagent entries.
 // The pump drains main first (visibility-ordered), then subagent. Delivery
 // for subagent entries is a refetch of the subagent DataSource (the
-// host injects cached descriptions via apply_describe_overlay), fired
+// host injects cached descriptions via apply_tool_overlay), fired
 // from the flush when it completes ids this view requested.
 var __bramSubagentDescribeQueue = [];
 var __bramSubagentDescribeIds = {};
@@ -12994,7 +12994,7 @@ window.__bramFlushDescribePatches = function () {
   var ids = Object.keys(pending);
   if (!ids.length) return;
   // subagent-transcript-describe: descriptions for subagent entries are
-  // delivered host-side (apply_describe_overlay on /__turns?agent=...);
+  // delivered host-side (apply_tool_overlay on /__turns?agent=...);
   // the client's job is one refetch per flush window. This must run
   // before the main-projection early returns below.
   try {

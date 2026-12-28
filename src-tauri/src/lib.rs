@@ -55997,8 +55997,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
         let mut turns = st_parse_lines_to_turns(codex_child_own_records(&text));
         let finished = codex_child_is_idle(&text);
         project_user_turns(app, &mut turns);
-        apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
-        apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
+        apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
+        apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
         let body = serde_json::json!({
             "sid": session_path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default(),
             "agentId": agent_id,
@@ -56037,8 +56037,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
         };
         let mut turns = st_parse_lines_to_turns(&text);
         project_user_turns(app, &mut turns);
-        apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
-        apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
+        apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
+        apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
         let sidecar = antigravity_child_sidecar(&parent_id, &child.id);
         let parent_text = antigravity_conversation_transcript(&parent_id)
             .and_then(|path| std::fs::read_to_string(path).ok())
@@ -56102,8 +56102,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
             .unwrap_or_default();
         let mut turns = st_parse_lines_to_turns(&text);
         project_user_turns(app, &mut turns);
-        apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
-        apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
+        apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
+        apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
         let own_job = opencode_child_busy(&conn, &child.id);
         let (state, _) = opencode_child_state(&child, own_job, false, unix_now_ms());
         let body = serde_json::json!({
@@ -56132,8 +56132,8 @@ fn read_subagent_turns<R: tauri::Runtime>(
     };
     let mut turns = st_parse_lines_to_turns(&text);
     project_user_turns(app, &mut turns);
-    apply_describe_overlay(&mut turns, &describe_overlay_snapshot(app));
-    apply_menu_answer_overlay(&mut turns, &menu_answer_overlay_snapshot());
+    apply_tool_overlay(&mut turns, "aiDescription", &describe_overlay_snapshot(app));
+    apply_tool_overlay(&mut turns, "menuAnswer", &menu_answer_overlay_snapshot());
     let sid = session_path
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
@@ -64540,71 +64540,19 @@ fn menu_answer_overlay_snapshot() -> std::collections::HashMap<String, String> {
         .unwrap_or_default()
 }
 
-// Set `menuAnswer` on tool entries whose id has a recorded answer. Only
-// real answers exist in the map (interrupted/superseded/session-ended
-// prompts record nothing), so presence of the field IS the render gate.
-fn apply_menu_answer_overlay(
+// Set `field` on tool entries whose id is in `overlay`, for any provider's
+// projection.
+// - `menuAnswer`: only real answers exist in the map (interrupted/superseded/
+//   session-ended prompts record nothing), so presence of the field IS the
+//   render gate.
+// - `aiDescription` (promote-tool-descriptions-to-row): the only field the
+//   collapsed row displays. Nothing shows until the resolved (Codex) or
+//   improved (Claude) version exists; the agent-authored `description` stays
+//   untouched as the expansion fallback, so the row never flips from one text
+//   to another mid-read.
+fn apply_tool_overlay(
     turns: &mut [serde_json::Value],
-    answers: &std::collections::HashMap<String, String>,
-) {
-    if answers.is_empty() {
-        return;
-    }
-    for turn in turns.iter_mut() {
-        let Some(entries) = turn.get_mut("entries").and_then(|e| e.as_array_mut()) else {
-            continue;
-        };
-        for entry in entries.iter_mut() {
-            if entry.get("kind").and_then(|v| v.as_str()) != Some("tool") {
-                continue;
-            }
-            let Some(label) = entry
-                .get("id")
-                .and_then(|v| v.as_str())
-                .and_then(|id| answers.get(id))
-            else {
-                continue;
-            };
-            if let Some(obj) = entry.as_object_mut() {
-                obj.insert(
-                    "menuAnswer".to_string(),
-                    serde_json::Value::String(label.clone()),
-                );
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod menu_answer_overlay_tests {
-    use super::apply_menu_answer_overlay;
-
-    #[test]
-    fn sets_menu_answer_on_matching_tool_entries_only() {
-        let mut turns = vec![serde_json::json!({
-            "role": "assistant",
-            "entries": [
-                {"kind": "tool", "id": "toolu_yes", "name": "Bash"},
-                {"kind": "tool", "id": "toolu_other", "name": "Bash"},
-                {"kind": "text", "id": "toolu_yes", "text": "not a tool"},
-            ]
-        })];
-        let answers =
-            std::collections::HashMap::from([("toolu_yes".to_string(), "Yes".to_string())]);
-        apply_menu_answer_overlay(&mut turns, &answers);
-        let entries = turns[0]["entries"].as_array().unwrap();
-        assert_eq!(entries[0]["menuAnswer"], "Yes");
-        assert!(entries[1].get("menuAnswer").is_none());
-        assert!(entries[2].get("menuAnswer").is_none());
-    }
-}
-
-// Overwrite tool-entry descriptions in place from the describe cache.
-// Applies to any provider's projection: entries are matched by tool_use
-// id, and a cache hit wins over an agent-authored description (the cache
-// only holds entries the user explicitly asked to describe/upgrade).
-fn apply_describe_overlay(
-    turns: &mut [serde_json::Value],
+    field: &str,
     overlay: &std::collections::HashMap<String, String>,
 ) {
     if overlay.is_empty() {
@@ -64618,26 +64566,41 @@ fn apply_describe_overlay(
             if entry.get("kind").and_then(|v| v.as_str()) != Some("tool") {
                 continue;
             }
-            let Some(desc) = entry
+            let Some(value) = entry
                 .get("id")
                 .and_then(|v| v.as_str())
                 .and_then(|id| overlay.get(id))
             else {
                 continue;
             };
-            // promote-tool-descriptions-to-row: Haiku results land in
-            // aiDescription — the only field the collapsed row displays.
-            // Nothing shows until the resolved (Codex) or improved
-            // (Claude) version exists; the agent-authored `description`
-            // stays untouched as the expansion fallback, so the row never
-            // flips from one text to another mid-read.
             if let Some(obj) = entry.as_object_mut() {
-                obj.insert(
-                    "aiDescription".to_string(),
-                    serde_json::Value::String(desc.clone()),
-                );
+                obj.insert(field.to_string(), serde_json::Value::String(value.clone()));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod menu_answer_overlay_tests {
+    use super::apply_tool_overlay;
+
+    #[test]
+    fn sets_menu_answer_on_matching_tool_entries_only() {
+        let mut turns = vec![serde_json::json!({
+            "role": "assistant",
+            "entries": [
+                {"kind": "tool", "id": "toolu_yes", "name": "Bash"},
+                {"kind": "tool", "id": "toolu_other", "name": "Bash"},
+                {"kind": "text", "id": "toolu_yes", "text": "not a tool"},
+            ]
+        })];
+        let answers =
+            std::collections::HashMap::from([("toolu_yes".to_string(), "Yes".to_string())]);
+        apply_tool_overlay(&mut turns, "menuAnswer", &answers);
+        let entries = turns[0]["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["menuAnswer"], "Yes");
+        assert!(entries[1].get("menuAnswer").is_none());
+        assert!(entries[2].get("menuAnswer").is_none());
     }
 }
 
@@ -64772,8 +64735,8 @@ fn projected_turns_body<R: tauri::Runtime>(
         }
         all_turns.extend_from_slice(turns);
         let mut window: Vec<serde_json::Value> = all_turns[window_start..].to_vec();
-        apply_describe_overlay(&mut window, &overlay);
-        apply_menu_answer_overlay(&mut window, &answers);
+        apply_tool_overlay(&mut window, "aiDescription", &overlay);
+        apply_tool_overlay(&mut window, "menuAnswer", &answers);
         let body = serde_json::json!({
             "sid": sid,
             "provider": provider_label,

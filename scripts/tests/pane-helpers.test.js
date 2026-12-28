@@ -568,6 +568,15 @@ test("model names read right for every provider", () => {
     ["Fable 5", "Haiku 4.5", "GPT-5.6-sol", "Gemini 4 hydrogen tiered high", "Deepseek v4.1 flash free", "Opus"]);
 });
 
+test("an issue's folded sections read open while a find is active, with no tags", () => {
+  const w = loadHelpers();
+  const body = "Hi\n<!-- note -->\n<details>\n<summary><b>Who</b> wrote it</summary>\n\n- one\n\n<details><summary>In</summary>\ntwo\n</details>\n</details>\n\nend";
+  const [row] = w.__bramIssueBlockRows({ body, comments: [] }, 0);
+  same(row.bodyOpen, "Hi\n\n**Who wrote it**\n\n- one\n\n**In**\n\ntwo\n\nend");
+  assert.match(row.bodyFolded, /^> \[!DETAILS\] \*\*Who\*\* wrote it$/m);
+  assert.ok(!/<|note/.test(row.bodyFolded));
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

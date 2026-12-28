@@ -15826,7 +15826,7 @@ window.__bramIssueBlockRows = function (issue, _pendingTick, origin) {
 };
 // issue-view-details-summary-folds: each row carries two renderings of its
 // body. bodyFolded turns <details> into XMLUI's native `> [!DETAILS]` fold
-// (allowHtml stays false); bodyOpen is the Files preview's flattening, shown
+// (allowHtml stays false); bodyOpen shows each section open, used
 // while a find query is active so matches inside a fold are visible.
 // GitHub's pasted screenshots arrive as <img … src="…" />, which prints as
 // text with HTML off: turn each into a Markdown image, outside fenced code.
@@ -15849,10 +15849,10 @@ function __bramImgTagsToMarkdown(text) {
   }).join("\n");
 }
 function __bramIssueRowForms(row) {
-  var body = __bramImgTagsToMarkdown(String((row && row.body) || ""));
+  var body = __bramStripMarkdownComments(__bramImgTagsToMarkdown(String((row && row.body) || "")));
   return Object.assign({}, row, {
     bodyFolded: window.__bramDetailsToMarkdown(body),
-    bodyOpen: __bramStripMarkdownComments(body),
+    bodyOpen: window.__bramDetailsToMarkdown(body, true),
   });
 }
 // Row template binding: open form on rows the find matched, folded otherwise.
@@ -15875,7 +15875,8 @@ function __bramDetailsSummaryInline(html) {
   s = s.replace(/\s+/g, " ").trim();
   return s || "Details";
 }
-window.__bramDetailsToMarkdown = function (text) {
+// With `open`, a section is its bold summary with the text under it, not a fold.
+window.__bramDetailsToMarkdown = function (text, open) {
   var src = String(text == null ? "" : text);
   if (!/<details\b/i.test(src)) return src;
   // Pass 1: outside fences, put each details/summary tag on its own line.
@@ -15904,7 +15905,7 @@ window.__bramDetailsToMarkdown = function (text) {
   flushText();
   // Pass 2: walk, tracking depth.
   var out = [], depth = 0, atBodyStart = false;
-  var pre = function (d) { var p = ""; for (var k = 0; k < d; k++) p += "> "; return p; };
+  var pre = function (d) { var p = ""; for (var k = 0; k < d && !open; k++) p += "> "; return p; };
   var emit = function (line) {
     out.push(line === "" ? pre(depth).replace(/\s+$/, "") : pre(depth) + line);
   };
@@ -15923,7 +15924,7 @@ window.__bramDetailsToMarkdown = function (text) {
           if (sm) { summary = __bramDetailsSummaryInline(sm[1]); j = nx; }
         }
         depth++;
-        emit("[!DETAILS] " + summary);
+        emit(open ? "**" + summary.replace(/\*\*/g, "") + "**" : "[!DETAILS] " + summary);
         emit("");
         atBodyStart = true;
         continue;

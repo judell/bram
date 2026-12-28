@@ -398,6 +398,10 @@ test("after a Workflow choice every agent's banner names its button", () => {
   // The general Setup banner keeps its decided text.
   same(says("opencode", wrote, "run"), "Setup complete. OpenCode picks it up as it runs.");
   same(says("antigravity", wrote, "run"), "Setup complete. Restart Bram to load the updated rules.");
+  // Codex: config.toml may carry new instructions; nothing listed is nothing changed.
+  assert.match(says("codex", wrote, "run"), /Restart Bram .* `\/hooks` to trust them/);
+  same(says("codex", ["/p/.claude/settings.json"], "run"), "Setup complete.");
+  assert.match(says("codex", ["/p/.claude/bram-conventions.md"], "run"), /Restart Bram/);
 });
 
 test("the Setup banner names what's wrong for every agent", () => {

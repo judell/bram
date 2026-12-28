@@ -8,10 +8,10 @@ Status: decided 2026-11-15 · revisit when an agent CLI changes how it reloads, 
 
 - **Claude, instructions changed** (`CLAUDE.md`, `.claude/bram-conventions.md`, `.claude/bram-reference/**`): "Restart Bram to load the updated instructions."
 - **Claude, otherwise:** "Claude picks it up as it runs." Hooks and skills reload live.
-- **Codex, instructions changed** (`AGENTS.md`): "Restart Bram to load the updated instructions." When `~/.codex/config.toml` also changed, add as fact: "Bram's hooks changed: open the terminal and use `/hooks` to trust them." When hooks didn't change, the message says nothing about hooks.
-- **Codex, hooks only:** "Setup complete. Bram's hooks changed: open the terminal and use `/hooks` to trust them."
+- **Codex, instructions changed** (`AGENTS.md`, and the two `.claude/bram-…` paths above, which it sends Codex to): "Restart Bram to load the updated instructions." When `~/.codex/config.toml` also changed, add as fact: "Bram's hooks changed: open the terminal and use `/hooks` to trust them." When hooks didn't change, the message says nothing about hooks.
+- **Codex, `~/.codex/config.toml` only:** "Restart Bram to load the updated instructions. Bram's hooks changed: open the terminal and use `/hooks` to trust them." The file holds the hooks and `developer_instructions`, and `wrote` doesn't say which changed. (Updated 2026-12-28; it used to say "Setup complete." before the hooks sentence.)
 - **OpenCode:** "OpenCode picks it up as it runs."
-- **Codex, nothing in `wrote`:** "Restart Bram to load the updated instructions." Setup's `developer_instructions` write isn't listed, so an empty list can still hide a change, and restarting is the safe ask.
+- **Codex, none of these in `wrote`:** "Setup complete." (Updated 2026-12-28: Setup now lists `config.toml` whenever it changes it, `developer_instructions` included, so an empty list means nothing changed. It used to ask for a restart.)
 - **Antigravity, rules changed** (`AGENTS.md`, `GEMINI.md`, `.agents/**`): "Restart Bram to load the updated rules." Otherwise: "Setup complete."
 - **Unknown provider or no response:** "Setup complete. Restart Bram to load the updated files." No message sends the user to the terminal except the Codex `/hooks` trust step, which only the CLI can do.
 
@@ -26,7 +26,7 @@ Status: decided 2026-11-15 · revisit when an agent CLI changes how it reloads, 
 
 The guards are `bram-guard` (`~/.bram/bram-guard`, a symlink to the build), so their behavior never needs an agent restart.
 
-What `wrote` can tell the pane (`run_enhance`, `src-tauri/src/lib.rs`): it lists absolute paths of files Setup changed. Templates and marker-block merges list a path only when the bytes changed. Two exceptions: the Claude settings files (`.claude/settings.local.json` and the hook settings file) are always listed, so they can't signal a change; and the `developer_instructions` write in `~/.codex/config.toml` is not reported at all. The pane keys Codex hooks on `config.toml` appearing in `wrote`.
+What `wrote` can tell the pane (`run_enhance`, `src-tauri/src/lib.rs`): it lists absolute paths of files Setup changed. Every path is listed only when Setup changed the file. The pane keys Codex hooks on `config.toml` appearing in `wrote`.
 
 Relaunch behavior (what "Restart Bram" does for the agent): under the default startup policy (`agentRecent`), Bram launches the configured agent's resume form: `claude --continue`, `codex resume --last`, `opencode --continue`, `agy --continue`. `lastActive` resumes the last-active provider's session by id; `newSession` starts fresh; `none` launches nothing, so the user starts the agent themselves. The first launch in an unmanaged repo starts fresh. Every launch starts a new agent process, which re-reads instructions.
 
@@ -35,4 +35,4 @@ Relaunch behavior (what "Restart Bram" does for the agent): under the default st
 - One generic "restart the agent" message (the old text): wrong for Claude about hooks (picked up live), needlessly broad for Codex, and wrong for OpenCode (nothing to do).
 - Terminal-command wording ("run `/new`", "exit and restart `claude`", "restart `agy`"): a Bram user rarely looks at the terminal, and "Restart Bram" does the same job. The one exception is Codex's `/hooks` trust, which has no pane equivalent.
 
-**Revisit when:** a new CLI version changes its reload behavior (especially Claude's settings watcher, Codex's trust flow, OpenCode's instruction watcher), or a live `agy` check settles whether Antigravity re-reads its rules per turn (the message would then match Claude's). Also if `run_enhance` starts reporting `developer_instructions` changes, so the Codex "nothing detected" case can say something more specific.
+**Revisit when:** a new CLI version changes its reload behavior (especially Claude's settings watcher, Codex's trust flow, OpenCode's instruction watcher), or a live `agy` check settles whether Antigravity re-reads its rules per turn (the message would then match Claude's).

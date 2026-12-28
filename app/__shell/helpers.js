@@ -7888,9 +7888,7 @@ window.__bramSetupInfoMarkdown = function () {
 };
 // The "Setup complete" banner's sentence, tailored to the active agent and to
 // what Setup actually changed. `result` is the /__enhance/run response; its
-// `wrote` holds absolute paths of files Setup changed (templates and block
-// merges list a path only on change), except the two Claude settings files,
-// which are always listed. Worded as Bram actions, not terminal commands.
+// `wrote` holds absolute paths of the files Setup changed. Worded as Bram actions, not terminal commands.
 // Per-agent facts and sources: docs/decisions/2026-11-15-agent-reload-after-setup.md.
 window.__bramSetupCompleteMessage = function (provider, result) {
   var fallback = "Setup complete. Restart Bram to load the updated files.";
@@ -7912,21 +7910,22 @@ window.__bramSetupCompleteMessage = function (provider, result) {
   var paths = wrote.map(function (p) { return String(p).replace(/\\/g, "/").toLowerCase(); });
   var any = function (test) { return paths.some(test); };
   var endsWith = function (p, s) { return p === s || p.slice(-s.length - 1) === "/" + s; };
+  // CLAUDE.md imports these; AGENTS.md sends Codex to them.
+  var sharedInstr = any(function (p) {
+    return endsWith(p, ".claude/bram-conventions.md") || p.indexOf("/.claude/bram-reference/") >= 0;
+  });
   if (provider === "claude") {
-    var claudeInstr = any(function (p) {
-      return endsWith(p, "claude.md") || endsWith(p, ".claude/bram-conventions.md") ||
-        p.indexOf("/.claude/bram-reference/") >= 0;
-    });
+    var claudeInstr = sharedInstr || any(function (p) { return endsWith(p, "claude.md"); });
     return claudeInstr ? restart : "Setup complete. Claude picks it up as it runs.";
   }
   if (provider === "codex") {
-    var codexInstr = any(function (p) { return endsWith(p, "agents.md"); });
+    var codexInstr = sharedInstr || any(function (p) { return endsWith(p, "agents.md"); });
     var codexHooks = any(function (p) { return endsWith(p, ".codex/config.toml"); });
     var trust = "Bram's hooks changed: open the terminal and use `/hooks` to trust them.";
-    if (codexHooks) return (codexInstr || fromMode ? restart : "Setup complete.") + " " + trust;
-    // Setup writes developer_instructions without listing it in `wrote`, so
-    // an empty Codex list can still hide a change: restarting is the safe ask.
-    return restart;
+    // config.toml holds both the hooks and developer_instructions, and `wrote`
+    // doesn't say which changed: restarting is the safe ask.
+    if (codexHooks) return restart + " " + trust;
+    return codexInstr || fromMode ? restart : "Setup complete.";
   }
   if (provider === "opencode") return "Setup complete. OpenCode picks it up as it runs.";
   if (provider === "antigravity") {

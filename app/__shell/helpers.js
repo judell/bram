@@ -1484,13 +1484,13 @@ window.__bramSessionEditTooltip = function (item, action, pendingDeletes, pendin
   }
   if (del && item.running) return "This session is running. Switch away from it before deleting it.";
   if (!del && item.group) return "This session takes its group's name. Leave the group to rename it.";
+  if ((pendingDeletes || []).includes(item.id)) return "delete pending";
+  if ((pendingRenames || []).includes(item.id)) return "rename pending";
   if (item.provider === "opencode") {
     if (del) return "Delete session (OpenCode deletes it, with any child sessions)";
     // opencode-session-rename: be honest about the mechanism and its residual.
     return "Rename this session (writes the title into OpenCode's database; a session still open in OpenCode may keep showing the old one until it is reopened)";
   }
-  if ((pendingDeletes || []).includes(item.id)) return "delete pending";
-  if ((pendingRenames || []).includes(item.id)) return "rename pending";
   return del ? "Delete session" : "Rename session";
 };
 

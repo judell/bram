@@ -121,6 +121,15 @@ test("the don't-close warning reads the issue the phrase names, not a count", ()
   says("do not close it", [5], [5]);
 });
 
+test("a pending delete or rename reads the same for every agent", () => {
+  const w = loadHelpers();
+  for (const provider of ["claude", "codex", "opencode", "antigravity"]) {
+    const item = { id: "s1", provider };
+    assert.strictEqual(w.__bramSessionEditTooltip(item, "delete", ["s1"], []), "delete pending");
+    assert.strictEqual(w.__bramSessionEditTooltip(item, "rename", [], ["s1"]), "rename pending");
+  }
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

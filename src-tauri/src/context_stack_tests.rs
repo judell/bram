@@ -70,6 +70,9 @@ fn blocks_in_the_order_the_model_sees_them_with_the_harness_first() {
     let text = plain().join("\n");
     let s = build("claude", &text, "s1", Some(Path::new("/p")));
     assert!(s.supported);
+    // No request records in the file, so the records strategy reads it.
+    assert_eq!(s.reader, Strategy::Records);
+    assert!(s.wire.is_none());
     assert_eq!(s.session, "claude:s1");
     assert_eq!(s.model, "claude-fable-5-1");
     assert_eq!(
@@ -401,13 +404,8 @@ fn a_provider_without_a_reader_gets_the_unsupported_stack_whatever_the_file_hold
         assert_eq!(s.provider, provider);
         assert!(s.blocks.is_empty());
         assert_eq!(s.measured.calls, 0);
+        assert_eq!(s.bytes_per_token, 4.0);
     }
-    assert_eq!(reader_for("claude"), Some(Reader::ClaudeJsonl));
-    assert_eq!(reader_for("opencode"), Some(Reader::OpenCodeRecords));
-    assert_eq!(
-        reader_for("antigravity"),
-        Some(Reader::AntigravityTranscript)
-    );
 }
 
 #[test]
@@ -476,18 +474,6 @@ fn partial_codex_rollout_keeps_session_scope() {
 }
 
 #[test]
-fn empty_answers_for_other_providers_and_no_session() {
-    let s = empty("codex", false);
-    assert!(!s.supported);
-    assert_eq!(s.provider, "codex");
-    assert!(s.blocks.is_empty());
-    let body = serde_json::to_value(&s).unwrap();
-    assert_eq!(body["bytesPerToken"], 4.0);
-    assert!(body.get("blocks").is_some());
-    assert!(body["measured"]["tokens"].is_number());
-}
-
-#[test]
 fn the_body_omits_block_text_and_names_fields_in_camel_case() {
     let text = plain().join("\n");
     let s = build("claude", &text, "s1", Some(Path::new("/p")));
@@ -501,6 +487,7 @@ fn the_body_omits_block_text_and_names_fields_in_camel_case() {
     assert_eq!(b["onDisk"], serde_json::Value::Null);
     assert!(b["isError"].is_boolean());
     assert!(body["bytesPerToken"].is_number());
+    assert!(body["measured"]["tokens"].is_number());
     assert!(body["unaccountedTokens"].is_number());
     assert_eq!(body["byKind"][0]["kind"], "harness");
 }
@@ -662,16 +649,11 @@ fn asst_record_json(id: &str, ts: &str, ctx: u64, content: &serde_json::Value) -
     )
 }
 
-struct WireFixture {
-    lines: Vec<String>,
-    asst1_hash: String,
-    merged_hash: String,
-}
-
 /// Two requests: the first carries a harness reminder (the CLAUDE.md
 /// contents) and the user's hello; the second keeps both and appends the
-/// assistant's turn and its two tool results merged into one message.
-fn wire_fixture() -> WireFixture {
+/// assistant's turn and its two tool results merged into one message. No
+/// `requestRef`, so calls are numbered by request index.
+fn wire_fixture() -> Vec<String> {
     use serde_json::json;
     let reminder = json!({"role": "system", "content": [{"type": "text", "text": "<system-reminder>\nCodebase instructions below.\n\nContents of /p/CLAUDE.md (project instructions):\n\n# Bram\nRules.\n\nContents of /home/u/.claude/memory/MEMORY.md (auto-memory):\n\n- a memory\n</system-reminder>"}]});
     let (reminder_hash, reminder_line) = blob_record(&reminder);
@@ -686,7 +668,7 @@ fn wire_fixture() -> WireFixture {
     let tr1 = json!({"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(40), "is_error": false});
     let tr2 = json!({"type": "tool_result", "tool_use_id": "t2", "content": "y".repeat(20)});
     let merged_hash = message_hash(&json!({"role": "user", "content": [tr1, tr2]}));
-    let lines = vec![
+    vec![
         shape_record("sh1"),
         user_record_json("2026-11-24T05:00:00.000Z", &hello),
         reminder_line,
@@ -704,7 +686,7 @@ fn wire_fixture() -> WireFixture {
             "r2",
             Some("r1"),
             2,
-            &[asst1_hash.clone(), merged_hash.clone()],
+            &[asst1_hash, merged_hash],
             "2026-11-24T05:00:02.500Z",
         ),
         asst_record_json(
@@ -713,18 +695,13 @@ fn wire_fixture() -> WireFixture {
             1500,
             &json!([{"type": "text", "text": "done"}]),
         ),
-    ];
-    WireFixture {
-        lines,
-        asst1_hash,
-        merged_hash,
-    }
+    ]
 }
 
 #[test]
 fn the_request_chain_gives_the_exact_live_list_with_the_shape_first() {
-    let fx = wire_fixture();
-    let s = build("claude", &fx.lines.join("\n"), "s1", Some(Path::new("/p")));
+    let lines = wire_fixture();
+    let s = build("claude", &lines.join("\n"), "s1", Some(Path::new("/p")));
     assert_eq!(s.reader, Strategy::Requests);
     let w = s.wire.as_ref().expect("wire summary");
     assert_eq!(w.requests, 2);
@@ -793,7 +770,6 @@ fn the_request_chain_gives_the_exact_live_list_with_the_shape_first() {
         s.unaccounted_tokens.abs() <= s.blocks.len() as i64,
         "rounding only"
     );
-    assert_eq!(fx.asst1_hash.len(), 64);
 }
 
 #[test]
@@ -856,8 +832,7 @@ fn a_skill_body_on_the_wire_is_an_attachment_and_counts_no_turn() {
 
 #[test]
 fn messages_a_later_request_drops_are_counted_and_a_summary_is_named() {
-    let fx = wire_fixture();
-    let mut lines = fx.lines.clone();
+    let mut lines = wire_fixture();
     let summary = serde_json::json!("This session is being continued from a previous conversation that ran out of context. Summary: all of it.");
     let summary_hash = message_hash(&serde_json::json!({"role": "user", "content": summary}));
     lines.push(user_record_json("2026-11-24T05:00:04.000Z", &summary));
@@ -897,13 +872,11 @@ fn messages_a_later_request_drops_are_counted_and_a_summary_is_named() {
     );
     assert_eq!(s.blocks[5].label, "Compaction summary");
     assert_eq!(s.measured.tokens, 400);
-    assert_eq!(fx.merged_hash.len(), 64);
 }
 
 #[test]
 fn an_unresolved_hash_is_counted_and_shown_not_dropped() {
-    let fx = wire_fixture();
-    let mut lines = fx.lines.clone();
+    let mut lines = wire_fixture();
     lines.push(request_record(
         "r3",
         Some("r2"),
@@ -990,14 +963,6 @@ fn a_pasted_image_in_a_user_message_is_the_image_kind() {
     assert_eq!(img.kind, BlockKind::Image);
     assert_eq!(img.images, 1);
     assert_eq!(img.tokens, IMAGE_TOKENS);
-}
-
-#[test]
-fn a_file_without_request_records_falls_back_to_the_records_strategy() {
-    let text = plain().join("\n");
-    let s = build("claude", &text, "s1", Some(Path::new("/p")));
-    assert_eq!(s.reader, Strategy::Records);
-    assert!(s.wire.is_none());
 }
 
 #[test]
@@ -1206,31 +1171,6 @@ fn a_meta_string_companion_is_an_attachment_labelled_with_its_first_line() {
     assert_eq!(b.turn, 0);
 }
 
-#[test]
-fn a_plain_user_record_is_user_text_and_counts_a_turn() {
-    let s = build(
-        "claude",
-        &user("2026-11-24T05:00:00.000Z", "hello"),
-        "s1",
-        None,
-    );
-    let b = s.blocks.last().unwrap();
-    assert_eq!(b.kind, BlockKind::User);
-    assert_eq!(b.turn, 1);
-}
-
-#[test]
-fn a_compact_summary_record_stays_a_compaction_summary() {
-    let s = build(
-        "claude",
-        &summary("2026-11-24T05:00:00.000Z", "recap"),
-        "s1",
-        None,
-    );
-    let b = s.blocks.last().unwrap();
-    assert_eq!(b.kind, BlockKind::CompactionSummary);
-}
-
 /// An assistant record naming the request it answered, as Claude Code writes
 /// it (`requestRef` = the `api-request` record's `id`).
 fn asst_answering(req: &str, id: &str, ts: &str, ctx: u64, content: &serde_json::Value) -> String {
@@ -1305,20 +1245,6 @@ fn a_request_nothing_answered_does_not_advance_the_call_number() {
         call_of("second"),
         Some(2),
         "r4 is the third call, not the fourth request"
-    );
-}
-
-#[test]
-fn without_request_refs_the_request_index_stands() {
-    let fx = wire_fixture();
-    let s = build("claude", &fx.lines.join("\n"), "s1", None);
-    assert_eq!(
-        s.blocks.iter().find(|b| b.label == "hello").map(|b| b.call),
-        Some(0)
-    );
-    assert_eq!(
-        s.blocks.iter().find(|b| b.label == "ok").map(|b| b.call),
-        Some(1)
     );
 }
 

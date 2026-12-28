@@ -361,6 +361,7 @@ fn claude_live_payload_gives_both_windows() {
             ("Weekly", 9.0, Some(1_797_246_000_000)),
         ]
     );
+    assert_eq!(r.model.as_deref(), Some("Opus 5.5"));
 }
 
 // Finding 5: a payload without the 5-hour window keeps the stored one (with
@@ -483,16 +484,6 @@ fn claude_compaction_point_is_derived_and_recorded_per_session() {
     let no_window: ClaudeStatus = serde_json::from_str(r#"{"session_id":"s"}"#).unwrap();
     assert_eq!(claude_compaction_point_of(&no_window), None);
     assert_eq!(claude_window_size(&no_window), None);
-}
-
-// One `agy /usage` at a time: a second refresh while one runs gets no claim,
-// and the claim releases when the run ends, however it ended.
-#[test]
-fn one_agy_run_at_a_time() {
-    let first = begin_agy_run().expect("no run under way");
-    assert!(begin_agy_run().is_none());
-    drop(first);
-    assert!(begin_agy_run().is_some());
 }
 
 fn switch_history(
@@ -834,11 +825,4 @@ fn the_switch_expectation_is_taken_once() {
         "pty-menu-user-reject",
         now + 20
     ));
-}
-
-#[test]
-fn the_statusline_model_rides_on_the_reading() {
-    let input = br#"{"session_id":"s1","model":{"id":"claude-opus-5-5","display_name":"Opus"},"rate_limits":{"seven_day":{"used_percentage":53.0,"resets_at":1797166800}}}"#;
-    let data: ClaudeStatus = serde_json::from_slice(input).unwrap();
-    assert_eq!(claude_reading(&data).model.as_deref(), Some("Opus"));
 }

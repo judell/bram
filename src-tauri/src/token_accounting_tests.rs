@@ -1,4 +1,5 @@
 use super::*;
+use crate::format_iso_utc_ms;
 
 fn assistant(id: &str, ts: &str, input: u64, read: u64, create: u64, out: u64) -> String {
     format!(
@@ -688,13 +689,6 @@ fn the_tail_reader_returns_only_whole_new_lines() {
 }
 
 // token-accounting-status-explains-columns: files rows carry the size on disk.
-struct NoSpansHere;
-impl SpanSource for NoSpansHere {
-    fn spans_at(&mut self, _at_ms: i64) -> Option<Arc<Vec<(u32, u32)>>> {
-        None
-    }
-}
-
 fn report_for(root: &str, path: &str) -> Report {
     let pf = Arc::new(ParsedFile {
         provider: "claude",
@@ -715,7 +709,7 @@ fn report_for(root: &str, path: &str) -> Report {
             files: vec![pf],
             ..Default::default()
         },
-        &mut NoSpansHere,
+        &mut NoSpans,
         None,
     )
 }
@@ -737,16 +731,6 @@ fn a_files_row_serializes_size_bytes_and_null_when_missing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-fn read_event(path: &str, bytes: u64) -> ReadEvent {
-    ReadEvent {
-        key: String::new(),
-        path: path.into(),
-        bytes,
-        at_ms: 5,
-        ..Default::default()
-    }
-}
-
 fn call_at(at_ms: i64, context: u64) -> RawCall {
     RawCall {
         at_ms,
@@ -763,7 +747,10 @@ fn a_files_row_splits_main_and_subagent_reads_and_counts_sessions() {
         session_id: "a".into(),
         thread: Some(Thread::Main),
         calls: vec![call_at(1000, 10), call_at(2000, 10)],
-        reads: vec![read_event("/r/x.rs", 100), read_event("/r/x.rs", 50)],
+        reads: vec![
+            read_at("/r/x.rs", 100, 5, false, None),
+            read_at("/r/x.rs", 50, 5, false, None),
+        ],
         ..Default::default()
     });
     let sub_a = Arc::new(ParsedFile {
@@ -771,7 +758,7 @@ fn a_files_row_splits_main_and_subagent_reads_and_counts_sessions() {
         session_id: "a".into(),
         thread: Some(Thread::Subagent),
         agent_id: Some("g".into()),
-        reads: vec![read_event("/r/x.rs", 400)],
+        reads: vec![read_at("/r/x.rs", 400, 5, false, None)],
         ..Default::default()
     });
     let main_b = Arc::new(ParsedFile {
@@ -779,7 +766,7 @@ fn a_files_row_splits_main_and_subagent_reads_and_counts_sessions() {
         session_id: "b".into(),
         thread: Some(Thread::Main),
         calls: vec![call_at(500, 10)],
-        reads: vec![read_event("/r/x.rs", 30)],
+        reads: vec![read_at("/r/x.rs", 30, 5, false, None)],
         ..Default::default()
     });
     let report = build_report(
@@ -788,7 +775,7 @@ fn a_files_row_splits_main_and_subagent_reads_and_counts_sessions() {
             files: vec![main_a, sub_a, main_b],
             ..Default::default()
         },
-        &mut NoSpansHere,
+        &mut NoSpans,
         None,
     );
     let f = &report.files[0];
@@ -891,7 +878,7 @@ fn the_model_row_carries_floor_parts_and_the_report_serializes_them() {
             conventions_bytes: conv,
             ..Default::default()
         },
-        &mut NoSpansHere,
+        &mut NoSpans,
         None,
     );
     let v = serde_json::to_value(&report.constrained.by_model[0]).unwrap();
@@ -1205,13 +1192,10 @@ fn the_report_from_the_ledger_equals_the_report_from_the_file() {
 #[test]
 fn a_codex_rollout_read_in_two_passes_matches_one_pass() {
     let dir = ledger_dir("codex");
-    let path = dir.join("rollout-x.jsonl");
-    let meta =
-        r#"{"type":"session_meta","timestamp":"2026-11-09T14:59:00.000Z","payload":{"id":"cx1"}}"#;
-    let ctx = r#"{"type":"turn_context","timestamp":"2026-11-09T14:59:01.000Z","payload":{"model":"gpt-5.5"}}"#;
+    let (path, src) = codex_rollout(&dir, "rollout-x.jsonl");
     let first = [
-        meta.to_string(),
-        ctx.to_string(),
+        CX_META.to_string(),
+        CX_CTX.to_string(),
         codex_count("2026-11-09T15:00:05.000Z", 2, 1000, 900, 800, 100),
     ];
     let second = [
@@ -1219,10 +1203,6 @@ fn a_codex_rollout_read_in_two_passes_matches_one_pass() {
         codex_count("2026-11-09T15:00:09.000Z", 4, 2400, 1300, 1200, 100),
     ];
     append(&path, &first);
-    let src = Source::Codex {
-        id: "fallback".into(),
-        path: path.clone(),
-    };
     let mut ledger = Ledger::open(&dir.join("l.db")).unwrap();
     ledger.ingest_sources(&[src.clone()], None);
     append(&path, &second);
@@ -1244,8 +1224,8 @@ fn old_calls_are_stamped_from_the_claims_and_young_ones_are_left_to_report_time(
     let dir = ledger_dir("stamp");
     let src = claude_source(&dir);
     let now = crate::unix_now_ms();
-    let old = chrono_like(now - 3_600_000);
-    let young = chrono_like(now - 1_000);
+    let old = format_iso_utc_ms(now - 3_600_000);
+    let young = format_iso_utc_ms(now - 1_000);
     append(
         src.path(),
         &[
@@ -1253,12 +1233,7 @@ fn old_calls_are_stamped_from_the_claims_and_young_ones_are_left_to_report_time(
             assistant("msg_new", &young, 1, 1, 0, 1),
         ],
     );
-    let claims = rusqlite::Connection::open_in_memory().unwrap();
-    claims
-        .execute_batch(
-            "CREATE TABLE claims (written_at_ms INTEGER, cleared_at_ms INTEGER, kind TEXT, ids TEXT);",
-        )
-        .unwrap();
+    let claims = claims_db();
     claims
         .execute(
             "INSERT INTO claims VALUES (?1, ?2, 'approved', '[\"item-a\"]')",
@@ -1311,8 +1286,8 @@ fn a_call_inside_an_open_claim_stays_unstamped_until_the_claim_clears() {
     let dir = ledger_dir("openclaim");
     let src = claude_source(&dir);
     let now = crate::unix_now_ms();
-    let before = chrono_like(now - 5_000_000);
-    let inside = chrono_like(now - 3_600_000);
+    let before = format_iso_utc_ms(now - 5_000_000);
+    let inside = format_iso_utc_ms(now - 3_600_000);
     append(
         src.path(),
         &[
@@ -1356,8 +1331,8 @@ fn stamp_pending_stamps_old_unstamped_calls_and_skips_young_ones() {
     append(
         src.path(),
         &[
-            assistant("msg_old", &chrono_like(now - 3_600_000), 1, 1, 0, 1),
-            assistant("msg_new", &chrono_like(now - 1_000), 1, 1, 0, 1),
+            assistant("msg_old", &format_iso_utc_ms(now - 3_600_000), 1, 1, 0, 1),
+            assistant("msg_new", &format_iso_utc_ms(now - 1_000), 1, 1, 0, 1),
         ],
     );
     let mut ledger = Ledger::open(&dir.join("l.db")).unwrap();
@@ -1612,28 +1587,6 @@ fn the_ledger_fallback_names_why_it_was_needed() {
     assert!(stats.is_none());
     assert_eq!(fb, Some(LedgerFallback::NewerSchema));
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-fn chrono_like(ms: i64) -> String {
-    // "YYYY-MM-DDTHH:MM:SS.mmmZ" for an epoch ms, via the days-from-civil inverse.
-    let secs = ms.div_euclid(1000);
-    let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!(
-        "{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}.{:03}Z",
-        rem / 3600,
-        rem % 3600 / 60,
-        rem % 60,
-        ms.rem_euclid(1000)
-    )
 }
 
 // --- Antigravity ---------------------------------------------------------

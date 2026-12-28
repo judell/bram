@@ -3396,12 +3396,16 @@ window.__bramCloseContradiction = function (text, tickedIssueNumbers) {
   var contradicted = {};
   var anyUnnumbered = false;
   matches.forEach(function (match) {
-    var start = Math.max(0, match.index - WINDOW);
-    var end = Math.min(norm.length, match.index + match[0].length + WINDOW);
-    var context = norm.slice(start, end);
-    var nm = /#?(\d+)/.exec(context);
-    if (nm) {
-      var n = Number(nm[1]);
+    var before = norm.slice(Math.max(0, match.index - WINDOW), match.index);
+    var stop = match.index + match[0].length;
+    var after = norm.slice(stop, stop + WINDOW);
+    // "Fixes 3 bugs; do not close #5" means 5: a `#N` beats a bare count,
+    // and the number after the phrase beats the nearest one before it.
+    var named = after.match(/#\d+/g) || (before.match(/#\d+/g) || []).reverse();
+    var bare = after.match(/\d+/g) || (before.match(/\d+/g) || []).reverse();
+    var found = named[0] || bare[0];
+    if (found) {
+      var n = Number(found.replace("#", ""));
       if (ticked.indexOf(n) >= 0) contradicted[n] = true;
       // else: names an issue that isn't ticked -- not a contradiction.
     } else {

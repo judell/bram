@@ -110,6 +110,17 @@ test("the Files tree and its search show a rename to a name of the same length",
   same(found("m2.txt"), ["m2.txt", "m2.txt#L1#0"]);
 });
 
+test("the don't-close warning reads the issue the phrase names, not a count", () => {
+  const w = loadHelpers();
+  const says = (text, ticked, want) => same(w.__bramCloseContradiction(text, ticked), want);
+  says("Fixes 3 bugs; do not close #5", [5], [5]);
+  says("#5: 2 tests still fail, don't close", [5], [5]);
+  says("#4 is done. #5 isn't, so do not close", [5], [5]);
+  says("do not close 5", [5], [5]);
+  says("do not close the other one (#6)", [5], []);
+  says("do not close it", [5], [5]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

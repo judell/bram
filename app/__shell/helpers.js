@@ -2437,42 +2437,10 @@ window.__bramSessionMetaLine = function (s) {
   parts.push(kb);
   return (provider ? provider + "  " : "") + parts.join("  ·  ");
 };
-window.recordToolbarPendingMenuFromEvent = function (event) {
-  window.__bramToolbarMenuState = {
-    present: !!(event && event.payload),
-    atMs: Date.now(),
-  };
-};
-window.getToolbarPendingMenuState = function () {
-  return window.__bramToolbarMenuState || { present: false, atMs: 0 };
-};
-// Toolbar PTY subscribers. Invoked via xs delegators in Globals.xs.
-//
-// Originally migrated in commit d532432 step 5: the xs declarations
-// were removed and Main.xmlui's bare-name calls were expected to
-// resolve directly to `window.setToolbarPendingMenuFromEvent` etc.
-// — that worked for the toolbar onClick handlers where the call is a
-// top-level expression, but XMLUI's expression engine analyzes
-// identifiers inside arrow-function bodies passed to
-// subscribeTauriEvent and silently aborts the registration when a
-// bare name has no xs declaration. Main.xmlui's onInit then stopped
-// running its remaining statements partway through (statement 5
-// onward), AgentMenu's mount cascade was disrupted, and menus
-// stopped appearing. The fix: distinct __bram-prefixed window
-// helpers paired with thin xs delegators below — the same pattern
-// every other migrated function uses.
-window.__bramSetToolbarPendingMenuFromEvent = function (e) {
-  window.recordToolbarPendingMenuFromEvent(e);
-};
-window.__bramSetToolbarPendingMenuFromTurnState = function (turnState) {
-  window.recordToolbarPendingMenuFromEvent({ payload: turnState && turnState.pendingMenu });
-};
 window.__bramTraceToolbarKey = function (key, extra) {
-  var state = window.getToolbarPendingMenuState();
   var payload = {
     key: key,
-    menuPresent: state.present ? 1 : 0,
-    menuAgeMs: state.atMs ? (Date.now() - state.atMs) : -1,
+    menuPresent: window.__bramMenuPending ? 1 : 0,
   };
   if (extra && typeof extra === "object") {
     Object.keys(extra).forEach(function (k) {
@@ -2591,14 +2559,6 @@ window.__bramTraceSafeValue = function (value, depth) {
 // bodies and xs functions don't pay the per-statement-await cost of
 // processStatementQueueAsync
 // (xmlui/src/components-core/script-runner/process-statement-async.ts:115-166).
-// The xs declaration in Globals.xs is a thin delegator that calls
-// this; the window helper uses the `__bram` prefix to avoid the
-// trap where xs's `function iframeTrace` declaration overwrites
-// `window.iframeTrace` (browser scripts hoist top-level function
-// declarations onto window), which would turn the delegator's
-// `window.iframeTrace(...)` call into recursion-to-itself. Same
-// pattern as `window.__bramApplyAgentMenu` paired with the xs
-// `applyAgentMenu` delegator (commit ea9480e).
 window.__bramIframeTrace = function (subkind, fields) {
   try {
     if (window.__bramTracesEnabled === false) return;
@@ -10501,17 +10461,6 @@ function __bramBuildCloseIssueLines(state) {
     });
   });
 })();
-// Setter for window.__bramMenuPending, called from Globals.xs
-// applyAgentMenu. XMLUI's expression engine can't handle
-// `window.__bramMenuPending = ...` as an assignment target (it parses
-// the LHS as a bare variable and emits "Left value variable
-// (__bramMenuPending) not found in the scope"), but function calls on
-// window members evaluate fine. Bridging through this setter keeps
-// the assignment in plain-JS scope.
-window.__bramSetMenuPending = function (v) {
-  window.__bramMenuPending = !!v;
-};
-
 // Plain-JS wrappers for the agent-menu pty-menu-changed and
 // turn-state-changed subscriber callbacks. XMLUI's expression engine runs subscriber
 // arrow-function bodies through processStatementQueueAsync
@@ -10527,10 +10476,8 @@ window.__bramSetMenuPending = function (v) {
 // keeps applyAgentMenu, agentMenuTraceFields, iframeTrace, and the
 // menu-pending mirror all on the synchronous JS side so the entire
 // chain is one XMLUI statement instead of N.
-// Native plain-JS AgentMenu state + handlers. Source of truth lives
-// on window so xs scope can read it (Globals.xs getAgentMenu,
-// Main.xmlui suppression gates) and JS scope can write it without
-// going through XMLUI's expression engine.
+// Native plain-JS AgentMenu state + handlers. The state lives on window, so
+// JS can write it without going through XMLUI's expression engine.
 //
 // XMLUI evaluates xs function bodies via processStatementQueueAsync,
 // awaiting three times per statement
@@ -10543,7 +10490,6 @@ window.__bramSetMenuPending = function (v) {
 // here, before the XMLUI subscriber runs, drops that to the IPC
 // delivery floor.
 if (typeof window.bramAgentMenu === "undefined") window.bramAgentMenu = null;
-if (typeof window.bramAgentMenuSuppressFallback === "undefined") window.bramAgentMenuSuppressFallback = true;
 if (typeof window.bramAgentMenuLastHostMs === "undefined") window.bramAgentMenuLastHostMs = 0;
 if (typeof window.bramAgentMenuLastSource === "undefined") window.bramAgentMenuLastSource = "";
 
@@ -10588,7 +10534,6 @@ function __bramAgentMenuTraceFields(menu) {
     hasSignature: !!(menu && menu.toolCallSignature),
     signatureChars: menu && menu.toolCallSignature ? menu.toolCallSignature.length : 0,
     assignedMenu: window.bramAgentMenu ? window.bramAgentMenu.tool : "",
-    suppressFallback: window.bramAgentMenuSuppressFallback,
     at_host_ms: hostMs,
     delta_to_emit_ms: hostMs ? (Date.now() - hostMs) : -1,
     cache_source: (menu && menu.cacheSource) || "",
@@ -10623,7 +10568,7 @@ window.__bramRevealBram = function (cause) {
 window.__bramRevealWhen = function (shownNow, cause) {
   if (shownNow) window.__bramRevealBram(cause);
 };
-window.__bramApplyAgentMenu = function (menu, suppressFallback, source) {
+window.__bramApplyAgentMenu = function (menu, source) {
   var hostMs = __bramAgentMenuHostMs(menu);
   var stale = !!(hostMs && window.bramAgentMenuLastHostMs && hostMs < window.bramAgentMenuLastHostMs);
   if (stale) {
@@ -10689,7 +10634,6 @@ window.__bramApplyAgentMenu = function (menu, suppressFallback, source) {
       });
     }
   } catch (e) {}
-  window.bramAgentMenuSuppressFallback = suppressFallback;
   window.__bramMenuPending = !!menu;
   if (hostMs) {
     window.bramAgentMenuLastHostMs = hostMs;
@@ -10717,7 +10661,7 @@ window.__bramTraceAgentMenuRender = function (menu, surface) {
 window.__bramSetAgentMenuFromEvent = function (e, surface) {
   var payload = e && e.payload ? e.payload : null;
   var incoming = payload && payload.tool ? payload : null;
-  var stale = window.__bramApplyAgentMenu(incoming, !incoming, "setAgentMenuFromEvent");
+  var stale = window.__bramApplyAgentMenu(incoming, "setAgentMenuFromEvent");
   var fields = __bramAgentMenuTraceFields(incoming);
   fields.context = "pty-menu-changed";
   fields.surface = surface || "agent-menu";
@@ -10728,7 +10672,7 @@ window.__bramSetAgentMenuFromEvent = function (e, surface) {
 window.__bramSetAgentMenuFromTurnState = function (turnState, surface) {
   var p = turnState || {};
   var incoming = p.pendingMenu || null;
-  var stale = window.__bramApplyAgentMenu(incoming, !incoming, "setAgentMenuFromTurnState");
+  var stale = window.__bramApplyAgentMenu(incoming, "setAgentMenuFromTurnState");
   var fields = __bramAgentMenuTraceFields(incoming);
   fields.context = "turn-state-changed";
   fields.surface = surface || "agent-menu";
@@ -11717,21 +11661,6 @@ window.subscribeTauriEvent("__bramNativeSendRestoreUnsub", "send-restore", funct
 window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", function (e) {
   window.__bramSetAgentMenuFromTurnState((e && e.payload) || {}, "agent-menu");
 });
-
-// Native subscribers for toolbar pending-menu state. Moved out of
-// Main.xmlui's onInit blob (item: main-xmlui-tauri-subscribers-external).
-// The arrow bodies that used to live in markup only called
-// window.__bramSetToolbarPendingMenuFrom* — pure side-effects on
-// window state, no App-level var dependencies. Same pattern as the
-// AgentMenu native subscribers above.
-window.subscribeTauriEvent("__bramNativeToolbarTurnStateUnsub",
-  "turn-state-changed", function (e) {
-    window.__bramSetToolbarPendingMenuFromTurnState((e && e.payload) || null);
-  });
-window.subscribeTauriEvent("__bramNativeToolbarPtyMenuUnsub",
-  "pty-menu-changed", function (e) {
-    window.__bramSetToolbarPendingMenuFromEvent(e);
-  });
 
 // External-driven agent-status bridge. Emits the agent-status-changed
 // event payload; also performs the agent-header-status-loaded trace
@@ -13864,20 +13793,12 @@ window.__bramRefetchOnLiveEvent = function (eventValue) {
 // when either Tauri event fires. Subscribes lazily on first call so
 // the native subscribers above (registered at module load) are
 // guaranteed to fire FIRST and update window.bramAgentMenu before
-// compute() reads it.
+// it is read here.
 window.bramSubscribeAgentMenu = (function () {
   var factory;
   return function () {
     if (factory) return factory;
-    var lastTurnState = null;
     var subscribers = new Set();
-    var compute = function () {
-      var current = window.bramAgentMenu || null;
-      var suppress = window.bramAgentMenuSuppressFallback !== false;
-      return current ||
-        (!suppress && lastTurnState && lastTurnState.pendingMenu) ||
-        null;
-    };
     var notify = function () {
       subscribers.forEach(function (fn) {
         try { fn(); } catch (e) { console.error("[bramSubscribeAgentMenu] subscriber threw:", e); }
@@ -13886,7 +13807,7 @@ window.bramSubscribeAgentMenu = (function () {
     window.subscribeTauriEvent(
       "__bramAgentMenuExternalTurnUnsub",
       "turn-state-changed",
-      function (e) { lastTurnState = (e && e.payload) || null; notify(); }
+      notify
     );
     window.subscribeTauriEvent(
       "__bramAgentMenuExternalPtyUnsub",
@@ -13894,7 +13815,7 @@ window.bramSubscribeAgentMenu = (function () {
       notify
     );
     factory = function (emit) {
-      var fire = function () { emit(compute()); };
+      var fire = function () { emit(window.bramAgentMenu || null); };
       subscribers.add(fire);
       fire();
       return function () { subscribers.delete(fire); };

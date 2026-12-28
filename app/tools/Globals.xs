@@ -720,46 +720,6 @@ function escToolbarClick() {
   window.sendKeys('\x1b');
 }
 
-// Toolbar PTY keystroke instrumentation for #182 incident 6: tracks
-// the iframe's current view of pendingMenu at the moment the user
-// clicks a toolbar button (1/2/3/Yes/No/Esc), so post-hoc analysis
-// can tell whether the click landed on a menu that was actually
-// still open vs one the host had already cleared.
-// setToolbarPendingMenuFromEvent / setToolbarPendingMenuFromTurnState /
-// traceToolbarKey live in app/__shell/helpers.js as window globals.
-// xs callers (Main.xmlui's subscribeTauriEvent callbacks and the
-// toolbar onClick handlers) resolve them via bare-name window lookup
-// — same pattern as logToHost / toTurn / sendKeys. No xs declarations
-// here so there's no statement-queue cost or hoist-collision risk.
-
-// Menu state moved into helpers.js (window.bramAgentMenu et al). The
-// xs setters below are thin delegators kept for any caller still
-// hitting them from xs scope; the actual work, including
-// `listener-fired` trace emission, lives in window.__bramApply* /
-// window.__bramSetAgentMenu* and runs in plain JS to skip XMLUI's
-// processStatementQueueAsync per-statement awaits
-// (xmlui/src/components-core/script-runner/process-statement-async.ts:115-166).
-// Source of truth: window.bramAgentMenu. Read it directly from xs
-// (this file) and from XMLUI markup through bramSubscribeAgentMenu.
-
-
-
-
-function getAgentMenu(turnState) {
-  const current = (typeof window !== 'undefined') ? window.bramAgentMenu : null;
-  const suppress = (typeof window !== 'undefined') ? window.bramAgentMenuSuppressFallback : true;
-  return current || (!suppress && turnState && turnState.pendingMenu) || null;
-}
-
-// Toolbar PTY delegators. Required even though the actual work lives
-// on window.__bram*: XMLUI's expression engine analyzes identifiers
-// inside arrow-function bodies passed to subscribeTauriEvent (e.g.,
-// Main.xmlui's onInit), and a bare name with no xs declaration causes
-// silent registration failure that aborts the rest of the onInit and
-// cascades into AgentMenu's mount. With these declarations present
-// xs callers — Main.xmlui's subscriber arrows and the toolbar button
-// onClick handlers — resolve as expected.
-
 function toggleVoiceForCurrentTarget(recording) {
   const activeSession = !!(window.__bramHasActiveVoiceSession && window.__bramHasActiveVoiceSession());
   const activeTarget = (window.__bramActiveVoiceSessionTarget && window.__bramActiveVoiceSessionTarget()) || '';

@@ -1,34 +1,3 @@
-// Slice a file's content into a grep -C style window around a 1-indexed
-// target line. Returns [{ line, text, isMatch }, ...]. Used by Context.xmlui
-// to render search-hit snippets without re-fetching from the server.
-function snippetAroundLine(content, line, context) {
-  if (!content || !line) return [];
-  const lines = content.split('\n');
-  const target = line - 1;
-  const ctx = context || 6;
-  const start = Math.max(0, target - ctx);
-  const end = Math.min(lines.length, target + ctx + 1);
-  const slice = [];
-  for (let i = start; i < end; i++) {
-    slice.push({ line: i + 1, text: lines[i] || '', isMatch: i === target });
-  }
-  return slice;
-}
-
-// Reduce a (potentially huge) turn body to just the paragraphs that
-// contain the query (case-insensitive substring). Used by Sessions.xmlui
-// after a hit-snippet click so the target app shows context around the
-// match instead of the whole turn. Returns the joined paragraphs (still
-// valid Markdown for the Markdown component).
-function paragraphsContaining(text, query) {
-  if (!text) return '';
-  const q = (query || '').trim().toLowerCase();
-  if (!q) return text;
-  const paragraphs = text.split(/\n{2,}/);
-  const hits = paragraphs.filter((p) => p.toLowerCase().includes(q));
-  return hits.length > 0 ? hits.join('\n\n') : text;
-}
-
 // Split an FTS5 search snippet into render segments [{ text, hit }] so hit
 // rows can highlight matched terms (SearchResults.xmlui). The server marks
 // matches with single [ / ] chars (snippet(search_index, -1, '[', ']', '…',
@@ -202,81 +171,6 @@ function statusSignalDescription(signal) {
   return 'Reports one coordination signal from Bram Status. Use its level, state, detail, and timestamp to decide whether setup, mode routing, or agent communication needs attention.';
 }
 
-// Past transcripts often contain broken docs.xmlui.org/... URLs (the form the
-// xmlui-mcp server reports as Source). The live docs are hosted at
-// www.xmlui.org/docs/... with a `reference/` segment for component pages.
-// Rewrite on the way to Markdown so links resolve when clicked.
-
-// Iframe-side trace helper for the [iframe] category of the comms-path
-// iframeTrace and _traceHelperTiming bodies live in
-// app/__shell/helpers.js as plain JS (window.__bramIframeTrace,
-// window.__bramTraceHelperTiming). The `__bram` prefix is critical:
-// browser top-level `function iframeTrace(...)` declarations hoist
-// onto `window.iframeTrace`, so if the window helper were also named
-// `iframeTrace`, this xs declaration would overwrite the plain-JS
-// implementation, and the delegator's call would recurse into itself.
-// The prefixed name keeps the two namespaces independent. Same
-// pattern as `applyAgentMenu` / `window.__bramApplyAgentMenu` (commit
-// ea9480e).
-
-
-// Worklist close-issue dialog state helpers. The dialog opens when a TO COMMIT
-// item carries closesIssues: [N, ...]. State shape is { <issueNumber>: { close,
-// comment } } so per-issue checkbox + comment edits update one branch without
-// disturbing the rest. Immutable updates so XMLUI's reactivity refreshes.
-function initCloseIssueState(closesIssues) {
-  const state = {};
-  for (const entry of (closesIssues || [])) {
-    const n = (entry && typeof entry === 'object') ? entry.number : entry;
-    state[n] = { close: true, comment: '' };
-  }
-  return state;
-}
-function normalizeCloseIssue(entry) {
-  if (entry && typeof entry === 'object') {
-    return {
-      number: entry.number,
-      title: (entry.title || '').trim(),
-    };
-  }
-  return {
-    number: entry,
-    title: '',
-  };
-}
-function setCloseIssueClose(state, n, close) {
-  const prev = (state && state[n]) || { close: true, comment: '' };
-  return Object.assign({}, state || {}, { [n]: Object.assign({}, prev, { close: !!close }) });
-}
-function setCloseIssueComment(state, n, comment) {
-  const prev = (state && state[n]) || { close: true, comment: '' };
-  return Object.assign({}, state || {}, { [n]: Object.assign({}, prev, { comment: comment || '' }) });
-}
-// Produce the `close-issue:` lines the agent reads out of the approved
-// payload's feedback. Lines look like `close-issue: 52` or
-// `close-issue: 52 comment: "shipped"`. JSON.stringify on the comment keeps
-// embedded quotes / newlines unambiguous for the agent's parse.
-function buildCloseIssueLines(state) {
-  const lines = [];
-  for (const key of Object.keys(state || {})) {
-    const v = state[key];
-    if (!v || !v.close) continue;
-    const c = (v.comment || '').trim();
-    if (c) lines.push('close-issue: ' + key + ' comment: ' + JSON.stringify(c));
-    else lines.push('close-issue: ' + key);
-  }
-  return lines;
-}
-// Worklist-hotspot instrumentation helpers (`Workspace.xmlui` per-item
-// Approve / Iterate / Drop + closeIssues dialog). Each helper calls
-// `App.mark(label)` — the xmlui-native, sandbox-safe replacement for
-// the soon-to-be-banned `performance.*` family (see plan #17 step 2.5
-// in the xmlui repo). `App` is spread into xs-script expression scope
-// the same way `formatDate` / `navigate` / etc. are, so these helpers
-// can live alongside the other Globals.xs functions — no separate
-// window-global script needed. App.mark pushes a `kind: "app:mark"`
-// record with `ts` (Unix ms) and `perfTs` to the inspector buffer,
-// directly mergeable with bram-trace.log on the same Unix-ms clock.
 function settingsShowTargetApp(s) {
   return !!(s && s.ui && s.ui.showTargetApp);
 }
@@ -301,29 +195,6 @@ function settingsToolsPaneHotReload(s) {
 function settingsDescribeCommands(s) {
   if (!s || !s.ai) return true;
   return s.ai.describeCommands !== false;
-}
-
-
-// worklist-issue-link-from-closesissues: which issues does a worklist row
-// link to? closesIssues is authoritative — it drives the close-on-commit
-// dialog and the close-on-push queue — so it wins. The `issue-<N>-slug` id
-// convention is a human-scanning aid and only a fallback.
-//
-// The previous inline derivation tested the `issue-` prefix but never that
-// the next segment was numeric, so `issue-index-immediate-refresh` rendered
-// "Issue #NaN". Reading closesIssues first also fixes the inverse case: an
-// item named issue-42-… whose closesIssues is deliberately empty (partial or
-// investigative work) no longer claims to close #42.
-function worklistIssueNumbers(item) {
-  const closes = (item && item.closesIssues) || [];
-  const fromField = closes
-    .map((c) => Number(c && c.number))
-    .filter((n) => Number.isFinite(n) && n > 0);
-  if (fromField.length) return fromField;
-  const id = String((item && item.id) || '');
-  if (!id.startsWith('issue-')) return [];
-  const n = Number(id.split('-')[1]);
-  return Number.isFinite(n) && n > 0 ? [n] : [];
 }
 
 // issues-age-cell-overflow: compact relative age for the Issues tab's 90px
@@ -454,68 +325,6 @@ function diffViewRows(apiResult, fallbackText) {
   });
 }
 
-// Build a unified-diff string from an Edit/MultiEdit tool's
-// old_string/new_string so DiffView can render it the same way it
-// renders git's output.
-function unifiedDiffFromEdit(input) {
-  if (!input) return '';
-  const oldLines = (input.old_string || '').split('\n');
-  const newLines = (input.new_string || '').split('\n');
-  const head = '--- a\n+++ b\n';
-  const hunk = '@@ -1,' + oldLines.length + ' +1,' + newLines.length + ' @@\n';
-  const minus = oldLines.map(function (l) { return '-' + l; }).join('\n');
-  const plus  = newLines.map(function (l) { return '+' + l; }).join('\n');
-  const body = (oldLines.length && newLines.length) ? (minus + '\n' + plus) : (minus + plus);
-  return head + hunk + body;
-}
-
-// Feedback route helpers — parallel to the history* family. The Feedback
-// component browses entries from /__feedback-history/list, each shaped as
-// { ts: <unix_ms>, itemId: <string>, fileName: <string> }.
-function feedbackHistoryItemTitle(entry) {
-  return (entry && entry.itemId) || '(unknown item)';
-}
-function feedbackHistoryDateLine(entry) {
-  if (!entry || !entry.ts) return '';
-  const d = new Date(Number(entry.ts));
-  if (isNaN(d.getTime())) return '';
-  return d.toISOString().slice(0, 16).replace('T', ' ');
-}
-
-// ---- Worklist "message agent" box: persistence + lifecycle helpers ----
-// Kept here so Workspace.xmlui can stay markup-only per xmlui_rules #9.
-
-// Worklist message-agent persistence + lifecycle. Bodies live in
-// app/__shell/helpers.js as plain JS (window.__bram*). Same migration
-// shape and naming convention as the iframeTrace / agent-menu work:
-// distinct `__bram`-prefixed window names dodge the trap where xs
-// `function foo` would hoist onto `window.foo` and overwrite the
-// helpers.js implementation
-// (see memory: xs-to-window-migration-name-collision).
-
-// Mirrors toTurn's `s.replace(/\s+/g, ' ').trim()` collapse in
-// app/__shell/helpers.js so the JSONL-recorded user text (post-collapse)
-// can be matched against the locally-stored submittedWorklistMessage
-// (pre-collapse). Strict === would fail whenever the submitted text
-// contained any internal whitespace runs.
-// Map the inflight sentinel's `kind` field to the gerund verb shown below
-// the in-flight item ("Approving", "Iterating", "Dropping"). Returns '' for
-// unknown / missing kind so the calling markup hides cleanly.
-
-// Per-tab splitter persistence. XMLUI's documented `resize` event
-// delivers the primary panel size in pixels, while older traces showed
-// `[primary, secondary]` arrays. Preserve both forms: pixel events are
-// stored as `Npx`, arrays are normalized to a percentage.
-// Note: `writeLocalStorage('bram.splitter.<key>', v)` does
-// persist to native localStorage, but XMLUI nests dotted keys under
-// the top-level — value lands at `localStorage.bram.splitter.<key>`
-// inside the JSON blob at `localStorage['bram']`, not as a flat
-// `localStorage['bram.splitter.<key>']` entry. A flat-key sqlite
-// probe will miss it; check the `bram` top-level instead.
-// Keys: `bram.splitter.<key>` (worklist, sessions, commits, context,
-// issues). The outer-shell `bram.splitter.shell` key is owned by
-// app/main.js and uses native localStorage flat keys.
-
 var worklistVoiceTarget = '';
 var worklistVoiceText = '';
 var worklistVoiceMeta = null;
@@ -561,47 +370,11 @@ function bumpWorklistVoiceSeq() {
   window.__bramIframeTrace('voice-trace', { stage: 'bumpSeq', before: before, after: worklistVoiceSeq });
 }
 
-// Footer perf instrument (instrument-footer-composer-rerender): log each time
-// the footer's agent-status or session-meta source changes, stamped with
-// whether the message composer is focused. A typing-burst window in
-// bram-trace.log then shows how often the shared footer scope churns while the
-// user is actually typing; correlate with heartbeat-batch drift over the same
-// window to quantify the cost the isolate-footer-composer fix removes.
-function __bramTraceFooterChurn(source, composerFocused) {
-  window.__bramIframeTrace('footer-churn', { source: source || '', composerFocused: !!composerFocused });
-}
-
 var bramFocusedFeedbackItemId = '';
 function setFocusedFeedbackItemId(id) {
   bramFocusedFeedbackItemId = id || '';
   window.bramSetActiveFocusedFeedbackItemIdMirror(id || '');
 }
-// Decide the iframe-side state update for the `inflightClaim` DataSource
-// (the wrapper around resources/.inflight-claim.json). Sentinel is the
-// single source of truth for the spinner. Returns an object the caller
-// destructures and assigns; xs scope rules prevent us from writing
-// App-level vars from a function defined here (that's the same lvalue
-// constraint we hit on the active-tool path in 525a718). Kinds:
-//   - 'submit' : sentinel claims an item; caller sets submitting +
-//                submittedItemId + actionProgressKind.
-//   - 'clear'  : sentinel went empty after a submitting state; caller
-//                runs the cleanup block (and emits the iframe-clear trace
-//                with the returned trace payload).
-//   - 'none'   : no transition needed.
-//
-// IMPORTANT non-reset in the 'clear' branch:
-//
-//   - setWorklistVoiceTarget('message-agent') IS called in the
-//     'clear' branch (and also via the reactive listener below).
-//     Belt-and-suspenders: after an action cycle completes, the
-//     feedback panel unmounts along with the ChangeListener that
-//     delivers worklistVoiceText into feedbackBox. If
-//     worklistVoiceTarget stayed 'feedback', the next voice cycle's
-//     transcript would land nowhere (only the message-agent
-//     ChangeListener is always mounted, and it gates on the target
-//     matching). The reactive listener below covers every other
-//     path that unmounts the feedback panel.
-
 // Reset worklistVoiceTarget to 'message-agent' whenever the feedback
 // panel is no longer mounted. Mounted condition:
 //   selected !== null AND feedbackExpanded === true.

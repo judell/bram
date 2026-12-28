@@ -8443,11 +8443,7 @@ window.__bramOverlapPinnedRow = function (focus, key) {
 // issue-266-close-declaration-inline: state helpers for the inline close
 // declaration at the commit gate. The map holds per-item close state only
 // once the user touches a tickbox; untouched items derive default state
-// (everything ticked) from closesIssues. Self-contained replicas of
-// Globals.xs initCloseIssueState/setCloseIssueClose — the xs functions
-// proved NOT reachable as window.* from a click handler
-// ("window.initCloseIssueState is not a function", live Approve failure
-// 2026-08-20), so helpers.js must not lean on xs hoisting. State shape
+// (everything ticked) from closesIssues. State shape
 // must match __bramBuildCloseIssueLines: { <issueNumber>: {close, comment} }.
 function __bramDefaultCloseState(closesIssues) {
   var state = {};

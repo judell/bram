@@ -49643,6 +49643,11 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
             .then(|| call.input.get("content")?.as_str().map(str::to_string))
             .flatten()
     };
+    // It reads Claude's session file: another agent's prompt would get the
+    // command and diff of Claude's last unfinished call.
+    if current_provider(app).is_some_and(|p| p != SessionProvider::Claude) {
+        return none_found("not-claude", 0);
+    }
     let Some(path) = latest_claude_session_path(app).ok().flatten() else {
         return none_found("no-session-path", 0);
     };

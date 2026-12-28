@@ -3,7 +3,8 @@
        of Bram's transcript (app/tools/components/SessionDetail.xmlui, which
        mirrors Transcript.xmlui) minus the find bar. turns.json is the
        session's /__turns projection, sliced to the excursion, which
-       has no Edit, so there is no diff view. One page, one scroll: the List has no firm height, so it hands its scroll to the page
+       has no Edit, so there is no diff view. One page, one scroll: the List
+       has no firm height, so it hands its scroll to the page
        (https://www.xmlui.org/docs/howto/pin-a-toolbar-above-a-bounded-scroll-region). -->
   <DataSource id="turns" url="turns.json" />
   <variable name="events"

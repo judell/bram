@@ -116693,7 +116693,7 @@ fn note_antigravity_state_bodies<R: tauri::Runtime>(app: &AppHandle<R>, bodies: 
         }
         match event {
             Some(AntigravityTurnEvent::Start) => {
-                antigravity_clear_error();
+                agent_clear_api_error_for_new_turn(app, "antigravity", now);
                 ANTIGRAVITY_LAST_TURN_START_MS.store(now, std::sync::atomic::Ordering::SeqCst);
                 antigravity_turn_started(app, now)
             }

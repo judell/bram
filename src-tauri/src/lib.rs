@@ -27781,7 +27781,7 @@ fn switch_agent(
             .map(|title| {
                 // Claude takes a pre-allocated id (#274); Codex's surfaces later.
                 let sid = (provider_key == "claude").then(|| uuid::Uuid::new_v4().to_string());
-                (fresh_partner_title(&title, target_provider), sid)
+                (title.trim().to_string(), sid)
             })
     } else {
         None
@@ -28525,7 +28525,7 @@ fn opencode_session_title_from_db(id: &str) -> Option<String> {
 }
 
 // session-groups: a group's name is the title of the session it started
-// with (another member's once that one has left), without an agent tag, or
+// with (another member's once that one has left), or
 // that session's short id.
 fn session_group_name<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -28546,7 +28546,7 @@ fn group_title<R: tauri::Runtime>(
         .then(|| title_of(&group.origin))
         .flatten()
         .or_else(|| group.members.iter().find_map(title_of))
-        .map(|t| strip_agent_tag(&t).to_string())
+        .map(|t| t.trim().to_string())
 }
 
 // session-groups (Jon, 2026-10-28: "When you join a group session, you adopt
@@ -28676,34 +28676,6 @@ fn claude_launch_name(id: &str) -> Option<String> {
         Err(e) => e.into_inner(),
     };
     guard.get(id).cloned()
-}
-
-// agy-session-rename: members that joined while Bram couldn't name Antigravity
-// sessions take the name once, off the startup thread: reading titles reads
-// each agent's session list.
-fn harmonize_antigravity_members_at_startup<R: tauri::Runtime>(app: AppHandle<R>) {
-    std::thread::spawn(move || {
-        let Some(conn) = worklist_state_open(&app) else {
-            return;
-        };
-        let Ok(snap) = worklist_state::group_snapshot(&conn) else {
-            return;
-        };
-        let label = session_provider_label(SessionProvider::Antigravity);
-        for group in snap.groups() {
-            let members: Vec<_> = group.members.iter().filter(|(p, _)| p == label).collect();
-            if members.is_empty() {
-                continue;
-            }
-            let Some(name) = group_title(&app, &group) else {
-                continue;
-            };
-            for (p, id) in members {
-                take_group_name(&app, p, id, &name, "startup");
-            }
-        }
-        emit_replayable_signal(&app, "sessions-list-changed");
-    });
 }
 
 // provider-session-pair-offer, session-groups: each /__sessions/list row whose
@@ -30056,22 +30028,6 @@ fn fresh_partner_reason(
     }
 }
 
-// session-groups (Jon, 2026-10-28): a group's sessions share one name, so a
-// fresh partner takes the name of the session it goes with, without the
-// "(Codex)"-style tag partners once carried; the agent switcher says which
-// agent. A tag already on the name is dropped.
-fn strip_agent_tag(title: &str) -> &str {
-    let base = title.trim();
-    base.strip_suffix(" (Claude)")
-        .or_else(|| base.strip_suffix(" (Codex)"))
-        .or_else(|| base.strip_suffix(" (OpenCode)"))
-        .unwrap_or(base)
-}
-
-fn fresh_partner_title(from_title: &str, _to: SessionProvider) -> String {
-    strip_agent_tag(from_title).to_string()
-}
-
 // The provider's name as people write it.
 fn session_provider_display(provider: SessionProvider) -> &'static str {
     match provider {
@@ -31044,7 +31000,7 @@ mod pending_session_title_tests {
     use super::{
         agent_launch_command, agent_provider_from_command, agent_resume_command,
         claim_pending_session_title, codex_session_is_visible, fresh_partner_reason,
-        fresh_partner_title, merge_pending_session_entry, new_session_launch_command,
+        merge_pending_session_entry, new_session_launch_command,
         pending_session_title_abandoned_by_resume, pending_session_title_can_claim,
         pending_title_marks_new_session, provider_cli_name, provider_switch_launch,
         session_change_snapshot, session_provider_label, session_row_context,
@@ -31494,18 +31450,6 @@ mod pending_session_title_tests {
         assert_eq!(
             group_name_outcome(Codex, None, g, &ok),
             GroupNameOutcome::Ok
-        );
-    }
-
-    #[test]
-    fn fresh_partner_title_is_the_shared_name_without_an_agent_tag() {
-        assert_eq!(
-            fresh_partner_title("General (Oct 8, 0.7.4)", SessionProvider::Codex),
-            "General (Oct 8, 0.7.4)"
-        );
-        assert_eq!(
-            fresh_partner_title("General (Oct 8, 0.7.4) (Codex)", SessionProvider::Claude),
-            "General (Oct 8, 0.7.4)"
         );
     }
 
@@ -125221,7 +125165,6 @@ pub fn run() {
             // this and the board serve from double-logging one record.
             if state_writable {
                 let _ = stranded_approval_ids(app.handle());
-                harmonize_antigravity_members_at_startup(app.handle().clone());
                 // Remove any stale pty-intent queue from a prior session so
                 // its intents don't replay into the fresh PTY. Refs #86.
                 cleanup_stale_pty_intents(app.handle());

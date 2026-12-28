@@ -7999,9 +7999,12 @@ window.__bramMarkSetupBannerDismissed = function (status) {
 // number begs an explanation, put it into a little-i info modal"). Shares
 // the banner's dismissal stamp: the two never show together. Reads only
 // its arguments.
+// "shared" comes first in the list: these sit in one agent's folder, or none,
+// but more than one agent reads them.
 var __bramSetupRanAgents = [
+  { key: "shared", label: "Shared", test: function (p) { return /\/\.claude\/bram-(conventions\.md|reference\/)/.test(p) || /\/agents\.md$/.test(p); } },
   { key: "claude", label: "Claude", test: function (p) { return p.indexOf("/.claude/") >= 0 || /\/claude\.md$/.test(p); } },
-  { key: "codex", label: "Codex", test: function (p) { return p.indexOf("/.codex/") >= 0 || /\/agents\.md$/.test(p); } },
+  { key: "codex", label: "Codex", test: function (p) { return p.indexOf("/.codex/") >= 0; } },
   { key: "opencode", label: "OpenCode", test: function (p) { return p.indexOf("/.opencode/") >= 0; } },
   { key: "antigravity", label: "Antigravity", test: function (p) { return p.indexOf("/.agents/") >= 0; } },
   { key: "bram", label: "Bram itself", test: function (p) { return p.indexOf("/.bram/") >= 0; } },
@@ -8037,7 +8040,7 @@ window.__bramSetupRanNote = function (status, dismissedAt) {
   var s = status || {};
   var wrote = Array.isArray(s.lastSetup.wrote) ? s.lastSetup.wrote : [];
   var agents = window.__bramSetupRanGroups(wrote)
-    .filter(function (g) { return g.key !== "bram" && g.key !== "other"; })
+    .filter(function (g) { return g.key !== "shared" && g.key !== "bram" && g.key !== "other"; })
     .map(function (g) { return g.label; });
   var list = agents.length > 1
     ? agents.slice(0, -1).join(", ") + " and " + agents[agents.length - 1]
@@ -8054,7 +8057,7 @@ window.__bramSetupRanDetailMarkdown = function (status) {
   var lines = [
     "Setup wrote **" + wrote.length + (wrote.length === 1 ? " file" : " files") + "** when you chose Workflow, in this project unless a full path is shown: " +
     "the working conventions and reference notes each agent reads, each agent's hooks and settings so Bram's Worklist gate applies to it, " +
-    "and Bram's own state folder. Each agent reads only its own; the rest are inert to it. Nothing is committed until you say so.",
+    "and Bram's own state folder. More than one agent reads the shared ones; the rest matter only to the agent they're listed under. Nothing is committed until you say so.",
     "",
   ];
   window.__bramSetupRanGroups(wrote, s.projectRoot).forEach(function (g) {
@@ -8127,7 +8130,7 @@ window.__bramModeInfoBodies = {
   setup: {
     title: "Setup",
     body:
-      "Setup is Bram's one-time installer for a folder. It writes a few files so your coding agent knows how to work with Bram: instructions in `CLAUDE.md` or `AGENTS.md`, a `.claude/` folder holding Bram's conventions and guard hooks, and Bram's own `.bram/` folder.\n\nYou can run it again later from the banner at the top of this pane; it only refreshes what it wrote."
+      "Setup is Bram's one-time installer for a folder. It writes a few files so your coding agents know how to work with Bram:\n\n- instructions in `CLAUDE.md` and `AGENTS.md`\n- a `.claude/` folder holding Bram's conventions and Claude's hooks\n- the same for OpenCode in `.opencode/` and for Antigravity in `.agents/`, where they're installed\n- Bram's own `.bram/` folder\n- outside this folder, Bram's hooks and instructions in `~/.codex/config.toml`, where Codex is installed\n\nYou can run it again later from the banner at the top of this pane; it only refreshes what it wrote."
   },
   conventions: {
     title: "Conventions",

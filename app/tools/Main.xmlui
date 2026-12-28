@@ -920,11 +920,8 @@
     <Text fontSize="$fontSize-sm">
       It will manage
       <Text inline="true" fontWeight="$fontWeight-bold" value="{enhanceStatus.value.projectRoot}" />.
-      Setup writes <Text inline="true" fontFamily="$fontFamily-monospace" value=".bram.json" />,
-      <Text inline="true" fontFamily="$fontFamily-monospace" value="AGENTS.md" />,
-      <Text inline="true" fontFamily="$fontFamily-monospace" value=".bram/" /> (worklist, port
-      sidecar, traces) and <Text inline="true" fontFamily="$fontFamily-monospace" value=".claude/" />
-      (conventions, hooks, skills, settings).
+      Setup adds instructions and hooks for the agents you use, and Bram's own folder.
+      The ⓘ in the Setup banner below says which files.
     </Text>
     <Text
       when="{enhanceStatus.value.gitToplevel}"

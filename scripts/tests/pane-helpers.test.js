@@ -430,6 +430,15 @@ test("what Setup wrote is shown from the project's root, the home config in full
   same(shown("C:\\code\\app", ["C:\\code\\app\\.claude\\settings.json"]), [".claude/settings.json"]);
 });
 
+test("files more than one agent reads aren't listed as one agent's", () => {
+  const w = loadHelpers();
+  const groups = w.__bramSetupRanGroups([
+    "/p/.claude/bram-conventions.md", "/p/.claude/bram-reference/orientation.md", "/p/AGENTS.md",
+    "/p/.claude/settings.json", "/p/CLAUDE.md", "/h/.codex/config.toml",
+  ], "/p");
+  same(groups.map((g) => [g.label, g.files.length]), [["Shared", 3], ["Claude", 2], ["Codex", 1]]);
+});
+
 test("Show my app is used up only when the setting is saved", async () => {
   const click = async (ok) => {
     const marks = [];

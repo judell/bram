@@ -13844,7 +13844,7 @@ fn codex_task_complete_error(content: &str) -> Option<(String, i64)> {
                 let at_ms = entry
                     .get("timestamp")
                     .and_then(|v| v.as_str())
-                    .and_then(parse_iso_to_ms)
+                    .and_then(parse_iso_to_epoch_ms)
                     .or_else(|| {
                         payload
                             .get("completed_at")
@@ -13872,7 +13872,10 @@ mod codex_task_error_tests {
     fn a_failed_task_complete_yields_its_message_and_time() {
         let (msg, at) = codex_task_complete_error(FAILED).unwrap();
         assert!(msg.starts_with("unexpected status 401 Unauthorized"));
-        assert_eq!(at, parse_iso_to_ms("2026-11-30T19:03:35.500Z").unwrap());
+        assert_eq!(
+            at,
+            parse_iso_to_epoch_ms("2026-11-30T19:03:35.500Z").unwrap()
+        );
     }
 
     #[test]
@@ -13963,7 +13966,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
                         user_ts_ms = rec
                             .get("timestamp")
                             .and_then(|v| v.as_str())
-                            .and_then(parse_iso_to_ms);
+                            .and_then(parse_iso_to_epoch_ms);
                         boundary_is_notification = true;
                         break;
                     }
@@ -13981,7 +13984,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
                         compact_summary_ts = rec
                             .get("timestamp")
                             .and_then(|v| v.as_str())
-                            .and_then(parse_iso_to_ms);
+                            .and_then(parse_iso_to_epoch_ms);
                     }
                     continue;
                 }
@@ -13999,7 +14002,7 @@ fn compute_claude_turn_stats(tail: &[u8]) -> Option<ClaudeTurnStats> {
                 let ts = rec
                     .get("timestamp")
                     .and_then(|v| v.as_str())
-                    .and_then(parse_iso_to_ms);
+                    .and_then(parse_iso_to_epoch_ms);
                 user_ts_ms = ts;
                 break;
             }
@@ -14063,75 +14066,6 @@ fn claude_jsonl_turn_ended_before(lines: &[&str], idx: usize) -> bool {
         }
     }
     false
-}
-
-// Minimal ISO-8601 to unix-ms parser for Claude session timestamps
-// (e.g. "2026-06-02T22:53:42.123Z"). Returns None on parse failure.
-// Hand-rolled rather than pulled from chrono so we don't add a dep
-// for one parse call.
-fn parse_iso_to_ms(iso: &str) -> Option<i64> {
-    let b = iso.as_bytes();
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || b[10] != b'T'
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let year: i64 = iso.get(0..4)?.parse().ok()?;
-    let month: u32 = iso.get(5..7)?.parse().ok()?;
-    let day: u32 = iso.get(8..10)?.parse().ok()?;
-    let hour: u32 = iso.get(11..13)?.parse().ok()?;
-    let min: u32 = iso.get(14..16)?.parse().ok()?;
-    let sec: u32 = iso.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
-        return None;
-    }
-    let mut ms_frac: i64 = 0;
-    if iso.len() > 19 && b[19] == b'.' {
-        let frac_end = iso[20..]
-            .find(|c: char| !c.is_ascii_digit())
-            .map(|i| 20 + i)
-            .unwrap_or(iso.len());
-        let frac_str = &iso[20..frac_end];
-        if !frac_str.is_empty() {
-            let take = frac_str.len().min(3);
-            ms_frac = frac_str[..take].parse().unwrap_or(0);
-            for _ in take..3 {
-                ms_frac *= 10;
-            }
-        }
-    }
-    fn is_leap(y: i64) -> bool {
-        (y % 4 == 0 && y % 100 != 0) || (y % 400 == 0)
-    }
-    let mut days: i64 = 0;
-    let start_year = if year >= 1970 { 1970 } else { return None };
-    for y in start_year..year {
-        days += if is_leap(y) { 366 } else { 365 };
-    }
-    let days_in_month: [i64; 12] = [
-        31,
-        if is_leap(year) { 29 } else { 28 },
-        31,
-        30,
-        31,
-        30,
-        31,
-        31,
-        30,
-        31,
-        30,
-        31,
-    ];
-    for m in 1..month as usize {
-        days += days_in_month[m - 1];
-    }
-    days += day as i64 - 1;
-    let total_sec = days * 86400 + (hour as i64) * 3600 + (min as i64) * 60 + sec as i64;
-    Some(total_sec * 1000 + ms_frac)
 }
 
 // Update the agent-status cache from a fresh PTY chunk. Gated on the
@@ -17915,7 +17849,7 @@ fn claude_jsonl_last_genuine_user_ts_ms(content: &str) -> Option<i64> {
         return entry
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(parse_iso_to_ms);
+            .and_then(parse_iso_to_epoch_ms);
     }
     None
 }
@@ -18107,7 +18041,7 @@ mod single_esc_soft_end_tests {
             r#""message":{"content":"approved: {}"}"#,
         );
         let content = format!("{end}\n{user}\n");
-        let escape = parse_iso_to_ms("2026-11-26T01:59:08.866Z").unwrap();
+        let escape = parse_iso_to_epoch_ms("2026-11-26T01:59:08.866Z").unwrap();
         let decision = claude_jsonl_completion_decision(&content).detected;
         assert!(decision, "prior end_turn is what the old scan vetoed on");
         let last_a = claude_jsonl_last_assistant_ts_ms(&content);
@@ -37633,7 +37567,7 @@ fn canonical_path_string(path: &Path) -> String {
 // put back. `~/.codex/session_index.jsonl` is append-only and read last-wins,
 // so when Codex renames a thread after Bram named it, Bram's name is simply
 // gone from every surface. Observed 2026-10-04: `thread_name:"test"` at
-// 20:57:57Z (whole seconds — Bram, whose rfc3339_now uses as_secs()), then
+// 20:57:57Z (whole seconds — Bram, which writes format_iso_utc), then
 // `thread_name:"Send first message"` at 20:57:59.7249145Z (Codex).
 //
 // Reconcile after the fact rather than trying to write last, which is a race
@@ -39723,7 +39657,6 @@ fn antigravity_message_from_conversation(text: &str) -> Option<&str> {
 }
 
 fn antigravity_timestamp_ms(value: &str) -> i64 {
-    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
     let normalized = if value.as_bytes().get(10) == Some(&b' ') {
         let mut value = value.to_string();
         value.replace_range(10..11, "T");
@@ -39731,9 +39664,7 @@ fn antigravity_timestamp_ms(value: &str) -> i64 {
     } else {
         value.to_string()
     };
-    OffsetDateTime::parse(&normalized, &Rfc3339)
-        .map(|timestamp| (timestamp.unix_timestamp_nanos() / 1_000_000) as i64)
-        .unwrap_or(0)
+    parse_iso_to_epoch_ms(&normalized).unwrap_or(0)
 }
 
 fn antigravity_summary_rows_for_id<R: tauri::Runtime>(
@@ -49363,39 +49294,6 @@ mod session_delete_refusal_tests {
     }
 }
 
-// Format `SystemTime::now()` as an RFC3339 string in UTC (seconds precision,
-// no subseconds). Used for the `updated_at` field codex writes into
-// session_index.jsonl entries. Bram has no date-formatting crate
-// dependency; this inline implementation uses Howard Hinnant's gregorian
-// algorithm to avoid adding one. Codex does not parse `updated_at` back
-// (only `id` + `thread_name` are read), but writing a real RFC3339 keeps the
-// file compatible with codex's own writers.
-fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
-    let days = secs.div_euclid(86400);
-    let secs_in_day = secs.rem_euclid(86400);
-    let hour = (secs_in_day / 3600) as u32;
-    let minute = ((secs_in_day / 60) % 60) as u32;
-    let second = (secs_in_day % 60) as u32;
-    let z = days + 719468;
-    let era = z.div_euclid(146097);
-    let doe = z.rem_euclid(146097);
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let day = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let month = if mp < 10 { mp + 3 } else { mp - 9 } as i64;
-    let year = if month <= 2 { y + 1 } else { y };
-    format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
-        year, month as u32, day, hour, minute, second
-    )
-}
-
 // Write a Codex title by UUID. The caller is responsible for establishing that
 // the id belongs to this project; keeping the append separate from visible
 // session discovery lets Bram name an explicitly created bootstrap rollout.
@@ -49423,7 +49321,7 @@ fn append_codex_title_record(id: &str, title: &str, reassert: bool) -> Result<()
     let record = serde_json::json!({
         "id": id,
         "thread_name": trimmed,
-        "updated_at": rfc3339_now(),
+        "updated_at": format_iso_utc(unix_now_ms()),
         "by": "bram",
         "reassert": reassert,
     });
@@ -79269,7 +79167,7 @@ fn claude_jsonl_completion_decision_at(content: &str) -> (JsonlCompletionDecisio
         let deciding_ts_ms = entry
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(parse_iso_to_ms);
+            .and_then(parse_iso_to_epoch_ms);
         // issue #259: an interrupted turn's last assistant record is
         // permanently non-final -- no `stop_reason: end_turn` is ever coming --
         // so the veto below never lifts and the status pins at "working" until
@@ -79482,7 +79380,7 @@ fn claude_jsonl_last_assistant_ts_ms(content: &str) -> Option<i64> {
         return entry
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(parse_iso_to_ms);
+            .and_then(parse_iso_to_epoch_ms);
     }
     None
 }
@@ -79609,7 +79507,7 @@ mod claude_api_error_tests {
         );
         assert_eq!(
             turn,
-            super::parse_iso_to_ms("2026-11-19T06:14:00.000Z").unwrap()
+            super::parse_iso_to_epoch_ms("2026-11-19T06:14:00.000Z").unwrap()
         );
         // A later ordinary end replaces it.
         let done = r#"{"type":"assistant","timestamp":"2026-11-19T06:20:00.000Z","message":{"stop_reason":"end_turn","content":[{"type":"text","text":"ok"}]}}"#;
@@ -79770,7 +79668,7 @@ mod claude_stale_end_tests {
     }
 
     fn ms(iso: &str) -> Option<i64> {
-        super::parse_iso_to_ms(iso)
+        super::parse_iso_to_epoch_ms(iso)
     }
 
     #[test]
@@ -80135,7 +80033,7 @@ mod notification_turn_boundary_tests {
     }
 
     fn ms_of(iso: &str) -> i64 {
-        super::parse_iso_to_ms(iso).expect("timestamp")
+        super::parse_iso_to_epoch_ms(iso).expect("timestamp")
     }
 
     fn idle_compaction() -> String {
@@ -80488,7 +80386,7 @@ fn codex_latest_user_message(content: &str) -> Option<(Option<i64>, String)> {
         let ts = entry
             .get("timestamp")
             .and_then(|v| v.as_str())
-            .and_then(parse_iso_to_ms);
+            .and_then(parse_iso_to_epoch_ms);
         return Some((ts, text));
     }
     None
@@ -89507,11 +89405,7 @@ fn unix_now_ms() -> i64 {
 // avoid pulling in chrono just for one timestamp formatter.
 fn civil_from_days(z: i64) -> (i64, u32, u32) {
     let z = z + 719468;
-    let era = if z >= 0 {
-        z / 146097
-    } else {
-        (z - 146096) / 146097
-    };
+    let era = z.div_euclid(146097);
     let doe = (z - era * 146097) as u64;
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
     let y = yoe as i64 + era * 400;
@@ -89537,17 +89431,11 @@ fn format_iso_utc(ms: i64) -> String {
 // Millisecond-precision variant for bram-trace lines, where sub-second
 // alignment with inspector trace `ts` fields matters.
 fn format_iso_utc_ms(ms: i64) -> String {
-    let secs = ms / 1000;
-    let sub = ms.rem_euclid(1000);
-    let days = secs.div_euclid(86400);
-    let secs_of_day = secs.rem_euclid(86400);
-    let h = secs_of_day / 3600;
-    let m = secs_of_day % 3600 / 60;
-    let s = secs_of_day % 60;
-    let (y, mo, d) = civil_from_days(days);
+    let whole = format_iso_utc(ms);
     format!(
-        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}.{:03}Z",
-        y, mo, d, h, m, s, sub
+        "{}.{:03}Z",
+        whole.trim_end_matches('Z'),
+        ms.rem_euclid(1000)
     )
 }
 

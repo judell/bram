@@ -573,7 +573,7 @@ fn switch_targets_break_ties_by_the_fixed_order() {
 const FABLE_REFUSAL: &str = r#"{"type":"assistant","timestamp":"2026-12-11T09:18:08.233Z","message":{"model":"<synthetic>","role":"assistant","stop_reason":"stop_sequence","content":[{"type":"text","text":"You've hit your Fable limit · resets Dec 13 at 5am (America/Los_Angeles)"}]},"apiError":"usage_limit_reached","apiErrorParams":{"rate_limit_info":{"status":"rejected","resetsAt":1797166800,"rateLimitType":"seven_day_overage_included"},"plan_limit_line":"You've hit your Fable limit · resets Dec 13 at 5am (America/Los_Angeles)"},"quotaLimits":{"status":"rejected","resetsAt":1797166800},"error":"rate_limit","isApiErrorMessage":true}"#;
 
 fn ms(iso: &str) -> i64 {
-    parse_iso_ms(iso).unwrap()
+    crate::parse_iso_to_epoch_ms(iso).unwrap()
 }
 
 #[test]

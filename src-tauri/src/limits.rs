@@ -461,7 +461,7 @@ fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
 fn codex_reading(v: &serde_json::Value, timestamp: Option<&str>) -> ProviderLimits {
     let mut out = ProviderLimits {
         provider: "codex".into(),
-        as_of_ms: timestamp.and_then(parse_iso_ms),
+        as_of_ms: timestamp.and_then(crate::parse_iso_to_epoch_ms),
         ..Default::default()
     };
     for slot in ["primary", "secondary"] {
@@ -633,18 +633,12 @@ fn codex_model_caps_from_text(text: &str, now: i64) -> Vec<ModelCap> {
             seen_at_ms: v
                 .get("timestamp")
                 .and_then(|x| x.as_str())
-                .and_then(parse_iso_ms)
+                .and_then(crate::parse_iso_to_epoch_ms)
                 .unwrap_or(now),
             switch_to: None,
         });
     }
     caps
-}
-
-fn parse_iso_ms(s: &str) -> Option<i64> {
-    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .map(|t| (t.unix_timestamp_nanos() / 1_000_000) as i64)
 }
 
 // ---- Claude -----------------------------------------------------------------
@@ -851,7 +845,7 @@ fn antigravity_windows(v: &serde_json::Value) -> Vec<LimitWindow> {
             let reset = b
                 .get("reset_time")
                 .and_then(|x| x.as_str())
-                .and_then(parse_iso_ms);
+                .and_then(crate::parse_iso_to_epoch_ms);
             // A pool at 0% whose reset is the epoch is one the account
             // doesn't have (a free account's "Claude and GPT models").
             if remaining >= 1.0 && reset.is_some_and(|r| r <= 0) {
@@ -1841,7 +1835,7 @@ pub fn claude_model_cap(entry: &serde_json::Value, now: i64) -> Option<ModelCap>
     let seen_at_ms = entry
         .get("timestamp")
         .and_then(|x| x.as_str())
-        .and_then(parse_iso_ms)
+        .and_then(crate::parse_iso_to_epoch_ms)
         .unwrap_or(now);
     let structured = entry
         .pointer("/apiErrorParams/rate_limit_info/resetsAt")

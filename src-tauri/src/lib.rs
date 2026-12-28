@@ -122765,6 +122765,43 @@ fn maybe_inject_preview_shim<R: tauri::Runtime>(
     }
 }
 
+// Is `path` in a folder of the project whose changes are noise? Only names
+// below the root count: a project kept under ~/build or ~/target is not noise.
+fn watcher_in_ignored_dir(
+    root: &Path,
+    path: &Path,
+    state_dir: &str,
+    gitignored: &[String],
+) -> bool {
+    let Ok(rel) = path.strip_prefix(root) else {
+        return false;
+    };
+    rel.components().any(|c| {
+        let name = c.as_os_str();
+        [".git", "target", "node_modules", state_dir]
+            .iter()
+            .any(|dir| name == *dir)
+            || gitignored.iter().any(|dir| name == dir.as_str())
+    })
+}
+
+#[test]
+fn only_folders_below_the_root_are_ignored() {
+    let ignored = |rel: &str| {
+        let root = Path::new("/home/me/build/target/app");
+        watcher_in_ignored_dir(root, &root.join(rel), ".bram", &["build".to_string()])
+    };
+    assert!(!ignored("src/main.js"));
+    for noise in [
+        "build/out.js",
+        "a/node_modules/b.js",
+        ".git/HEAD",
+        ".bram/x",
+    ] {
+        assert!(ignored(noise), "{noise}");
+    }
+}
+
 // watcher-skips-database-files: a runtime database file is nothing the
 // app pane should reload for (the app wrote it; the app already knows), and
 // SQLite's journal, WAL and shm siblings appear and vanish on every
@@ -124203,12 +124240,7 @@ pub fn run() {
                     }
                     let state_dir_name = bram_state_dir_name(&proj_root_path);
                     let in_ignored_dir = |p: &std::path::Path| {
-                        let igs = [".git", "target", "node_modules", state_dir_name];
-                        p.components().any(|c| {
-                            let name = c.as_os_str();
-                            igs.iter().any(|ig| name == *ig)
-                                || gitignore.dirs.iter().any(|g| name == g.as_str())
-                        })
+                        watcher_in_ignored_dir(&proj_root_path, p, state_dir_name, &gitignore.dirs)
                     };
                     // watcher-skips-database-files: why a project path is
                     // noise, or None when it is the project's own change.

@@ -449,7 +449,7 @@ fn codex_rollout_preserves_text_and_record_identity() {
     assert_eq!(s.session, "codex:abc");
     assert_eq!(
         s.blocks.iter().map(|b| b.text.as_str()).collect::<Vec<_>>(),
-        ["base", "  rules\n", "{}", "done"]
+        ["base", "  rules\n", "echo\n{}", "done"]
     );
     let key = s.blocks[1].record_key.clone();
     let after = format!(
@@ -1537,8 +1537,8 @@ fn opencode_rows_become_the_instructions_then_the_conversation() {
     assert_eq!(s.blocks[3].on_disk.as_deref(), Some("/p/AGENTS.md"));
     assert_eq!(s.blocks[3].text, "# Rules\nBe brief.");
     assert_eq!(s.blocks[2].text, "Mon Nov 23 2026");
-    // OpenCode's own tool input is the text; the label is the Transcript's.
-    assert_eq!(s.blocks[9].text, r#"{"path":"/p/notes.md"}"#);
+    // OpenCode's own tool name and input are the text; the label is the Transcript's.
+    assert_eq!(s.blocks[9].text, "read\n{\"path\":\"/p/notes.md\"}");
     assert_eq!(s.blocks[9].label, "Read: /p/notes.md");
     assert_eq!(s.blocks[10].label, "Read result");
     assert_eq!(s.blocks[10].text, "1: hello");
@@ -1679,7 +1679,7 @@ fn antigravity_steps_become_blocks_with_results_paired_to_their_calls() {
     assert_eq!(s.blocks[0].label, "Read the digest");
     assert_eq!(s.blocks[0].turn, 1);
     assert_eq!(s.blocks[3].label, "Read: /p/a.md");
-    assert_eq!(s.blocks[3].text, r#"{"Path":"/p/a.md"}"#);
+    assert_eq!(s.blocks[3].text, "read_file\n{\"Path\":\"/p/a.md\"}");
     assert_eq!(s.blocks[5].label, "Read result");
     assert_eq!(s.blocks[6].label, "Bash result");
     assert!(s.blocks[6].is_error && !s.blocks[5].is_error);

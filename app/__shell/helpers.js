@@ -25107,12 +25107,13 @@ window.__bramStackMdToolCall = function (text) {
   var name = text.slice(0, nl).trim();
   var input = window.__bramStackMdParse(text.slice(nl + 1));
   if (!name || !input || Array.isArray(input)) return "";
-  var fileLang = window.__bramLangFromHint(input.file_path || input.path || "");
+  // The second and later spellings are Codex's, OpenCode's and Antigravity's.
+  var fileLang = window.__bramLangFromHint(input.file_path || input.path || input.filePath || input.Path || "");
   var rest = {}, restCount = 0, long = [];
   Object.keys(input).forEach(function (k) {
     var v = input[k];
     if (typeof v === "string" && (v.indexOf("\n") >= 0 || v.length > 120)) {
-      var lang = k === "command" ? "bash" : (/^(content|new_string|old_string|file_text)$/.test(k) ? fileLang : "");
+      var lang = /^(command|cmd|CommandLine)$/.test(k) ? "bash" : (/^(content|new_string|old_string|file_text|newString|oldString|Content|Target|Replacement)$/.test(k) ? fileLang : "");
       long.push("**" + window.__bramStackMdCode(k) + "**\n\n" + window.__bramFenceMarkdown(v, lang));
     } else {
       rest[k] = v;

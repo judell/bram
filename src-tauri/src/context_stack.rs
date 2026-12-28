@@ -367,12 +367,13 @@ fn codex_item(
                 .or_else(|| item["input"].as_str())
             {
                 let name = item["name"].as_str().unwrap_or("Tool call");
-                emit(
-                    BlockKind::ToolCall,
-                    &codex_call_label(name, input),
-                    input,
-                    0,
-                );
+                let label = codex_call_label(name, input);
+                // A script or a patch isn't JSON, and shows as it is.
+                let text = match serde_json::from_str::<Value>(input) {
+                    Ok(Value::Object(_)) => format!("{name}\n{input}"),
+                    _ => input.to_string(),
+                };
+                emit(BlockKind::ToolCall, &label, &text, 0);
             }
         }
         Some("function_call_output" | "custom_tool_call_output") => {
@@ -636,6 +637,12 @@ fn size_unrequested(stack: &mut Stack, contexts: &[u64]) {
     stack.unaccounted_tokens = latest as i64 - stack.accounted_tokens as i64;
 }
 
+/// A tool call's text: its name, then the arguments as the provider recorded
+/// them. The pane's `__bramStackMdToolCall` reads this shape.
+fn tool_call_text(name: &str, args: &Value) -> String {
+    format!("{name}\n{}", compact_json(args))
+}
+
 fn compact_json(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -889,11 +896,16 @@ fn opencode_stack(text: &str, session_id: &str, root: Option<&Path>) -> Stack {
                             let name = p["name"].as_str().unwrap_or("tool");
                             let state = &p["state"];
                             let input = &state["input"];
-                            // The label in the Transcript's tool names; the
-                            // text is what OpenCode sent.
+                            // The label is in the Transcript's tool names, the
+                            // text in OpenCode's.
                             let (shown, shown_input) = crate::opencode_tool_as_claude(name, input);
                             let label = tool_call_label(&shown, &shown_input);
-                            add(&mut stack, BlockKind::ToolCall, label, compact_json(input));
+                            add(
+                                &mut stack,
+                                BlockKind::ToolCall,
+                                label,
+                                tool_call_text(name, input),
+                            );
                             let errored = state["status"].as_str() == Some("error");
                             let (output, images) = if errored {
                                 let message = state.pointer("/error/message");
@@ -1147,7 +1159,12 @@ fn antigravity_stack(text: &str, session_id: &str) -> Stack {
                     let (shown, shown_input) =
                         crate::antigravity_translate_tool_call(name, &parsed);
                     let label = tool_call_label(&shown, &shown_input);
-                    add(&mut stack, BlockKind::ToolCall, label, compact_json(args));
+                    add(
+                        &mut stack,
+                        BlockKind::ToolCall,
+                        label,
+                        tool_call_text(name, args),
+                    );
                     pending.push_back(shown);
                 }
             }

@@ -62,6 +62,15 @@ test("a written file's content is highlighted by its path", () => {
   assert.match(out, /```rust\nfn main\(\) \{\n\}\n\n```/);
 });
 
+test("the other providers' spellings read the same", () => {
+  for (const [name, key] of [["shell", "cmd"], ["run_command", "CommandLine"], ["bash", "command"]]) {
+    assert.match(md({ kind: "tool-call" }, name + "\n" + JSON.stringify({ [key]: "ls\necho 1" })), /```bash\nls\necho 1\n```/);
+  }
+  for (const input of [{ filePath: "/x/a.rs", content: "a\nb" }, { Path: "/x/a.rs", Content: "a\nb" }]) {
+    assert.match(md({ kind: "tool-call" }, "write\n" + JSON.stringify(input)), /```rust\na\nb\n```/);
+  }
+});
+
 test("Markdown prose renders as Markdown; plain prose stays exact", () => {
   const prose = "# Harness\n\n - one\n - two\n";
   assert.equal(md({ kind: "harness" }, prose), prose);

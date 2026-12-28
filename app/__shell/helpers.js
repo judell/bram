@@ -11955,6 +11955,7 @@ window.__bramVoiceShowLive = function (box, partial, target) {
   // "we don't scroll to the bottom … my words are not visible"), unless you
   // scrolled up to read. Following is tracked from the element's own scroll
   // events, and the scroll is applied after XMLUI has rendered the new value
+  // (and an autoSize box has grown).
   // focus() may land after the first partial; pick the textarea up later.
   if (!rec.el && document.activeElement && document.activeElement.tagName === "TEXTAREA") {
     __bramVoiceTrackScroll(rec, document.activeElement);
@@ -15686,28 +15687,11 @@ window.__bramLangFromHint = function (hint) {
 // block so <Markdown overflowMode="scroll"> renders monospace with preserved
 // structure and horizontal scroll. Pure, no side effects.
 // execute-sql-long-string-cells: resolve the working text for the
-// execute_sql formatters. Unwraps (a) the MCP content-block array
-// (`[{"type":"text","text":"…"}]` — older-host transcripts and hot loads
-// reach the client un-normalized, and parsing the wrapper as rows
-// rendered a nonsense |type|text| table) and (b) the `{"result":"…"}`
-// envelope. Returns the innermost prose+rows text.
+// execute_sql formatters. Unwraps the `{"result":"…"}` envelope. Returns the
+// innermost prose+rows text.
 window.__bramExecuteSqlInnerText = function (text) {
   var inner = String(text == null ? "" : text);
   var t = inner.trim();
-  if (t.charAt(0) === "[") {
-    try {
-      var blocks = JSON.parse(t);
-      if (
-        Array.isArray(blocks) && blocks.length > 0 &&
-        blocks.every(function (b) {
-          return b && b.type === "text" && typeof b.text === "string";
-        })
-      ) {
-        inner = blocks.map(function (b) { return b.text; }).join("\n");
-        t = inner.trim();
-      }
-    } catch (e) {}
-  }
   if (t.charAt(0) === "{") {
     try {
       var obj = JSON.parse(t);
@@ -18512,11 +18496,6 @@ window.__bramSendLedgerGoOn = function (payload) {
   if (words) window.__bramClearComposer();
   return window.__bramDismissSendNotice(window.__bramSendLedgerNoticeKey(payload));
 };
-// Kept for Main.xmlui, which still calls it: no notice links to Status now.
-window.__bramSendLedgerNoticeStatusTail = function () {
-  return "";
-};
-
 // Apply a host `send-restore` event: the restored text goes into the
 // composer box and the persisted draft, so the restore survives remounts.
 // Aborted restores (p.aborted === true) skip when the composer already holds
@@ -19229,23 +19208,12 @@ window.__bramLogFocusAfterExpand = function (focusId) {
   if (Date.now() < (window.__bramLogFocusGraceUntil || 0)) return focusId;
   return null;
 };
-// A sentence click toggles its entry. The current plain handler passes no
-// event, so embedded links navigate and also toggle. Event-aware callers
-// skip in-row links/buttons and stop the ancestor walk at the row marker.
-window.__bramLogRowToggle = function (e, expanded, id) {
-  var t = e && e.target;
-  while (t && t.tagName) {
-    var tid = (t.getAttribute && t.getAttribute("data-automation-id")) || "";
-    if (tid === "log-row") break;
-    if (t.tagName === "A" || t.tagName === "BUTTON") {
-      window.__bramIframeTrace("log-row-toggle", { op: "link", id: String(id), tag: t.tagName });
-      return expanded;
-    }
-    t = t.parentElement;
-  }
+// A sentence click toggles its entry. The handler passes no event, so
+// embedded links navigate and also toggle.
+window.__bramLogRowToggle = function (expanded, id) {
   var next = window.__bramToggleInArray(expanded, id);
   window.__bramIframeTrace("log-row-toggle", {
-    op: "toggle", id: String(id), open: next.indexOf(id) >= 0, reachedRow: !!(t && t.tagName),
+    op: "toggle", id: String(id), open: next.indexOf(id) >= 0,
   });
   return next;
 };
@@ -20034,26 +20002,6 @@ function __bramQueueScheduleSave(entries, removed) {
 //
 // Returns the section for one path, or null when there is nothing to open --
 // which is also how the row decides whether to offer a chevron at all.
-// The files column sizes to its LONGEST path, computed from the data rather
-// than measured from the DOM. Sibling HStacks in an Items loop cannot share a
-// content-derived width the way Table Columns can -- XMLUI has no grid-track
-// layout and no cross-row sizing outside Table (searched 2026-09-01; the how-to
-// corpus returns nothing for "longest"/"widest", and content auto-sizing is
-// documented only for Column inside Table). Since the column is monospace,
-// character count IS the width, so `ch` is exact and no measurement is needed.
-// Clamped so one pathological path cannot squeeze the other two columns out.
-window.__bramFilesColumnCh = function (rows) {
-  var longest = 0;
-  var list = rows || [];
-  for (var i = 0; i < list.length; i++) {
-    var p = (list[i] && list[i].path) || "";
-    if (p.length > longest) longest = p.length;
-  }
-  if (!longest) return 24;
-  var withChevron = longest + 3; // "▸ " prefix plus a trailing breath
-  return Math.max(24, Math.min(72, withChevron));
-};
-
 window.__bramDiffForPath = function (item, path) {
   var rows = (item && item.diffByFile) || [];
   for (var i = 0; i < rows.length; i++) {
@@ -22694,14 +22642,6 @@ window.__bramSessionContextKey = function (s) {
 window.__bramSessionContextTitle = function (s) {
   return (s && s.title) || "";
 };
-window.__bramSessionContextLine = function (ctx) {
-  if (!ctx || typeof ctx.tokens !== "number" || !isFinite(ctx.tokens)) return "";
-  var out = "· context " + window.__bramTokenK(ctx.tokens);
-  if (typeof ctx.floor === "number" && isFinite(ctx.floor)) out += " · floor " + window.__bramTokenK(ctx.floor);
-  var c = ctx.compactions;
-  if (typeof c === "number" && c > 0) out += " · " + c + (c === 1 ? " compaction" : " compactions");
-  return out;
-};
 // The line's three parts, so each figure can carry its own little-i
 // (Jon, 2026-11-23: "a little-i modal for both context and floor").
 window.__bramSessionContextTokensLabel = function (ctx) {
@@ -22789,10 +22729,9 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
   return where + tail + " Switching to a new session will save you about **" + K(gap) + " tokens" + dollars + "** on every call" + cold + ".";
 };
 // accounting-actionable-units: the saving in the units a person works in.
-// Pure: reads only its arguments. ctx is { tokens, floor, model, pace };
-// byModel is constrained.byModel from the full report or null (footer).
+// Pure: reads only its arguments. ctx is { tokens, floor, model, pace }.
 // Every row carries the ratio to a fresh call; dollars are list prices.
-window.__bramContextSavingRows = function (ctx, rates, byModel) {
+window.__bramContextSavingRows = function (ctx, rates) {
   if (!ctx || typeof ctx.tokens !== "number" || typeof ctx.floor !== "number" || ctx.floor <= 0 || ctx.tokens <= ctx.floor) return [];
   var row = window.__bramModelRatesRow(rates, ctx.model);
   if (!row) return [];
@@ -22810,17 +22749,6 @@ window.__bramContextSavingRows = function (ctx, rates, byModel) {
   var pace = ctx.pace;
   if (pace && pace.callsPerTurn > 0) out.push(mk("one turn at this session's pace", pace.callsPerTurn));
   if (pace && pace.callsPerActiveHour > 0) out.push(mk("one active hour at this session's pace", pace.callsPerActiveHour));
-  var mrow = null;
-  var arr = Array.isArray(byModel) ? byModel : [];
-  var id = (rates && rates.aliases && rates.aliases[ctx.model]) || ctx.model;
-  for (var i = 0; i < arr.length; i++) {
-    if (arr[i] && (arr[i].model === ctx.model || arr[i].model === id)) { mrow = arr[i]; break; }
-  }
-  var ic = mrow && mrow.itemCalls;
-  if (ic && ic.items > 0) {
-    if (ic.p50 > 0) out.push(mk("a median item on this machine", ic.p50));
-    if (ic.p90 > 0) out.push(mk("a p90 item on this machine", ic.p90));
-  }
   if (typeof row.cacheWrite5m === "number" && row.cacheWrite5m > 0) {
     var cost = (ctx.floor / 1e6) * row.cacheWrite5m;
     var perCall = (per / 1e6) * row.cacheRead;
@@ -22833,8 +22761,8 @@ window.__bramContextSavingRows = function (ctx, rates, byModel) {
   }
   return out;
 };
-window.__bramContextSavingMarkdown = function (ctx, rates, byModel) {
-  var rows = window.__bramContextSavingRows(ctx, rates, byModel);
+window.__bramContextSavingMarkdown = function (ctx, rates) {
+  var rows = window.__bramContextSavingRows(ctx, rates);
   if (!rows.length) return "";
   var K = function (n) { return n >= 1e6 ? window.__bramTokenM(n) : window.__bramTokenK(n); };
   var calls = function (n) { return n >= 10 ? String(Math.round(n)) : String(Math.round(n * 10) / 10); };
@@ -22896,7 +22824,7 @@ window.__bramSessionContextInfoBody = function (key, ctx, rates, points) {
   }
   var table = window.__bramCompactionModelTable(ctx, points);
   if (table) out += "\n\n" + table;
-  var saving = window.__bramContextSavingMarkdown(ctx, rates, null);
+  var saving = window.__bramContextSavingMarkdown(ctx, rates);
   if (saving) out += "\n\n**What a new session saves**, at list prices for `" + ctx.model + "`:\n\n" + saving;
   out += "\n\nThe KB figure beside the session name is the transcript file on disk. It only grows, so it says how much there is to find and search, not what a call costs.";
   return out;

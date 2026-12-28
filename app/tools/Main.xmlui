@@ -469,14 +469,6 @@
         </Text>
       </VStack>
 
-      <VStack
-        when="{rpInfo.value &amp;&amp; !rpInfo.value.spawned &amp;&amp; rpInfo.value.url === rpInfo.value.default_right_pane}"
-        gap="$space-1"
-        marginTop="$space-2">
-        <Text fontSize="$fontSize-sm" color="$textColor-secondary">
-          No `.bram.json` declared — using the internal loopback default. Legacy `.xmlui-desktop.json` is also supported.
-        </Text>
-      </VStack>
     </VStack>
   </ModalDialog>
 
@@ -1978,26 +1970,9 @@
         borderTop="1px solid $color-info-200">
         <HStack gap="$space-2" verticalAlignment="center">
           <Text
-            when="{!window.__bramSendLedgerNoticeStatusTail(sendLedgerDs.value, sendNoticeDismissed)}"
             fontSize="$fontSize-sm"
             width="*"
             value="{window.__bramSendLedgerNotice(sendLedgerDs.value, sendNoticeDismissed)}" />
-          <!-- link-send-notices-to-status: notices that point at the send
-               ledger end in a real Link to /status.
-               https://www.xmlui.org/docs/reference/components/Link -->
-          <HStack
-            when="{window.__bramSendLedgerNoticeStatusTail(sendLedgerDs.value, sendNoticeDismissed)}"
-            width="*"
-            gap="$space-1"
-            wrapContent="true">
-            <Text
-              fontSize="$fontSize-sm"
-              value="{window.__bramSendLedgerNotice(sendLedgerDs.value, sendNoticeDismissed)}" />
-            <Link to="/status" label="Status" />
-            <Text
-              fontSize="$fontSize-sm"
-              value="{window.__bramSendLedgerNoticeStatusTail(sendLedgerDs.value, sendNoticeDismissed)}" />
-          </HStack>
           <!-- interrupted-notice-resend-button: Go on asks for the answer to
                an interrupted reply; the agent already has the message.
                https://www.xmlui.org/docs/reference/components/Button -->

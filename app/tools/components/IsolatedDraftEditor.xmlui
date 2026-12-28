@@ -122,17 +122,4 @@
     lastCommittedValue = '';
     commitTick = commitTick + 1;
   </method>
-  <method name="focus">
-    editorBox.focus();
-  </method>
-  <method name="append">
-    (value) => window.__bramAppendVoiceToBox(editorBox, value || '')
-  </method>
-  <method name="commit">
-    const nextValue = editorBox.value || '';
-    emitEvent('commit', nextValue);
-    lastCommittedValue = nextValue;
-    commitTick = commitTick + 1;
-    return nextValue;
-  </method>
 </Component>

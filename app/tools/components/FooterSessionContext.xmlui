@@ -54,7 +54,7 @@
     initial="{null}"
     subscribe="{window.bramSubscribeTauriEvent('session-context-changed')}" />
   <HStack
-    when="{!!window.__bramSessionContextLine(window.__bramSessionContextPick(sessionContextEvt.value, sessionSize.value &amp;&amp; sessionSize.value.context, window.__bramSessionContextKey(window.__bramCurrentSessionOf(ctxSessions.value))))}"
+    when="{!!window.__bramSessionContextTokensLabel(window.__bramSessionContextPick(sessionContextEvt.value, sessionSize.value &amp;&amp; sessionSize.value.context, window.__bramSessionContextKey(window.__bramCurrentSessionOf(ctxSessions.value))))}"
     gap="$space-1"
     wrapContent="true"
     verticalAlignment="center">

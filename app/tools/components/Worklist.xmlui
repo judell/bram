@@ -718,8 +718,7 @@
             gap="$space-1"
             var.rowBegun="{window.__bramWorklist2Begun($item, inflightClaim.value)}"
             var.rowId="{$item.id}"
-            var.rowItem="{$item}"
-            var.filesColCh="{window.__bramFilesColumnCh($item.changedFiles)}">
+            var.rowItem="{$item}">
             <!-- Files touched as a Table (Status.xmlui idiom). Per-file
                  shared-files flags live here beside the file they concern,
                  not on the status line. Plain-path fallback covers payloads

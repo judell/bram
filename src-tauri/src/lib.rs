@@ -52560,7 +52560,8 @@ fn st_command_frame_value(text: &str, tag: &str) -> Option<String> {
 
 // Local slash-command records: the caveat, the command frame, and its
 // stdout/stderr. Start-anchored so prose that merely mentions a tag is
-// untouched. Shared by the transcript parse and `compute_claude_turn_stats`.
+// untouched. `compute_claude_turn_stats` skips them; the transcript parse has
+// its own test per record.
 fn st_is_local_command_text(text: &str) -> bool {
     let t = text.trim_start();
     st_starts_command_frame(t)
@@ -52820,8 +52821,13 @@ fn st_bash_command_words(cmd: &str) -> String {
                 _ => cur.push(ch),
             }
         }
-        // Line boundary ends a segment (outside quotes).
-        if !in_single && !in_double {
+        // Line boundary ends a segment, unless a trailing backslash continues
+        // the line (outside quotes).
+        if escaped {
+            escaped = false;
+            cur.pop();
+            cur.push(' ');
+        } else if !in_single && !in_double {
             if !cur.trim().is_empty() {
                 segments.push(cur.clone());
             }
@@ -52902,6 +52908,10 @@ mod bash_command_words_tests {
 
     #[test]
     fn extracts_pipeline_and_compound_commands() {
+        assert_eq!(
+            st_bash_command_words("rm a.txt \\\n  b.txt\nls \\\n| wc"),
+            "rm, ls, wc"
+        );
         assert_eq!(st_bash_command_words("grep -n foo bar.txt"), "grep");
         assert_eq!(
             st_bash_command_words("cd /x && cargo build 2>&1 | tail -1"),

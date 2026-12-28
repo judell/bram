@@ -24882,10 +24882,12 @@ fn end_turn_context_unless_fresh<R: tauri::Runtime>(app: &AppHandle<R>, source: 
     }
     emit_turn_context(app, &[], "turn-end");
     // next-move-requires-plan: every provider's turn end passes through here.
-    next_move_check_at_turn_end(app, source);
     // plan-phases-start-when-predecessors-land: a phase whose predecessors
-    // landed during this turn starts now, when the turn is over.
-    worklist_plan_deliver_ready_phases(app, source);
+    // landed during this turn starts now, when the turn is over. A follow-up
+    // is itself a turn, so the phase then waits for that one to end.
+    if !next_move_check_at_turn_end(app, source) {
+        worklist_plan_deliver_ready_phases(app, source);
+    }
     // esc-strand-missed-arrow-in-message: a withdrawn approval's refusal lasts
     // for its turn.
     if let Some(root) = project_root(Some(app)) {
@@ -102283,6 +102285,15 @@ fn plan_phases_forget_ids(phases: &mut Vec<PlanPhase>, ids: &[String]) -> Vec<St
     forgotten
 }
 
+/// The turn starting these ids was sent.
+fn plan_phases_mark_delivered(phases: &mut [PlanPhase], ids: &[String]) {
+    for phase in phases.iter_mut() {
+        if phase.status == PlanPhaseStatus::Pending && phase.ids.iter().all(|id| ids.contains(id)) {
+            phase.status = PlanPhaseStatus::Delivered;
+        }
+    }
+}
+
 fn read_worklist_plan_file<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> Option<(PathBuf, serde_json::Value)> {
@@ -102514,11 +102525,35 @@ fn plan_phase_turn(ids: &[String]) -> (String, serde_json::Value) {
 /// retried at the next turn end, while another unconsumed authorization is
 /// live (a plural approval whose other ids haven't advanced: a new record
 /// would displace it) or while a shared file is still in the way.
+///
+/// A phase counts as delivered once its turn is sent. Everything is read after
+/// the wait, so a phase cancelled during it isn't sent, and one that couldn't
+/// be sent, or whose Bram quit first, is still pending.
 fn worklist_plan_deliver_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) {
-    let Some((path, plan)) = read_worklist_plan_file(app) else {
+    // One at a time: a turn's end can be seen twice, and the second must find
+    // the phase already delivered.
+    static DELIVERING: Mutex<()> = Mutex::new(());
+    let any_ready = read_worklist_plan_file(app).map_or(false, |(_, plan)| {
+        plan_phases_of(&plan).iter().any(PlanPhase::ready)
+    });
+    if !any_ready {
+        return;
+    }
+    let (app, source) = (app.clone(), source.to_string());
+    std::thread::spawn(move || {
+        let _one = DELIVERING.lock().unwrap_or_else(|e| e.into_inner());
+        // A short wait lets the CLI redraw its idle composer first (the
+        // next-move follow-up's precedent).
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        worklist_plan_send_ready_phases(&app, &source);
+    });
+}
+
+fn worklist_plan_send_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) {
+    let Some((_, plan)) = read_worklist_plan_file(app) else {
         return;
     };
-    let mut phases = plan_phases_of(&plan);
+    let phases = plan_phases_of(&plan);
     let ready: Vec<usize> = phases
         .iter()
         .enumerate()
@@ -102578,9 +102613,6 @@ fn worklist_plan_deliver_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, sou
             return;
         }
     };
-    for i in &ready {
-        phases[*i].status = PlanPhaseStatus::Delivered;
-    }
     append_bram_trace_line(
         app,
         "worklist-plan",
@@ -102593,21 +102625,21 @@ fn worklist_plan_deliver_ready_phases<R: tauri::Runtime>(app: &AppHandle<R>, sou
             source
         ),
     );
-    write_worklist_plan_phases(app, &path, plan, &phases);
-    // A short wait lets the CLI redraw its idle composer first (the next-move
-    // follow-up's precedent).
-    let app = app.clone();
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(1500));
-        let state = app.state::<AppState>();
-        if let Err(e) = write_pty_turn_intent(&app, &state, &text) {
-            append_bram_trace_line(
-                &app,
-                "worklist-plan",
-                &format!("op=start-phase-send-failed error={}", e.replace(' ', "_")),
-            );
-        }
-    });
+    let state = app.state::<AppState>();
+    if let Err(e) = write_pty_turn_intent(app, &state, &text) {
+        append_bram_trace_line(
+            app,
+            "worklist-plan",
+            &format!("op=start-phase-send-failed error={}", e.replace(' ', "_")),
+        );
+        return;
+    }
+    // Read again: sending takes time, and the plan may have changed.
+    if let Some((path, plan)) = read_worklist_plan_file(app) {
+        let mut phases = plan_phases_of(&plan);
+        plan_phases_mark_delivered(&mut phases, &ids);
+        write_worklist_plan_phases(app, &path, plan, &phases);
+    }
 }
 
 /// The board: a pending phase's items say what they wait for.
@@ -102686,6 +102718,22 @@ mod worklist_plan_phase_tests {
         let ready = plan_phases_note_committed(&mut phases, &s(&["b"]));
         assert_eq!(ready.len(), 1);
         assert_eq!(ready[0].ids, s(&["c"]));
+    }
+
+    // Only a sent turn's own phases are marked; one still waiting keeps its
+    // place even though the plan was read again after the send.
+    #[test]
+    fn a_sent_turn_delivers_its_phases_only() {
+        let mut phases = worklist_plan_phases_on_click(&phased_plan(), 100);
+        plan_phases_note_committed(&mut phases, &s(&["a"]));
+        plan_phases_mark_delivered(&mut phases, &s(&["b"]));
+        let pending: Vec<&str> = phases
+            .iter()
+            .filter(|p| p.status == PlanPhaseStatus::Pending)
+            .map(|p| p.ids[0].as_str())
+            .collect();
+        assert_eq!(pending, vec!["c", "d"]);
+        assert!(phases[3].ready() && !phases[2].ready());
     }
 
     #[test]
@@ -102973,10 +103021,11 @@ fn next_move_question_from_ledger<R: tauri::Runtime>(
     ))
 }
 
-fn next_move_check_at_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) {
+// True when it sends a follow-up turn.
+fn next_move_check_at_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -> bool {
     static SENT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     let Some((q, not_ready)) = next_move_question_from_ledger(app) else {
-        return;
+        return false;
     };
     let ids = q.ids.join(",");
     let trace = |msg: String| append_bram_trace_line(app, "next-move-plan", &msg);
@@ -102985,14 +103034,14 @@ fn next_move_check_at_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, source: &s
             "op=skip reason={} id={} source={}",
             not_ready, q.ledger_id, source
         ));
-        return;
+        return false;
     }
     if q.ids.len() < 2 {
         trace(format!(
             "op=skip reason=single-item id={} ids={}",
             q.ledger_id, ids
         ));
-        return;
+        return false;
     }
     let plan: Option<PlanRecord> = project_resource_path(app, WORKLIST_PLAN_FILE)
         .and_then(|p| std::fs::read(p).ok())
@@ -103018,10 +103067,18 @@ fn next_move_check_at_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, source: &s
             std::thread::spawn(move || {
                 std::thread::sleep(std::time::Duration::from_millis(1500));
                 let state = app.state::<AppState>();
-                let _ = write_pty_turn_intent(&app, &state, &text);
+                if let Err(e) = write_pty_turn_intent(&app, &state, &text) {
+                    append_bram_trace_line(
+                        &app,
+                        "next-move-plan",
+                        &format!("op=follow-up-send-failed error={}", e.replace(' ', "_")),
+                    );
+                }
             });
+            return true;
         }
     }
+    false
 }
 
 #[cfg(test)]

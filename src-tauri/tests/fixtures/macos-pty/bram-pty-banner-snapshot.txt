@@ -1,19 +1,0 @@
-Brebuilt, continue worklist item  issue-187-macos-pty-fixtures ─────────────────────────────────────────────────────
-❯ rebuilt, continue worklist item                      issue-187-macos-pty-fixtures                       ✳ Forming… 
-
-────────────────────────────────────────── post-23 ──
-❯  
-─────────────────────────────────────────────────────
- esc to interrupt
-✶ m g
-
-
-
-
-
-✻ i …
-
-
-
-
-

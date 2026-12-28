@@ -6062,43 +6062,41 @@ shape whose resulting content the guard can inspect.",
                 "-",
             );
         };
-        if !new_content.trim().is_empty() {
-            if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
-                if !bad.is_empty() {
-                    return codex_deny(
-                        &String::from(worklist_validation_error(&bad, tool_name)),
-                        "-",
-                    );
-                }
+        if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
+            if !bad.is_empty() {
+                return codex_deny(
+                    &String::from(worklist_validation_error(&bad, tool_name)),
+                    "-",
+                );
             }
-            let old_text = current_worklist_text(cwd);
-            let (removed, status_changed) = worklist_state_changes(
-                &codex_items_by_id(&old_text),
-                &codex_items_by_id(&new_content),
+        }
+        let old_text = current_worklist_text(cwd);
+        let (removed, status_changed) = worklist_state_changes(
+            &codex_items_by_id(&old_text),
+            &codex_items_by_id(&new_content),
+        );
+        if !removed.is_empty() || !status_changed.is_empty() {
+            return codex_deny(
+                &String::from(mechanical_worklist_change_error(
+                    &removed,
+                    &status_changed,
+                    tool_name,
+                )),
+                "-",
             );
-            if !removed.is_empty() || !status_changed.is_empty() {
-                return codex_deny(
-                    &String::from(mechanical_worklist_change_error(
-                        &removed,
-                        &status_changed,
-                        tool_name,
-                    )),
-                    "-",
-                );
-            }
-            let (old_has, old_version) = worklist_version_from_text(&old_text);
-            let (new_has, new_version) = worklist_version_from_text(&new_content);
-            if old_has && (!new_has || new_version != old_version + 1) {
-                return codex_deny(
-                    &String::from(stale_worklist_version_error(
-                        old_version,
-                        new_version,
-                        new_has,
-                        tool_name,
-                    )),
-                    "-",
-                );
-            }
+        }
+        let (old_has, old_version) = worklist_version_from_text(&old_text);
+        let (new_has, new_version) = worklist_version_from_text(&new_content);
+        if old_has && (!new_has || new_version != old_version + 1) {
+            return codex_deny(
+                &String::from(stale_worklist_version_error(
+                    old_version,
+                    new_version,
+                    new_has,
+                    tool_name,
+                )),
+                "-",
+            );
         }
     }
     let mut violations: Vec<String> = Vec::new();
@@ -10646,6 +10644,22 @@ mod guard_gap_tests {
         let first = r#"{"version":1,"items":[{"id":"n","status":"proposed","files":["x"]}]}"#;
         let v = patch("codex-rs", &root, &format!("*** Add File: {abs}\n+{first}"));
         assert_eq!(v.decision, "allow", "{}", v.message);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    const PROVIDERS: [&str; 4] = ["claude-rs", "codex-rs", "opencode-rs", "antigravity-rs"];
+
+    #[test]
+    fn an_empty_mcp_write_cannot_wipe_the_board() {
+        let root = project("board-empty");
+        let path = root.join(WORKLIST_REL).to_string_lossy().into_owned();
+        for provider in PROVIDERS {
+            for content in ["", "  \n"] {
+                let input = json!({"path": path, "content": content});
+                let v = decide(provider, &root, "mcp__fs__write_file", input);
+                assert_eq!(v.decision, "deny", "{provider} {content:?}");
+            }
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 }

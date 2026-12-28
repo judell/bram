@@ -274,6 +274,15 @@ test("a dated price applies to calls made on or after its day, and only those", 
   same(/\$2\.00 at list prices/.test(w.__bramSessionContextLead("context", ctx, rates)), true);
 });
 
+test("Claude's cache writes: one-hour in the main thread, five-minute in subagents", () => {
+  const w = loadHelpers();
+  const s = (provider, thread) => ({ provider, id: "s", thread, calls: 1, cacheCreation: 1e6, models: ["claude-opus-5"], firstMs: 1, lastMs: 1 });
+  const usd = (...sessions) => w.__bramCostSessionFolds({ sessions }, rates)[0].usd;
+  same(usd(s("claude", "main")), 10);
+  same(usd(s("claude", "main"), s("claude", "subagent")), 16.25);
+  same(usd(s("opencode", "main")), 6.25);
+});
+
 test("a long prompt is priced at its tier, and a fresh call at its own", () => {
   const w = loadHelpers();
   const m = "claude-haiku-5-5";
@@ -283,10 +292,10 @@ test("a long prompt is priced at its tier, and a fresh call at its own", () => {
   const lead = w.__bramSessionContextLead("context", { tokens: 600000, floor: 50000, calls: 3, model: m }, rates);
   same([/\$0\.03 at list/.test(lead), /\$0\.59\*\*/.test(lead)], [true, true]);
   const saving = w.__bramContextSavingRows({ tokens: 600000, floor: 50000, model: m, pace: { callsPerTurn: 100 } }, rates);
-  same(saving.map((r) => r.usd), ["$0.03", "$2.95", "under a cent"]);
+  same(saving.map((r) => r.usd), ["$0.03", "$2.95", "$0.01"]);
   // A model with one price reads as it did.
   same(w.__bramContextSavingRows({ tokens: 300000, floor: 50000, model: "claude-opus-5" }, rates).map((r) => [r.usd, r.note]),
-    [["$0.13", ""], ["$0.31", "repaid in 3 calls"]]);
+    [["$0.13", ""], ["$0.50", "repaid in 4 calls"]]);
 });
 
 test("Status shows the move's dry run only while state is still in resources/", () => {

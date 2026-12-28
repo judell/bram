@@ -21405,8 +21405,9 @@ window.__bramContextSavingRows = function (ctx, rates) {
   var pace = ctx.pace;
   if (pace && pace.callsPerTurn > 0) out.push(mk("one turn at this session's pace", pace.callsPerTurn));
   if (pace && pace.callsPerActiveHour > 0) out.push(mk("one active hour at this session's pace", pace.callsPerActiveHour));
-  if (typeof fresh.cacheWrite5m === "number" && fresh.cacheWrite5m > 0) {
-    var cost = (ctx.floor / 1e6) * fresh.cacheWrite5m;
+  var writeRate = fresh.cacheWrite1h || fresh.cacheWrite5m;
+  if (writeRate > 0) {
+    var cost = (ctx.floor / 1e6) * writeRate;
     var n = perCall > 0 ? Math.ceil(cost / perCall) : 0;
     out.push({
       unit: "the switch itself (one cache write of the floor)", calls: 0, tokens: ctx.floor,
@@ -23263,7 +23264,7 @@ window.__bramTokenRatesFor = function (row, rates) {
 };
 window.__bramTokenListPricesText = function (rates) {
   var base = "Dollars are list prices from Bram's rates file (`app/tools/resources/model-rates.json`), for the session's last model on the day of its last call. Where a model charges more for long prompts, the lower price is used. " +
-    "Cache reads are priced at the cached-input rate, uncached input at the input rate, cache writes at the 5-minute rate, and output at the output rate. " +
+    "Cache reads are priced at the cached-input rate, uncached input at the input rate, cache writes at the 1-hour rate for Claude's main thread and the 5-minute rate otherwise, and output at the output rate. " +
     "An item's dollars are approximate: its context is priced at the cached-input rate and its output at the output rate of the session it ran in. " +
     "On a subscription this is quota, not dollars: it shows relative weight, not a bill.";
   var m = (rates && rates.sources) || {};
@@ -23867,7 +23868,8 @@ window.__bramCostTokens = function (n) {
 var __bramCostUsdOf = function (f, rate) {
   if (!rate) return null;
   return (f.cacheRead / 1e6) * rate.cacheRead + (f.input / 1e6) * (rate.input || 0) +
-    (f.cacheCreation / 1e6) * (rate.cacheWrite5m || 0) + (f.output / 1e6) * (rate.output || 0);
+    (f.cacheCreation / 1e6) * (rate.cacheWrite5m || 0) +
+    (f.cacheCreation1h / 1e6) * (rate.cacheWrite1h || rate.cacheWrite5m || 0) + (f.output / 1e6) * (rate.output || 0);
 };
 // Fold the report's session rows by provider:id: the main thread's figures
 // with its subagents' calls and context added, plus what only the main row
@@ -23881,7 +23883,7 @@ window.__bramCostSessionFolds = function (report, rates) {
     var f = by[key];
     if (!f) {
       f = by[key] = {
-        key: key, provider: s.provider, id: s.id, calls: 0, context: 0, cacheRead: 0, input: 0, cacheCreation: 0, output: 0,
+        key: key, provider: s.provider, id: s.id, calls: 0, context: 0, cacheRead: 0, input: 0, cacheCreation: 0, cacheCreation1h: 0, output: 0,
         peak: 0, compactions: 0, firstMs: 0, lastMs: 0, models: [],
       };
       order.push(key);
@@ -23891,7 +23893,10 @@ window.__bramCostSessionFolds = function (report, rates) {
     f.context += c.total || 0;
     f.cacheRead += s.cacheRead || 0;
     f.input += s.input || 0;
-    f.cacheCreation += s.cacheCreation || 0;
+    // Claude Code's main thread writes the one-hour cache, its subagents the
+    // five-minute one; the report has only the total.
+    if (s.provider === "claude" && s.thread !== "subagent") f.cacheCreation1h += s.cacheCreation || 0;
+    else f.cacheCreation += s.cacheCreation || 0;
     f.output += s.output || 0;
     f.peak = Math.max(f.peak, c.peak || 0);
     if (s.thread !== "subagent") {

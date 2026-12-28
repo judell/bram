@@ -53910,47 +53910,6 @@ fn st_roster_parent_finished(bound: bool, notice_finished: bool) -> bool {
     !bound && notice_finished
 }
 
-fn st_parent_agent_task_finished(session_text: &str, agent_id: &str) -> bool {
-    if agent_id.is_empty() {
-        return false;
-    }
-    let marker = format!("<task-id>{}</task-id>", agent_id);
-    let mut idx = 0usize;
-    while let Some(rel) = session_text
-        .get(idx..)
-        .and_then(|s| s.find(marker.as_str()))
-    {
-        let abs = idx + rel;
-        // Require the id to actually sit inside a <task-notification>...
-        // </task-notification> block (bounded lookback/lookahead — these
-        // blocks run at most a few KB) rather than trusting a bare
-        // substring match, since unrelated notification kinds (e.g.
-        // artifact-auto-react) share the outer tag family without a
-        // <task-id> of their own.
-        // subagent-roster-lookback-char-boundary: 8192 back is a byte
-        // offset; snap forward to a char boundary so non-ASCII text before
-        // the notice can't panic the slice (and with it /__agents). `abs`
-        // starts an ASCII marker, so the loop stops at or before it.
-        let mut back_start = abs.saturating_sub(8192);
-        while !session_text.is_char_boundary(back_start) {
-            back_start += 1;
-        }
-        if let Some(open_rel) = session_text[back_start..abs].rfind("<task-notification>") {
-            let open_abs = back_start + open_rel;
-            if let Some(close_rel) = session_text[open_abs..].find("</task-notification>") {
-                let close_abs = open_abs + close_rel + "</task-notification>".len();
-                if close_abs > abs
-                    && !st_task_notification_is_interim(&session_text[open_abs..close_abs])
-                {
-                    return true;
-                }
-            }
-        }
-        idx = abs + marker.len();
-    }
-    false
-}
-
 // A turn's text entries as one string.
 fn st_joined_text(entries: &[serde_json::Value]) -> String {
     entries
@@ -53994,74 +53953,10 @@ fn st_write_tool_result(
     }
 }
 
-// roster-resumed-subagent-reads-finished: a resumed subagent (message-to-agent
-// continues the same transcript) leaves its round-one completion notice in
-// the parent session forever, so the one-way scan above reads it finished for
-// life. The notice only counts when it is not older than the agent's latest
-// start (SubagentStart, recorded by the host). The notice appears twice per
-// completion (queue-operation + delivered turn) with the same record
-// timestamp; the latest one wins. A record that merely repeats the notice
-// text and has no timestamp of its own (an api-request-blob) never counts as
-// a delivery. With no recorded start (host restarted mid-run), or when no
-// notice record carries a timestamp, the old rule stands.
-fn st_parent_task_finished_after(
-    session_text: &str,
-    agent_id: &str,
-    last_start_ms: Option<i64>,
-) -> bool {
-    if !st_parent_agent_task_finished(session_text, agent_id) {
-        return false;
-    }
-    let Some(start) = last_start_ms else {
-        return true;
-    };
-    // An interim notice (waiting on its own background work) is not a finish,
-    // so a resumed agent that stops to wait keeps reading not-finished even
-    // though an earlier round's final notice exists.
-    st_latest_task_notice_ms(session_text, agent_id, false).is_none_or(|newest| newest >= start)
-}
-
-// When the parent session last recorded a notice naming this agent, counting
-// only interim notices or only final ones. A real delivery has a record
-// timestamp. Echoes of the notice text (api-request-blob, five per agent in the
-// 2026-11-09 session) lack one, and counting those made every resumed agent
-// read finished.
-fn st_latest_task_notice_ms(session_text: &str, agent_id: &str, interim: bool) -> Option<i64> {
-    let marker = format!("<task-id>{}</task-id>", agent_id);
-    session_text
-        .lines()
-        .filter(|line| line.contains(marker.as_str()) && line.contains("<task-notification>"))
-        .filter(|line| st_task_notification_is_interim(line) == interim)
-        .filter_map(|line| {
-            let rest = &line[line.rfind("\"timestamp\":\"")? + 13..];
-            parse_iso_to_epoch_ms(&rest[..rest.find('"')?])
-        })
-        .max()
-}
-
-// subagent-paused-reads-waiting-at-once: the interim notice is positive
-// evidence of a pause, not just a non-finish. Returns the record timestamp
-// of the latest stamped interim notice naming this agent, ignoring any
-// older than the agent's latest start (a resumed agent's earlier pause).
-// The caller compares it with the agent's own transcript mtime: a notice
-// newer than the agent's last write means it is paused right now; once it
-// resumes, its transcript moves past the notice and recency rules again.
-fn st_parent_interim_pause_after(
-    session_text: &str,
-    agent_id: &str,
-    last_start_ms: Option<i64>,
-) -> Option<i64> {
-    if agent_id.is_empty() {
-        return None;
-    }
-    st_latest_task_notice_ms(session_text, agent_id, true)
-        .filter(|t| last_start_ms.is_none_or(|start| *t >= start))
-}
-
 // Recency window for the roster's `running` verdict. A subagent's JSONL
 // mtime advancing within this window means it is actively appending; past
 // it (and with no parent-side completion evidence — see
-// st_parent_agent_task_finished above) it reads as `waiting` instead of
+// ParentScan) it reads as `waiting` instead of
 // silently keeping a stale `running`/`finished` guess. Sized generously
 // (2 minutes, not seconds) because a legitimate long tool call in progress
 // (a `cargo build`/`cargo test`, a slow web fetch) can leave a subagent's
@@ -54072,7 +53967,7 @@ const SUBAGENT_RECENT_ACTIVITY_MS: i64 = 120_000;
 
 // Pure three-state derivation, decoupled from the filesystem so it's
 // unit-testable with plain fixtures: `finished` (parent transcript recorded
-// the Task result — see st_parent_agent_task_finished) beats recency, since
+// the Task result — see ParentScan) beats recency, since
 // a subagent can go quiet for good reason right as it wraps up; otherwise
 // `running` when the stream mtime is within SUBAGENT_RECENT_ACTIVITY_MS of
 // now, else `waiting` (idle with no parent-recorded completion — stopped
@@ -54158,13 +54053,16 @@ fn st_subagent_wait_reason(state: &str, paused_now: bool) -> &'static str {
 #[cfg(test)]
 mod subagent_pause_rule_tests {
     use super::{
-        st_parent_interim_pause_after, st_subagent_paused_now, st_subagent_state,
-        st_subagent_wait_reason, SUBAGENT_PAUSE_NOTICE_SLACK_MS,
+        st_subagent_paused_now, st_subagent_state, st_subagent_wait_reason, ParentScan,
+        SUBAGENT_PAUSE_NOTICE_SLACK_MS,
     };
 
     const NOW: i64 = 10_000_000_000;
 
     // The delivered interim notice as the 2026-11-20 run recorded it.
+    fn st_parent_interim_pause_after(text: &str, id: &str, start: Option<i64>) -> Option<i64> {
+        ParentScan::of(text).lookup(id, start).interim_ms
+    }
     fn interim(agent_id: &str, iso: &str) -> String {
         format!(
             "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>{}</task-id>\\n<tool-use-id>toolu_x</tool-use-id>\\n<status>completed</status>\\n<summary>Agent \\\"Wait on background sleep\\\" is waiting on its own background work</summary>\\n<note>This agent stopped with background work of its own still running. It may resume on its own when that work completes or reports, and the same task-id notifies again if it does; the result below may be interim.</note>\\n</task-notification>\"}},\"timestamp\":\"{}\"}}\n",
@@ -54384,12 +54282,18 @@ mod subagent_stop_rule_tests {
 #[cfg(test)]
 mod subagent_state_tests {
     use super::{
-        parse_iso_to_epoch_ms, st_parent_agent_task_finished, st_parent_task_finished_after,
-        st_roster_parent_finished, st_sidecar_finished, st_subagent_state_str, SubagentMeta,
-        SUBAGENT_RECENT_ACTIVITY_MS,
+        parse_iso_to_epoch_ms, st_roster_parent_finished, st_sidecar_finished,
+        st_subagent_state_str, ParentScan, SubagentMeta, SUBAGENT_RECENT_ACTIVITY_MS,
     };
 
     // issue-505: the sidecar's flag counts only for the foreground shape.
+    fn st_parent_task_finished_after(text: &str, id: &str, start: Option<i64>) -> bool {
+        ParentScan::of(text).lookup(id, start).finished
+    }
+    fn st_parent_agent_task_finished(text: &str, id: &str) -> bool {
+        st_parent_task_finished_after(text, id, None)
+    }
+
     #[test]
     fn sidecar_finished_counts_only_for_foreground_shape() {
         assert!(st_sidecar_finished("foreground", true));
@@ -55092,26 +54996,50 @@ impl SubagentState {
     }
 }
 
-// The parent transcript, read once per change. Keyed by (path, len,
-// mtime): a tick with no parent change costs no read and no scan. Results
-// of the two per-agent scans are memoized per (agent, latest start), since
-// the start ledger can move without the parent changing.
+// What the parent transcript says about one agent.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ParentRecord {
+    // A notice that isn't interim names the agent.
+    finished: bool,
+    // The latest timestamped final and interim notices.
+    final_ms: Option<i64>,
+    interim_ms: Option<i64>,
+    // The parent's latest TaskStop of the agent.
+    stopped_ms: Option<i64>,
+    // The folder Claude Code's task output files live in, from the first
+    // `<output-file>…/tasks/<agent>.output</output-file>`. The agent's own
+    // background tasks write beside it, as `<task-id>.output`.
+    output_dir: Option<String>,
+}
+
+// The parent transcript, read once for all agents. It only grows, so a change
+// costs a read of the new lines; a shorter file or another path starts over.
+// Without this, one appended line cost several searches of the whole text per
+// agent, and a session with hundreds of agents fell minutes behind.
 #[derive(Default)]
 struct ParentScan {
-    key: Option<(PathBuf, u64, i64)>,
-    text: String,
-    per_agent: std::collections::HashMap<(String, Option<i64>), (bool, Option<i64>)>,
-    // delegated-release-after-deferred-stop: (TaskStop time, task output
-    // folder) per (agent, latest start).
-    stops: std::collections::HashMap<(String, Option<i64>), (Option<i64>, Option<String>)>,
-    // Reads performed; tests pin that an unchanged file is not re-read.
-    reads: u64,
+    path: PathBuf,
+    len_mtime: (u64, i64),
+    // Bytes read, up to the last complete line.
+    offset: u64,
+    agents: std::collections::HashMap<String, ParentRecord>,
+    // Each transcript's model, with the length it was read at.
+    models: std::collections::HashMap<PathBuf, (u64, String)>,
+    // Bytes read from the parent; tests pin that only new lines are read.
+    bytes_read: u64,
 }
 
 impl ParentScan {
+    #[cfg(test)]
+    fn of(text: &str) -> Self {
+        let mut scan = Self::default();
+        scan.add_lines(text);
+        scan
+    }
+
     fn sync(&mut self, path: &Path) {
+        use std::io::{Read, Seek, SeekFrom};
         let (len, mtime) = std::fs::metadata(path)
-            .ok()
             .map(|md| {
                 (
                     md.len(),
@@ -55119,50 +55047,169 @@ impl ParentScan {
                 )
             })
             .unwrap_or((0, 0));
-        let key = Some((path.to_path_buf(), len, mtime));
-        if self.key != key {
-            // A read failure degrades to "no parent evidence", which only
-            // pushes a row toward waiting, never toward a false finish.
-            self.text = std::fs::read_to_string(path).unwrap_or_default();
-            self.per_agent.clear();
-            self.stops.clear();
-            self.key = key;
-            self.reads += 1;
+        if self.path != path || len < self.offset {
+            *self = ParentScan {
+                path: path.to_path_buf(),
+                ..Default::default()
+            };
+        } else if self.len_mtime == (len, mtime) {
+            return;
+        }
+        let mut new = Vec::new();
+        let read = std::fs::File::open(path).and_then(|mut f| {
+            f.seek(SeekFrom::Start(self.offset))?;
+            f.read_to_end(&mut new)
+        });
+        // A read failure adds no evidence, which only pushes a row toward
+        // waiting, never toward a false finish. The next refresh retries.
+        if read.is_err() {
+            return;
+        }
+        self.len_mtime = (len, mtime);
+        let complete = new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+        self.offset += complete as u64;
+        self.bytes_read += new.len() as u64;
+        self.add_lines(&String::from_utf8_lossy(&new[..complete]));
+    }
+
+    fn add_lines(&mut self, text: &str) {
+        for line in text.lines() {
+            if line.contains("<task-id>") {
+                self.add_notices(line);
+            }
+            if line.contains("Successfully stopped task: ") {
+                self.add_stop(line);
+            }
+            if line.contains(".output</output-file>") {
+                self.add_output_dirs(line);
+            }
         }
     }
 
-    // (finished per the parent's final notice, paused-at per its latest
-    // interim notice), both relative to the agent's latest start.
-    fn lookup(&mut self, agent_id: &str, last_start_ms: Option<i64>) -> (bool, Option<i64>) {
-        let key = (agent_id.to_string(), last_start_ms);
-        if let Some(v) = self.per_agent.get(&key) {
-            return *v;
+    // roster-resumed-subagent-reads-finished: the notice appears twice per
+    // completion (queue-operation + delivered turn) with the same record
+    // timestamp; the latest one wins. A record that merely repeats the notice
+    // text and has no timestamp of its own (an api-request-blob, five per agent
+    // in the 2026-11-09 session) never counts as a delivery.
+    fn add_notices(&mut self, line: &str) {
+        const OPEN: &str = "<task-notification>";
+        if !line.contains(OPEN) {
+            return;
         }
-        let v = (
-            st_parent_task_finished_after(&self.text, agent_id, last_start_ms),
-            st_parent_interim_pause_after(&self.text, agent_id, last_start_ms),
-        );
-        self.per_agent.insert(key, v);
-        v
+        let ids = |text: &str| -> Vec<String> {
+            text.split("<task-id>")
+                .skip(1)
+                .filter_map(|rest| rest.split_once("</task-id>"))
+                .map(|(id, _)| id.to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        };
+        // The id must sit inside a notification: other kinds share the outer
+        // tag family without a <task-id> of their own.
+        for block in line.split(OPEN).skip(1) {
+            let Some((block, _)) = block.split_once("</task-notification>") else {
+                continue;
+            };
+            if !st_task_notification_is_interim(block) {
+                for id in ids(block) {
+                    self.agents.entry(id).or_default().finished = true;
+                }
+            }
+        }
+        let Some(at) = line.rfind("\"timestamp\":\"").and_then(|i| {
+            let rest = &line[i + 13..];
+            parse_iso_to_epoch_ms(&rest[..rest.find('"')?])
+        }) else {
+            return;
+        };
+        let interim = st_task_notification_is_interim(line);
+        for id in ids(line) {
+            let rec = self.agents.entry(id).or_default();
+            let slot = if interim {
+                &mut rec.interim_ms
+            } else {
+                &mut rec.final_ms
+            };
+            *slot = (*slot).max(Some(at));
+        }
     }
 
-    // (when the parent's TaskStop stopped the agent since its latest start,
-    // the folder its task output files live in).
-    fn stop_lookup(
-        &mut self,
-        agent_id: &str,
-        last_start_ms: Option<i64>,
-    ) -> (Option<i64>, Option<String>) {
-        let key = (agent_id.to_string(), last_start_ms);
-        if let Some(v) = self.stops.get(&key) {
-            return v.clone();
+    // A record whose `toolUseResult` names the agent as `task_id`, with
+    // `task_type: "local_agent"` and a "Successfully stopped task" message
+    // (Claude Code 2.1.332, 2026-11-30 19:14:21Z). A TaskStop of a shell
+    // (`local_bash`) doesn't count.
+    fn add_stop(&mut self, line: &str) {
+        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
+            return;
+        };
+        let field = |k: &str| {
+            rec.pointer(&format!("/toolUseResult/{}", k))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+        };
+        let agent = field("task_id");
+        if agent.is_empty()
+            || field("task_type") != "local_agent"
+            || !field("message").starts_with("Successfully stopped task")
+        {
+            return;
         }
-        let v = (
-            st_parent_task_stopped_after(&self.text, agent_id, last_start_ms),
-            st_parent_task_output_dir(&self.text, agent_id),
-        );
-        self.stops.insert(key, v.clone());
-        v
+        let at = rec
+            .get("timestamp")
+            .and_then(|v| v.as_str())
+            .and_then(parse_iso_to_epoch_ms);
+        let slot = &mut self.agents.entry(agent.to_string()).or_default().stopped_ms;
+        *slot = (*slot).max(at);
+    }
+
+    fn add_output_dirs(&mut self, line: &str) {
+        for rest in line.split("<output-file>").skip(1) {
+            let Some((file, _)) = rest.split_once(".output</output-file>") else {
+                continue;
+            };
+            // JSON escapes a Windows path's backslashes.
+            let file = file.replace("\\\\", "\\");
+            let Some((dir, agent)) = file.rsplit_once(['/', '\\']) else {
+                continue;
+            };
+            let dir = dir.trim_end_matches(['/', '\\']);
+            if !dir.is_empty() {
+                self.agents
+                    .entry(agent.to_string())
+                    .or_default()
+                    .output_dir
+                    .get_or_insert_with(|| dir.to_string());
+            }
+        }
+    }
+
+    // The agent's record since its latest start. A resumed agent leaves its
+    // round-one notices and stops in the parent for good, so an older one
+    // doesn't count. With no recorded start (host restarted mid-run), or when
+    // no final notice carries a timestamp, the notice alone decides.
+    fn lookup(&self, agent_id: &str, last_start_ms: Option<i64>) -> ParentRecord {
+        let mut rec = self.agents.get(agent_id).cloned().unwrap_or_default();
+        if let Some(start) = last_start_ms {
+            rec.finished &= rec.final_ms.is_none_or(|t| t >= start);
+            rec.interim_ms = rec.interim_ms.filter(|t| *t >= start);
+            rec.stopped_ms = rec.stopped_ms.filter(|t| *t >= start);
+        }
+        rec
+    }
+
+    // st_subagent_model, which can read megabytes, once per transcript: the
+    // first assistant record never changes. A transcript that has none yet is
+    // read again when it grows.
+    fn model(&mut self, transcript: &Path, len: u64) -> String {
+        if let Some((at, model)) = self.models.get(transcript) {
+            if !model.is_empty() || *at == len {
+                return model.clone();
+            }
+        }
+        let model = st_subagent_model(transcript);
+        self.models
+            .insert(transcript.to_path_buf(), (len, model.clone()));
+        model
     }
 }
 
@@ -55178,9 +55225,10 @@ struct SubagentSpineState(Mutex<SubagentSpine>);
 
 // How often the host re-reads the clock for the time-only transitions
 // (the recency window, the stop rule). Each tick costs a stat per
-// subagent transcript and arithmetic; the parent is re-read only when it
-// changed. A transition lands within one tick of its moment.
+// subagent transcript and arithmetic; only the parent's new lines are read. A transition lands within one tick of its moment.
 const SUBAGENT_SPINE_TICK_MS: u64 = 5_000;
+// A refresh this slow, waiting for the lock included, is worth a trace line.
+const SUBAGENT_SPINE_SLOW_MS: i64 = 1_000;
 
 // Why a row's visible state is what it is now, for the trace and the row.
 fn st_spine_reason(prev: Option<&SubagentState>, next: &SubagentState) -> String {
@@ -55412,11 +55460,16 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         let start_rec = starts.get(&sf.agent_id);
         let last_start = start_rec.map(|r| r.last_start_ms);
         let bound = bindings.bindings.contains_key(&sf.agent_id);
-        let (notice_finished, paused_at_ms) = scan.lookup(&sf.agent_id, last_start);
+        let ParentRecord {
+            finished: notice_finished,
+            interim_ms: paused_at_ms,
+            stopped_ms: stopped_at_ms,
+            output_dir,
+            ..
+        } = scan.lookup(&sf.agent_id, last_start);
         // delegated-release-after-deferred-stop: the parent's TaskStop ended
         // it. A bound agent's binding is released right after this refresh
         // (delegated_settle_deferrals), so the live binding doesn't veto.
-        let (stopped_at_ms, output_dir) = scan.stop_lookup(&sf.agent_id, last_start);
         if bindings
             .bindings
             .get(&sf.agent_id)
@@ -55460,7 +55513,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             description: meta.description,
             tool_use_id: meta.tool_use_id,
             workflow_id: sf.workflow_id.clone().unwrap_or_default(),
-            model: st_subagent_model(&sf.jsonl_path),
+            model: scan.model(&sf.jsonl_path, md.len()),
             state: state.to_string(),
             finished: state == "finished",
             wait_reason: st_subagent_wait_reason(
@@ -55496,6 +55549,18 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
         Some(p) => {
             let mut scan = std::mem::take(&mut spine.scan);
             let rows = st_gather_subagent_rows(app, p, &mut scan, now_ms, &mut evidence);
+            let took_ms = unix_now_ms() - now_ms;
+            if took_ms > SUBAGENT_SPINE_SLOW_MS {
+                app.trace(
+                    "subagents",
+                    &format!(
+                        "op=slow-refresh ms={} agents={} source={}",
+                        took_ms,
+                        rows.len(),
+                        source
+                    ),
+                );
+            }
             spine.scan = scan;
             rows
         }
@@ -55550,7 +55615,7 @@ fn start_subagent_spine_tick<R: tauri::Runtime>(app_handle: AppHandle<R>) {
 
 // /__agents — the spine's record for the active session plus the main
 // session's model and provider for the footer line. Refreshes first (source
-// "fetch"), which is cheap: the parent is re-read only when it changed.
+// "fetch"), which is cheap: only the parent's new lines are read.
 fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
     refresh_subagent_spine(app, "fetch");
     let Some(state) = app.try_state::<SubagentSpineState>() else {
@@ -55697,10 +55762,9 @@ mod subagent_spine_tests {
         assert_eq!(st_spine_reason(Some(&running), &finished), "sidecar");
     }
 
-    // The parent is read once per (len, mtime); per-agent results are
-    // memoized until it changes.
+    // An unchanged parent isn't read; a grown one costs its new lines only.
     #[test]
-    fn parent_scan_reads_once_per_change() {
+    fn parent_scan_reads_only_new_lines() {
         let dir = std::env::temp_dir().join(format!("bram-spine-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("session.jsonl");
@@ -55708,18 +55772,12 @@ mod subagent_spine_tests {
         std::fs::write(&path, notice).unwrap();
         let mut scan = ParentScan::default();
         scan.sync(&path);
-        assert_eq!(scan.reads, 1);
-        assert_eq!(scan.lookup("a1", None), (true, None));
-        assert_eq!(scan.lookup("a2", None), (false, None));
+        assert_eq!(scan.bytes_read, notice.len() as u64);
+        assert!(scan.lookup("a1", None).finished);
+        assert_eq!(scan.lookup("a2", None), Default::default());
         scan.sync(&path);
-        assert_eq!(scan.reads, 1, "unchanged file must not be re-read");
-        assert_eq!(
-            scan.per_agent.len(),
-            2,
-            "memo kept across an unchanged sync"
-        );
+        assert_eq!(scan.bytes_read, notice.len() as u64);
 
-        // A change: re-read, memo cleared, new content seen.
         let interim = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>a2</task-id>\\n<status>completed</status>\\n<summary>Agent \\\"x\\\" is waiting on its own background work</summary>\\n</task-notification>\"},\"timestamp\":\"2026-11-20T23:09:00Z\"}\n";
         let mut f = std::fs::OpenOptions::new()
             .append(true)
@@ -55728,14 +55786,28 @@ mod subagent_spine_tests {
         std::io::Write::write_all(&mut f, interim.as_bytes()).unwrap();
         drop(f);
         scan.sync(&path);
-        assert_eq!(scan.reads, 2);
-        assert!(scan.per_agent.is_empty());
-        let (finished, paused) = scan.lookup("a2", None);
-        assert!(!finished);
+        assert_eq!(scan.bytes_read, (notice.len() + interim.len()) as u64);
+        assert!(scan.lookup("a1", None).finished);
+        let a2 = scan.lookup("a2", None);
+        assert!(!a2.finished);
         assert_eq!(
-            paused,
+            a2.interim_ms,
             Some(super::parse_iso_to_epoch_ms("2026-11-20T23:09:00Z").unwrap())
         );
+
+        // Half a line waits for the rest of it; a shorter file starts over.
+        let stop = "{\"toolUseResult\":{\"message\":\"Successfully stopped task: a2 (x)\",\"task_id\":\"a2\",\"task_type\":\"local_agent\"},\"timestamp\":\"2026-11-20T23:10:00Z\"}\n";
+        let (head, tail) = stop.split_at(60);
+        let all = format!("{}{}{}", notice, interim, head);
+        std::fs::write(&path, &all).unwrap();
+        scan.sync(&path);
+        assert_eq!(scan.lookup("a2", None).stopped_ms, None);
+        std::fs::write(&path, all + tail).unwrap();
+        scan.sync(&path);
+        assert!(scan.lookup("a2", None).stopped_ms.is_some());
+        std::fs::write(&path, interim).unwrap();
+        scan.sync(&path);
+        assert_eq!(scan.lookup("a1", None), Default::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -81077,70 +81149,6 @@ fn own_pending_task_ids(tasks: Option<&serde_json::Value>, transcript: &str) -> 
         .collect()
 }
 
-// When the parent's TaskStop stopped this agent, after its latest start: a
-// record whose `toolUseResult` names the agent as `task_id`, with
-// `task_type: "local_agent"` and a "Successfully stopped task" message
-// (Claude Code 2.1.332, 2026-11-30 19:14:21Z). A TaskStop of a shell
-// (`local_bash`) doesn't count.
-fn st_parent_task_stopped_after(
-    session_text: &str,
-    agent_id: &str,
-    last_start_ms: Option<i64>,
-) -> Option<i64> {
-    if agent_id.is_empty() {
-        return None;
-    }
-    let needle = format!("Successfully stopped task: {}", agent_id);
-    let mut latest: Option<i64> = None;
-    for line in session_text.lines() {
-        if !line.contains(needle.as_str()) {
-            continue;
-        }
-        let Ok(rec) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let Some(result) = rec.get("toolUseResult") else {
-            continue;
-        };
-        let field = |k: &str| result.get(k).and_then(|v| v.as_str()).unwrap_or("");
-        if field("task_id") != agent_id
-            || field("task_type") != "local_agent"
-            || !field("message").starts_with("Successfully stopped task")
-        {
-            continue;
-        }
-        let Some(t) = rec
-            .get("timestamp")
-            .and_then(|v| v.as_str())
-            .and_then(parse_iso_to_epoch_ms)
-        else {
-            continue;
-        };
-        if last_start_ms.is_some_and(|s| t < s) {
-            continue;
-        }
-        latest = Some(latest.map_or(t, |l| l.max(t)));
-    }
-    latest
-}
-
-// The folder holding Claude Code's task output files, from the
-// `<output-file>…/tasks/<agent>.output</output-file>` the parent's
-// notifications carry for this agent. The agent's own background tasks
-// write beside it, as `<task-id>.output`.
-fn st_parent_task_output_dir(session_text: &str, agent_id: &str) -> Option<String> {
-    if agent_id.is_empty() {
-        return None;
-    }
-    let tail = format!("{}.output</output-file>", agent_id);
-    let end = session_text.find(tail.as_str())?;
-    let open = session_text[..end].rfind("<output-file>")? + "<output-file>".len();
-    // JSON escapes a Windows path's backslashes.
-    let dir = session_text[open..end].replace("\\\\", "\\");
-    let dir = dir.trim_end_matches(['/', '\\']);
-    (!dir.is_empty()).then(|| dir.to_string())
-}
-
 // How quiet the deferred work must be before the gate line calls it stuck.
 // Output basis: the deferred tasks' output files haven't changed. Age basis
 // (no output file found): the deferral itself is this old. Env overrides
@@ -81207,6 +81215,13 @@ mod deferral_tests {
         format!(
             "{{\"type\":\"user\",\"message\":{{\"role\":\"user\",\"content\":[]}},\"timestamp\":\"{iso}\",\"toolUseResult\":{{\"message\":\"Successfully stopped task: {agent} (work)\",\"task_id\":\"{agent}\",\"task_type\":\"{kind}\",\"command\":\"work\"}}}}\n"
         )
+    }
+
+    fn st_parent_task_stopped_after(text: &str, id: &str, start: Option<i64>) -> Option<i64> {
+        ParentScan::of(text).lookup(id, start).stopped_ms
+    }
+    fn st_parent_task_output_dir(text: &str, id: &str) -> Option<String> {
+        ParentScan::of(text).lookup(id, None).output_dir
     }
 
     #[test]

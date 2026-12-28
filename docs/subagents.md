@@ -74,7 +74,7 @@ children go through the same projection pass as a main session.
 `st_subagent_state_str` derives three states:
 
 - **`finished`:** the parent recorded completion
-  (`st_parent_agent_task_finished`). This beats recency.
+  (`ParentScan`). This beats recency.
 - **`running`:** the transcript changed within
   `SUBAGENT_RECENT_ACTIVITY_MS` (2 minutes).
 - **`waiting`:** neither. It's stopped or wedged, and Bram doesn't guess which.

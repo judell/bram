@@ -21346,7 +21346,8 @@ window.__bramSessionContextInfoTitle = function (key) {
 window.__bramModelRatesRow = function (rates, model, atMs, promptTokens) {
   if (!rates || !rates.models || !model) return null;
   var id = (rates.aliases && rates.aliases[model]) || model;
-  var row = rates.models[id];
+  // The rates file's opencode-zen note: an id ending in -free costs nothing.
+  var row = rates.models[id] || (/-free$/.test(id) ? { provider: "opencode", source: "opencode-zen", input: 0, cacheRead: 0, output: 0 } : null);
   if (!row || typeof row.cacheRead !== "number") return null;
   var day = window.__bramTokenDate(atMs);
   Object.keys(row).filter(function (k) { return /^from\d{4}-\d\d-\d\d$/.test(k) && !!day && k.slice(4) <= day; })

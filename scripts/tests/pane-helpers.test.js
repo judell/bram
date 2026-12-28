@@ -447,6 +447,12 @@ test("an agent not known yet isn't taken for Claude", () => {
   same([offers(null), offers("codex")], [false, true]);
 });
 
+test("a free OpenCode model costs nothing without its own row", () => {
+  const w = loadHelpers();
+  same(w.__bramModelRatesRow(rates, "deepseek-v4.1-flash-free", 0).output, 0);
+  same(w.__bramModelRatesRow(rates, "deepseek-v4.1-flash", 0), null);
+});
+
 test("Show my app is used up only when the setting is saved", async () => {
   const click = async (ok) => {
     const marks = [];

@@ -51235,6 +51235,9 @@ fn st_clip_80(s: &str) -> String {
 }
 
 fn st_tool_summary(name: &str, input: &serde_json::Value) -> String {
+    if let ("apply_patch", Some(patch)) = (name, input.as_str()) {
+        return st_patch_summary(patch);
+    }
     let obj = match input.as_object() {
         Some(o) => o,
         None => return name.to_string(),
@@ -51276,14 +51279,26 @@ fn st_tool_summary(name: &str, input: &serde_json::Value) -> String {
                 format!("{} in {}", pattern, path)
             }
         }
-        "Task" | "Agent" => {
-            let typ = get_str("subagent_type");
-            let desc = get_str("description");
-            if desc.is_empty() {
-                typ.to_string()
-            } else {
-                format!("{} — {}", typ, desc)
+        // Claude, OpenCode ("subagent"), Antigravity, Codex. Codex encrypts
+        // the message to its child, so the task's name is what it can show.
+        "Task" | "Agent" | "subagent" | "invoke_subagent" | "spawn_agent" => {
+            let (typ, desc) = match name {
+                "subagent" => (get_str("agent"), get_str("description")),
+                "invoke_subagent" => (get_str("TypeName"), get_str("Role")),
+                "spawn_agent" => ("", get_str("task_name")),
+                _ => (get_str("subagent_type"), get_str("description")),
+            };
+            match (typ, desc) {
+                ("", "") => name.to_string(),
+                (one, "") | ("", one) => one.to_string(),
+                _ => format!("{} — {}", typ, desc),
             }
+        }
+        "send_message" if !get_str("Message").is_empty() => st_clip_80(get_str("Message")),
+        "manage_task" | "manage_subagents" if !get_str("Action").is_empty() => {
+            format!("{} {}", get_str("Action"), get_str("TaskId"))
+                .trim_end()
+                .to_string()
         }
         // claude-tool-input-summaries: carry the input in the row summary
         // instead of the bare tool name (the row header already names the
@@ -51363,6 +51378,53 @@ mod tool_summary_generic_probe_tests {
         assert_eq!(
             st_tool_summary("gen", &json!({ "prompt": "draft a haiku" })),
             "draft a haiku"
+        );
+    }
+
+    #[test]
+    fn a_subagent_call_reads_the_same_for_every_provider() {
+        let s = |name: &str, input: serde_json::Value| st_tool_summary(name, &input);
+        assert_eq!(
+            s(
+                "Agent",
+                json!({"subagent_type": "Explore", "description": "Find it"})
+            ),
+            "Explore — Find it"
+        );
+        assert_eq!(
+            s(
+                "subagent",
+                json!({"agent": "general", "description": "Find it", "prompt": "p"})
+            ),
+            "general — Find it"
+        );
+        assert_eq!(
+            s(
+                "invoke_subagent",
+                json!({"TypeName": "self", "Role": "Beta", "Prompt": "p"})
+            ),
+            "self — Beta"
+        );
+        assert_eq!(
+            s(
+                "spawn_agent",
+                json!({"task_name": "review", "message": "gAAAA"})
+            ),
+            "review"
+        );
+        assert_eq!(
+            s(
+                "send_message",
+                json!({"Message": "Done.", "Recipient": "a"})
+            ),
+            "Done."
+        );
+        assert_eq!(
+            s(
+                "manage_task",
+                json!({"Action": "status", "TaskId": "c/task-1"})
+            ),
+            "status c/task-1"
         );
     }
 

@@ -3015,7 +3015,8 @@ fn collect_strings(value: &Value, out: &mut Vec<String>) {
 /// becomes a *candidate* -- return value is its project-relative path -- only
 /// when all of:
 ///
-/// - it contains no whitespace. A sentence like "see src/main.rs for
+/// - it contains no whitespace, or it is a path with a space in it
+///   (`may_be_spaced_path`). A sentence like "see src/main.rs for
 ///   details" is one string with a path-shaped substring in the middle, not
 ///   a path; resolving the WHOLE string (never a substring) as one path is
 ///   what keeps prose out, and prose is essentially always multi-word.
@@ -3061,7 +3062,7 @@ fn mcp_candidate_paths(
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for s in raw {
-        if s.is_empty() || s.chars().any(|c| c.is_whitespace()) {
+        if s.is_empty() {
             continue;
         }
         let Some(rel) = normalize(&s) else { continue };
@@ -3070,6 +3071,9 @@ fn mcp_candidate_paths(
         }
         let abs = root.join(&rel);
         let exists = abs.exists();
+        if s.chars().any(|c| c.is_whitespace()) && !may_be_spaced_path(&s, &rel, exists) {
+            continue;
+        }
         let creatable = rel.contains('/') && abs.parent().is_some_and(|p| p.exists());
         if !exists && !creatable {
             continue;
@@ -3079,6 +3083,20 @@ fn mcp_candidate_paths(
         }
     }
     out
+}
+
+/// Whether a string with whitespace in it is a path rather than prose: it
+/// names a file that is there, or it is absolute and its part inside the
+/// project (`rel`) has no space or ends in an extension with none. So a project
+/// folder called `My App` and a new `/…/docs/My notes.md` count, and
+/// "/…/src/main.rs has a bug" does not.
+fn may_be_spaced_path(s: &str, rel: &str, exists: bool) -> bool {
+    let spaced = |t: &str| t.chars().any(|c| c.is_whitespace());
+    let absolute = s.starts_with('/') || Path::new(s).is_absolute();
+    !s.contains(['\n', '\r'])
+        && (exists
+            || absolute
+                && (!spaced(rel) || rel.rsplit_once('.').is_some_and(|(_, ext)| !spaced(ext))))
 }
 
 /// judell/bram#384's one accepted loosening, made observable rather than
@@ -11204,6 +11222,37 @@ mod guard_gap_tests {
             };
             let v = shadow_worklist_decision_for(policy, provider, &payload).unwrap();
             assert_eq!(v.reason, "subagent-worklist-write", "{provider}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_mcp_write_to_a_path_with_a_space_needs_coverage() {
+        let root = project("mcp path with a space");
+        std::fs::write(root.join("app/My notes.md"), "n\n").unwrap();
+        let abs = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        for provider in PROVIDERS {
+            let write = |path: String, content: &str| {
+                let input = json!({"path": path, "content": content});
+                decide(provider, &root, "mcp__fs__write_file", input)
+            };
+            // The project folder has the space, the file has it, or both; the
+            // file is there, or is new.
+            for rel in ["app/b.txt", "app/My notes.md", "app/New notes.md"] {
+                assert_eq!(write(abs(rel), "x").decision, "deny", "{provider} {rel}");
+            }
+            assert_eq!(write(abs("app/a.txt"), "x").decision, "allow", "{provider}");
+            let v = write(abs(WORKLIST_REL), "{}");
+            assert_eq!(v.decision, "deny", "{provider}");
+            // Prose is not a path, even when it opens with one.
+            for prose in [
+                "see app/b.txt for details",
+                "first line\nsecond line",
+                &format!("{} has a bug", abs("app/b.txt")),
+            ] {
+                let v = write(abs("app/a.txt"), prose);
+                assert_eq!(v.decision, "allow", "{provider} {prose}: {}", v.message);
+            }
         }
         let _ = std::fs::remove_dir_all(&root);
     }

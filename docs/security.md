@@ -176,7 +176,9 @@ invisible to the key list and reached coverage with no path extracted at all.
 into every string value in `tool_input`, any key, any depth, including
 array elements, and resolve each one as a whole path (never a substring — a
 prose sentence containing a path-shaped fragment does not qualify, and
-whitespace anywhere in the string rules it out on its own). A string is a
+whitespace in the string rules it out, unless the whole string names a file
+that is there or is an absolute path, as in a project folder called `My App`;
+`may_be_spaced_path`). A string is a
 candidate when the resolved path lands inside the project root and either
 already exists or has an existing parent directory (admitting a legitimate
 file *creation*, whose target does not exist yet) — with one added

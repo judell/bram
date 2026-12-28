@@ -43495,6 +43495,9 @@ fn parse_iso_to_epoch(s: &str) -> Option<i64> {
 /// row fail the change gate and re-extract exactly once — the backfill
 /// mechanism for search-index-commit-diffs.
 const COMMIT_DIFF_SCHEMA: i64 = 1;
+/// The stamp of a commit indexed without its patch because `git show` failed.
+/// It never matches COMMIT_DIFF_SCHEMA, so later passes try the patch again.
+const COMMIT_DIFF_MISSING: i64 = -1;
 
 /// Fetch one batch of commit patches with bounded memory (issue #250):
 /// spawn `git show` and run its stdout through search_index::PatchStream,
@@ -43504,14 +43507,13 @@ const COMMIT_DIFF_SCHEMA: i64 = 1;
 /// patch (one was 41.8 MB) reached ~6 GB RSS; this path retains at most the
 /// sanitized cap + one line buffer per commit. Returns the batch's
 /// (sha, (sanitized, elided_lines, dropped_bytes)) records.
-fn git_show_patch_stream<R: tauri::Runtime>(
-    app: &AppHandle<R>,
+fn git_show_patch_stream(
+    root: &Path,
     shas: &[&str],
 ) -> Result<Vec<(String, (String, usize, usize))>, String> {
     use std::io::Read;
-    let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
     let mut cmd = hidden_command("git");
-    cmd.current_dir(&root)
+    cmd.current_dir(root)
         .args(["show", "--format=%x1e%H%x1f", "--patch", "--no-color", "-M"])
         .args(shas)
         .stdin(std::process::Stdio::null())
@@ -43560,6 +43562,83 @@ struct IndexPassOutcome {
     redacted: usize,
 }
 
+struct PendingCommit {
+    sha: String,
+    token: i64,
+    author: String,
+    body: String,
+    /// Already stored without its patch (COMMIT_DIFF_MISSING).
+    retry: bool,
+}
+
+/// Index one batch: fetch its patches, then store a row per commit. When the
+/// fetch fails, new commits are stored without a patch and stamped
+/// COMMIT_DIFF_MISSING; ones already stored that way are left as they are, so
+/// a lasting failure doesn't count as new commits on every pass. Returns
+/// (indexed, redacted).
+fn index_commit_batch(
+    conn: &rusqlite::Connection,
+    root: &Path,
+    html_base: &str,
+    chunk: &[PendingCommit],
+    trace: impl Fn(&str),
+) -> Result<(usize, usize), String> {
+    let (mut indexed, mut redacted) = (0usize, 0usize);
+    let shas: Vec<&str> = chunk.iter().map(|c| c.sha.as_str()).collect();
+    let (patches, stamp): (
+        std::collections::HashMap<String, (String, usize, usize)>,
+        i64,
+    ) = match git_show_patch_stream(root, &shas) {
+        Ok(records) => (records.into_iter().collect(), COMMIT_DIFF_SCHEMA),
+        Err(e) => {
+            trace(&format!(
+                "op=commit-diffs-error commits={} detail={}",
+                chunk.len(),
+                e
+            ));
+            (std::collections::HashMap::new(), COMMIT_DIFF_MISSING)
+        }
+    };
+    for commit in chunk {
+        if commit.retry && stamp == COMMIT_DIFF_MISSING {
+            continue;
+        }
+        let sha = commit.sha.as_str();
+        let subject = commit.body.lines().next().unwrap_or("");
+        let short: String = sha.chars().take(9).collect();
+        let (patch, elided, dropped) = patches.get(sha).cloned().unwrap_or_default();
+        if elided > 0 || dropped > 0 {
+            trace(&format!(
+                "op=diff-truncated sha={} kept={} elided_lines={} dropped_bytes={}",
+                short,
+                patch.len(),
+                elided,
+                dropped
+            ));
+        }
+        let link = if html_base.is_empty() {
+            String::new()
+        } else {
+            format!("{}/commit/{}", html_base, sha)
+        };
+        let row = search_index::IndexRow {
+            kind: "commit".to_string(),
+            source: format!("{} {}", short, subject),
+            date: commit.token.to_string(),
+            link,
+            content: format!("{}\n{}\n{}\n{}", subject, commit.body, commit.author, patch),
+            intent: String::new(),
+            file: format!("commit:{}", sha),
+            tool_ids: None,
+            extra: String::new(),
+        };
+        redacted +=
+            search_index::index_doc(conn, &row, commit.token, stamp).map_err(|e| e.to_string())?;
+        indexed += 1;
+    }
+    Ok((indexed, redacted))
+}
+
 fn run_commit_index_pass<R: tauri::Runtime>(
     app: &AppHandle<R>,
 ) -> Result<IndexPassOutcome, String> {
@@ -43576,8 +43655,8 @@ fn run_commit_index_pass<R: tauri::Runtime>(
     let log_out = git_run(app, &["log", &depth_arg, format]).map_err(|e| e.to_string())?;
     let (mut seen, mut indexed, mut skipped) = (0usize, 0usize, 0usize);
     let mut redacted = 0usize;
-    // Gate first, collect what needs indexing: (sha, token, author, body).
-    let mut pending: Vec<(String, i64, String, String)> = Vec::new();
+    // Gate first, collect what needs indexing.
+    let mut pending: Vec<PendingCommit> = Vec::new();
     for record in log_out.split('\x1e') {
         let record = record.trim_start_matches('\n');
         if record.is_empty() {
@@ -43595,71 +43674,44 @@ fn run_commit_index_pass<R: tauri::Runtime>(
             skipped += 1;
             continue;
         }
-        pending.push((
-            sha.to_string(),
+        let retry = matches!(
+            search_index::indexed_meta(&conn, &key),
+            Ok(Some((COMMIT_DIFF_MISSING, _)))
+        );
+        pending.push(PendingCommit {
+            sha: sha.to_string(),
             token,
-            parts[2].to_string(),
-            parts[3].trim_end_matches('\n').to_string(),
-        ));
+            author: parts[2].to_string(),
+            body: parts[3].trim_end_matches('\n').to_string(),
+            retry,
+        });
     }
+    // Retried commits go last and in batches of their own: one that still
+    // fails must not cost a new commit its patch.
+    pending.sort_by_key(|c| c.retry);
+    let root = project_root(Some(app)).ok_or("no project root")?;
     // Per-batch pipeline (issue #250): fetch one 100-commit batch with the
     // bounded streaming reader, sanitize during capture, index the batch's
     // rows, release it, then fetch the next. Working set = one batch of
     // already-sanitized patches; rows land progressively, so an interrupted
     // cold rebuild resumes via the change-token gate instead of restarting.
-    // A failed batch degrades to message-only content for its shas (never
-    // blocks the pass). Cold-rebuild shape (more than one batch) reports
+    // A failed batch degrades to message-only content for its shas until a
+    // later pass gets their patches (index_commit_batch). Cold-rebuild shape (more than one batch) reports
     // affirmative progress to the trace and the status snapshot, including
     // startup runs that otherwise stay QuietUnlessAdded.
     let total_pending = pending.len();
     let report_progress = total_pending > 100;
     let mut done = 0usize;
-    for chunk in pending.chunks(100) {
+    for chunk in pending
+        .chunk_by(|a, b| a.retry == b.retry)
+        .flat_map(|same| same.chunks(100))
+    {
         let batch_started = std::time::Instant::now();
-        let shas: Vec<&str> = chunk.iter().map(|(sha, _, _, _)| sha.as_str()).collect();
-        let patches: std::collections::HashMap<String, (String, usize, usize)> =
-            match git_show_patch_stream(app, &shas) {
-                Ok(records) => records.into_iter().collect(),
-                Err(_) => std::collections::HashMap::new(),
-            };
-        for (sha, token, author, body) in chunk {
-            let subject = body.lines().next().unwrap_or("").to_string();
-            let key = format!("commit:{}", sha);
-            let short: String = sha.chars().take(9).collect();
-            let (patch, elided, dropped) = patches.get(sha.as_str()).cloned().unwrap_or_default();
-            if elided > 0 || dropped > 0 {
-                append_bram_trace_line(
-                    app,
-                    "search-index",
-                    &format!(
-                        "op=diff-truncated sha={} kept={} elided_lines={} dropped_bytes={}",
-                        short,
-                        patch.len(),
-                        elided,
-                        dropped
-                    ),
-                );
-            }
-            let link = if html_base.is_empty() {
-                String::new()
-            } else {
-                format!("{}/commit/{}", html_base, sha)
-            };
-            let row = search_index::IndexRow {
-                kind: "commit".to_string(),
-                source: format!("{} {}", short, subject),
-                date: token.to_string(),
-                link,
-                content: format!("{}\n{}\n{}\n{}", subject, body, author, patch),
-                intent: String::new(),
-                file: key,
-                tool_ids: None,
-                extra: String::new(),
-            };
-            redacted += search_index::index_doc(&conn, &row, *token, COMMIT_DIFF_SCHEMA)
-                .map_err(|e| e.to_string())?;
-            indexed += 1;
-        }
+        let (stored, masked) = index_commit_batch(&conn, &root, &html_base, chunk, |line| {
+            append_bram_trace_line(app, "search-index", line)
+        })?;
+        indexed += stored;
+        redacted += masked;
         done += chunk.len();
         if report_progress {
             search_index_set_progress(app, Some(("commit", done, total_pending)));
@@ -43700,6 +43752,69 @@ fn run_commit_index_pass<R: tauri::Runtime>(
         rows,
         redacted,
     })
+}
+
+#[cfg(test)]
+mod commit_batch_tests {
+    use super::*;
+
+    // One unreadable object fails the whole `git show`. The commit must stay
+    // findable by its message, and get its patch once git can read it.
+    #[test]
+    fn a_commit_whose_diff_failed_gets_it_later() {
+        let root = test_scratch("commit-batch");
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{:?}", out);
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        git(&["init", "-q"]);
+        std::fs::write(root.join("f.txt"), "wombat\n").unwrap();
+        git(&["add", "f.txt"]);
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "add the file"]);
+        let sha = git(&["rev-parse", "HEAD"]);
+        let blob = git(&["rev-parse", "HEAD:f.txt"]);
+        let object = root.join(".git/objects").join(&blob[..2]).join(&blob[2..]);
+        let aside = root.join("aside");
+        std::fs::rename(&object, &aside).unwrap();
+
+        let conn = search_index::open(&root.join("index.db").to_string_lossy()).unwrap();
+        let key = format!("commit:{}", sha);
+        let batch = |retry: bool| {
+            let commit = PendingCommit {
+                sha: sha.clone(),
+                token: 7,
+                author: "t".to_string(),
+                body: "add the file".to_string(),
+                retry,
+            };
+            let lines = std::cell::RefCell::new(Vec::new());
+            let out = index_commit_batch(&conn, &root, "", &[commit], |l| {
+                lines.borrow_mut().push(l.to_string())
+            })
+            .unwrap();
+            (out.0, lines.into_inner())
+        };
+        let hits = |q: &str| search_index::query(&conn, q, 10, &[]).unwrap().len();
+        let (indexed, lines) = batch(false);
+        assert_eq!(indexed, 1);
+        assert!(lines[0].starts_with("op=commit-diffs-error commits=1 "));
+        assert_eq!((hits("file"), hits("wombat")), (1, 0));
+        assert!(search_index::needs_index(&conn, &key, 7, COMMIT_DIFF_SCHEMA).unwrap());
+        // Still failing: nothing is stored again.
+        assert_eq!(batch(true).0, 0);
+
+        std::fs::rename(&aside, &object).unwrap();
+        assert_eq!(batch(true).0, 1);
+        assert_eq!((hits("file"), hits("wombat")), (1, 1));
+        assert!(!search_index::needs_index(&conn, &key, 7, COMMIT_DIFF_SCHEMA).unwrap());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 /// Crossover between the cold batched-fetch path and the per-issue

@@ -21893,7 +21893,13 @@ window.__bramInstallCodeBlockTools();
   var readsOf = function (payload) {
     payload = asPayload(payload);
     var key = readsKeyOf(payload);
-    if (key === lastReadsKey) return lastReads;
+    // The two counts change without the rows; they stay out of `key`, which
+    // would rebuild the Tree.
+    var counts = {
+      compactions: (payload && typeof payload.compactions === "number") ? payload.compactions : 0,
+      elsewhere: (payload && typeof payload.elsewhere === "number") ? payload.elsewhere : 0,
+    };
+    if (key === lastReadsKey) return Object.assign(lastReads, counts);
     lastReadsKey = key;
     var rows = payload && Array.isArray(payload.paths) ? payload.paths : [];
     var byPath = {}, dirs = {};
@@ -21903,11 +21909,7 @@ window.__bramInstallCodeBlockTools();
       var parts = r.path.split("/");
       for (var i = 1; i < parts.length; i++) dirs[parts.slice(0, i).join("/")] = true;
     });
-    lastReads = {
-      byPath: byPath, dirs: dirs, key: key, count: rows.length,
-      compactions: (payload && typeof payload.compactions === "number") ? payload.compactions : 0,
-      elsewhere: (payload && typeof payload.elsewhere === "number") ? payload.elsewhere : 0,
-    };
+    lastReads = Object.assign({ byPath: byPath, dirs: dirs, key: key, count: rows.length }, counts);
     return lastReads;
   };
   var decorate = function (r, reads) {

@@ -387,6 +387,16 @@ test("Show my app is used up only when the setting is saved", async () => {
   same(await click(false), [[], 1]);
 });
 
+test("the Files caption follows reads outside the repo and compactions", () => {
+  const w = loadHelpers();
+  const says = (p) => w.__bramFilesReadsCaption(p);
+  const paths = [{ path: "a.txt", reads: 1 }];
+  same(says(null), "No files read in this session yet.");
+  same(says({ paths: [], elsewhere: 3 }), "0 files read in this session, 3 more outside this repo.");
+  says({ paths, compactions: 0 });
+  same(says({ paths, compactions: 1 }), "1 file read in this session · 1 compaction.");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

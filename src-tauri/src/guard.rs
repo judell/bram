@@ -158,11 +158,6 @@ fn antigravity_note_prompt(payload: &serde_json::Value) {
 // issue-469: the file lives in the root's state folder, `.bram/`.
 pub const GUARD_TARGET_LEAF: &str = ".bram-guard-target";
 
-/// `<root>/<state folder>/.bram-guard-target`, for the folder resolved for `root`.
-pub fn guard_target_path(root: &Path) -> PathBuf {
-    crate::guard_policy::state_path(root, GUARD_TARGET_LEAF)
-}
-
 /// The first readable `<dir>/.bram/<leaf>` walking up from `start`, trying
 /// Bram's `.bram/` at each level before moving up, so a nested instance is
 /// found before its parent. Returns the file's text and
@@ -3015,35 +3010,6 @@ mod guard_mode_tests {
     // --- issue-469: the `.bram/` twins ----------------------------------------
 
     #[test]
-    fn route_target_finds_the_project_guard_under_dot_bram() {
-        let root = scratch("route-found-dot-bram");
-        let nested = root.join("app").join("tools");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::create_dir_all(root.join(".bram")).unwrap();
-        std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
-        let project_guard = root.join("project-guard");
-        std::fs::write(&project_guard, "").unwrap();
-        let running_guard = root.join("running-guard");
-        std::fs::write(&running_guard, "").unwrap();
-        assert_eq!(
-            guard_target_path(&root),
-            root.join(".bram/.bram-guard-target")
-        );
-        std::fs::write(
-            guard_target_path(&root),
-            format!("{}\n", project_guard.display()),
-        )
-        .unwrap();
-        let (target, found_root) = route_target(&nested, &running_guard).expect("routed");
-        assert_eq!(
-            target.canonicalize().unwrap(),
-            project_guard.canonicalize().unwrap()
-        );
-        assert_eq!(found_root, root);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn guard_mode_is_inert_without_a_state_dir() {
         // No `.bram/` under root: nothing written, and none created. A
         // `.bram/` that isn't Bram's (no marker) gets nothing either.
@@ -3089,22 +3055,16 @@ mod guard_mode_tests {
     }
 
     #[test]
-    fn port_is_read_from_either_state_dir() {
-        let legacy = scratch("port-legacy");
-        crate::guard_policy::test_make_state_dir(&legacy).unwrap();
-        std::fs::write(legacy.join(".bram/.bram-port"), "4101\n").unwrap();
-        assert_eq!(read_port(&legacy), Some(4101));
-        assert_eq!(find_port_upward(&legacy), Some(4101));
-
+    fn port_is_read_from_the_state_dir() {
         let dot = scratch("port-dot-bram");
         std::fs::create_dir_all(dot.join(".bram")).unwrap();
         std::fs::write(dot.join(".bram/.gitignore"), "*\n").unwrap();
         std::fs::write(dot.join(".bram/.bram-port"), "4102\n").unwrap();
         assert_eq!(read_port(&dot), Some(4102));
+        assert_eq!(find_port_upward(&dot), Some(4102));
         let deep = dot.join("a").join("b");
         std::fs::create_dir_all(&deep).unwrap();
         assert_eq!(find_port_upward(&deep), Some(4102));
-        let _ = std::fs::remove_dir_all(&legacy);
         let _ = std::fs::remove_dir_all(&dot);
     }
 

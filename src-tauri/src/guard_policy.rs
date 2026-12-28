@@ -8658,8 +8658,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_no_coverage_write() {
-        // opt_out_attempted is false (no transcript), and the
-        // session-root leg is skipped because cwd resolves to the same root.
+        // The session-root leg is skipped: cwd resolves to the same root.
         let root = managed_claude("msg-no-coverage");
         std::fs::write(root.join("app/x.txt"), "hello").unwrap();
         let v = claude_decide(serde_json::json!({
@@ -10857,13 +10856,16 @@ mod state_dir_tests {
 }
 
 // freestyle-mode-host (decision 2026-11-22): the user's mode record is the
-// host's alone. One test, because it sets the process-wide
-// BRAM_USER_STATE_DIR and the rest of the suite must not see it move.
+// host's alone.
+/// Held by a test while it points the process-wide BRAM_USER_STATE_DIR at its
+/// own folder: tests share one process and run in parallel.
+#[cfg(test)]
+pub(crate) static USER_STATE_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod user_mode_record_tests {
     use super::{
         bash_names_user_mode_record, is_user_mode_record, shadow_worklist_decision_for,
-        write_edit_branch,
+        write_edit_branch, USER_STATE_ENV,
     };
     use serde_json::json;
 
@@ -10871,6 +10873,7 @@ mod user_mode_record_tests {
     fn the_mode_record_is_refused_to_every_agent_write_surface() {
         let dir = std::env::temp_dir().join(format!("bram-user-state-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _env = USER_STATE_ENV.lock().unwrap_or_else(|e| e.into_inner());
         std::env::set_var("BRAM_USER_STATE_DIR", &dir);
         let record = dir.join("folders.json");
         let record_s = record.to_string_lossy().into_owned();

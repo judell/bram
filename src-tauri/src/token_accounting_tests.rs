@@ -3585,6 +3585,9 @@ fn folder_mode_info_reads_the_marker_then_the_record() {
     let root = ledger_dir("fm-root");
     std::fs::create_dir_all(root.join(".bram")).unwrap();
     std::fs::write(root.join(".bram/.worklist-authorization.json"), "{}").unwrap();
+    let _env = crate::guard_policy::USER_STATE_ENV
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     std::env::set_var("BRAM_USER_STATE_DIR", &state);
     let marker = folder_mode_info(&root).unwrap();
     let key = crate::folder_mode_key(&root);

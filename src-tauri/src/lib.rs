@@ -67568,10 +67568,11 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     let claude_md = proj.join("CLAUDE.md");
     let sidecar = proj.join(ENHANCE_SIDECAR_REL);
     let codex_agents = proj.join(ENHANCE_CODEX_AGENTS_REL);
+    // A legacy marker counts as stale, as for AGENTS.md: the next Setup
+    // migrates it.
     let claude_md_has_marker = std::fs::read_to_string(&claude_md)
         .map(|s| {
             s.contains(ENHANCE_MARKER_START)
-                || s.contains(ENHANCE_LEGACY_MARKER_START)
                 || (is_source_repo && claude_md_has_source_repo_import(&s))
         })
         .unwrap_or(false);
@@ -86272,7 +86273,7 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
     }
 
     // --- CLAUDE.md marker block ---
-    rows.push(marker_block_row(
+    let mut claude_md_row = marker_block_row(
         &proj.join("CLAUDE.md"),
         "CLAUDE.md",
         is_source_repo,
@@ -86285,7 +86286,15 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
             );
             marker_block_is(disk, &expected)
         },
-    ));
+    );
+    // Setup keeps an edit made inside this block (issue #173), so running it
+    // wouldn't clear the row. AGENTS.md's block it always rewrites.
+    if claude_md_row["state"] == "stale" {
+        claude_md_row["detail"] =
+            json!("Bram's block was edited, and Setup keeps your edit, so Claude may not load Bram's conventions.");
+        claude_md_row["action"] = json!("Delete Bram's block in CLAUDE.md, then run Setup");
+    }
+    rows.push(claude_md_row);
 
     // --- settings.json hook registration ---
     {

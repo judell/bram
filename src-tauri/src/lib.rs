@@ -15487,13 +15487,6 @@ fn latest_grid_menu_cell() -> &'static Mutex<Option<GridMenuSnapshot>> {
     LATEST_GRID_MENU.get_or_init(|| Mutex::new(None))
 }
 
-// (tool, first-seen ms, gap-already-logged) for the coverage-gap signal that
-// drives the grid-primary migration. See the op=gap logic in pty_menu_update.
-fn gap_tracker_cell() -> &'static Mutex<Option<(String, i64, bool)>> {
-    static GAP_TRACKER: OnceLock<Mutex<Option<(String, i64, bool)>>> = OnceLock::new();
-    GAP_TRACKER.get_or_init(|| Mutex::new(None))
-}
-
 // (provider, verb, elapsed_text, substate, ts) read clean from xterm's grid —
 // drives the working agent-status row in place of strip_ansi / spinner fallback.
 type GridStatusSnapshot = (
@@ -16252,59 +16245,20 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     let codex_action_required_title = pty_codex_action_required_pos(&tail).is_some();
     // Byte detection retired: the grid (read clean from xterm.js, applied a few
     // lines below) is now the sole menu detector. Start from None and let the
-    // grid override/build set it.
+    // grid build set it.
     let mut detected: Option<PtyMenu> = None;
     // Provenance of the current detection: the parsed-offset stamp of the
-    // grid snapshot every build/override below derives from
+    // grid snapshot every build below derives from
     // (causal-menu-staleness). Consumed by the post-dismiss suppression.
     let mut detected_frame_offset: Option<u64> = None;
 
     drop(tail);
 
-    let mut signature_trace: Option<(bool, &'static str, usize, usize)> = None;
-    if let Some(menu) = detected.as_mut() {
-        let lookup = lookup_pending_tool_call(app);
-        let signature_chars = lookup
-            .signature
-            .as_ref()
-            .map(|s| s.chars().count())
-            .unwrap_or(0);
-        signature_trace = Some((
-            lookup.signature.is_some(),
-            lookup.reason,
-            signature_chars,
-            lookup.tail_bytes,
-        ));
-        // PTY-preferred: if menu detection already populated a
-        // signature from the rendered `⏺ <Tool>(...)` tail line, keep
-        // it. Use JSONL only when PTY missed. Diff is always JSONL —
-        // it's an enrichment field, not a fallback. Refs #170 follow-up.
-        if menu.tool_call_signature.is_none() {
-            if let Some(jsonl_sig) = lookup.signature {
-                menu.tool_call_signature = Some(jsonl_sig);
-                menu.signature_source = Some("jsonl");
-            }
-        }
-        menu.tool_call_diff = lookup.diff;
-        menu.tool_call_content = lookup.content;
-        if menu.tool_call_signature.is_none() {
-            menu.text.clear();
-        }
-    }
-
     // xterm-grid grid-primary: a fresh report from xterm.js's clean grid is
-    // authoritative for the APPEAR case. Two sub-cases:
-    //  - host also detected (Some): trust the grid's clean options (the
-    //    #187-fragile field — collapsed / missing options on redraw).
-    //  - host MISSED (None) but the grid sees a menu: BUILD it from the grid
-    //    options + the JSONL/⏺ signature. This is the host-miss fix.
-    // The host detector stays the fallback for menu shapes the grid reader
-    // doesn't yet cover (Codex / skill / AskUserQuestion) — those report
-    // absent, so there is no fresh grid menu here and `detected` is left as the
-    // host produced it. We only ever ADD/correct on present:true; we never
-    // force `detected = None` from the grid, so an uncovered-shape menu the
-    // host caught is never clobbered.
-    let mut grid_was_fresh = false;
+    // authoritative for the APPEAR case: BUILD the menu from the grid options
+    // + the JSONL/⏺ signature. Menu shapes the grid reader doesn't cover
+    // report absent, so there is no fresh grid menu here and `detected` stays
+    // None.
     let grid_snapshot = latest_grid_menu_cell().lock().ok().and_then(|c| c.clone());
     if let Some(GridMenuSnapshot {
         options: grid_opts,
@@ -16317,7 +16271,6 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     }) = grid_snapshot
     {
         if (unix_now_ms() as u128).saturating_sub(ts) < 1500 && grid_opts.len() >= 2 {
-            grid_was_fresh = true;
             detected_frame_offset = grid_parsed_offset;
             let grid_labels = || {
                 grid_opts
@@ -16326,81 +16279,52 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                     .collect::<Vec<_>>()
                     .join(" | ")
             };
-            match detected.as_mut() {
-                Some(menu) => {
+            if matches!(current_provider(app), Some(SessionProvider::Codex)) {
+                // Codex hook-primary: while the structured hook owns
+                // the visible menu, the grid is only fallback evidence.
+                // Do not rebuild the same menu from xterm on every
+                // redraw; that reintroduces churn and noisy
+                // build-codex traces. If the hook is absent/stale or
+                // failed to post, no hook owner is present and this
+                // branch remains the fallback.
+                if menu_hook_owns_slot() {
                     if bram_trace_enabled() {
-                        let host = menu
-                            .options
-                            .iter()
-                            .map(|o| format!("{}.{}", o.key, o.label))
-                            .collect::<Vec<_>>()
-                            .join(" | ");
-                        let provider = current_provider(app)
-                            .map(session_provider_label)
-                            .unwrap_or("?");
                         append_bram_trace_line(
                             app,
                             "grid-menu",
                             &format!(
-                                "op=override provider={} host_count={} grid_count={} host=[{}] grid=[{}]",
-                                provider,
-                                menu.options.len(),
+                                "op=codex-build-deferred reason=hook-owned grid_count={} grid=[{}]",
                                 grid_opts.len(),
-                                host,
                                 grid_labels()
                             ),
                         );
                     }
-                    menu.options = grid_opts;
-                }
-                None => {
-                    if matches!(current_provider(app), Some(SessionProvider::Codex)) {
-                        // Codex hook-primary: while the structured hook owns
-                        // the visible menu, the grid is only fallback evidence.
-                        // Do not rebuild the same menu from xterm on every
-                        // redraw; that reintroduces churn and noisy
-                        // build-codex traces. If the hook is absent/stale or
-                        // failed to post, no hook owner is present and this
-                        // branch remains the fallback.
-                        if menu_hook_owns_slot() {
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
-                                    app,
-                                    "grid-menu",
-                                    &format!(
-                                        "op=codex-build-deferred reason=hook-owned grid_count={} grid=[{}]",
-                                        grid_opts.len(),
-                                        grid_labels()
-                                    ),
-                                );
-                            }
-                        } else if grid_menu_is_codex_permission_box(&grid_above, &grid_header) {
-                            // Codex parity: the JSONL/⏺ lookup is Claude-shaped
-                            // and can return a stale Claude signature while a
-                            // Codex menu is visible. For Codex fallback, build
-                            // straight from the fresh grid snapshot. Liveness is
-                            // gated by the grid reader and by the positive
-                            // Codex approval-context check above; the #193
-                            // fingerprint (option labels) + the 1.5s freshness
-                            // window guard post-dismiss ghosts. Codex renders
-                            // the command in `above`.
-                            // codex-permission-menu-sync: the MCP approval
-                            // form (0.172.0) is labelled MCP, shows its
-                            // question, and answers with a digit or Esc.
-                            let mcp_question =
-                                grid_menu_codex_mcp_question(&grid_above, &grid_header);
-                            let command = match &mcp_question {
-                                Some(q) => q.clone(),
-                                None => grid_menu_command_preview(&grid_above, &grid_header),
-                            };
-                            let tool = if mcp_question.is_some() {
-                                "MCP"
-                            } else {
-                                "Shell"
-                            }
-                            .to_string();
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
+                } else if grid_menu_is_codex_permission_box(&grid_above, &grid_header) {
+                    // Codex parity: the JSONL/⏺ lookup is Claude-shaped
+                    // and can return a stale Claude signature while a
+                    // Codex menu is visible. For Codex fallback, build
+                    // straight from the fresh grid snapshot. Liveness is
+                    // gated by the grid reader and by the positive
+                    // Codex approval-context check above; the #193
+                    // fingerprint (option labels) + the 1.5s freshness
+                    // window guard post-dismiss ghosts. Codex renders
+                    // the command in `above`.
+                    // codex-permission-menu-sync: the MCP approval
+                    // form (0.172.0) is labelled MCP, shows its
+                    // question, and answers with a digit or Esc.
+                    let mcp_question = grid_menu_codex_mcp_question(&grid_above, &grid_header);
+                    let command = match &mcp_question {
+                        Some(q) => q.clone(),
+                        None => grid_menu_command_preview(&grid_above, &grid_header),
+                    };
+                    let tool = if mcp_question.is_some() {
+                        "MCP"
+                    } else {
+                        "Shell"
+                    }
+                    .to_string();
+                    if bram_trace_enabled() {
+                        append_bram_trace_line(
                                     app,
                                     "grid-menu",
                                     &format!(
@@ -16413,28 +16337,28 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                         grid_labels()
                                     ),
                                 );
-                            }
-                            let options = if mcp_question.is_some() {
-                                codex_mcp_form_answer_keys(grid_opts)
-                            } else {
-                                grid_opts
-                            };
-                            let signature = format!("{}({})", tool, command);
-                            detected = Some(PtyMenu {
-                                tool,
-                                text: command,
-                                options,
-                                prompt_id: None,
-                                tool_call_signature: Some(signature),
-                                tool_call_diff: None,
-                                tool_call_content: None,
-                                cache_source: None,
-                                at_host_ms: None,
-                                signature_source: Some("grid"),
-                                question_count: None,
-                            });
-                        } else if bram_trace_enabled() {
-                            append_bram_trace_line(
+                    }
+                    let options = if mcp_question.is_some() {
+                        codex_mcp_form_answer_keys(grid_opts)
+                    } else {
+                        grid_opts
+                    };
+                    let signature = format!("{}({})", tool, command);
+                    detected = Some(PtyMenu {
+                        tool,
+                        text: command,
+                        options,
+                        prompt_id: None,
+                        tool_call_signature: Some(signature),
+                        tool_call_diff: None,
+                        tool_call_content: None,
+                        cache_source: None,
+                        at_host_ms: None,
+                        signature_source: Some("grid"),
+                        question_count: None,
+                    });
+                } else if bram_trace_enabled() {
+                    append_bram_trace_line(
                                 app,
                                 "grid-menu",
                                 &format!(
@@ -16445,176 +16369,172 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                     grid_labels()
                                 ),
                             );
-                        }
-                    } else if grid_picker {
-                        // detect-session-resume-picker: a numbered picker
-                        // (session resume, or a structural twin with the
-                        // "Enter to confirm · Esc to cancel" footer). No
-                        // pending tool call exists — the CLI itself is
-                        // prompting — so build straight from the grid.
-                        // What matters most is pending_menu going present:
-                        // the send-gate then holds pane sends instead of
-                        // pasting them into the picker (Eric 2026-07-19
-                        // 20:08 strand).
-                        if bram_trace_enabled() {
-                            append_bram_trace_line(
-                                app,
-                                "grid-menu",
-                                &format!(
-                                    "op=build-picker grid_count={} header={:?} grid=[{}]",
-                                    grid_opts.len(),
-                                    grid_header,
-                                    grid_labels()
-                                ),
-                            );
-                        }
-                        detected = Some(PtyMenu {
-                            tool: "Picker".to_string(),
-                            text: grid_header.trim().to_string(),
-                            options: grid_opts,
-                            prompt_id: None,
-                            tool_call_signature: None,
-                            tool_call_diff: None,
-                            tool_call_content: None,
-                            cache_source: None,
-                            at_host_ms: None,
-                            signature_source: Some("grid"),
-                            question_count: None,
-                        });
-                    } else {
-                        // Host missed the menu box. Only build when there's a LIVE
-                        // pending tool call (signature present) — that's what makes
-                        // it a real host-miss rather than a stale grid read of a
-                        // just-dismissed menu (whose tool call is already gone, so
-                        // signature is None). tool + signature come from the JSONL /
-                        // ⏺ lookup, not the grid (its verbose scope-option label is
-                        // stale-cell-prone).
-                        let lookup = lookup_pending_tool_call(app);
-                        if let Some(sig) = lookup.signature {
-                            let tool = sig
-                                .split('(')
-                                .next()
-                                .map(|t| t.trim())
-                                .filter(|t| !t.is_empty())
-                                .unwrap_or("Bash")
-                                .to_string();
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
-                                    app,
-                                    "grid-menu",
-                                    &format!(
-                                        "op=build provider={} tool={} grid_count={} grid=[{}]",
-                                        current_provider(app)
-                                            .map(session_provider_label)
-                                            .unwrap_or("?"),
-                                        tool,
-                                        grid_opts.len(),
-                                        grid_labels()
-                                    ),
-                                );
-                            }
-                            detected = Some(PtyMenu {
+                }
+            } else if grid_picker {
+                // detect-session-resume-picker: a numbered picker
+                // (session resume, or a structural twin with the
+                // "Enter to confirm · Esc to cancel" footer). No
+                // pending tool call exists — the CLI itself is
+                // prompting — so build straight from the grid.
+                // What matters most is pending_menu going present:
+                // the send-gate then holds pane sends instead of
+                // pasting them into the picker (Eric 2026-07-19
+                // 20:08 strand).
+                if bram_trace_enabled() {
+                    append_bram_trace_line(
+                        app,
+                        "grid-menu",
+                        &format!(
+                            "op=build-picker grid_count={} header={:?} grid=[{}]",
+                            grid_opts.len(),
+                            grid_header,
+                            grid_labels()
+                        ),
+                    );
+                }
+                detected = Some(PtyMenu {
+                    tool: "Picker".to_string(),
+                    text: grid_header.trim().to_string(),
+                    options: grid_opts,
+                    prompt_id: None,
+                    tool_call_signature: None,
+                    tool_call_diff: None,
+                    tool_call_content: None,
+                    cache_source: None,
+                    at_host_ms: None,
+                    signature_source: Some("grid"),
+                    question_count: None,
+                });
+            } else {
+                // Host missed the menu box. Only build when there's a LIVE
+                // pending tool call (signature present) — that's what makes
+                // it a real host-miss rather than a stale grid read of a
+                // just-dismissed menu (whose tool call is already gone, so
+                // signature is None). tool + signature come from the JSONL /
+                // ⏺ lookup, not the grid (its verbose scope-option label is
+                // stale-cell-prone).
+                let lookup = lookup_pending_tool_call(app);
+                if let Some(sig) = lookup.signature {
+                    let tool = sig
+                        .split('(')
+                        .next()
+                        .map(|t| t.trim())
+                        .filter(|t| !t.is_empty())
+                        .unwrap_or("Bash")
+                        .to_string();
+                    if bram_trace_enabled() {
+                        append_bram_trace_line(
+                            app,
+                            "grid-menu",
+                            &format!(
+                                "op=build provider={} tool={} grid_count={} grid=[{}]",
+                                current_provider(app)
+                                    .map(session_provider_label)
+                                    .unwrap_or("?"),
                                 tool,
-                                text: sig.clone(),
-                                options: grid_opts,
-                                prompt_id: None,
-                                tool_call_signature: Some(sig),
-                                tool_call_diff: lookup.diff,
-                                tool_call_content: lookup.content,
-                                cache_source: None,
-                                at_host_ms: None,
-                                signature_source: Some("jsonl"),
-                                question_count: None,
-                            });
-                        } else if grid_menu_is_bash_command_box(
-                            &grid_opts,
-                            &grid_above,
-                            &grid_header,
-                        ) {
-                            // No pending tool_use in the JSONL but the grid box is
-                            // positively a "Bash command" approval box —
-                            // records-stacked behavior, a manual-approval re-prompt,
-                            // simple_expansion, or a compound command. Build from the
-                            // grid anyway: the agent pane must not depend on Claude's
-                            // JSONL write timing, and the deferred signature recheck
-                            // enriches the menu if the tool_use lands later. The #193
-                            // fingerprint below (tool + option labels) guards the
-                            // post-dismiss stale re-read. Refs #206.
-                            let command = grid_menu_command_preview(&grid_above, &grid_header);
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
-                                    app,
-                                    "grid-menu",
-                                    &format!(
-                                        "op=build-claude-nosig tool=Bash grid_count={} cmd={:?} grid=[{}]",
-                                        grid_opts.len(),
-                                        command,
-                                        grid_labels()
-                                    ),
-                                );
-                            }
-                            detected = Some(PtyMenu {
-                                tool: "Bash".to_string(),
-                                text: command,
-                                options: grid_opts,
-                                prompt_id: None,
-                                tool_call_signature: None,
-                                tool_call_diff: None,
-                                tool_call_content: None,
-                                cache_source: None,
-                                at_host_ms: None,
-                                signature_source: Some("grid"),
-                                question_count: None,
-                            });
-                        } else if let Some(ew_tool) =
-                            grid_menu_edit_write_tool(&grid_opts, &grid_above, &grid_header)
-                        {
-                            // Signature-less but positively an Edit/Write approval
-                            // box (header / allow-all label). Build from the grid so
-                            // the pane does not depend on Claude's JSONL write timing
-                            // — a multi-KB tool_use can flush 30+ s late (#170), and
-                            // holding for the signature path left the menu invisible
-                            // that whole time (grid-nosig-edit-menu-header-classify).
-                            // The deferred signature recheck enriches signature/diff
-                            // when the record lands, as for nosig Bash menus.
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
-                                    app,
-                                    "grid-menu",
-                                    &format!(
-                                        "op=build-claude-nosig tool={} grid_count={} header={:?} grid=[{}]",
-                                        ew_tool,
-                                        grid_opts.len(),
-                                        grid_header,
-                                        grid_labels()
-                                    ),
-                                );
-                            }
-                            detected = Some(PtyMenu {
-                                tool: ew_tool.to_string(),
-                                text: grid_header.trim().to_string(),
-                                options: grid_opts,
-                                prompt_id: None,
-                                tool_call_signature: None,
-                                tool_call_diff: None,
-                                tool_call_content: None,
-                                cache_source: None,
-                                at_host_ms: None,
-                                signature_source: Some("grid"),
-                                question_count: None,
-                            });
-                        } else {
-                            // Signature-less and not a recognizable Bash, Edit, or
-                            // Write box: a phantom frame built from assistant prose /
-                            // tool-call bullets. Defaulting to a Bash menu here
-                            // misclassified real Edit menus (Bash/empty/Edit flicker,
-                            // pane never settled) and invented phantom menus from
-                            // non-menu content. Hold the frame — leave `detected` as
-                            // None — so the next poll's signature lookup classifies
-                            // the real tool via the op=build path. See worklist
-                            // build-claude-nosig-misclassifies-edit-menu.
-                            if bram_trace_enabled() {
-                                append_bram_trace_line(
+                                grid_opts.len(),
+                                grid_labels()
+                            ),
+                        );
+                    }
+                    detected = Some(PtyMenu {
+                        tool,
+                        text: sig.clone(),
+                        options: grid_opts,
+                        prompt_id: None,
+                        tool_call_signature: Some(sig),
+                        tool_call_diff: lookup.diff,
+                        tool_call_content: lookup.content,
+                        cache_source: None,
+                        at_host_ms: None,
+                        signature_source: Some("jsonl"),
+                        question_count: None,
+                    });
+                } else if grid_menu_is_bash_command_box(&grid_opts, &grid_above, &grid_header) {
+                    // No pending tool_use in the JSONL but the grid box is
+                    // positively a "Bash command" approval box —
+                    // records-stacked behavior, a manual-approval re-prompt,
+                    // simple_expansion, or a compound command. Build from the
+                    // grid anyway: the agent pane must not depend on Claude's
+                    // JSONL write timing, and the deferred signature recheck
+                    // enriches the menu if the tool_use lands later. The #193
+                    // fingerprint below (tool + option labels) guards the
+                    // post-dismiss stale re-read. Refs #206.
+                    let command = grid_menu_command_preview(&grid_above, &grid_header);
+                    if bram_trace_enabled() {
+                        append_bram_trace_line(
+                            app,
+                            "grid-menu",
+                            &format!(
+                                "op=build-claude-nosig tool=Bash grid_count={} cmd={:?} grid=[{}]",
+                                grid_opts.len(),
+                                command,
+                                grid_labels()
+                            ),
+                        );
+                    }
+                    detected = Some(PtyMenu {
+                        tool: "Bash".to_string(),
+                        text: command,
+                        options: grid_opts,
+                        prompt_id: None,
+                        tool_call_signature: None,
+                        tool_call_diff: None,
+                        tool_call_content: None,
+                        cache_source: None,
+                        at_host_ms: None,
+                        signature_source: Some("grid"),
+                        question_count: None,
+                    });
+                } else if let Some(ew_tool) =
+                    grid_menu_edit_write_tool(&grid_opts, &grid_above, &grid_header)
+                {
+                    // Signature-less but positively an Edit/Write approval
+                    // box (header / allow-all label). Build from the grid so
+                    // the pane does not depend on Claude's JSONL write timing
+                    // — a multi-KB tool_use can flush 30+ s late (#170), and
+                    // holding for the signature path left the menu invisible
+                    // that whole time (grid-nosig-edit-menu-header-classify).
+                    // The deferred signature recheck enriches signature/diff
+                    // when the record lands, as for nosig Bash menus.
+                    if bram_trace_enabled() {
+                        append_bram_trace_line(
+                            app,
+                            "grid-menu",
+                            &format!(
+                                "op=build-claude-nosig tool={} grid_count={} header={:?} grid=[{}]",
+                                ew_tool,
+                                grid_opts.len(),
+                                grid_header,
+                                grid_labels()
+                            ),
+                        );
+                    }
+                    detected = Some(PtyMenu {
+                        tool: ew_tool.to_string(),
+                        text: grid_header.trim().to_string(),
+                        options: grid_opts,
+                        prompt_id: None,
+                        tool_call_signature: None,
+                        tool_call_diff: None,
+                        tool_call_content: None,
+                        cache_source: None,
+                        at_host_ms: None,
+                        signature_source: Some("grid"),
+                        question_count: None,
+                    });
+                } else {
+                    // Signature-less and not a recognizable Bash, Edit, or
+                    // Write box: a phantom frame built from assistant prose /
+                    // tool-call bullets. Defaulting to a Bash menu here
+                    // misclassified real Edit menus (Bash/empty/Edit flicker,
+                    // pane never settled) and invented phantom menus from
+                    // non-menu content. Hold the frame — leave `detected` as
+                    // None — so the next poll's signature lookup classifies
+                    // the real tool via the op=build path. See worklist
+                    // build-claude-nosig-misclassifies-edit-menu.
+                    if bram_trace_enabled() {
+                        append_bram_trace_line(
                                     app,
                                     "grid-menu",
                                     &format!(
@@ -16624,47 +16544,6 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                                         grid_labels()
                                     ),
                                 );
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Coverage-gap signal for the grid-primary migration: when the host
-    // detected a menu but the grid has NOT covered it for >1.5s (past the
-    // async report lag), log op=gap once. Each op=gap is a menu shape the
-    // grid detector still misses — the to-do list for full coverage, and the
-    // gate for retiring the host detector (op=gap silent over real use).
-    if bram_trace_enabled() {
-        if let Ok(mut tr) = gap_tracker_cell().lock() {
-            let now = unix_now_ms();
-            match detected.as_ref() {
-                None => *tr = None,
-                Some(menu) => {
-                    let is_new = !matches!(tr.as_ref(), Some((t, _, _)) if *t == menu.tool);
-                    if is_new {
-                        *tr = Some((menu.tool.clone(), now, false));
-                    }
-                    if let Some((_, first_ms, logged)) = tr.as_mut() {
-                        if grid_was_fresh {
-                            *first_ms = now;
-                        } else if !*logged && now - *first_ms > 1500 {
-                            append_bram_trace_line(
-                                app,
-                                "grid-menu",
-                                &format!(
-                                    "op=gap provider={} tool={} options={}",
-                                    current_provider(app)
-                                        .map(session_provider_label)
-                                        .unwrap_or("?"),
-                                    menu.tool,
-                                    menu.options.len()
-                                ),
-                            );
-                            *logged = true;
-                        }
                     }
                 }
             }
@@ -16970,19 +16849,17 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                     app,
                     "pty-menu",
                     &format!(
-                        "state=shown tool={} reason=byte-pattern options={} signature={} signature_source={} signature_reason={} signature_chars={} text_source={} text_chars={} jsonl_tail_bytes={}",
+                        "state=shown tool={} reason=byte-pattern options={} signature={} signature_source={} signature_chars={} text_source={} text_chars={}",
                         nm.tool,
                         nm.options.len(),
                         if nm.tool_call_signature.is_some() { "present" } else { "absent" },
                         nm.signature_source.unwrap_or("none"),
-                        signature_trace.map(|t| t.1).unwrap_or("not-checked"),
                         nm.tool_call_signature
                             .as_ref()
                             .map(|s| s.chars().count())
-                            .unwrap_or_else(|| signature_trace.map(|t| t.2).unwrap_or(0)),
+                            .unwrap_or(0),
                         pty_menu_preview_source(nm),
-                        pty_menu_preview_chars(nm),
-                        signature_trace.map(|t| t.3).unwrap_or(0)
+                        pty_menu_preview_chars(nm)
                     ),
                 ),
                 _ => {}

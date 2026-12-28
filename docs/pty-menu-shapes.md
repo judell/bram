@@ -48,7 +48,6 @@ vocabulary in `bram-trace.log`
   bullet said Edit/Write frames were held here; they have been built
   directly since the 2026-07-05 fix described in the code comment above
   `grid_menu_edit_write_tool`.)_
-- `op=override` — grid options corrected a host-detected menu.
 
 The old `op=fire` (byte-scanner era) no longer exists. The byte-scanner axes
 below are retained as the **shape vocabulary** (and the historical

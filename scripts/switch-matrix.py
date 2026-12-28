@@ -57,6 +57,24 @@ def strip_bram_notes(content: str) -> str:
     return "\n".join(lines).strip()
 
 
+def record_says(record: dict, sid: str, role: str, text: str) -> bool:
+    """Is this session record a `role` message of exactly `text`? Claude's
+    records, and Bram's exports for OpenCode and Antigravity, hold a `message`;
+    Codex's rollout holds a `payload` whose text parts are input_text and
+    output_text. Neither Antigravity's export nor Codex's rollout repeats the
+    session id on each line."""
+    if record.get("sessionId", sid) != sid:
+        return False
+    message = record.get("message") or record.get("payload") or {}
+    if not isinstance(message, dict) or message.get("role") != role:
+        return False
+    content = message.get("content", "")
+    if isinstance(content, list):
+        content = "".join(p.get("text", "") for p in content
+                          if isinstance(p, dict) and p.get("type") in ("text", "input_text", "output_text"))
+    return isinstance(content, str) and strip_bram_notes(content) == text
+
+
 class Run:
     def __init__(self, repo: Path, timeout: float):
         self.repo = repo
@@ -111,16 +129,7 @@ class Run:
                         record = json.loads(line)
                     except json.JSONDecodeError:
                         continue
-                    if record.get("sessionId") != sid:
-                        continue
-                    message = record.get("message", {})
-                    if message.get("role") != role:
-                        continue
-                    content = message.get("content", "")
-                    if isinstance(content, list):
-                        content = "".join(p.get("text", "") for p in content
-                                          if isinstance(p, dict) and p.get("type") == "text")
-                    if isinstance(content, str) and strip_bram_notes(content) == text:
+                    if record_says(record, sid, role, text):
                         return True
             time.sleep(0.5)
         return False
@@ -176,7 +185,7 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
         ("claude launch-confirmed", bool(r.wait(m0, r"op=launch-confirmed provider=claude"))),
     ])
 
-    a = b = x = None
+    a = b = x = y = None
     if turns:
         # new-session: named on its reserved id, brief released on the composer.
         m = r.mark()
@@ -228,6 +237,8 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
                 b = pid
             elif p == "codex":
                 x = pid
+            else:
+                y = pid
             # No wait for the partner's catch-up turn: people switch mid-turn,
             # and Bram escalates when an agent doesn't exit (op=exit-retry).
             # partner-resume back to claude.
@@ -240,18 +251,20 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
         r.skip("new-session-claude", "--no-turns")
         r.skip("fresh-partners", "--no-turns")
 
-    # session-groups: a group of three. Codex and OpenCode both joined Claude's
-    # group, so a switch between them resumes the other's member by id (on
-    # 2026-10-28 they were each paired with Claude but not with each other).
+    # session-groups: a group of three, or four with Antigravity. Codex and
+    # OpenCode both joined Claude's group, so a switch between them resumes the
+    # other's member by id (on 2026-10-28 they were each paired with Claude but
+    # not with each other).
     if b and x:
         r.act("__test/switch", {"provider": "codex"}, "codex")
         m = r.act("__test/switch", {"provider": "opencode"}, "opencode")
         row = next((s for s in r.sessions("claude") if s.get("id") == a), {})
         members = {(g.get("provider"), g.get("id")) for g in (row.get("group") or {}).get("members", [])}
-        titles = {s.get("title") for p in ("opencode", "codex") for s in r.sessions(p) if s.get("id") in (b, x)}
+        joined = {(p, sid) for p, sid in (("opencode", b), ("codex", x), ("antigravity", y)) if sid}
+        titles = {s.get("title") for p, sid in joined for s in r.sessions(p) if s.get("id") == sid}
         r.case("group-of-three", [
-            ("claude row lists both members", {("opencode", b), ("codex", x)} <= members),
-            ("all three share the group's name", titles == {title}),
+            ("claude row lists every member", joined <= members),
+            ("all of them share the group's name", titles == {title}),
             ("codex -> opencode resumed its member by id",
              bool(r.wait(m, rf"op=start provider=opencode .*resume_sid={b} resume_reason=partner"))),
         ])
@@ -260,15 +273,17 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
     else:
         r.skip("group-of-three", "needs both fresh partners (Codex's may be held: see the decision note)")
 
-    # opencode partner marked current at launch.
-    if b:
-        m = r.act("__test/switch", {"provider": "opencode"}, "opencode")
-        r.case("opencode-partner-current", [
-            ("resumed by id", bool(r.wait(m, rf"op=start provider=opencode .*resume_sid={b} resume_reason=partner"))),
-            ("marked current at launch", bool(r.wait(m, rf"op=live-session-set provider=opencode session={b} .*via=switch"))),
+    # A partner is marked current at launch. Not Codex: Bram pins the session to
+    # resume instead (pin_codex_reload_target) and writes no such line.
+    for p, sid in (("antigravity", y), ("opencode", b)):
+        if not sid:
+            r.skip(f"{p}-partner-current", f"no {p} partner")
+            continue
+        m = r.act("__test/switch", {"provider": p}, p)
+        r.case(f"{p}-partner-current", [
+            ("resumed by id", bool(r.wait(m, rf"op=start provider={p} .*resume_sid={sid} resume_reason=partner"))),
+            ("marked current at launch", bool(r.wait(m, rf"op=live-session-set provider={p} session={sid} .*via=switch"))),
         ])
-    else:
-        r.skip("opencode-partner-current", "no opencode partner")
 
     # fallback: from an unpaired OpenCode session, Claude resumes its newest by id
     # and the offer names that id.
@@ -383,30 +398,31 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
             r.skip("add-from-row", "no group to join")
 
 
-def new_session_opencode(r: Run, turns: bool, agents: list[str]) -> None:
+def new_session(r: Run, p: str, turns: bool, agents: list[str]) -> None:
+    # Claude's case is in matrix(), which builds on its session.
     # 2026-10-28 05:15Z: New session in OpenCode queued no name, so OpenCode
     # titled the session with its first message.
-    if not turns or "opencode" not in agents:
-        r.skip("new-session-opencode", "needs turns and opencode")
+    if not turns or p not in agents:
+        r.skip(f"new-session-{p}", f"needs turns and {p}")
         return
-    title = f"matrix oc {time.strftime('%H%M%S')}"
-    r.act("__test/switch", {"provider": "opencode"}, "opencode")
+    title = f"matrix {p} {time.strftime('%H%M%S')}"
+    r.act("__test/switch", {"provider": p}, p)
     m = r.mark()
-    r.post("__test/new-session", {"provider": "opencode", "title": title})
+    r.post("__test/new-session", {"provider": p, "title": title})
     brief = f"Switch-matrix brief for '{title}'. Reply with just: ok"
     r.post("__test/turn", {"text": brief})
-    named = r.wait(m, rf"\[session-new\] op=named provider=opencode sid=(\S+) title={re.escape(title)}$",
+    named = r.wait(m, rf"\[session-new\] op=named provider={p} sid=(\S+) title={re.escape(title)}$",
                    self_timeout(r))
     sid = named.group(1) if named else None
-    delivered = bool(sid and r.wait_session_text("opencode", sid, "user", brief))
-    replied = bool(delivered and r.wait_session_text("opencode", sid, "assistant", "ok"))
-    r.case("new-session-opencode", [
+    delivered = bool(sid and r.wait_session_text(p, sid, "user", brief))
+    replied = bool(delivered and r.wait_session_text(p, sid, "assistant", "ok"))
+    r.case(f"new-session-{p}", [
         ("named on its id", bool(named)),
         ("brief reached that exact session", delivered),
         ("model replied ok in that session", replied),
     ])
     if sid:
-        print(f"OpenCode New session: {sid}; brief={delivered}; reply={replied}", flush=True)
+        print(f"{p} New session: {sid}; brief={delivered}; reply={replied}", flush=True)
 
 
 def self_timeout(r: Run) -> float:
@@ -419,8 +435,8 @@ def main() -> int:
     ap.add_argument("--repo", default=str(SCRIPTS.parent.parent / "bram-demo-instance"))
     ap.add_argument("--timeout", type=float, default=90)
     ap.add_argument("--no-turns", action="store_true", help="skip cases that start a model turn")
-    ap.add_argument("--agents", default="claude,opencode,codex",
-                    help="comma list; claude is always used (default: all three; antigravity accepted)")
+    ap.add_argument("--agents", default="claude,opencode,codex,antigravity",
+                    help="comma list; claude is always used (default: all of them)")
     ap.add_argument("--keep", action="store_true", help="leave the demo running even on success")
     ap.add_argument("--new-session-opencode-only", action="store_true",
                     help="run just the OpenCode New session delivery/reply regression")
@@ -465,7 +481,8 @@ def main() -> int:
     else:
         if not args.new_session_opencode_only:
             matrix(r, not args.no_turns, agents)
-        new_session_opencode(r, not args.no_turns, agents)
+        for p in ("opencode",) if args.new_session_opencode_only else ("opencode", "codex", "antigravity"):
+            new_session(r, p, not args.no_turns, agents)
 
     never = sorted({line.split("] ", 2)[-1][:120] for line in msc.trace_lines(repo)[r.start:]
                     if NEVER.search(line)})

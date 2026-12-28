@@ -50228,10 +50228,21 @@ fn st_codex_js_string_at(script: &str, start: usize) -> Option<(String, usize)> 
                 b'b' => value.push('\u{0008}'),
                 b'f' => value.push('\u{000C}'),
                 b'u' => {
-                    let hex = script.get(index + 1..index + 5)?;
-                    let codepoint = u32::from_str_radix(hex, 16).ok()?;
-                    value.push(char::from_u32(codepoint)?);
+                    let unit = |at: usize| u16::from_str_radix(script.get(at..at + 4)?, 16).ok();
+                    let first = unit(index + 1)?;
                     index += 4;
+                    // An emoji is two escapes, a surrogate pair.
+                    let second = script
+                        .get(index + 1..index + 3)
+                        .filter(|next| *next == "\\u" && (0xD800..0xDC00).contains(&first))
+                        .and_then(|_| unit(index + 3));
+                    if second.is_some() {
+                        index += 6;
+                    }
+                    let units = [Some(first), second].into_iter().flatten();
+                    value.extend(
+                        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
+                    );
                 }
                 other => value.push(other as char),
             }
@@ -50439,6 +50450,7 @@ fn st_codex_exec_cmds(input: &str) -> Vec<String> {
 
 // codex-exec-wrapped-apply-patch-diff: Codex unified-exec expresses an
 // apply_patch as a JS script that assigns a "*** Begin Patch…" string literal
+// (any of the three quotes; a `${…}` in a template stays as written)
 // and calls tools.apply_patch(...). Extract and JS-unescape that patch literal
 // so the existing apply_patch rendering path can show a diff. Returns None for
 // any exec script that isn't an apply_patch wrapper (real shell exec, or a
@@ -50447,59 +50459,31 @@ fn exec_wrapped_apply_patch(script: &str) -> Option<String> {
     if !script.contains("tools.apply_patch(") {
         return None;
     }
-    let chars: Vec<char> = script.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '"' {
-            i += 1;
-            continue;
-        }
-        // Decode a double-quoted JS string literal starting at i.
-        let mut val = String::new();
-        let mut j = i + 1;
-        let mut closed = false;
-        while j < chars.len() {
-            match chars[j] {
-                '\\' => {
-                    j += 1;
-                    let Some(&esc) = chars.get(j) else { break };
-                    match esc {
-                        'n' => val.push('\n'),
-                        't' => val.push('\t'),
-                        'r' => val.push('\r'),
-                        '"' => val.push('"'),
-                        '\\' => val.push('\\'),
-                        '/' => val.push('/'),
-                        'b' => val.push('\u{0008}'),
-                        'f' => val.push('\u{000C}'),
-                        'u' => {
-                            let hex: String =
-                                chars.get(j + 1..j + 5).map(|s| s.iter().collect())?;
-                            if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                                if let Some(ch) = char::from_u32(cp) {
-                                    val.push(ch);
-                                }
-                            }
-                            j += 4;
-                        }
-                        other => val.push(other),
-                    }
-                    j += 1;
+    let bytes = script.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            quote @ (b'"' | b'\'' | b'`') => {
+                let (decoded, end) = st_codex_js_string_at(script, index)?;
+                let patch = if script[..index].ends_with("String.raw") {
+                    script[index + 1..end - 1].to_string()
+                } else {
+                    decoded
+                };
+                // A template can hold a nested one, which ends the literal
+                // early: take a patch from it only when it is whole.
+                if patch.trim_start().starts_with("*** Begin Patch")
+                    && (quote != b'`' || patch.trim_end().ends_with("*** End Patch"))
+                {
+                    return Some(patch);
                 }
-                '"' => {
-                    closed = true;
-                    break;
-                }
-                c => {
-                    val.push(c);
-                    j += 1;
-                }
+                index = end;
             }
+            b'/' if st_codex_js_comment_at(bytes, index) => {
+                index = st_codex_js_comment_end(bytes, index)?;
+            }
+            _ => index += 1,
         }
-        if closed && val.trim_start().starts_with("*** Begin Patch") {
-            return Some(val);
-        }
-        i = if closed { j + 1 } else { chars.len() };
     }
     None
 }
@@ -51390,6 +51374,38 @@ mod codex_unified_exec_tests {
         assert!(
             display.contains("-old") && display.contains("+new"),
             "display: {display}"
+        );
+    }
+
+    // Shapes from Codex sessions of December 2026.
+    #[test]
+    fn a_patch_in_a_template_or_single_quotes_renders_as_diff() {
+        use crate::exec_wrapped_apply_patch;
+        let patch = "*** Begin Patch\n*** Update File: app/a.js\n@@\n-old\n+it's `new` \u{1F600}\n*** End Patch";
+        for script in [
+            "// don't stop here\nconst patch = `*** Begin Patch\n*** Update File: app/a.js\n@@\n-old\n+it's \\`new\\` \u{1F600}\n*** End Patch\n`;\ntext(await tools.apply_patch(patch));",
+            "text(await tools.apply_patch('*** Begin Patch\\n*** Update File: app/a.js\\n@@\\n-old\\n+it\\'s `new` \\uD83D\\uDE00\\n*** End Patch'));",
+        ] {
+            assert_eq!(
+                exec_wrapped_apply_patch(script).as_deref().map(str::trim),
+                Some(patch)
+            );
+            assert_eq!(st_codex_tool_name(&exec_call(script)), "apply_patch");
+        }
+        // A nested template cuts the literal short: no diff of half a patch.
+        assert_eq!(
+            exec_wrapped_apply_patch(
+                "tools.apply_patch(`*** Begin Patch\n+${a ? `x` : ''}\n*** End Patch`)"
+            ),
+            None
+        );
+        // String.raw keeps its backslashes.
+        assert_eq!(
+            exec_wrapped_apply_patch(
+                "tools.apply_patch(String.raw`*** Begin Patch\n+a\\nb\n*** End Patch`)"
+            )
+            .as_deref(),
+            Some("*** Begin Patch\n+a\\nb\n*** End Patch")
         );
     }
 

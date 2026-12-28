@@ -139,7 +139,7 @@ uses them for the target app info dialog.
 | `pty_resize` | IPC | `{ cols, rows }` | `Result<(), String>` | parent shell |
 | `open_devtools` | IPC | — | `()` (debug builds only) | parent shell |
 | `open_url` | IPC | `{ url }` | `Result<(), String>` | iframe helpers (direct) |
-| `save_trace_export` | IPC | `{ json }` | `Result<String, String>` (path) | iframe helpers (direct) |
+| `save_trace_export` | IPC | `{ json }` | `Result<String, String>` (path) | the Inspector page (direct) |
 | `capture_screenshot` | IPC | — | `Result<String, String>` (path) | iframe helpers (direct) |
 | `get_right_pane_url` | IPC | — | `String` | parent shell |
 | `get_tools_pane_url` | IPC | — | `String` | parent shell |

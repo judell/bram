@@ -356,8 +356,18 @@ fn copy_one(src: &Path, dst: &Path) -> std::io::Result<u64> {
     let tmp = dst.with_file_name(tmp_name);
     let _ = std::fs::remove_file(&tmp);
     std::fs::copy(src, &tmp)?;
+    // The copy takes the source's read-only mark. Windows needs a writable
+    // file to stamp a time on, and to rename over later; elsewhere a handle
+    // opened for reading can stamp.
+    #[cfg(windows)]
+    {
+        let mut perms = std::fs::metadata(&tmp)?.permissions();
+        perms.set_readonly(false);
+        std::fs::set_permissions(&tmp, perms)?;
+    }
     std::fs::File::options()
-        .write(true)
+        .read(true)
+        .write(cfg!(windows))
         .open(&tmp)?
         .set_modified(src_time)?;
     std::fs::rename(&tmp, dst)?;
@@ -576,5 +586,21 @@ mod tests {
         copy_all(&files, &dest);
         std::fs::remove_dir_all(&dest).unwrap();
         assert!(changed_since(&files, &dest), "the copy was deleted");
+    }
+
+    #[test]
+    fn a_read_only_file_is_copied() {
+        let tmp = Scratch::new();
+        let src = tmp.path().join("locked.txt");
+        std::fs::write(&src, "x").unwrap();
+        let mut perms = std::fs::metadata(&src).unwrap().permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&src, perms).unwrap();
+        let dest = tmp.path().join("keep");
+        let files = vec![(src, "locked.txt".to_string())];
+        let out = copy_all(&files, &dest);
+        assert_eq!((out.copied, out.failed_count), (1, 0), "{:?}", out.failed);
+        assert_eq!(copy_all(&files, &dest).copied, 0, "its time was stamped");
+        assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "no stray");
     }
 }

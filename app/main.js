@@ -2055,14 +2055,14 @@ listen("pty-send-sent", (e) => {
   // place (the user's project app handles its own loading state); tools
   // pane goes through swapToolsIframe to avoid the flash.
   function reloadAll() {
-    const rightSrc = bust(RIGHT_PANE_SRC);
+    const rightSrc = window.__bramTargetPaneArmed ? bust(RIGHT_PANE_SRC) : "";
     const toolsSrc = bust(TOOLS_PANE_SRC);
     tracePaneReload("reload-all-received", {
       rightSrc,
       toolsSrc,
     });
-    // As in reloadRightPaneOnly: don't load a pane that is switched off.
-    if (window.__bramTargetPaneArmed) {
+    // Not into a pane that is switched off (#275, as below).
+    if (rightSrc) {
       iframe.src = rightSrc;
       tracePaneReload("right-src-set", {
         source: "reload-all",

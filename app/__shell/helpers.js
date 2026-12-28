@@ -8927,7 +8927,8 @@ window.__bramHistoryCommitUrl = function (group) {
     var phase = phases[i] || {};
     var summary = (phase.summary || "").toLowerCase();
     var url = typeof phase.commitUrl === "string" ? phase.commitUrl.trim() : "";
-    if (url && (summary.indexOf("committed") >= 0 || summary.indexOf("cleared") >= 0)) return url;
+    // With no remote the changelog holds the bare SHA: nothing to open.
+    if (/^https?:\/\//.test(url) && (summary.indexOf("committed") >= 0 || summary.indexOf("cleared") >= 0)) return url;
   }
   return "";
 };

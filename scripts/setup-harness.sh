@@ -296,7 +296,8 @@ shutdown_bram() {
   BRAM_PORT=""
 }
 
-api() { curl -4 -sS --max-time 20 "http://127.0.0.1:$BRAM_PORT/$1"; }
+# api <path> [curl option...]
+api() { local path="$1"; shift; curl -4 -sS --max-time 20 "$@" "http://127.0.0.1:$BRAM_PORT/$path"; }
 status_field() { api "__enhance/status" | jq -r ".$1"; }
 
 assert_field() {
@@ -320,7 +321,8 @@ fingerprint() {
       -print0 2>/dev/null | sort -z | xargs -0 shasum 2>/dev/null)
 }
 
-run_setup() { api "__enhance/run?force=true" > /dev/null; }
+# Fails when Setup didn't answer 2xx (a failed Setup answers 500 with text).
+run_setup() { api "__enhance/run?force=true" --fail > /dev/null; }
 
 # harness-two-modes: the first-wake chooser's click, headless. Prints the
 # response so a scenario can inspect it.
@@ -528,7 +530,10 @@ assert_idempotent() {
   local dir="$1"
   local before after
   before="$(fingerprint "$dir")"
-  run_setup
+  if ! run_setup; then
+    bad "second Setup is byte-idempotent" "the second Setup failed or timed out, so nothing was compared"
+    return
+  fi
   sleep 1
   after="$(fingerprint "$dir")"
   if [ "$before" = "$after" ]; then

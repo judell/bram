@@ -650,7 +650,9 @@
           await L.pending;
         } catch (_) {}
       }
+      const errorsBefore = L.errors;
       if (L.winLen >= LIVE_RATE * 0.3 && liveHasSpeech()) await liveTranscribe(true);
+      const tailFailed = L.errors > errorsBefore;
       // The stop's own final can make a repair due; the delivered text should
       // be the repaired one.
       if (L.repairDue) await liveRepair();
@@ -684,7 +686,7 @@
           : null,
       });
       L.dead = true;
-      return { text, errors: L.errors, parts: L.parts };
+      return { text, errors: L.errors, tailFailed, parts: L.parts };
     };
 
     const abort = () => {

@@ -3071,6 +3071,13 @@ listen("pty-send-sent", (e) => {
         const result = await finishLive();
         if (result && (result.text || result.errors === 0)) {
           audioChunks = [];
+          if (result.tailFailed) {
+            notifyWhisperUnavailable(
+              "transcription-failed",
+              "transcription-failed",
+              "the last words you spoke may be missing; say them again",
+            );
+          }
           deliverTranscript(result.text);
           return;
         }

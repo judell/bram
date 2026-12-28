@@ -158,6 +158,24 @@ test("a long dictation is not cut off, and a quiet one is asked to stop", async 
   assert.deepStrictEqual(h.tracks.map((t) => t.stopped), [true]);
 });
 
+test("a last window that fails at Stop is said, and the rest is delivered", async () => {
+  let up = true;
+  const h = shell({
+    server: async () => ({ ok: up, status: up ? 200 : 500, json: async () => ({ text: "First part.", error: up ? undefined : "down" }) }),
+  });
+  h.send("voice-start", "v1");
+  await wait(50);
+  h.hear(2);
+  h.hear(1.3, 0.0001); // a pause closes the first window
+  await wait(700);
+  up = false;
+  h.hear(1);
+  h.send("voice-stop", "v1");
+  await wait(100);
+  assert.strictEqual(h.posted.find((m) => m.type === "voice-into-result").transcript, "First part.");
+  assert.deepStrictEqual(h.notices.map((n) => n.kind), ["transcription-failed"]);
+});
+
 test("a recording whose page is gone is dropped at the first check", async () => {
   const h = shell();
   h.send("voice-start", "v1");

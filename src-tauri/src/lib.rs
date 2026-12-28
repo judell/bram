@@ -23573,6 +23573,9 @@ fn run_startup_autostart(
                     if launch_provider == SessionProvider::Antigravity {
                         mark_antigravity_session_current(app, session_id, "autostart");
                     }
+                    if launch_provider == SessionProvider::Opencode {
+                        mark_opencode_session_current(app, session_id, "autostart");
+                    }
                     set_named_session(launch_provider, Some(session_id));
                     // Make the exact resumed conversation current
                     // immediately; neither CLI is guaranteed to touch its

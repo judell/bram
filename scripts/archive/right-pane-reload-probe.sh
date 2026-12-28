@@ -9,10 +9,9 @@
 # fully unattended -- the trigger is a file touch, the assertion is a trace
 # grep, no UI interaction -- so it belongs in git, not in a session that
 # scrolls away. See docs/developing-bram.md, "Run a second instance against
-# a throwaway project" for the second-instance technique this borrows, and
-# scripts/would-deny-probe.sh for the shape this follows (pass/fail
-# counters, exit status = failed-assertion count, KEEP_ON_FAIL, refuses to
-# touch anything it did not create).
+# a throwaway project" for the second-instance technique this borrows. It
+# keeps pass/fail counters, exits with the failed-assertion count, honors
+# KEEP_ON_FAIL, and refuses to touch anything it did not create.
 #
 # What it drives, in one throwaway project with the target-app pane on:
 #   1. Three appends to a FOREIGN .jsonl under a fake sibling of

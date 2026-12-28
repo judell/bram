@@ -16,8 +16,7 @@
   <HStack
     width="100%"
     gap="$space-0_5"
-    verticalAlignment="center"
-    var.lastSeenVerb="{''}">
+    verticalAlignment="center">
     <!-- Raw (un-deduped) channel: this component shows the running elapsed
          timer in the working/finished label, so it needs every ~1/sec push.
          It re-renders per tick, but that is contained here (isolated
@@ -30,12 +29,6 @@
       id="suspiciousSilence"
       initial="{null}"
       subscribe="{window.bramSubscribeTerminalSuspiciousSilence()}" />
-    <!-- Remember the last non-empty verb so the finished label can name it even
-         after the status push clears verb. Mirrors the former App-scope
-         lastSeenAgentVerb listener, now local to the isolated component. -->
-    <ChangeListener
-      listenTo="{agentStatus.value &amp;&amp; agentStatus.value.verb}"
-      onDidChange="(c) => { if (c.newValue) { lastSeenVerb = c.newValue; } }" />
     <!-- footer-silence-banner-overflow-jitter: the banner is a sibling of the
          star-width status rows, so it is capped at 60% of the row (the rows
          take the rest) and its sentence ellipsizes; the button stays whole.
@@ -100,14 +93,14 @@
       width="*"
       gap="$space-1"
       verticalAlignment="center">
-      <Tooltip maxWidth="44ch" markdown="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, lastSeenVerb, $props.runningSubagentCount)}">
+      <Tooltip maxWidth="44ch" markdown="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, $props.runningSubagentCount)}">
         <Text
           fontSize="$fontSize-lg"
           fontStyle="italic"
           color="$textColor-secondary"
           maxLines="1"
           overflowMode="ellipsis"
-          value="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, lastSeenVerb, $props.runningSubagentCount)}" />
+          value="{window.headerFinishedLabel(agentStatus.value, $props.enhanceStatus, $props.runningSubagentCount)}" />
       </Tooltip>
     </HStack>
   </HStack>

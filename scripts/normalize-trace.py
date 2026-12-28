@@ -103,7 +103,6 @@ _NOISE_IFRAME_SUBKINDS = {
     "heartbeat-tick",
     "inspector-tap-tick",
     "agent-header-status-loaded",
-    "agent-header-branch",
     "jsonl-pipeline-ms",
     "jsonl-fanout",
     "jsonl-broadcast",

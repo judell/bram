@@ -4650,9 +4650,8 @@ window.headerWorkingLabel = function (mainAgentStatus, enhanceStatusValue) {
 };
 
 // "<provider> <verb> · <elapsed>[ · N subagent(s) working]" for the finished
-// state. Verb fall-through: status.verb (when finished) → status.verb (when
-// non-working) → lastSeenAgentVerb (when non-working) → "Finished".
-// surface-delegated-work-in-flight: the optional 4th arg is the count of
+// state; "Finished" when the status carries no verb.
+// surface-delegated-work-in-flight: the optional 3rd arg is the count of
 // still-running roster entries. Kept as a plain number (not a store read)
 // so the caller controls reactivity — FooterAgentStatus.xmlui passes it as
 // a $props value derived from the footerAgents DataSource in Main.xmlui,
@@ -4660,19 +4659,9 @@ window.headerWorkingLabel = function (mainAgentStatus, enhanceStatusValue) {
 // tracks $props.enhanceStatus. A store read inside this function would NOT
 // re-evaluate on roster change; this function stays pure (label in, label
 // out) precisely to avoid that trap.
-window.headerFinishedLabel = function (mainAgentStatus, enhanceStatusValue, lastSeenAgentVerb, runningSubagentCount) {
+window.headerFinishedLabel = function (mainAgentStatus, enhanceStatusValue, runningSubagentCount) {
   var s = mainAgentStatus || {};
-  var verb;
-  if (s.state === "finished") {
-    verb = s.verb || "Finished";
-  } else if (s.verb && s.verb !== "working") {
-    verb = s.verb;
-  } else if (lastSeenAgentVerb && lastSeenAgentVerb !== "working") {
-    verb = lastSeenAgentVerb;
-  } else {
-    verb = "Finished";
-  }
-  var base = window.providerDisplayName(mainAgentStatus, enhanceStatusValue) + ": " + verb;
+  var base = window.providerDisplayName(mainAgentStatus, enhanceStatusValue) + ": " + (s.verb || "Finished");
   var label = base + (s.elapsedText ? " · " + s.elapsedText : "");
   var n = runningSubagentCount || 0;
   if (n > 0) {
@@ -16357,14 +16346,6 @@ window.__bramTranscriptEventsFromTurns = function (payload) {
 // `compactSummary: true` and copies the preceding compact_boundary's
 // trigger/preTokens/postTokens as compactTrigger/compactPreTokens/
 // compactPostTokens; the shared adapter passes them onto the user event.
-// The flag is authoritative. Claude Code's fixed opening sentence (stable
-// since the 2026-06-02 prior art, 9f8a61f) remains the fallback for an older
-// host that sends no flag; the label then omits the metadata. Codex/other
-// providers never write this sentence, so they're unchanged.
-var __BRAM_COMPACT_SUMMARY_PREFIX = "This session is being continued from a previous conversation";
-window.__bramIsCompactSummaryText = function (text) {
-  return String(text || "").replace(/^\s+/, "").indexOf(__BRAM_COMPACT_SUMMARY_PREFIX) === 0;
-};
 
 // Content-derived id (djb2 over the summary text). The row's expand state is
 // keyed by this id, never by position: a sliding transcript window renumbers
@@ -16436,7 +16417,7 @@ window.__bramLiveTranscriptEvents = function (payload) {
     if (!ev || ev.kind !== "user") continue;
     // transcript-host-notes-render-as-bram: split leading host notes off the
     // user text (cached by source event so unchanged rows keep identity).
-    if (ev.compactSummary !== true && !window.__bramIsCompactSummaryText(ev.text)) {
+    if (ev.compactSummary !== true) {
       var ncache = window.__bramHostNotesEventCache;
       var split = ncache && ncache.get(ev);
       if (split === undefined || split === null) {
@@ -16452,7 +16433,6 @@ window.__bramLiveTranscriptEvents = function (payload) {
       if (split) events[i] = split;
       continue;
     }
-    if (ev.compactSummary !== true && !window.__bramIsCompactSummaryText(ev.text)) continue;
     var cache = window.__bramCompactionEventCache;
     var conv = cache && cache.get(ev);
     if (!conv) {
@@ -17521,11 +17501,10 @@ window.__bramFindableScrollReveal = function (listRef, plan) {
   if (plan && plan.total > 0 && listRef && listRef.scrollToIndex) listRef.scrollToIndex(plan.activeIndex);
   window.__bramRevealActiveMark();
 };
-// Scalar params (keying, cacheId) — NOT an opts object: an inline object
+// Scalar params — NOT an opts object: an inline object
 // literal in the XMLUI binding that calls this is the handler-blob anti-pattern
 // (docs/developing-bram.md) that can silently abort the binding.
-window.__bramFindPlan = function (data, needle, cursor, markedTextName, keying, cacheId) {
-  keying = !!keying;
+window.__bramFindPlan = function (data, needle, cursor, markedTextName) {
   var terms = window.__bramSearchTerms(needle);
   var arr = Array.isArray(data) ? data : [];
   if (!terms.length) return null;
@@ -17535,8 +17514,7 @@ window.__bramFindPlan = function (data, needle, cursor, markedTextName, keying, 
     return String((row && (row.text || row.summary)) || "");
   };
   var needleKey = String(needle || "");
-  var cacheSlot = "__bramFindPlanCache_" + (cacheId || "default");
-  var cache = window[cacheSlot];
+  var cache = window.__bramFindPlanCache;
   var cacheHit = !!cache && cache.needle === needleKey && cache.data.length === arr.length;
   if (cacheHit) {
     for (var same = 0; same < arr.length; same++) {
@@ -17560,12 +17538,11 @@ window.__bramFindPlan = function (data, needle, cursor, markedTextName, keying, 
     }
     var totalBuilt = 0;
     for (var c1 = 0; c1 < countsBuilt.length; c1++) totalBuilt += countsBuilt[c1];
-    var keySep = String.fromCharCode(0);
     var baseRows = arr.map(function (row, i) {
       var bi = Object.prototype.hasOwnProperty.call(blockOfBuilt, i) ? blockOfBuilt[i] : -1;
       var idBase = (row.id === undefined || row.id === null || row.id === "") ? ("row-" + i) : String(row.id);
       return Object.assign({}, row, {
-        __findKey: keying ? (idBase + keySep + "f:" + needleKey) : idBase,
+        __findKey: idBase,
         __markedText: Object.prototype.hasOwnProperty.call(surfacesBuilt, i) ? surfacesBuilt[i] : "",
         __needle: bi >= 0 ? needleKey : "",
         __matchCount: bi >= 0 ? countsBuilt[bi] : 0,
@@ -17574,8 +17551,8 @@ window.__bramFindPlan = function (data, needle, cursor, markedTextName, keying, 
       });
     });
     cache = { needle: needleKey, data: arr, matchIndices: matchIndicesBuilt,
-              counts: countsBuilt, total: totalBuilt, rows: baseRows, keying: keying };
-    window[cacheSlot] = cache;
+              counts: countsBuilt, total: totalBuilt, rows: baseRows };
+    window.__bramFindPlanCache = cache;
   }
   var matchIndices = cache.matchIndices, counts = cache.counts, total = cache.total;
   var cur = Number(cursor) || 0;
@@ -17590,7 +17567,6 @@ window.__bramFindPlan = function (data, needle, cursor, markedTextName, keying, 
   if (activeIndex >= 0) {
     var base = cache.rows[activeIndex];
     rows[activeIndex] = Object.assign({}, base, {
-      __findKey: cache.keying ? (base.__findKey + String.fromCharCode(0) + "a:" + activeLocalOcc) : base.__findKey,
       __activeOcc: activeLocalOcc,
     });
   }

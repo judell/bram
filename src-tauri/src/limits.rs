@@ -1111,20 +1111,25 @@ where
     true
 }
 
+/// The stored reading, when `reading` is a failed `agy /usage` that must not
+/// replace it: a live `limited` or stored windows outlast a transient failure,
+/// and their own reading time says how old they are.
+fn agy_reading_to_keep(
+    reading: &ProviderLimits,
+    stored: Option<ProviderLimits>,
+    now: i64,
+) -> Option<ProviderLimits> {
+    reading.unavailable.as_ref()?;
+    stored.filter(|s| {
+        s.limited.as_ref().is_some_and(|l| l.resets_at_ms > now) || !s.windows.is_empty()
+    })
+}
+
 fn spawn_antigravity_refresh<R: tauri::Runtime>(app: &AppHandle<R>, cause: &'static str) {
     let app_for_run = app.clone();
     if !try_spawn_agy_run_with(&AGY_RUNNING, move || {
         let reading = antigravity_run(&app_for_run, cause);
-        // Never overwrite a live `limited` or stored windows with a transient
-        // `agy /usage` failure on a background refresh.
-        let keep_existing = reading.unavailable.is_some()
-            && read_shared("antigravity").is_some_and(|s| {
-                s.limited
-                    .as_ref()
-                    .is_some_and(|l| l.resets_at_ms > now_ms())
-                    || !s.windows.is_empty()
-            });
-        if !keep_existing {
+        if agy_reading_to_keep(&reading, read_shared("antigravity"), now_ms()).is_none() {
             publish(&app_for_run, &reading, true);
         }
     }) {
@@ -1162,8 +1167,13 @@ fn readings<R: tauri::Runtime>(app: &AppHandle<R>, refresh_antigravity: bool) ->
     let antigravity = match run {
         Some(Some(_run)) => {
             let reading = antigravity_run(app, "refresh");
-            publish(app, &reading, true);
-            reading
+            match agy_reading_to_keep(&reading, read_shared("antigravity"), now) {
+                Some(stored) => stored,
+                None => {
+                    publish(app, &reading, true);
+                    reading
+                }
+            }
         }
         Some(None) => {
             // Another window's refresh is running; its write will reach this

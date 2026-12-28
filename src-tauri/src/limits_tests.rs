@@ -352,6 +352,27 @@ fn a_single_models_limit_is_not_read_as_codexs() {
     assert!(codex_reading_from_text(&line("codex_bengalfox", 0.0)).is_none());
 }
 
+#[test]
+fn a_failed_agy_run_leaves_a_good_reading_alone() {
+    let now = 1_796_850_000_000;
+    let failed = ProviderLimits {
+        provider: "antigravity".into(),
+        unavailable: Some("agy /usage timed out after 30 seconds".into()),
+        ..Default::default()
+    };
+    let good = ProviderLimits {
+        provider: "antigravity".into(),
+        windows: vec![window("Weekly".into(), None, Some(10080), 27.0, None)],
+        ..Default::default()
+    };
+    assert_eq!(
+        agy_reading_to_keep(&failed, Some(good.clone()), now),
+        Some(good.clone())
+    );
+    assert_eq!(agy_reading_to_keep(&good, Some(good.clone()), now), None);
+    assert_eq!(agy_reading_to_keep(&failed, None, now), None);
+}
+
 // A live payload, captured 2026-12-09 from Claude Code 2.1.340 by a
 // throwaway session whose statusLine wrote its input to a file (paths and
 // ids replaced). The documented-shape test above is from the docs; this one

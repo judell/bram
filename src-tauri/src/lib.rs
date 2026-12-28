@@ -106466,6 +106466,27 @@ mod remote_to_html_tests {
     }
 }
 
+// `cargo fmt` failed because this cargo has no rustfmt: rustup's words for a
+// toolchain without the component, and cargo's own.
+fn cargo_fmt_missing(stderr: &str) -> bool {
+    stderr.contains("is not installed for the toolchain")
+        || stderr.contains("no such command: `fmt`")
+}
+
+#[cfg(test)]
+mod cargo_fmt_missing_tests {
+    #[test]
+    fn a_missing_rustfmt_is_not_unformatted_rust() {
+        let missing = super::cargo_fmt_missing;
+        assert!(missing(
+            "error: 'cargo-fmt' is not installed for the toolchain 'stable-aarch64-apple-darwin'."
+        ));
+        assert!(missing("error: no such command: `fmt`"));
+        assert!(!missing(""));
+        assert!(!missing("error: this file contains an unclosed delimiter"));
+    }
+}
+
 #[cfg(test)]
 mod closing_keyword_tests {
     use super::commit_message_closing_keyword;
@@ -109381,8 +109402,8 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // `cargo fmt` (c2ff3e6a). Source repo only, and only when the commit
     // touches Rust. The commit is the whole files as they sit in the worktree,
     // so checking the worktree is the whole check. Fail-closed + release the claim (commit-refusal-clears-
-    // claim shape) so `cargo fmt` + retry is the fix. No cargo on PATH → do
-    // not block (CI stays the backstop).
+    // claim shape) so `cargo fmt` + retry is the fix. No cargo on PATH, or
+    // a cargo without rustfmt → do not block (CI stays the backstop).
     if let Some(root) = project_root(Some(app)) {
         let is_source = root.join(ENHANCE_SOURCE_BUNDLE_REL).exists();
         let touches_rust = files.iter().any(|f| f.ends_with(".rs"));
@@ -109391,7 +109412,9 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 .current_dir(root.join("src-tauri"))
                 .args(["fmt", "--check"])
                 .output()
-                .map(|o| !o.status.success())
+                .map(|o| {
+                    !o.status.success() && !cargo_fmt_missing(&String::from_utf8_lossy(&o.stderr))
+                })
                 .unwrap_or(false);
             if unformatted {
                 append_bram_trace_line(app, "worklist-commit", "op=refuse-unformatted-rust");

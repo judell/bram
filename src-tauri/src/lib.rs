@@ -64872,12 +64872,23 @@ fn settings_has_permission_menu_hook(
 
 // Edits a Claude settings file in place. `edit` gets the root object ({} for a
 // missing or blank file) and says whether it changed anything; the file is
-// written only then.
+// written only then. One that exists but can't be read as text is an error,
+// never an empty file.
 fn edit_settings_json(
     settings_path: &Path,
     edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<bool, String>,
 ) -> Result<bool, String> {
-    let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(settings_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(format!(
+                "read {}: {}; left untouched. Save it as UTF-8, then run Setup again",
+                settings_path.display(),
+                e
+            ))
+        }
+    };
     let mut value: serde_json::Value = if existing.trim().is_empty() {
         serde_json::json!({})
     } else {
@@ -65189,6 +65200,24 @@ mod guard_shadow_registration_tests {
             std::fs::write(&path, b).unwrap();
         }
         path
+    }
+
+    // A settings file that isn't UTF-8 (Windows PowerShell's `>` writes
+    // UTF-16) is not an empty one: every edit refuses and leaves its bytes.
+    #[test]
+    fn an_unreadable_settings_file_is_left_alone() {
+        let path = temp_settings("utf16", None);
+        let bytes: Vec<u8> = "\u{feff}{\"model\":\"opus\"}"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(merge_claude_curl_allowlist_into_settings(&path).is_err());
+        assert!(merge_worklist_guard_into_settings(&path, SHADOW).is_err());
+        assert!(merge_guard_menu_hook_into_settings(&path, MENU_COMMAND).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        assert!(merge_claude_curl_allowlist_into_settings(&path).unwrap());
     }
 
     // --- guards-rust-authority-covers-menu-hooks ---------------------------

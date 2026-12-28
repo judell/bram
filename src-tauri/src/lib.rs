@@ -5235,13 +5235,6 @@ fn bytes_fingerprint(bytes: &[u8]) -> String {
     )
 }
 
-fn file_fingerprint(path: &Path) -> String {
-    match std::fs::read(path) {
-        Ok(bytes) => bytes_fingerprint(&bytes),
-        Err(e) => format!("unreadable:{}", e.kind()),
-    }
-}
-
 // Trace a host → iframe Tauri emit with no payload. Spec fields:
 // kind=<event name>, payload_size=0, correlation_id=<empty for now>.
 // Place a call immediately above each unit-payload `emit` site.
@@ -129363,33 +129356,6 @@ pub fn run() {
                 // logical change. Refs #85.
                 let worklist_debounce = Duration::from_millis(200);
                 let mut pending_worklist_since: Option<Instant> = None;
-                let mut hook_fingerprints: HashMap<String, String> = HashMap::new();
-                for (rel, path) in [
-                    (
-                        "app/provider-hooks/claude-worklist-guard.py",
-                        proj_root_path.join("app/provider-hooks/claude-worklist-guard.py"),
-                    ),
-                    (
-                        ".claude/hooks/claude-worklist-guard.py",
-                        proj_root_path.join(ENHANCE_HOOK_SCRIPT_REL),
-                    ),
-                    (
-                        "app/shell/worklist-guard-codex.py",
-                        proj_root_path.join("app/shell/worklist-guard-codex.py"),
-                    ),
-                ] {
-                    if path.exists() {
-                        hook_fingerprints.insert(rel.to_string(), file_fingerprint(&path));
-                    }
-                }
-                if let Some(path) = home_dir().map(|h| h.join(ENHANCE_CODEX_HOOK_INSTALL_REL)) {
-                    if path.exists() {
-                        hook_fingerprints.insert(
-                            "codex-worklist-guard.py".to_string(),
-                            file_fingerprint(&path),
-                        );
-                    }
-                }
                 // issue-382-withdraw-queued-close: baseline the close queue's
                 // (issue, commitSha) set at watcher startup so the first
                 // observed event never reads as a mass withdrawal. Every
@@ -129706,27 +129672,6 @@ pub fn run() {
                             || (parts.get(1).map(|s| s.as_str()) == Some("logs")
                                 && parts.get(2).map(|s| s.as_str()) == Some("HEAD"))
                     };
-                    let hook_target_from_rel = |rel: &str| -> Option<String> {
-                        let base = rel
-                            .find(".tmp.")
-                            .map(|idx| &rel[..idx])
-                            .unwrap_or(rel);
-                        if base.ends_with("worklist-guard.py")
-                            || base.ends_with("worklist-guard-codex.py")
-                            || base.ends_with("codex-worklist-guard.py")
-                        {
-                            Some(base.to_string())
-                        } else {
-                            None
-                        }
-                    };
-                    let writer_source_from_rel = |rel: &str| -> String {
-                        rel.find(".tmp.")
-                            .and_then(|idx| rel[idx + 5..].split('.').next())
-                            .filter(|pid| !pid.is_empty())
-                            .map(|pid| format!("tmp-pid:{}", pid))
-                            .unwrap_or_else(|| "unknown".to_string())
-                    };
                     let trace_dispatch = |dispatch: &str, fields: &[(&str, String)]| {
                         if !bram_trace_enabled() {
                             return;
@@ -129808,62 +129753,6 @@ pub fn run() {
                                 &app_handle,
                                 "watcher",
                                 &format!("path={} change={} dedup=false", rel, change),
-                            );
-                        }
-                    }
-
-                    if bram_trace_enabled() {
-                        let change = notify_event_kind_label(&event.kind);
-                        for p in &event.paths {
-                            if p.starts_with(&proj_root_path) && in_ignored_dir(p) {
-                                continue;
-                            }
-                            let rel = p
-                                .strip_prefix(&proj_root_path)
-                                .ok()
-                                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|| {
-                                    p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("")
-                                        .to_string()
-                                });
-                            let Some(target_rel) = hook_target_from_rel(&rel) else {
-                                continue;
-                            };
-                            let target_path = if rel.contains(".tmp.") {
-                                let target_name = Path::new(&target_rel)
-                                    .file_name()
-                                    .and_then(|n| n.to_str())
-                                    .unwrap_or("");
-                                p.parent()
-                                    .map(|parent| parent.join(target_name))
-                                    .unwrap_or_else(|| p.to_path_buf())
-                            } else {
-                                p.to_path_buf()
-                            };
-                            let pre = hook_fingerprints
-                                .get(&target_rel)
-                                .cloned()
-                                .unwrap_or_else(|| "unknown".to_string());
-                            let post = file_fingerprint(&target_path);
-                            let post_size = std::fs::metadata(&target_path)
-                                .map(|m| m.len())
-                                .unwrap_or(0);
-                            hook_fingerprints.insert(target_rel.clone(), post.clone());
-                            append_bram_trace_line(
-                                &app_handle,
-                                "hook-write",
-                                &format!(
-                                    "target={} event_path={} change={} pre={} post={} post_size={} writer_source={}",
-                                    target_rel,
-                                    rel,
-                                    change,
-                                    pre,
-                                    post,
-                                    post_size,
-                                    writer_source_from_rel(&rel)
-                                ),
                             );
                         }
                     }

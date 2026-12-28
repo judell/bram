@@ -512,6 +512,13 @@ test('"/" is the Transcript, so it has the Worklist bar', () => {
   same(["/", "/transcript", "/worklist", "/worklist2"].map(w.__bramIsWorklistRoute), [false, false, true, true]);
 });
 
+test("a file's language comes from its last extension", () => {
+  const w = loadHelpers();
+  const lang = w.__bramLangFromHint;
+  same(["/p/.claude/settings.json", "/p/a.test.js:12-40", "/home/j.u/p/a.rs:7", "C:\\p\\a.b.py edited", "/p/x.md — wrote 1 line", "/p/x.min.css — wrote 20 lines", "/p/.bram/notes"].map(lang),
+    ["json", "javascript", "rust", "python", "markdown", "css", ""]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

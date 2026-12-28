@@ -14567,7 +14567,10 @@ window.__bramTranscriptMount = function () {
 // a ".json" path doesn't mislabel its output.
 window.__bramLangFromHint = function (hint) {
   if (!hint) return "";
-  var m = String(hint).match(/\.([A-Za-z0-9]+)\b/);
+  // The file name's last extension, past what the summary adds to the path:
+  // ":12-40", " edited" or " — wrote N lines".
+  var name = String(hint).replace(/( edited| — wrote \d+ lines?|:\d+(-\d+)?)$/, "").split(/[\\/]/).pop();
+  var m = name.match(/\.([A-Za-z0-9]+)$/);
   if (!m) return "";
   var map = {
     rs: "rust", js: "javascript", xs: "javascript", ts: "typescript",

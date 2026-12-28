@@ -583,7 +583,7 @@ fn compact_json(v: &Value) -> String {
 
 /// One line of the text the OpenCode reader takes, as `opencode_records`
 /// writes it: a `session_message` row of OpenCode's database (`type` user,
-/// assistant or idle; `data` OpenCode's own message JSON), or first, with
+/// assistant, compaction or idle; `data` OpenCode's own message JSON), or first, with
 /// `type` "instructions", the session's instruction values (`data` an object
 /// from key to value). OpenCode keeps no session file: its records live in
 /// `opencode.db`, and Bram's Claude-shaped export of a session drops the
@@ -601,6 +601,8 @@ pub struct OpenCodeRecord {
 }
 
 pub const OPENCODE_INSTRUCTIONS: &str = "instructions";
+/// Where OpenCode 2 cuts a tool result it copies past a compaction.
+const OPENCODE_KEPT_RESULT_CHARS: usize = 1250;
 
 /// The value of one instruction hash, as OpenCode stored it (JSON text).
 fn opencode_blob(conn: &rusqlite::Connection, hash: &str) -> Option<Value> {
@@ -731,12 +733,16 @@ fn push_part(
 /// unaccounted. Each assistant message with `tokens` is one call; its
 /// context is `input + cache.read + cache.write` (token accounting's
 /// `opencode_call`).
+///
+/// A completed `compaction` row replaces the messages before it with its
+/// summary and a plain-text copy of those from `metadata.keepID` on.
 fn opencode_stack(text: &str, session_id: &str, root: Option<&Path>) -> Stack {
     let root = root.map(|p| p.to_string_lossy().trim_end_matches('/').to_string());
     let mut stack = empty("opencode", true);
     stack.session = format!("opencode:{session_id}");
     stack.reader = Strategy::Records;
     let mut contexts: Vec<u64> = Vec::new();
+    let mut seqs: HashMap<String, i64> = HashMap::new();
     let mut turn = 0;
     for raw in text.lines() {
         let Ok(rec) = serde_json::from_str::<OpenCodeRecord>(raw) else {
@@ -844,8 +850,30 @@ fn opencode_stack(text: &str, session_id: &str, root: Option<&Path>) -> Stack {
                     }
                 }
             }
+            "compaction" if d["status"].as_str() == Some("completed") => {
+                stack.measured.compactions += 1;
+                let keep_from = d
+                    .pointer("/metadata/keepID")
+                    .and_then(Value::as_str)
+                    .and_then(|id| seqs.get(id).copied());
+                let kept = opencode_compact(&mut stack, keep_from);
+                let body = d["summary"].as_str().unwrap_or("").to_string();
+                push_part(
+                    &mut stack,
+                    &record,
+                    &mut part,
+                    BlockKind::CompactionSummary,
+                    "Compaction summary".to_string(),
+                    body,
+                    &ts,
+                    turn,
+                    contexts.len(),
+                );
+                stack.blocks.extend(kept);
+            }
             _ => {}
         }
+        seqs.insert(rec.id, rec.seq);
     }
     stack.measured.tokens = contexts.last().copied().unwrap_or(0);
     stack.measured.floor = contexts.first().copied().unwrap_or(0);
@@ -853,6 +881,39 @@ fn opencode_stack(text: &str, session_id: &str, root: Option<&Path>) -> Stack {
     stack.measured.calls = contexts.len();
     size_unrequested(&mut stack, &contexts);
     stack
+}
+
+/// Take the conversation out of the stack for a compaction and return the part
+/// still sent: the messages from `keep_from` on, as OpenCode 2 copies them into
+/// its checkpoint, without reasoning and with long tool results cut.
+fn opencode_compact(stack: &mut Stack, keep_from: Option<i64>) -> Vec<Block> {
+    use BlockKind::*;
+    let (base, talk): (Vec<Block>, Vec<Block>) = std::mem::take(&mut stack.blocks)
+        .into_iter()
+        .partition(|b| matches!(b.kind, Harness | Instructions | Attachment));
+    stack.blocks = base;
+    let mut kept = Vec::new();
+    for mut b in talk {
+        let seq: Option<i64> = b
+            .record_key
+            .as_deref()
+            .and_then(|k| k.split('.').next()?.parse().ok());
+        if matches!(b.kind, Thinking | CompactionSummary) || keep_from.is_none() || seq < keep_from
+        {
+            stack.compacted.blocks += 1;
+            stack.compacted.bytes += b.bytes;
+            continue;
+        }
+        if b.kind == ToolResult && !b.is_error {
+            if let Some((cut, _)) = b.text.char_indices().nth(OPENCODE_KEPT_RESULT_CHARS) {
+                b.text.truncate(cut);
+                b.text.push_str("\n[truncated]");
+                b.bytes = b.text.len() as u64;
+            }
+        }
+        kept.push(b);
+    }
+    kept
 }
 
 /// The transcript the Antigravity reader takes for a conversation, read-only

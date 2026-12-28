@@ -1385,6 +1385,41 @@ fn opencode_rows_become_the_instructions_then_the_conversation() {
     assert_eq!(keys.len(), s.blocks.len(), "record keys are unique");
 }
 
+// The shape of a real auto compaction (OpenCode 2, December 2026): the summary
+// stands for what came before `keepID`; the rest is copied without reasoning.
+#[test]
+fn opencode_compaction_replaces_what_it_summarized() {
+    use BlockKind::*;
+    let conn = opencode_db();
+    let compact = |id: &str, seq: i64, status: &str, keep: &str| {
+        let data = format!(
+            r#"{{"time":{{"created":1795495472600}},"status":"{status}","reason":"auto","summary":"What we did.","metadata":{{"keepID":"{keep}"}}}}"#
+        );
+        conn.execute(
+            "INSERT INTO session_message VALUES (?1, 'ses_1', 'compaction', ?2, 0, 0, ?3)",
+            rusqlite::params![id, seq, data],
+        )
+        .unwrap();
+        build(
+            "opencode",
+            &opencode_records(&conn, "ses_1").unwrap(),
+            "ses_1",
+            Some(Path::new("/p")),
+        )
+    };
+    let failed = compact("c1", 8, "failed", "m3");
+    assert_eq!(failed.measured.compactions, 0);
+    let s = compact("c2", 9, "completed", "m3");
+    assert_eq!(s.measured.compactions, 1);
+    assert_eq!(
+        &kinds(&s)[6..],
+        [CompactionSummary, ToolCall, ToolResult, Agent]
+    );
+    assert_eq!(s.blocks[6].text, "What we did.");
+    // The user's message and m2's reasoning, text, call and result.
+    assert_eq!(s.compacted.blocks, 5);
+}
+
 #[test]
 fn opencode_without_instruction_tables_reads_the_messages_alone() {
     let conn = rusqlite::Connection::open_in_memory().unwrap();

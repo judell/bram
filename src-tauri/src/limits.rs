@@ -876,25 +876,9 @@ fn antigravity_placeholder() -> ProviderLimits {
     }
 }
 
-/// `agy -p /usage --output-format json`. On Windows, npm installs `agy` as a
-/// `.cmd` shim, which `Command::new` can't run, so it goes through
-/// `cmd.exe /d /c` with no console window, like the other CLI probes.
+/// `agy -p /usage --output-format json`.
 fn agy_usage_command() -> std::process::Command {
-    let args = ["-p", "/usage", "--output-format", "json"];
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new("cmd.exe");
-        command.args(["/d", "/c", "agy"]).args(args);
-        command.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-        command
-    }
-    #[cfg(not(windows))]
-    {
-        let mut command = std::process::Command::new("agy");
-        command.args(args);
-        command
-    }
+    crate::npm_cli_command("agy", &["-p", "/usage", "--output-format", "json"])
 }
 
 /// Run `command` and collect its stdout, killing it after `limit`. Stdout is

@@ -26744,30 +26744,32 @@ struct AgentLaunch<R: tauri::Runtime> {
 
 fn codex_supports_no_daemon() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-            // npm installs a .cmd shim, which Command::new cannot run directly.
-            let mut command = std::process::Command::new("cmd.exe");
-            command.args(["/d", "/c", "codex", "--help"]);
-            command.creation_flags(CREATE_NO_WINDOW);
-            command
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = std::process::Command::new("codex");
-            command.arg("--help");
-            command
-        };
+    *SUPPORTED.get_or_init(|| cli_help_mentions("codex", "--no-daemon"))
+}
+
+fn cli_help_mentions(cli: &str, flag: &str) -> bool {
+    npm_cli_command(cli, &["--help"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()
+        .is_some_and(|out| {
+            out.status.success() && String::from_utf8_lossy(&out.stdout).contains(flag)
+        })
+}
+
+// Runs an agent CLI directly. On Windows npm installs it as a .cmd shim, which
+// Command::new cannot run, so it goes through cmd.exe with no console window.
+pub(crate) fn npm_cli_command(cli: &str, args: &[&str]) -> std::process::Command {
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = hidden_command("cmd.exe");
+        command.args(["/d", "/c", cli]);
         command
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| {
-                out.status.success() && String::from_utf8_lossy(&out.stdout).contains("--no-daemon")
-            })
-    })
+    };
+    #[cfg(not(windows))]
+    let mut command = std::process::Command::new(cli);
+    command.args(args);
+    command
 }
 
 fn codex_instance_launch_command(command: &str, supported: bool) -> String {
@@ -26788,31 +26790,7 @@ fn codex_instance_launch_command(command: &str, supported: bool) -> String {
 // a child of this terminal, in the same session store. Checked on 2.1.4.
 fn opencode_supports_standalone() -> bool {
     static SUPPORTED: OnceLock<bool> = OnceLock::new();
-    *SUPPORTED.get_or_init(|| {
-        #[cfg(windows)]
-        let mut command = {
-            use std::os::windows::process::CommandExt;
-            // npm installs a .cmd shim, which Command::new cannot run directly.
-            let mut command = std::process::Command::new("cmd.exe");
-            command.args(["/d", "/c", "opencode", "--help"]);
-            command.creation_flags(CREATE_NO_WINDOW);
-            command
-        };
-        #[cfg(not(windows))]
-        let mut command = {
-            let mut command = std::process::Command::new("opencode");
-            command.arg("--help");
-            command
-        };
-        command
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .is_some_and(|out| {
-                out.status.success()
-                    && String::from_utf8_lossy(&out.stdout).contains("--standalone")
-            })
-    })
+    *SUPPORTED.get_or_init(|| cli_help_mentions("opencode", "--standalone"))
 }
 
 fn opencode_instance_launch_command(command: &str, supported: bool) -> String {
@@ -49170,21 +49148,7 @@ fn opencode_delete_session<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) -> R
     // opencode.cmd, which Command::new cannot run directly (the Windows
     // matrix's delete got a silent 500, 2026-10-28 19:13Z). The id is
     // already letters, digits, - and _, so cmd has nothing to interpret.
-    #[cfg(windows)]
-    let mut command = {
-        use std::os::windows::process::CommandExt;
-        let mut command = std::process::Command::new("cmd.exe");
-        command.args(["/d", "/c", "opencode", "session", "delete", id]);
-        command.creation_flags(CREATE_NO_WINDOW);
-        command
-    };
-    #[cfg(not(windows))]
-    let mut command = {
-        let mut command = std::process::Command::new("opencode");
-        command.args(["session", "delete", id]);
-        command
-    };
-    let out = match command
+    let out = match npm_cli_command("opencode", &["session", "delete", id])
         .current_dir(&root)
         .stdin(std::process::Stdio::null())
         .output()

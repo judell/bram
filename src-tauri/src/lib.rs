@@ -124109,6 +124109,9 @@ pub fn run() {
                 let mut pending_session_emit_since: Option<Instant> = None;
                 let mut pending_session_emit_paths: Vec<std::path::PathBuf> = Vec::new();
                 let mut pending_subagents_emit = false;
+                // Session files already announced to the Sessions list.
+                let mut listed_session_files: std::collections::HashSet<std::path::PathBuf> =
+                    std::collections::HashSet::new();
                 // issue-385: the stable parent watched above (`watch_target`)
                 // for the dead-watch fix -- recomputed here from the leaf so
                 // the classify step below can name a path under it that is
@@ -124433,6 +124436,32 @@ pub fn run() {
                     });
                     if is_session_event {
                         trace_dispatch("session-jsonl", &[]);
+                        // A session file that came or went changes the list; an
+                        // append doesn't. FSEvents repeats a file's Create flag
+                        // on later writes, hence once per file.
+                        let list_changed = !matches!(
+                            event.kind,
+                            EventKind::Modify(
+                                notify::event::ModifyKind::Data(_)
+                                    | notify::event::ModifyKind::Metadata(_)
+                            )
+                        ) && event.paths.iter().any(|p| {
+                            p.extension().map_or(false, |e| e == "jsonl")
+                                && !is_own_subagent_transcript_path(
+                                    p,
+                                    claude_sessions_dir.as_deref(),
+                                )
+                                && if p.exists() {
+                                    listed_session_files.insert(p.clone())
+                                } else {
+                                    listed_session_files.remove(p);
+                                    true
+                                }
+                        });
+                        if list_changed {
+                            trace_dispatch("sessions-list", &[]);
+                            emit_replayable_signal(&app_handle, "sessions-list-changed");
+                        }
                         // [jsonl] trace: ground-truth signal that the
                         // agent is producing structured output. Lets
                         // #78 analysis tell a premature `[turn-end]`
@@ -124566,11 +124595,10 @@ pub fn run() {
                         emit_replayable_signal(&app_handle, "enhance-status-changed");
                     }
 
-                    // sessions-list-changed: any mutation under either
-                    // Claude or Codex sessions dir — broader than
-                    // talk-session-changed (which is JSONL-write-only).
-                    // Sessions.xmlui listens for this to refetch its
-                    // list (renames, deletes, new sessions all surface).
+                    // sessions-list-changed: anything else under either
+                    // Claude or Codex sessions dir. The session files
+                    // themselves are handled above. Sessions.xmlui listens
+                    // for this to refetch its list.
                     let is_sessions_list_event = event.paths.iter().any(|p| {
                         claude_sessions_dir
                             .as_ref()

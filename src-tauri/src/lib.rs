@@ -23302,7 +23302,7 @@ fn run_startup_autostart(
         agent_launch_command(provider).map(str::to_string)
     };
     if let Some(base_command) = base_command {
-        let args = configured_agent_args(&app);
+        let args = configured_agent_args(&app, launch.provider);
         let command = if args.trim().is_empty() {
             base_command
         } else {
@@ -27310,7 +27310,7 @@ fn switch_agent(
         Some(id) => agent_resume_command(provider_key, id).unwrap_or(base_command),
         None => base_command,
     };
-    let args = configured_agent_args(&app);
+    let args = configured_agent_args(&app, target_provider);
     let command = if args.trim().is_empty() {
         base_command
     } else {
@@ -32092,11 +32092,51 @@ fn configured_agent_provider<R: tauri::Runtime>(app: &AppHandle<R>) -> &'static 
         .unwrap_or("claude")
 }
 
-fn configured_agent_args<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
+// The launch arguments in Settings, for the agent they were written for. Each
+// CLI has its own flags, and one it doesn't know ends its launch.
+fn configured_agent_args<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    launching: SessionProvider,
+) -> String {
     project_root(Some(app))
         .and_then(|root| load_project_config(&root))
-        .map(|cfg| shell_args_from_config(cfg.shell.as_ref()))
+        .map(|cfg| launch_args_for(cfg.shell.as_ref(), launching))
         .unwrap_or_default()
+}
+
+fn launch_args_for(shell: Option<&ShellConfig>, launching: SessionProvider) -> String {
+    let configured = shell
+        .and_then(|s| s.agent.as_deref())
+        .map_or("claude", |agent| agent_provider_from_command(Some(agent)));
+    if configured == session_provider_label(launching) {
+        shell_args_from_config(shell)
+    } else {
+        String::new()
+    }
+}
+
+#[cfg(test)]
+mod launch_args_tests {
+    use super::{launch_args_for, SessionProvider, ShellConfig};
+
+    #[test]
+    fn arguments_go_only_to_the_agent_they_were_written_for() {
+        let shell: ShellConfig = serde_json::from_value(
+            serde_json::json!({"agent": "claude", "args": "--model sonnet"}),
+        )
+        .unwrap();
+        assert_eq!(
+            launch_args_for(Some(&shell), SessionProvider::Claude),
+            "--model sonnet"
+        );
+        for other in [
+            SessionProvider::Codex,
+            SessionProvider::Opencode,
+            SessionProvider::Antigravity,
+        ] {
+            assert_eq!(launch_args_for(Some(&shell), other), "");
+        }
+    }
 }
 
 fn configured_startup_policy<R: tauri::Runtime>(app: &AppHandle<R>) -> AgentStartupPolicy {

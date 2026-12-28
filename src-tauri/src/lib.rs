@@ -19843,6 +19843,21 @@ fn issue_numbers_in_tail(tail: &str, html_base: &str) -> Vec<IssueSighting> {
     out
 }
 
+// The same sighting for OpenCode and Antigravity, whose transcripts the JSONL
+// completion path never reads: at a turn's end, on its own thread, because a
+// sighted issue is fetched from the forge.
+fn sight_issues_at_turn_end<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    transcript: impl FnOnce(&AppHandle<R>) -> Option<String> + Send + 'static,
+) {
+    let app = app.clone();
+    std::thread::spawn(move || {
+        if let Some(text) = transcript(&app) {
+            scan_jsonl_tail_for_new_issues(&app, &text);
+        }
+    });
+}
+
 fn scan_jsonl_tail_for_new_issues<R: tauri::Runtime>(app: &AppHandle<R>, content: &str) {
     const TAIL_BYTES: usize = 64 * 1024;
     let Some(html_base) = forge_html_base(app) else {
@@ -116658,6 +116673,11 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
     // a finished turn asks for a sessions pass (which re-exports the changed
     // session and indexes it).
     search_index_request(IndexBucket::Sessions);
+    let session = sid.to_string();
+    sight_issues_at_turn_end(app, move |_| {
+        let conn = opencode_open_db()?;
+        Some(opencode_session_jsonl(&conn, &session, "").ok()?.0)
+    });
     clear_proposing_flag(app, "turn-finished");
     end_turn_context_unless_fresh(app, "opencode-turn-end");
     retire_claim_at_turn_end(
@@ -119260,6 +119280,10 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
     // The finished conversation's transcript has changed; a sessions pass
     // re-projects and indexes it (antigravity-sessions-browser).
     search_index_request(IndexBucket::Sessions);
+    sight_issues_at_turn_end(app, |app| {
+        let id = current_antigravity_session_id(app)?;
+        std::fs::read_to_string(antigravity_transcript_source(&id)?).ok()
+    });
     antigravity_session_changed(app);
     clear_proposing_flag(app, "turn-finished");
     end_turn_context_unless_fresh(app, "antigravity-turn-end");

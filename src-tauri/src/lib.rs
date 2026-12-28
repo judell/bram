@@ -110702,7 +110702,7 @@ mod worklist_authorization_tests {
             assert_eq!(held_write_refusal("POST", path, held), held, "{path}");
             assert_eq!(held_write_refusal("POST", path, None), None, "{path}");
         }
-        for path in ["__worklist/resolve", "__enhance/run"] {
+        for path in ["__worklist/resolve", "__enhance/run", "__sessions/delete"] {
             assert_eq!(held_write_refusal("GET", path, held), held, "{path}");
         }
         for path in HELD_ALLOWED_PATHS {
@@ -118918,6 +118918,10 @@ const STATE_CHANGING_GET_PATHS: &[&str] = &[
     "__restart-server",   // restarts the spawned project server
     "__worklist/resolve", // consumes the recorded approval
     "__startup-ready",    // emits startup events
+    "__sessions/delete",  // removes a transcript
+    "__sessions/rename",
+    "__sessions/pair", // writes the pair record, as unpair does
+    "__sessions/unpair",
 ];
 
 // POST routes that cannot change state because the engine enforces read-only
@@ -119719,6 +119723,20 @@ mod cors_origin_tests {
             loopback_gate_refusal("GET", "__issue/comment", evil, h, p),
             Some("foreign-origin")
         );
+        for path in [
+            "__sessions/delete",
+            "__sessions/rename",
+            "__sessions/pair",
+            "__sessions/unpair",
+        ] {
+            assert_eq!(
+                loopback_gate_refusal("GET", path, evil, h, p),
+                Some("foreign-origin"),
+                "{path}"
+            );
+            // The pane's own fetch sends no Origin.
+            assert_eq!(loopback_gate_refusal("GET", path, None, h, p), None);
+        }
         assert_eq!(
             loopback_gate_refusal("POST", "__self-update", evil, h, p),
             Some("foreign-origin")

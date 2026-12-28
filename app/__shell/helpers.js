@@ -23010,11 +23010,6 @@ window.__bramStoryTell = (function () {
         var hm = /^(\S+) (\S+) (\S+) (.*)$/.exec(rest);
         if (hm && hm[4].indexOf("decided=deny") >= 0) onHook(t, "tool=" + hm[3] + " " + hm[4]);
       }
-      else if (cat === "queue" && rest.indexOf("op=save-refused") >= 0) {
-        var bm = /base=Some\((\d+)/.exec(rest);
-        simple(t, "queue", "I refused a queue save: it was written against version " + (bm ? bm[1] : "?") +
-          " but the file was at " + kv(rest, "on_disk") + ". The writer has to re-read and try again.", true);
-      }
       else if (cat === "bram-trace" && rest.indexOf("event=session-start") >= 0) {
         simple(t, "launch", "I started up (pid " + kv(rest, "pid") + ").");
       }

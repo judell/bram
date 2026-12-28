@@ -15535,8 +15535,8 @@ function __bramCompactTokens(n) {
 }
 
 // sessions-table-context-and-floor: a Sessions row's CONTEXT / FLOOR cell.
-// "—" when the host has no reading (pending row, no calls, or a provider
-// it can't read by file). Reads only its argument.
+// "—" when the host has no reading (pending row, no calls). Reads only its
+// argument.
 window.__bramSessionTokensCell = function (n) {
   if (n === null || n === undefined) return "—";
   return __bramCompactTokens(n);

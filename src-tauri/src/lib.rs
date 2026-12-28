@@ -31378,14 +31378,29 @@ mod pending_session_title_tests {
             + "\n";
         std::fs::write(&path, body).unwrap();
 
+        let session = |provider| crate::SessionRecord {
+            provider,
+            id: "s1".into(),
+            path: path.clone(),
+            mtime: 0,
+            size: 0,
+            title: None,
+        };
+        let root = std::path::Path::new("/p");
         assert_eq!(
-            session_row_context(SessionProvider::Claude, &path),
+            session_row_context(&session(SessionProvider::Claude), root),
             (Some(120_200), Some(71_000))
         );
-        assert_eq!(
-            session_row_context(SessionProvider::Antigravity, &path),
-            (None, None)
-        );
+        // The other two are found by id, not by Bram's export of them.
+        use crate::{session_live_at, token_accounting::LiveAt};
+        assert!(matches!(
+            session_live_at(&session(SessionProvider::Opencode), root),
+            LiveAt::SessionId(id) if id == "s1"
+        ));
+        assert!(matches!(
+            session_live_at(&session(SessionProvider::Antigravity), root),
+            LiveAt::Project(p, Some(id)) if p == root && id == "s1"
+        ));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -36945,30 +36960,55 @@ struct SessionEntry {
     running: bool,
     // sessions-table-context-and-floor: the last and first main-thread
     // call's context in tokens (session_row_context). Null where there is
-    // no reading: a pending row, no calls yet, or a provider whose reader
-    // doesn't locate by file.
+    // no reading: a pending row, or no calls yet.
     context: Option<u64>,
     floor: Option<u64>,
 }
 
-/// `(context, floor)` for one session's transcript, through the same
-/// incremental reader `/__session-size` uses, so a transcript is parsed in
-/// full once per launch and only its new bytes after that. Measured
-/// 2026-11-22 on this repo: 75 Claude transcripts (1.08 GB) took 1.7 s cold
-/// and 3 ms warm; the 20 newest (the first page) are 284 MB. OpenCode
-/// (`SessionId`) and Antigravity (`Project`) can't be placed by file and
-/// report none.
-fn session_row_context(provider: SessionProvider, path: &Path) -> (Option<u64>, Option<u64>) {
-    let label = session_provider_label(provider);
-    let by_file = token_accounting::live_provider(label)
-        .is_some_and(|p| p.locate == token_accounting::LiveLocate::File);
-    if !by_file {
-        return (None, None);
+/// `(context, floor)` for one session, through the live reader
+/// `/__session-size` uses. Claude's and Codex's transcripts are parsed in full
+/// once per launch and only their new bytes after that. Measured 2026-11-22 on
+/// this repo: 75 Claude transcripts (1.08 GB) took 1.7 s cold and 3 ms warm;
+/// the 20 newest (the first page) are 284 MB. OpenCode's and Antigravity's
+/// readers go back to a database each time, so their answer is kept until the
+/// session's file (Bram's export, which carries the session's time) changes.
+fn session_row_context(session: &SessionRecord, root: &Path) -> (Option<u64>, Option<u64>) {
+    type Read = (std::time::SystemTime, (Option<u64>, Option<u64>));
+    static KEPT: OnceLock<Mutex<HashMap<PathBuf, Read>>> = OnceLock::new();
+    let at = session_live_at(session, root);
+    let read =
+        || match token_accounting::live_context(session_provider_label(session.provider), &at) {
+            Some(lc) => (Some(lc.tokens), Some(lc.floor)),
+            None => (None, None),
+        };
+    if matches!(at, token_accounting::LiveAt::File(_)) {
+        return read();
     }
-    match token_accounting::live_context(label, &token_accounting::LiveAt::File(path.to_path_buf()))
-    {
-        Some(lc) => (Some(lc.tokens), Some(lc.floor)),
-        None => (None, None),
+    let Ok(modified) = std::fs::metadata(&session.path).and_then(|m| m.modified()) else {
+        return (None, None);
+    };
+    let kept = KEPT.get_or_init(Default::default);
+    if let Some((at, value)) = kept.lock().ok().and_then(|k| k.get(&session.path).copied()) {
+        if at == modified {
+            return value;
+        }
+    }
+    let value = read();
+    if let Ok(mut kept) = kept.lock() {
+        kept.insert(session.path.clone(), (modified, value));
+    }
+    value
+}
+
+/// Where the provider's live reader finds this session.
+fn session_live_at(session: &SessionRecord, root: &Path) -> token_accounting::LiveAt {
+    use token_accounting::LiveAt;
+    match session.provider {
+        SessionProvider::Claude | SessionProvider::Codex => LiveAt::File(session.path.clone()),
+        SessionProvider::Opencode => LiveAt::SessionId(session.id.clone()),
+        SessionProvider::Antigravity => {
+            LiveAt::Project(root.to_path_buf(), Some(session.id.clone()))
+        }
     }
 }
 
@@ -49055,8 +49095,9 @@ fn list_sessions<R: tauri::Runtime>(
     let live_id = live_session_id(app, provider);
     let provider_is_current = current_provider(app) == Some(provider);
     let sf = shell_foreground();
+    let root = project_root(Some(app)).unwrap_or_default();
     let row = |session: SessionRecord, current: bool| {
-        let (context, floor) = session_row_context(session.provider, &session.path);
+        let (context, floor) = session_row_context(&session, &root);
         SessionEntry {
             context,
             floor,

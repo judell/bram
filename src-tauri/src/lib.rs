@@ -25230,13 +25230,7 @@ fn remove_ids_from_turn_context<R: tauri::Runtime>(
     ended: &[String],
     source: &str,
 ) {
-    let Some(root) = project_root(Some(app)) else {
-        return;
-    };
-    let Some(ctx) = std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL))
-        .ok()
-        .and_then(|s| serde_json::from_str::<TurnContextFile>(&s).ok())
-    else {
+    let Some(ctx) = read_turn_context(app) else {
         return;
     };
     let Some(remaining) = turn_context_after_end(&ctx, ended) else {
@@ -33858,14 +33852,29 @@ fn try_reap_orphan_server(cfg: &ServerConfig, root: &Path) -> bool {
         pid, cfg.command
     );
     kill_server_group(pid, Some(root));
-    // Give the OS a beat to release the socket.
+    wait_for_port_release(cfg.port)
+}
+
+// Give the OS a beat to release a killed server's socket; true once free.
+fn wait_for_port_release(port: u16) -> bool {
     for _ in 0..20 {
-        if !is_port_listening(cfg.port) {
+        if !is_port_listening(port) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
-    !is_port_listening(cfg.port)
+    !is_port_listening(port)
+}
+
+// Stop a server Bram spawned; false when its port is still held afterwards.
+// restart-server-kills-process-group: the spawned pid is `sh`/`npm`; the real
+// server is a grandchild, so kill the group, then reap.
+fn stop_spawned_server(child: &mut std::process::Child, port: u16, root: &Path, why: &str) -> bool {
+    let pid = child.id();
+    kill_server_group(pid, Some(root));
+    let _ = child.wait();
+    eprintln!("[server] killed pid={} group=1 on {}", pid, why);
+    wait_for_port_release(port)
 }
 
 // Block until the port answers or the timeout elapses. Returns true if
@@ -33935,21 +33944,8 @@ fn handle_project_config_reload<R: tauri::Runtime>(app_handle: &AppHandle<R>, pr
                 match cur.child.take() {
                     Some(mut child) => {
                         let pid = child.id();
-                        // restart-server-kills-process-group: the spawned pid
-                        // is `sh`/`npm`; the real server is a grandchild, so
-                        // kill the group, then reap.
-                        kill_server_group(pid, Some(proj_root));
-                        let _ = child.wait();
-                        eprintln!("[server] killed pid={} group=1 on config reload", pid);
-                        // Give the OS a beat to release the socket.
                         let old_port = cur.config.port;
-                        for _ in 0..20 {
-                            if !is_port_listening(old_port) {
-                                break;
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(100));
-                        }
-                        if is_port_listening(old_port) {
+                        if !stop_spawned_server(&mut child, old_port, proj_root, "config reload") {
                             port_held = Some((old_port, pid));
                         }
                     }
@@ -47473,6 +47469,24 @@ fn json_reply(status: u16, value: serde_json::Value) -> (u16, &'static str, Vec<
         "application/json; charset=utf-8",
         serde_json::to_vec(&value).unwrap_or_default(),
     )
+}
+
+// A GET route's view of the project root, as JSON.
+fn project_view_reply<R: tauri::Runtime, T: serde::Serialize>(
+    app: &AppHandle<R>,
+    view: impl FnOnce(&Path) -> T,
+) -> (u16, &'static str, Vec<u8>) {
+    let Some(root) = project_root(Some(app)) else {
+        return (
+            500,
+            "text/plain; charset=utf-8",
+            b"no project root".to_vec(),
+        );
+    };
+    match serde_json::to_vec(&view(&root)) {
+        Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
+        Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
+    }
 }
 
 fn json_error(status: u16, message: impl Into<String>) -> (u16, &'static str, Vec<u8>) {
@@ -92937,6 +92951,20 @@ fn insert_github_link_fields(
     }
 }
 
+// The preview payload for a file that can't be shown.
+fn preview_error(display_path: &str, line: Option<u64>, msg: &str) -> serde_json::Value {
+    serde_json::json!({
+        "ok": false,
+        "displayPath": display_path,
+        "title": "File unavailable",
+        "line": line,
+        "language": "",
+        "renderMode": "error",
+        "content": "",
+        "error": msg,
+    })
+}
+
 // Serve a file as of one commit, via `git show <sha>:<path>`.
 //
 // Containment differs from the working-tree path above and is simpler: the
@@ -92952,18 +92980,7 @@ fn local_file_preview_at_commit_in_dir(
     line: Option<u64>,
 ) -> serde_json::Value {
     const MAX_PREVIEW_BYTES: usize = 200_000;
-    let err = |msg: &str| {
-        serde_json::json!({
-            "ok": false,
-            "displayPath": rel_path,
-            "title": "File unavailable",
-            "line": line,
-            "language": "",
-            "renderMode": "error",
-            "content": "",
-            "error": msg,
-        })
-    };
+    let err = |msg: &str| preview_error(rel_path, line, msg);
     let sha_ok = sha.len() >= 7 && sha.len() <= 40 && sha.chars().all(|c| c.is_ascii_hexdigit());
     if !sha_ok {
         return err("Not a commit id.");
@@ -93055,19 +93072,14 @@ fn local_file_preview_at_commit<R: tauri::Runtime>(
     line: Option<u64>,
 ) -> serde_json::Value {
     let Some(root) = project_root(Some(app)) else {
-        return serde_json::json!({
-            "ok": false,
-            "displayPath": rel_path,
-            "title": "File unavailable",
-            "line": line,
-            "language": "",
-            "renderMode": "error",
-            "content": "",
-            "error": format!(
+        return preview_error(
+            rel_path,
+            line,
+            &format!(
                 "Not in commit {}: no project root",
                 &sha[..7.min(sha.len())]
             ),
-        });
+        );
     };
     local_file_preview_at_commit_in_dir(&root, sha, rel_path, line)
 }
@@ -93204,17 +93216,9 @@ fn local_file_preview_in_dir(
         Ok(payload)
     })()
     .unwrap_or_else(|e| {
-        serde_json::json!({
-            "ok": false,
-            "path": candidate.to_string_lossy(),
-            "displayPath": file_path,
-            "title": "File unavailable",
-            "line": line,
-            "language": "",
-            "renderMode": "error",
-            "content": "",
-            "error": e
-        })
+        let mut body = preview_error(file_path, line, &e);
+        body["path"] = candidate.to_string_lossy().into();
+        body
     })
 }
 
@@ -98625,21 +98629,7 @@ fn route_request<R: tauri::Runtime>(
                 );
             };
             let old_pid = child.id();
-            // restart-server-kills-process-group: the spawned pid is
-            // `sh`/`npm`; the real server is a grandchild, so kill the
-            // group, then reap.
-            kill_server_group(old_pid, Some(proj_root.as_path()));
-            let _ = child.wait();
-            eprintln!("[server] killed pid={} group=1 on manual restart", old_pid);
-            // Give the OS a beat to release the socket before the
-            // replacement races the dying grandchild for it.
-            for _ in 0..20 {
-                if !is_port_listening(cfg.port) {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(100));
-            }
-            if is_port_listening(cfg.port) {
+            if !stop_spawned_server(&mut child, cfg.port, &proj_root, "manual restart") {
                 let msg = format!(
                     "port {} is still held after stopping pid {}",
                     cfg.port, old_pid
@@ -100194,68 +100184,29 @@ fn route_request<R: tauri::Runtime>(
     // /__companion-app — companion-app-settings: Settings' Companion App
     // section, each value with where it came from.
     if path == "__companion-app" {
-        let Some(root) = project_root(Some(app)) else {
-            return (
-                500,
-                "text/plain; charset=utf-8",
-                b"no project root".to_vec(),
-            );
-        };
-        return match serde_json::to_vec(&companion_app_view(&root)) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
-        };
+        return project_view_reply(app, companion_app_view);
     }
 
     // /__launch-run — issue-498-launch-run-command: the repo's launch command,
     // this machine's decision about it, and how its last run went.
     if path == "__launch-run" {
-        let Some(root) = project_root(Some(app)) else {
-            return (
-                500,
-                "text/plain; charset=utf-8",
-                b"no project root".to_vec(),
-            );
-        };
-        return match serde_json::to_vec(&launch_run_view(app, &root)) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
-        };
+        return project_view_reply(app, |root| launch_run_view(app, root));
     }
 
     // /__uninstall/plan — bram-uninstall: what Uninstall would do, for the
     // dialog. Read-only.
     if path == "__uninstall/plan" {
-        let Some(root) = project_root(Some(app)) else {
-            return (
-                500,
-                "text/plain; charset=utf-8",
-                b"no project root".to_vec(),
-            );
-        };
-        let plan = uninstall::last_report().unwrap_or_else(|| {
-            let outside = uninstall_outside_records(app, &root);
-            uninstall::run(&root, &bram_state_dir(&root), &outside, None, false)
+        return project_view_reply(app, |root| {
+            uninstall::last_report().unwrap_or_else(|| {
+                let outside = uninstall_outside_records(app, root);
+                uninstall::run(root, &bram_state_dir(root), &outside, None, false)
+            })
         });
-        return match serde_json::to_vec(&plan) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
-        };
     }
 
     // /__safekeeping — settings-safekeeping: Settings › Safekeeping's view.
     if path == "__safekeeping" {
-        let Some(root) = project_root(Some(app)) else {
-            return (
-                500,
-                "text/plain; charset=utf-8",
-                b"no project root".to_vec(),
-            );
-        };
-        return match serde_json::to_vec(&safekeeping_view(&root)) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => (500, "text/plain; charset=utf-8", e.to_string().into_bytes()),
-        };
+        return project_view_reply(app, safekeeping_view);
     }
 
     // /__state-dir/plan — judell/bram#469: what the 0.8.4 state-folder move
@@ -104736,6 +104687,20 @@ struct TurnContextFile {
     addressed_ids: Vec<String>,
 }
 
+fn read_turn_context<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<TurnContextFile> {
+    let root = project_root(Some(app))?;
+    let text = std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+// The items the running turn is feedback to; empty for any other turn.
+fn turn_context_iterate_ids<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<String> {
+    read_turn_context(app)
+        .filter(|c| c.kind == "iterate")
+        .map(|c| c.addressed_ids)
+        .unwrap_or_default()
+}
+
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum FlagChatRefusal {
     BadRef,
@@ -105078,23 +105043,8 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     serde_json::json!({ "error": "no live feedback draft for that ref" }),
                 );
             }
-            let ctx = project_root(Some(app))
-                .and_then(|root| {
-                    std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()
-                })
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .unwrap_or_default();
-            let addressed = ctx.get("kind").and_then(|k| k.as_str()) == Some("iterate")
-                && ctx
-                    .get("addressedIds")
-                    .and_then(|a| a.as_array())
-                    .map(|a| {
-                        item_ids
-                            .iter()
-                            .all(|id| a.iter().any(|v| v.as_str() == Some(id.as_str())))
-                    })
-                    .unwrap_or(false);
-            if !addressed {
+            let iterate_ids = turn_context_iterate_ids(app);
+            if !item_ids.iter().all(|id| iterate_ids.contains(id)) {
                 trace(format!(
                     "op=flag-refused reason=not-this-turn ref={} item={}",
                     fref, item_id
@@ -105208,23 +105158,11 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            let ctx = project_root(Some(app))
-                .and_then(|root| {
-                    std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()
-                })
-                .and_then(|s| serde_json::from_str::<TurnContextFile>(&s).ok());
-            let on_board = worklist_file(app)
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|w| {
-                    w.get("items").and_then(|a| a.as_array()).map(|a| {
-                        a.iter().any(|it| {
-                            it.get("id").and_then(|v| v.as_str()) == Some(item_id.as_str())
-                        })
-                    })
-                })
-                .unwrap_or(false)
-                && !item_id.is_empty();
+            let ctx = read_turn_context(app);
+            let on_board = !item_id.is_empty()
+                && worklist_board_ids(app)
+                    .unwrap_or_default()
+                    .contains(&item_id);
             let verdict = if turn_ref.ends_with("-inline") {
                 // flag-chat-inline-sends: the ref is a send-ledger id.
                 let (entry, newest) = send_ledger_cell()
@@ -105393,38 +105331,11 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             let draft_live = feedback_drafts_dir(app)
                 .map(|d| d.join(format!("{}.md", fref)).is_file())
                 .unwrap_or(false);
-            let ctx = project_root(Some(app))
-                .and_then(|root| {
-                    std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()
-                })
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .unwrap_or_default();
-            let iterate_addressed: Vec<String> =
-                if ctx.get("kind").and_then(|k| k.as_str()) == Some("iterate") {
-                    ctx.get("addressedIds")
-                        .and_then(|a| a.as_array())
-                        .map(|a| {
-                            a.iter()
-                                .filter_map(|v| v.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                } else {
-                    Vec::new()
-                };
-            let board_ids: Vec<String> = worklist_file(app)
-                .and_then(|p| std::fs::read(p).ok())
-                .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-                .and_then(|w| {
-                    w.get("items").and_then(|a| a.as_array()).map(|a| {
-                        a.iter()
-                            .filter_map(|it| {
-                                it.get("id").and_then(|v| v.as_str()).map(String::from)
-                            })
-                            .collect()
-                    })
-                })
-                .unwrap_or_default();
+            let iterate_addressed = turn_context_iterate_ids(app);
+            let board_ids: Vec<String> = worklist_board_ids(app)
+                .unwrap_or_default()
+                .into_iter()
+                .collect();
             let from_id = match misaddressed_flag_item_verdict(
                 &fref,
                 &target,
@@ -121940,26 +121851,35 @@ fn watcher_is_runtime_data_file(path: &str) -> bool {
     base.ends_with(".db") || base.ends_with(".sqlite") || base.ends_with(".sqlite3")
 }
 
-// watcher-skips-database-files: the root `.gitignore`'s file patterns, the
-// two classes `gitignore_ignored_dir_names` leaves out: a root-relative
+// The root `.gitignore`'s patterns the watcher honors: directory names
+// (issue-342) and, for watcher-skips-database-files, a root-relative
 // path (`prisma/dev.db`, `build/out/`; a line with `/` inside) and a
 // suffix glob (`*.log`). `?`, `[`, `**`, a mid-pattern `*` and negations
 // are still skipped: full gitignore semantics are `git check-ignore`'s,
 // and a process per event is more than the watcher's bursts can bear.
-// Read once at watcher start, like the directory names.
+// Read once at watcher start.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct GitignoreFilePatterns {
+    /// Single segments; always empty for the app-data list.
+    dirs: Vec<String>,
     /// Root-relative, `/`-separated, no leading or trailing slash.
     paths: Vec<String>,
     /// Lower-case, with the dot: `.log`.
     suffixes: Vec<String>,
 }
 
-fn gitignore_file_patterns(content: &str) -> GitignoreFilePatterns {
+fn gitignore_patterns(content: &str) -> GitignoreFilePatterns {
     let mut out = GitignoreFilePatterns::default();
     for raw in content.lines() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
+            continue;
+        }
+        let path = line.trim_matches('/');
+        if !line.contains(['*', '?', '[']) && !path.is_empty() && !path.contains('/') {
+            if !out.dirs.iter().any(|d| d == path) {
+                out.dirs.push(path.to_string());
+            }
             continue;
         }
         if line.contains('?') || line.contains('[') || line.contains('{') || line.contains("**") {
@@ -121977,9 +121897,7 @@ fn gitignore_file_patterns(content: &str) -> GitignoreFilePatterns {
         if line.contains('*') {
             continue;
         }
-        let path = line.trim_matches('/');
-        if path.is_empty() || !path.contains('/') {
-            // A single segment is a directory name, `gitignore_ignored_dir_names`'s.
+        if path.is_empty() {
             continue;
         }
         if !out.paths.iter().any(|p| p == path) {
@@ -122064,7 +121982,7 @@ fn load_app_data<R: tauri::Runtime>(app: &AppHandle<R>, proj_root: &Path) -> Git
 #[cfg(test)]
 mod watcher_noise_tests {
     use super::{
-        app_data_patterns, gitignore_file_patterns, watcher_is_runtime_data_file, ServerConfig,
+        app_data_patterns, gitignore_patterns, watcher_is_runtime_data_file, ServerConfig,
     };
 
     fn data(entries: &[&str]) -> (super::GitignoreFilePatterns, usize) {
@@ -122132,10 +122050,11 @@ mod watcher_noise_tests {
 
     #[test]
     fn parses_paths_and_suffix_globs_and_skips_the_rest() {
-        let pats = gitignore_file_patterns(
+        let pats = gitignore_patterns(
             "# comment\n\n*.log\n/prisma/dev.db\nprisma/dev.db-journal\nbuild/out/\n!keep.log\nnode_modules\n*.{a,b}\nfoo?.txt\n**/cache\nsrc/*.tmp\n",
         );
         assert_eq!(pats.suffixes, vec![".log".to_string()]);
+        assert_eq!(pats.dirs, vec!["node_modules".to_string()]);
         assert_eq!(
             pats.paths,
             vec![
@@ -122148,7 +122067,7 @@ mod watcher_noise_tests {
 
     #[test]
     fn matches_paths_as_files_or_prefixes_and_suffixes_anywhere() {
-        let pats = gitignore_file_patterns("*.log\nprisma/dev.db\nbuild/out/\n");
+        let pats = gitignore_patterns("*.log\nprisma/dev.db\nbuild/out/\n");
         assert!(pats.matches("prisma/dev.db"));
         assert!(pats.matches("build/out/index.js"));
         assert!(pats.matches("build\\out\\index.js"));
@@ -123204,47 +123123,20 @@ pub fn run() {
                 // list didn't cover, so every artifact dispatched a git-status
                 // refresh. Matching gitignored directory names kills it at the
                 // source. Root .gitignore, simple single-segment dir entries
-                // only; nested .gitignores and glob/negation patterns are a
-                // follow-up. Computed once at watcher start — a .gitignore edit
+                // only. Computed once at watcher start — a .gitignore edit
                 // is picked up on the next launch.
-                fn gitignore_ignored_dir_names(proj_root: &std::path::Path) -> Vec<String> {
-                    let mut out: Vec<String> = Vec::new();
-                    let Ok(content) = std::fs::read_to_string(proj_root.join(".gitignore")) else {
-                        return out;
-                    };
-                    for raw in content.lines() {
-                        let line = raw.trim();
-                        if line.is_empty() || line.starts_with('#') || line.starts_with('!') {
-                            continue;
-                        }
-                        // Globs and internal path separators are not the plain
-                        // scratch-dir class this targets.
-                        if line.contains('*') || line.contains('?') || line.contains('[') {
-                            continue;
-                        }
-                        let seg = line.trim_matches('/');
-                        if seg.is_empty() || seg.contains('/') {
-                            continue;
-                        }
-                        if !out.iter().any(|e| e == seg) {
-                            out.push(seg.to_string());
-                        }
-                    }
-                    out
-                }
-                let gitignore_dirs = gitignore_ignored_dir_names(&proj_root_path);
+                // watcher-skips-database-files: the file patterns too.
+                let gitignore = gitignore_patterns(
+                    &std::fs::read_to_string(proj_root_path.join(".gitignore")).unwrap_or_default(),
+                );
                 append_bram_trace_line(
                     &app_handle,
                     "watcher",
                     &format!(
                         "op=gitignore-dirs count={} dirs={}",
-                        gitignore_dirs.len(),
-                        gitignore_dirs.join(",")
+                        gitignore.dirs.len(),
+                        gitignore.dirs.join(",")
                     ),
-                );
-                // watcher-skips-database-files: the file patterns too.
-                let gitignore_files = gitignore_file_patterns(
-                    &std::fs::read_to_string(proj_root_path.join(".gitignore")).unwrap_or_default(),
                 );
                 if bram_trace_enabled() {
                     append_bram_trace_line(
@@ -123252,8 +123144,8 @@ pub fn run() {
                         "watcher",
                         &format!(
                             "op=gitignore-files paths={} suffixes={}",
-                            gitignore_files.paths.len(),
-                            gitignore_files.suffixes.len()
+                            gitignore.paths.len(),
+                            gitignore.suffixes.len()
                         ),
                     );
                 }
@@ -123422,7 +123314,7 @@ pub fn run() {
                         p.components().any(|c| {
                             let name = c.as_os_str();
                             igs.iter().any(|ig| name == *ig)
-                                || gitignore_dirs.iter().any(|g| name == g.as_str())
+                                || gitignore.dirs.iter().any(|g| name == g.as_str())
                         })
                     };
                     // watcher-skips-database-files: why a project path is
@@ -123445,7 +123337,7 @@ pub fn run() {
                             .ok()
                             .map(|r| r.to_string_lossy().into_owned())
                             .unwrap_or_default();
-                        if !rel.is_empty() && gitignore_files.matches(&rel) {
+                        if !rel.is_empty() && gitignore.matches(&rel) {
                             return Some("gitignored-file");
                         }
                         None

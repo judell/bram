@@ -441,23 +441,6 @@ pub fn has_state_dir(root: &Path) -> bool {
     has_project_bram_dir(root, home_dir().as_deref())
 }
 
-/// One line for the `bash-write-no-coverage` denial when a `.bram/` that isn't
-/// Bram's sits at the root: the host holds that start, so there is no board
-/// to cover the write. Deny path only.
-fn foreign_dot_bram_hint(root: &Path) -> Option<String> {
-    let dot = root.join(STATE_DIR_NEW);
-    if !dot.is_dir() || is_bram_state_dir(root) || is_home(root, home_dir().as_deref()) {
-        return None;
-    }
-    if is_uninstall_leftover(root) {
-        return Some("\n  - Bram was uninstalled from this project, but part of its .bram/ folder is still here, so Bram hasn't started on this project and there is no worklist to cover this. The user can click \"Finish removing it\" in the banner (uninstall-quit-and-hold-fixes).".to_string());
-    }
-    if is_unmarked_bram_dir(root) {
-        return Some("\n  - This project's .bram/ folder looks like Bram's own but is missing its marker, so Bram hasn't started on this project and there is no worklist to cover this. The user can click \"Mark it as Bram's\" in the banner (judell/bram#522).".to_string());
-    }
-    Some("\n  - A folder named .bram/ that isn't Bram's is in the way, so Bram hasn't started on this project and there is no worklist to cover this. The user can rename that folder and relaunch Bram (judell/bram#469).".to_string())
-}
-
 /// The state folder's name: `.bram`. Kept as a function of the root for its
 /// callers, which ask per root.
 pub fn state_dir_name(_root: &Path) -> &'static str {
@@ -885,7 +868,7 @@ fn redirect_targets(command: &str) -> Vec<String> {
                             e += 1;
                         }
                         let raw: String = c[k..e].iter().collect();
-                        out.push(strip_matching_quotes(&raw));
+                        out.push(raw);
                         i = e;
                         continue;
                     }
@@ -896,15 +879,6 @@ fn redirect_targets(command: &str) -> Vec<String> {
         }
     }
     out
-}
-
-fn strip_matching_quotes(s: &str) -> String {
-    let v: Vec<char> = s.chars().collect();
-    if v.len() >= 2 && v[0] == v[v.len() - 1] && matches!(v[0], '\'' | '"') {
-        v[1..v.len() - 1].iter().collect()
-    } else {
-        s.to_string()
-    }
 }
 
 fn has_redirect(command: &str) -> bool {
@@ -1063,24 +1037,18 @@ fn node_dash_e_positions(c: &[char]) -> Vec<usize> {
 /// ambiguity degrades to over-denying, never under-denying.
 fn node_dash_e_writes(command: &str) -> bool {
     let c = chars(command);
-    let positions = node_dash_e_positions(&c);
-    if positions.is_empty() {
-        return false;
-    }
-    for p in positions {
-        match shell_arg_after(&c, p) {
-            None => return true,
-            Some(script) => {
-                if script.contains('$') || script.contains('`') {
-                    return true;
-                }
-                if NODE_WRITE_HINTS.iter().any(|h| script.contains(h)) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    inline_script_writes(&c, node_dash_e_positions(&c), NODE_WRITE_HINTS)
+}
+
+/// Whether any inline script starting at `positions` is, or may be, a write.
+fn inline_script_writes(c: &[char], positions: Vec<usize>, hints: &[&str]) -> bool {
+    positions.into_iter().any(|p| {
+        // Shell expansion means the text the guard reads is not the text the
+        // interpreter runs, so the content test cannot conclude anything.
+        shell_arg_after(c, p).is_none_or(|script| {
+            script.contains('$') || script.contains('`') || hints.iter().any(|h| script.contains(h))
+        })
+    })
 }
 
 /// unowned-lines-postmortem-fixes: a script fed to `python`/`node` on stdin
@@ -1171,27 +1139,7 @@ fn heredoc_interpreter(prefix: &str) -> Option<&'static str> {
 /// port stays conservative and matches Python.
 fn python_dash_c_writes(command: &str) -> bool {
     let c = chars(command);
-    let positions = python_dash_c_positions(&c);
-    if positions.is_empty() {
-        return false;
-    }
-    for p in positions {
-        match shell_arg_after(&c, p) {
-            None => return true,
-            Some(script) => {
-                // Shell expansion means the text the guard reads is not the
-                // text python runs, so the content test cannot conclude
-                // anything — stay conservative and match the Python guard.
-                if script.contains('$') || script.contains('`') {
-                    return true;
-                }
-                if PY_WRITE_HINTS.iter().any(|h| script.contains(h)) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
+    inline_script_writes(&c, python_dash_c_positions(&c), PY_WRITE_HINTS)
 }
 
 // --- forge read classification (#299 case 1) --------------------------------
@@ -2137,12 +2085,7 @@ fn crossboundary_body(command: &str, cwd: &Path) -> (Option<String>, &'static st
         if path == "-" {
             return (None, "body-file-stdin");
         }
-        let candidate = if Path::new(&path).is_absolute() {
-            PathBuf::from(&path)
-        } else {
-            cwd.join(&path)
-        };
-        return match std::fs::read(&candidate) {
+        return match std::fs::read(cwd.join(&path)) {
             Ok(bytes) => (
                 Some(String::from_utf8_lossy(&bytes).into_owned()),
                 "body-file",
@@ -2158,12 +2101,7 @@ fn crossboundary_body(command: &str, cwd: &Path) -> (Option<String>, &'static st
         if path == "-" {
             return (None, "input-file-stdin");
         }
-        let candidate = if Path::new(&path).is_absolute() {
-            PathBuf::from(&path)
-        } else {
-            cwd.join(&path)
-        };
-        return match std::fs::read(&candidate) {
+        return match std::fs::read(cwd.join(&path)) {
             Ok(bytes) => match serde_json::from_slice::<serde_json::Value>(&bytes) {
                 Ok(v) => match v.get("body").and_then(|b| b.as_str()) {
                     Some(b) => (Some(b.to_string()), "input-json-body"),
@@ -2181,12 +2119,7 @@ fn crossboundary_body(command: &str, cwd: &Path) -> (Option<String>, &'static st
         return (Some(body), "api-body-field");
     }
     if let Some(path) = forge_positional_body_file(command) {
-        let candidate = if Path::new(&path).is_absolute() {
-            PathBuf::from(&path)
-        } else {
-            cwd.join(&path)
-        };
-        return match std::fs::read(&candidate) {
+        return match std::fs::read(cwd.join(&path)) {
             Ok(bytes) => (
                 Some(String::from_utf8_lossy(&bytes).into_owned()),
                 "positional-body-file",
@@ -2221,27 +2154,9 @@ fn normalize_repo_locator(remote: &str) -> Option<String> {
     Some(format!("{}/{}", host.to_ascii_lowercase(), path))
 }
 
-/// guard-git-no-window: a `git` command that opens no console window on
-/// Windows. The guard is GUI-subsystem (`bin/bram-guard.rs`), so it has no
-/// console for a console-subsystem child to inherit; without
-/// CREATE_NO_WINDOW every `git` it runs gets a new, visible console. On
-/// 2026-11-09 that popped 3–4 windows per `guard_selftest` case at every
-/// Windows launch (judell/bram#469, Windows recovery acceptance).
-fn guard_git_command<S: AsRef<std::ffi::OsStr>>(program: S) -> std::process::Command {
-    #[allow(unused_mut)]
-    let mut cmd = std::process::Command::new(program);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
 pub(crate) fn expected_repo_locator(cwd: &Path) -> Option<String> {
     let safe_directory = format!("safe.directory={}", cwd.display());
-    let output = guard_git_command("git")
+    let output = crate::hidden_command("git")
         .args(["-c", &safe_directory, "remote", "get-url", "origin"])
         .current_dir(cwd)
         .output()
@@ -2525,16 +2440,21 @@ fn crossboundary_unsigned_message(cwd: &Path) -> String {
     )
 }
 
+/// What the forge checks read: the command with its heredoc bodies masked
+/// (#363), then `crossboundary_body`'s answer. None when it isn't a forge write.
+fn forge_write_body(command: &str, cwd: &Path) -> Option<(String, Option<String>, &'static str)> {
+    let command = mask_heredoc_bodies(command);
+    if !is_forge_write(&command) {
+        return None;
+    }
+    let (body, reason) = crossboundary_body(&command, cwd);
+    Some((command, body, reason))
+}
+
 fn crossboundary_signature_verdict(command: &str, cwd: &Path) -> (&'static str, &'static str) {
-    if command.is_empty() {
-        return ("skip", "no-command");
-    }
-    let masked = mask_heredoc_bodies(command); // #363
-    let command = masked.as_str();
-    if !is_forge_write(command) {
+    let Some((_, body, reason)) = forge_write_body(command, cwd) else {
         return ("skip", "not-forge-write");
-    }
-    let (body, reason) = crossboundary_body(command, cwd);
+    };
     match body {
         None => ("unparsed", reason),
         Some(b) => {
@@ -2599,17 +2519,9 @@ fn signature_version_verdict(command: &str, cwd: &Path) -> (&'static str, String
             },
         )
     };
-    if command.is_empty() {
-        return skip();
-    }
-    let masked = mask_heredoc_bodies(command); // #363, as the sibling checks do
-    let command = masked.as_str();
-    if !is_forge_write(command) {
-        return skip();
-    }
-    let Some(body) = crossboundary_body(command, cwd).0 else {
-        // Unreadable/stdin bodies are the unparsed case, already handled (and
-        // denied) by the signature check ahead of this one.
+    // Unreadable/stdin bodies are the unparsed case, already handled (and
+    // denied) by the signature check ahead of this one.
+    let Some((_, Some(body), _)) = forge_write_body(command, cwd) else {
         return skip();
     };
     // An unsigned body is denied ahead of this. The signature may be the
@@ -2726,15 +2638,10 @@ pub(crate) fn body_without_signature(body: &str) -> String {
 /// content (code, logs), where a fold means nothing.
 fn forge_body_fold_verdict(command: &str, cwd: &Path) -> (&'static str, usize, usize) {
     let skip = ("skip", 0, 0);
-    if command.is_empty() {
+    let Some((command, Some(body), reason)) = forge_write_body(command, cwd) else {
         return skip;
-    }
-    let masked = mask_heredoc_bodies(command); // #363, as the sibling checks do
-    let command = masked.as_str();
-    if !is_forge_write(command) {
-        return skip;
-    }
-    let c = chars(command);
+    };
+    let c = chars(&command);
     if cmd_verb(&c, &["gh"], Some(&["gist"]), &["create", "edit"])
         || cmd_verb(&c, &["glab"], Some(&["snippet"]), &["create", "update"])
     {
@@ -2744,10 +2651,6 @@ fn forge_body_fold_verdict(command: &str, cwd: &Path) -> (&'static str, usize, u
     if lower.contains("gh api") && lower.contains("gists/") {
         return skip;
     }
-    let (body, reason) = crossboundary_body(command, cwd);
-    let Some(body) = body else {
-        return skip;
-    };
     if reason == "positional-body-file" {
         return skip;
     }
@@ -2814,15 +2717,9 @@ fn forge_sha_verdict(command: &str, cwd: &Path) -> (&'static str, String) {
 // An explicit executable lets tests exercise unavailable/failed git without
 // mutating the process-wide PATH while other guard tests run in parallel.
 fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'static str, String) {
-    if command.is_empty() {
-        return ("skip", "no-command".into());
-    }
-    let masked = mask_heredoc_bodies(command); // #363
-    let command = masked.as_str();
-    if !is_forge_write(command) {
+    let Some((_, body, reason)) = forge_write_body(command, cwd) else {
         return ("skip", "not-forge-write".into());
-    }
-    let (body, reason) = crossboundary_body(command, cwd);
+    };
     let Some(body) = body else {
         return ("unparsed", reason.into());
     };
@@ -2840,7 +2737,7 @@ fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'stati
         }
     }
     for sha in shas.iter().chain(sig_commit.iter()) {
-        let probe = guard_git_command(git)
+        let probe = crate::hidden_command(git)
             .arg("cat-file")
             .arg("-e")
             .arg(format!("{}^{{commit}}", sha))
@@ -2857,7 +2754,7 @@ fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'stati
             }
         }
     }
-    let refs = guard_git_command(git)
+    let refs = crate::hidden_command(git)
         .args([
             "for-each-ref",
             "--format=%(refname)",
@@ -2876,7 +2773,7 @@ fn forge_sha_verdict_with_git(command: &str, cwd: &Path, git: &Path) -> (&'stati
     };
     if has_remote_refs {
         for sha in &shas {
-            let contains = guard_git_command(git)
+            let contains = crate::hidden_command(git)
                 .args([
                     "for-each-ref",
                     "--format=%(refname)",
@@ -4552,12 +4449,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     };
     if !agent_id.trim().is_empty() {
         for raw_target in redirect_targets(&command) {
-            let candidate = if Path::new(&raw_target).is_absolute() {
-                PathBuf::from(&raw_target)
-            } else {
-                cwd.join(&raw_target)
-            };
-            let rel = normalize_target(&project_root, &candidate.to_string_lossy());
+            let rel = normalize_target(&project_root, &cwd.join(&raw_target).to_string_lossy());
             if subagent_worklist_write_denied(&project_root, rel.as_deref(), &agent_id) {
                 // python:2082-2097. Note the Bash-branch trace target is the
                 // command preview, not the redirect target.
@@ -4607,12 +4499,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         // Bash. Refine it into a per-target observation without changing
         // the allow itself.
         trace_bash_would_deny(&project_root, caller, &command, &covered, |raw| {
-            let candidate = if Path::new(raw).is_absolute() {
-                PathBuf::from(raw)
-            } else {
-                cwd.join(raw)
-            };
-            normalize_target(&project_root, &candidate.to_string_lossy())
+            normalize_target(&project_root, &cwd.join(raw).to_string_lossy())
         });
         return allow("covered-by-worklist-item", "-");
     }
@@ -4626,9 +4513,6 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     // here because this call site always passes a project_root.
     let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.".to_string();
     body.push_str(&claude_coverage_root_line(&project_root));
-    if let Some(hint) = foreign_dot_bram_hint(&project_root) {
-        body.push_str(&hint);
-    }
     if push_cmd(&command) {
         body.push_str("\n  - This looks like a push. The user can click Push in the Commits tab; an agent push is allowed only in the 10-minute window after a gate commit (see judell/bram#283).");
     }
@@ -5164,12 +5048,7 @@ fn codex_normalize_target(cwd: &Path, target: &str) -> Option<String> {
     if target.is_empty() {
         return None;
     }
-    let joined = if Path::new(target).is_absolute() {
-        PathBuf::from(target)
-    } else {
-        cwd.join(target)
-    };
-    let abs_target = abspath_of(&joined);
+    let abs_target = abspath_of(&cwd.join(target));
     let abs_cwd = abspath_of(cwd);
     if abs_target == abs_cwd {
         return Some(String::new());
@@ -5309,21 +5188,18 @@ fn intent_write_verdict(cwd: &Path) -> (&'static str, IntentDetail) {
     )
 }
 
-fn opt_str(v: &Option<String>) -> String {
-    match v {
-        Some(s) => s.clone(),
-        None => "None".to_string(),
-    }
-}
-
 fn intent_pending_message(tool_label: &str, detail: &IntentDetail) -> String {
     let (nonce, route, age) = match detail {
         IntentDetail::Pending {
             nonce,
             route,
             age_seconds,
-        } => (opt_str(nonce), opt_str(route), *age_seconds),
-        _ => ("None".to_string(), "None".to_string(), 0),
+        } => (
+            nonce.as_deref().unwrap_or("None"),
+            route.as_deref().unwrap_or("None"),
+            *age_seconds,
+        ),
+        _ => ("None", "None", 0),
     };
     format!(
         "{tool} blocked: .bram/.worklist-intent.json already holds a pending \
@@ -10727,18 +10603,6 @@ mod state_dir_tests {
         assert!(has_state_dir(&root));
     }
 
-    #[test]
-    fn foreign_dot_bram_hint_names_a_foreign_folder_only() {
-        let root = scratch("foreign-hint");
-        assert!(foreign_dot_bram_hint(&root).is_none());
-        std::fs::create_dir_all(root.join(".bram")).unwrap();
-        assert!(foreign_dot_bram_hint(&root)
-            .unwrap()
-            .contains("isn't Bram's"));
-        mark_dot_bram(&root.join(".bram"));
-        assert!(foreign_dot_bram_hint(&root).is_none());
-    }
-
     fn unmarked_fixture(name: &str, files: &[&str], dirs: &[&str]) -> PathBuf {
         let root = scratch(name);
         let dot = root.join(".bram");
@@ -10765,18 +10629,12 @@ mod state_dir_tests {
             &["worklist-drafts", "bram-traces"],
         );
         assert!(is_unmarked_bram_dir(&root));
-        // Still not adopted, and the hint doesn't call it foreign.
+        // Still not adopted.
         assert!(!is_bram_state_dir(&root));
         assert!(!has_state_dir(&root));
-        let hint = foreign_dot_bram_hint(&root).unwrap();
-        assert!(!hint.contains("isn't Bram's"));
-        assert!(hint.contains("Mark it as Bram's"));
         // A foreign entry (the CodeExam case) keeps it foreign.
         std::fs::write(root.join(".bram/index-1.json"), "{}").unwrap();
         assert!(!is_unmarked_bram_dir(&root));
-        assert!(foreign_dot_bram_hint(&root)
-            .unwrap()
-            .contains("isn't Bram's"));
         // Marking refuses a foreign folder and writes nothing.
         assert!(mark_unmarked_bram_dir(&root).is_err());
         assert!(!root.join(".bram/.gitignore").exists());
@@ -10807,12 +10665,6 @@ mod state_dir_tests {
         std::fs::remove_file(root.join(".bram").join(UNINSTALL_INCOMPLETE)).unwrap();
         assert!(!is_uninstall_leftover(&root));
         assert!(is_bram_state_dir(&root));
-        // The guard's hint names the button.
-        let _ = std::fs::remove_file(root.join(".bram/.gitignore"));
-        let _ = std::fs::remove_file(root.join(".bram/.migrated-from"));
-        std::fs::write(root.join(".bram").join(UNINSTALL_INCOMPLETE), "{}").unwrap();
-        let hint = foreign_dot_bram_hint(&root).unwrap_or_default();
-        assert!(hint.contains("Finish removing it"), "{hint}");
     }
 
     #[test]

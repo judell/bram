@@ -12,7 +12,7 @@
 
 use serde::Serialize;
 use std::io::Write;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 /// How long the guard may take before it answers deny itself. Must stay under
 /// agy's hook timeout (`ANTIGRAVITY_GUARD_TIMEOUT_SECS`, lib.rs; pinned there).
@@ -43,18 +43,11 @@ pub fn deny_line(reason: &str) -> String {
     line
 }
 
-fn now_ms() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
-
 /// A routed child's wait: the parent's deadline less the margin, when the
 /// inherited time is plausible (in the future, within one full deadline).
-fn child_wait(inherited_ms: Option<u128>, now_ms: u128) -> Option<Duration> {
+fn child_wait(inherited_ms: Option<i64>, now_ms: i64) -> Option<Duration> {
     let at = inherited_ms?;
-    let full = Duration::from_secs(ANTIGRAVITY_DEADLINE_SECS).as_millis();
+    let full = Duration::from_secs(ANTIGRAVITY_DEADLINE_SECS).as_millis() as i64;
     (at > now_ms && at - now_ms <= full)
         .then(|| Duration::from_millis((at - now_ms) as u64).saturating_sub(CHILD_MARGIN))
 }
@@ -65,14 +58,14 @@ pub fn start(args: &[String]) {
     if args.first().map(String::as_str) != Some(HOOK) {
         return;
     }
-    let now = now_ms();
+    let now = crate::unix_now_ms();
     let inherited = std::env::var(DEADLINE_ENV)
         .ok()
-        .and_then(|v| v.parse::<u128>().ok());
+        .and_then(|v| v.parse::<i64>().ok());
     let wait = child_wait(inherited, now).unwrap_or_else(|| {
         // The outermost deadline: hand its time to a routed child.
         let full = Duration::from_secs(ANTIGRAVITY_DEADLINE_SECS);
-        std::env::set_var(DEADLINE_ENV, (now + full.as_millis()).to_string());
+        std::env::set_var(DEADLINE_ENV, (now + full.as_millis() as i64).to_string());
         full
     });
     watch(wait, std::io::stdout(), |code| std::process::exit(code));

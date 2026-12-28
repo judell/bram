@@ -47469,12 +47469,16 @@ fn safekeeping_view(root: &Path) -> safekeeping::View {
     }
 }
 
-fn safekeeping_json(status: u16, value: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
+fn json_reply(status: u16, value: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
     (
         status,
         "application/json; charset=utf-8",
         serde_json::to_vec(&value).unwrap_or_default(),
     )
+}
+
+fn json_error(status: u16, message: impl Into<String>) -> (u16, &'static str, Vec<u8>) {
+    json_reply(status, serde_json::json!({ "error": message.into() }))
 }
 
 // POST /__safekeeping/folder {folder, create}: Save, and "Make the folder".
@@ -47489,7 +47493,7 @@ fn handle_safekeeping_folder<R: tauri::Runtime>(
     let req: safekeeping::FolderRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => {
-            return safekeeping_json(
+            return json_reply(
                 400,
                 serde_json::json!({ "error": format!("bad request: {e}") }),
             )
@@ -47497,21 +47501,21 @@ fn handle_safekeeping_folder<R: tauri::Runtime>(
     };
     let folder = match safekeeping::expand_folder(&req.folder, home_dir().as_deref()) {
         Ok(f) => f,
-        Err(e) => return safekeeping_json(400, serde_json::json!({ "error": e })),
+        Err(e) => return json_reply(400, serde_json::json!({ "error": e })),
     };
     if let Some(problem) = safekeeping::folder_problem(&folder, root) {
-        return safekeeping_json(400, serde_json::json!({ "error": problem }));
+        return json_reply(400, serde_json::json!({ "error": problem }));
     }
     if req.create && !folder.is_empty() {
         if let Err(e) = std::fs::create_dir_all(&folder) {
-            return safekeeping_json(
+            return json_reply(
                 400,
                 serde_json::json!({ "error": format!("Couldn't make {folder}: {e}") }),
             );
         }
     }
     let Some(path) = safekeeping_record_path() else {
-        return safekeeping_json(
+        return json_reply(
             500,
             serde_json::json!({ "error": "Your home folder is unknown here" }),
         );
@@ -47519,7 +47523,7 @@ fn handle_safekeeping_folder<R: tauri::Runtime>(
     let mut record = safekeeping::read_record(&path);
     record.folder = folder.clone();
     if let Err(e) = safekeeping::write_record(&path, &record) {
-        return safekeeping_json(
+        return json_reply(
             500,
             serde_json::json!({ "error": format!("Couldn't save the setting: {e}") }),
         );
@@ -47530,7 +47534,7 @@ fn handle_safekeeping_folder<R: tauri::Runtime>(
         &format!("op=folder set={} create={}", !folder.is_empty(), req.create),
     );
     emit_replayable_signal(app, "safekeeping-changed");
-    safekeeping_json(
+    json_reply(
         200,
         serde_json::to_value(safekeeping_view(root)).unwrap_or_default(),
     )
@@ -47545,22 +47549,22 @@ fn handle_safekeeping_copy<R: tauri::Runtime>(
 ) -> (u16, &'static str, Vec<u8>) {
     let view = safekeeping_view(root);
     if view.folder.is_empty() {
-        return safekeeping_json(
+        return json_reply(
             400,
             serde_json::json!({ "error": "Choose a safekeeping folder first" }),
         );
     }
     if !view.problem.is_empty() {
-        return safekeeping_json(400, serde_json::json!({ "error": view.problem }));
+        return json_reply(400, serde_json::json!({ "error": view.problem }));
     }
     if !view.folder_exists {
-        return safekeeping_json(
+        return json_reply(
             400,
             serde_json::json!({ "error": format!("There's no folder at {} yet. Make it, or choose another", view.folder) }),
         );
     }
     if !safekeeping::try_begin() {
-        return safekeeping_json(
+        return json_reply(
             409,
             serde_json::json!({ "error": "A copy is already running" }),
         );
@@ -47600,7 +47604,7 @@ fn handle_safekeeping_copy<R: tauri::Runtime>(
         safekeeping::finish();
         emit_replayable_signal(&app2, "safekeeping-changed");
     });
-    safekeeping_json(202, serde_json::json!({ "started": true }))
+    json_reply(202, serde_json::json!({ "started": true }))
 }
 
 // bram-uninstall: Bram's records of this repo kept under its app folders,
@@ -47687,14 +47691,14 @@ fn handle_uninstall<R: tauri::Runtime>(
         ),
     );
     let status = if report.done { 200 } else { 409 };
-    safekeeping_json(status, serde_json::to_value(&report).unwrap_or_default())
+    json_reply(status, serde_json::to_value(&report).unwrap_or_default())
 }
 
 // POST /__uninstall/quit: the dialog's Quit Bram, after an uninstall. Quits
 // off the request thread so the answer gets back first.
 fn handle_uninstall_quit<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
     if !uninstall::is_uninstalled() {
-        return safekeeping_json(
+        return json_reply(
             409,
             serde_json::json!({ "error": "Nothing was uninstalled" }),
         );
@@ -47706,7 +47710,7 @@ fn handle_uninstall_quit<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'stati
         shutdown_children(&app2, "uninstall");
         app2.exit(0);
     });
-    safekeeping_json(202, serde_json::json!({ "quitting": true }))
+    json_reply(202, serde_json::json!({ "quitting": true }))
 }
 
 fn handle_launch_run_decision<R: tauri::Runtime>(
@@ -82953,9 +82957,8 @@ fn delegated_refusal_response<R: tauri::Runtime>(
             ),
         );
     }
-    Some((
+    Some(json_reply(
         409,
-        "application/json; charset=utf-8",
         serde_json::json!({
             "error": format!(
                 "a subagent is still working on {}; wait for it to finish or Release it from the row",
@@ -82964,9 +82967,7 @@ fn delegated_refusal_response<R: tauri::Runtime>(
             "op": "refuse-delegated-live",
             "ids": ids,
             "agents": agents,
-        })
-        .to_string()
-        .into_bytes(),
+        }),
     ))
 }
 
@@ -91869,23 +91870,11 @@ fn handle_sessions_suggest<R: tauri::Runtime>(
 ) -> (u16, &'static str, Vec<u8>) {
     let (name, text) = match parse_sessions_suggest_body(body) {
         Ok(v) => v,
-        Err(msg) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                serde_json::json!({ "error": msg }).to_string().into_bytes(),
-            )
-        }
+        Err(msg) => return json_error(400, msg),
     };
     let cause = match parse_sessions_suggest_cause(body) {
         Ok(c) => c,
-        Err(msg) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                serde_json::json!({ "error": msg }).to_string().into_bytes(),
-            )
-        }
+        Err(msg) => return json_error(400, msg),
     };
     let decisions = parse_decision_candidates(body);
     let count = |k: DecisionKind| decisions.iter().filter(|c| c.kind == k).count();
@@ -92064,13 +92053,7 @@ fn handle_needs_you_dismiss<R: tauri::Runtime>(
 ) -> (u16, &'static str, Vec<u8>) {
     let parsed: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(_) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                br#"{"error":"invalid json"}"#.to_vec(),
-            )
-        }
+        Err(_) => return json_error(400, "invalid json"),
     };
     let id = parsed.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let marker = parsed
@@ -92078,11 +92061,7 @@ fn handle_needs_you_dismiss<R: tauri::Runtime>(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     if id.is_empty() || marker.is_empty() {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            br#"{"error":"id and activityMarker required"}"#.to_vec(),
-        );
+        return json_error(400, "id and activityMarker required");
     }
     let mut pairs = needs_you_dismissed_pairs(app);
     if !pairs.iter().any(|(i, m, _)| i == id && m == marker) {
@@ -96536,13 +96515,7 @@ fn handle_issue_close_queue_withdraw<R: tauri::Runtime>(
 ) -> (u16, &'static str, Vec<u8>) {
     let parsed: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(_) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                br#"{"error":"invalid json"}"#.to_vec(),
-            )
-        }
+        Err(_) => return json_error(400, "invalid json"),
     };
     let issue = parsed.get("issue").and_then(|v| v.as_u64());
     let commit_sha = parsed
@@ -96550,18 +96523,10 @@ fn handle_issue_close_queue_withdraw<R: tauri::Runtime>(
         .and_then(|v| v.as_str())
         .unwrap_or("");
     let (Some(issue), false) = (issue, commit_sha.is_empty()) else {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            br#"{"error":"issue and commitSha required"}"#.to_vec(),
-        );
+        return json_error(400, "issue and commitSha required");
     };
     let Some(path) = issue_close_queue_file(app) else {
-        return (
-            500,
-            "application/json; charset=utf-8",
-            br#"{"error":"no project root"}"#.to_vec(),
-        );
+        return json_error(500, "no project root");
     };
     // Register BEFORE the write, not after it. The watcher fires on the write
     // itself, so a marker installed afterwards leaves a window -- however
@@ -96590,11 +96555,7 @@ fn handle_issue_close_queue_withdraw<R: tauri::Runtime>(
             Ok(removed) => removed,
             Err(e) => {
                 unregister();
-                return (
-                    500,
-                    "application/json; charset=utf-8",
-                    serde_json::json!({ "error": e }).to_string().into_bytes(),
-                );
+                return json_error(500, e);
             }
         }
     };
@@ -98393,11 +98354,7 @@ fn handle_worklist_will_commit<R: tauri::Runtime>(
     ids: &[String],
 ) -> (u16, &'static str, Vec<u8>) {
     if ids.is_empty() {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            br#"{"error":"ids required"}"#.to_vec(),
-        );
+        return json_error(400, "ids required");
     }
     let mut pred = worklist_selection_prediction(app, ids);
     // Echo the selection, so a pane holding an answer for an earlier
@@ -98563,12 +98520,13 @@ fn route_request<R: tauri::Runtime>(
 
     if path == "__context/skills" {
         // issue-221-skill-launcher: project skills from .claude/skills/*/SKILL.md.
-        let body = serde_json::to_vec(&serde_json::json!({
-            "provider": current_provider(app).map(session_provider_label),
-            "skills": collect_claude_skills(app),
-        }))
-        .unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
+        return json_reply(
+            200,
+            serde_json::json!({
+                "provider": current_provider(app).map(session_provider_label),
+                "skills": collect_claude_skills(app),
+            }),
+        );
     }
 
     if path == "__context/file" {
@@ -98598,12 +98556,13 @@ fn route_request<R: tauri::Runtime>(
                 "[http /__context/file path={}] refused: not in the Context file set",
                 file_path
             );
-            let body = serde_json::to_vec(&serde_json::json!({
-                "content": "",
-                "error": "forbidden: not in the Context file set"
-            }))
-            .unwrap_or_default();
-            return (403, "application/json; charset=utf-8", body);
+            return json_reply(
+                403,
+                serde_json::json!({
+                    "content": "",
+                    "error": "forbidden: not in the Context file set"
+                }),
+            );
         }
         let p = requested.unwrap();
         let result = match std::fs::read_to_string(&p) {
@@ -98692,18 +98651,10 @@ fn route_request<R: tauri::Runtime>(
         let dir = query_param(query, "path").unwrap_or_default();
         let dir = dir.trim_end_matches('/').to_string();
         let Some(root) = project_root(Some(app)) else {
-            return (
-                500,
-                "application/json; charset=utf-8",
-                br#"{"error":"no project root"}"#.to_vec(),
-            );
+            return json_error(500, "no project root");
         };
         if !bram_state_dir_allowed(&root, &dir) {
-            return (
-                403,
-                "application/json; charset=utf-8",
-                br#"{"error":"not a Bram state folder"}"#.to_vec(),
-            );
+            return json_error(403, "not a Bram state folder");
         }
         let mut subdirs: Vec<String> = Vec::new();
         let mut files: Vec<String> = Vec::new();
@@ -98723,11 +98674,7 @@ fn route_request<R: tauri::Runtime>(
             "files",
             &format!("op=state-dir path={} rows={}", dir, rows.len()),
         );
-        return (
-            200,
-            "application/json; charset=utf-8",
-            serde_json::to_vec(&serde_json::json!({ "rows": rows })).unwrap_or_default(),
-        );
+        return json_reply(200, serde_json::json!({ "rows": rows }));
     }
 
     // more-files-tree-view: content search for the Files page. A literal,
@@ -98972,15 +98919,16 @@ fn route_request<R: tauri::Runtime>(
         }
         if event == "talk-session-changed" {
             emit_talk_session_changed(app);
-            let body = serde_json::to_vec(&serde_json::json!({
-                "ok": true,
-                "exists": true,
-                "name": event,
-                "replayed": true,
-                "seeded": true,
-            }))
-            .unwrap_or_default();
-            return (200, "application/json; charset=utf-8", body);
+            return json_reply(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "exists": true,
+                    "name": event,
+                    "replayed": true,
+                    "seeded": true,
+                }),
+            );
         }
         // doorway-stage-no-startup-reemit: an event applied once is replayed
         // only as the marked /__event/latest snapshot, which the pane's
@@ -98999,15 +98947,16 @@ fn route_request<R: tauri::Runtime>(
                     &format!("kind={} reason=snapshot-only", event),
                 );
             }
-            let body = serde_json::to_vec(&serde_json::json!({
-                "ok": true,
-                "exists": stored,
-                "name": event,
-                "replayed": false,
-                "snapshotOnly": true,
-            }))
-            .unwrap_or_default();
-            return (200, "application/json; charset=utf-8", body);
+            return json_reply(
+                200,
+                serde_json::json!({
+                    "ok": true,
+                    "exists": stored,
+                    "name": event,
+                    "replayed": false,
+                    "snapshotOnly": true,
+                }),
+            );
         }
         let body = serde_json::to_vec(&replay_tauri_event_live(app, &event)).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
@@ -100709,11 +100658,7 @@ fn route_request<R: tauri::Runtime>(
     // session read, uncapped, for the Files tab's "read in this session" mark.
     if path == "__session-reads" {
         if token_accounting::session_reads_param(query).is_none() {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                br#"{"error":"session=<provider>:<id> required"}"#.to_vec(),
-            );
+            return json_error(400, "session=<provider>:<id> required");
         }
         return (
             200,
@@ -104326,10 +104271,10 @@ fn worklist_plan_clicked<R: tauri::Runtime>(
     posted_at_ms: i64,
 ) -> (u16, &'static str, Vec<u8>) {
     let Some((path, mut plan)) = read_worklist_plan_file(app) else {
-        return worklist_json_error(404, "no plan to click");
+        return json_error(404, "no plan to click");
     };
     if plan.get("postedAtMs").and_then(|v| v.as_i64()) != Some(posted_at_ms) {
-        return worklist_json_error(409, "the plan changed since it was shown");
+        return json_error(409, "the plan changed since it was shown");
     }
     let now = unix_now_ms();
     let mut phases = plan_phases_of(&plan);
@@ -104366,12 +104311,7 @@ fn worklist_plan_clicked<R: tauri::Runtime>(
         .iter()
         .filter(|p| p.status == PlanPhaseStatus::Pending)
         .count();
-    (
-        200,
-        "application/json; charset=utf-8",
-        serde_json::to_vec(&serde_json::json!({ "ok": true, "pending": pending }))
-            .unwrap_or_default(),
-    )
+    json_reply(200, serde_json::json!({ "ok": true, "pending": pending }))
 }
 
 /// A worklist-commit pruned these ids: note them on the pending phases. The
@@ -104759,13 +104699,7 @@ fn handle_worklist_plan<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
 ) -> (u16, &'static str, Vec<u8>) {
-    let refuse = |msg: String| {
-        (
-            400,
-            "application/json; charset=utf-8",
-            serde_json::to_vec(&serde_json::json!({ "error": msg })).unwrap_or_default(),
-        )
-    };
+    let refuse = |msg: String| json_reply(400, serde_json::json!({ "error": msg }));
     let req: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return refuse(format!("invalid JSON: {}", e)),
@@ -104851,11 +104785,7 @@ fn handle_worklist_plan<R: tauri::Runtime>(
     }
     let pretty = serde_json::to_string_pretty(&plan).unwrap_or_else(|_| "{}".to_string());
     if let Err(e) = std::fs::write(&path, format!("{}\n", pretty)) {
-        return (
-            500,
-            "application/json; charset=utf-8",
-            serde_json::to_vec(&serde_json::json!({ "error": e.to_string() })).unwrap_or_default(),
-        );
+        return json_reply(500, serde_json::json!({ "error": e.to_string() }));
     }
     append_bram_trace_line(
         app,
@@ -104867,12 +104797,7 @@ fn handle_worklist_plan<R: tauri::Runtime>(
         ),
     );
     emit_replayable_signal(app, "worklist-changed");
-    (
-        200,
-        "application/json; charset=utf-8",
-        serde_json::to_vec(&serde_json::json!({ "ok": true, "version": version }))
-            .unwrap_or_default(),
-    )
+    json_reply(200, serde_json::json!({ "ok": true, "version": version }))
 }
 
 // next-move-requires-plan: a multi-item "What's my next move? (a, b)" is
@@ -105089,19 +105014,11 @@ fn handle_draft_save<R: tauri::Runtime>(
         Ok(v) => match v.get("text").and_then(|t| t.as_str()) {
             Some(t) => t.to_string(),
             None => {
-                return (
-                    400,
-                    "application/json; charset=utf-8",
-                    b"{\"error\":\"missing text\"}".to_vec(),
-                );
+                return json_error(400, "missing text");
             }
         },
         Err(e) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                format!("{{\"error\":\"invalid JSON: {}\"}}", e).into_bytes(),
-            );
+            return json_error(400, format!("invalid JSON: {}", e));
         }
     };
     let Some(dpath) = project_resource_path(app, MESSAGE_DRAFT_FILE) else {
@@ -105161,19 +105078,11 @@ fn handle_queue_save<R: tauri::Runtime>(
     let v: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                format!("{{\"error\":\"invalid JSON: {}\"}}", e).into_bytes(),
-            );
+            return json_error(400, format!("invalid JSON: {}", e));
         }
     };
     if !v.get("entries").map(|e| e.is_array()).unwrap_or(false) {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            b"{\"error\":\"missing entries array\"}".to_vec(),
-        );
+        return json_error(400, "missing entries array");
     }
     let Some(qpath) = project_resource_path(app, ".bram-queue.json") else {
         return (
@@ -105294,11 +105203,7 @@ fn handle_audit_direct_edit<R: tauri::Runtime>(
     let v: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                format!("{{\"error\":\"invalid JSON: {}\"}}", e).into_bytes(),
-            );
+            return json_error(400, format!("invalid JSON: {}", e));
         }
     };
     let provider = v
@@ -105692,14 +105597,6 @@ fn misaddressed_flag_item_verdict(
     Ok(misaddressed_items_label(&from_ids))
 }
 
-fn misaddressed_json(status: u16, v: serde_json::Value) -> (u16, &'static str, Vec<u8>) {
-    (
-        status,
-        "application/json; charset=utf-8",
-        v.to_string().into_bytes(),
-    )
-}
-
 fn handle_worklist_misaddressed<R: tauri::Runtime>(
     app: &AppHandle<R>,
     method: &str,
@@ -105712,7 +105609,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
     };
     if method == "GET" {
         let pending = misaddressed_cell().lock().ok().and_then(|g| g.clone());
-        return misaddressed_json(
+        return json_reply(
             200,
             serde_json::json!({ "pending": pending.map(|p| if p.kind == "chat" {
                 serde_json::json!({
@@ -105733,12 +105630,12 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
         );
     }
     if method != "POST" {
-        return misaddressed_json(405, serde_json::json!({ "error": "GET or POST" }));
+        return json_reply(405, serde_json::json!({ "error": "GET or POST" }));
     }
     let req: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            return misaddressed_json(
+            return json_reply(
                 400,
                 serde_json::json!({ "error": format!("invalid JSON: {}", e) }),
             )
@@ -105757,7 +105654,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             // addressed to.
             let Some(item_ids) = misaddressed_ref_items(&fref) else {
                 trace("op=flag-refused reason=bad-ref".to_string());
-                return misaddressed_json(400, serde_json::json!({ "error": "bad feedbackRef" }));
+                return json_reply(400, serde_json::json!({ "error": "bad feedbackRef" }));
             };
             let item_id = misaddressed_items_label(&item_ids);
             let draft_live = feedback_drafts_dir(app)
@@ -105765,7 +105662,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 .unwrap_or(false);
             if !draft_live {
                 trace(format!("op=flag-refused reason=no-live-draft ref={}", fref));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "no live feedback draft for that ref" }),
                 );
@@ -105791,7 +105688,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     "op=flag-refused reason=not-this-turn ref={} item={}",
                     fref, item_id
                 ));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "the running turn is not feedback to that item" }),
                 );
@@ -105807,7 +105704,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             }
             trace(format!("op=flag ref={} item={}", fref, item_id));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(
+            json_reply(
                 200,
                 serde_json::json!({ "ok": true, "itemId": item_id, "itemIds": item_ids }),
             )
@@ -105816,21 +105713,21 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             let pending = misaddressed_cell().lock().ok().and_then(|g| g.clone());
             let Some(p) = pending.filter(|p| p.kind == "feedback" && p.fref == fref) else {
                 trace(format!("op=resend-refused reason=not-pending ref={}", fref));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "that ref is not the pending flag" }),
                 );
             };
             let Some(path) = feedback_drafts_dir(app).map(|d| d.join(format!("{}.md", p.fref)))
             else {
-                return misaddressed_json(409, serde_json::json!({ "error": "no drafts folder" }));
+                return json_reply(409, serde_json::json!({ "error": "no drafts folder" }));
             };
             let Ok(text) = std::fs::read_to_string(&path) else {
                 trace(format!(
                     "op=resend-refused reason=draft-gone ref={}",
                     p.fref
                 ));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "the feedback draft is gone" }),
                 );
@@ -105849,14 +105746,14 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     "op=resend-refused reason=write-failed ref={} error={}",
                     p.fref, e
                 ));
-                return misaddressed_json(500, serde_json::json!({ "error": "note write failed" }));
+                return json_reply(500, serde_json::json!({ "error": "note write failed" }));
             }
             if let Ok(mut g) = misaddressed_cell().lock() {
                 *g = None;
             }
             trace(format!("op=resend ref={} item={}", p.fref, p.item_id));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(
+            json_reply(
                 200,
                 serde_json::json!({
                     "ok": true, "itemId": p.item_id, "itemIds": p.item_ids, "text": text.trim(),
@@ -105887,7 +105784,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     Some(r) => turn_ref = r,
                     None => {
                         trace("op=flag-chat-refused reason=no-send ref=".to_string());
-                        return misaddressed_json(
+                        return json_reply(
                             409,
                             serde_json::json!({ "error": "no message has been sent to flag" }),
                         );
@@ -105987,7 +105884,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                         turn_ref
                     ));
                 }
-                return misaddressed_json(
+                return json_reply(
                     refusal.status(),
                     serde_json::json!({ "error": refusal.error() }),
                 );
@@ -106003,7 +105900,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
             }
             trace(format!("op=flag-chat ref={} item={}", turn_ref, item_id));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(200, serde_json::json!({ "ok": true, "itemId": item_id }))
+            json_reply(200, serde_json::json!({ "ok": true, "itemId": item_id }))
         }
         "resend-as-feedback" => {
             let turn_ref = req
@@ -106017,7 +105914,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     "op=resend-as-feedback-refused reason=not-pending ref={}",
                     turn_ref
                 ));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "that ref is not the pending flag" }),
                 );
@@ -106055,7 +105952,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     "op=resend-as-feedback-refused reason=turn-gone ref={}",
                     p.fref
                 ));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "the chat turn's record is gone" }),
                 );
@@ -106069,7 +105966,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 p.fref, p.item_id
             ));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(
+            json_reply(
                 200,
                 serde_json::json!({
                     "ok": true, "itemId": p.item_id, "text": text, "images": images, "note": note,
@@ -106130,7 +106027,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                         "op=flag-item-refused reason={} ref={} item={}",
                         reason, fref, target
                     ));
-                    return misaddressed_json(
+                    return json_reply(
                         status,
                         serde_json::json!({ "error": format!("flag-item refused: {}", reason) }),
                     );
@@ -106150,7 +106047,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 fref, from_id, target
             ));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(
+            json_reply(
                 200,
                 serde_json::json!({ "ok": true, "itemId": target, "fromId": from_id }),
             )
@@ -106162,7 +106059,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     "op=resend-to-item-refused reason=not-pending ref={}",
                     fref
                 ));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "that ref is not the pending flag" }),
                 );
@@ -106175,7 +106072,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                     "op=resend-to-item-refused reason=draft-gone ref={}",
                     p.fref
                 ));
-                return misaddressed_json(
+                return json_reply(
                     409,
                     serde_json::json!({ "error": "the feedback draft is gone" }),
                 );
@@ -106189,7 +106086,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 p.fref, from_id, p.item_id
             ));
             emit_replayable_signal(app, "feedback-misaddressed-changed");
-            misaddressed_json(
+            json_reply(
                 200,
                 serde_json::json!({
                     "ok": true, "itemId": p.item_id, "fromId": from_id,
@@ -106203,9 +106100,9 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 trace(format!("op=ignored ref={} item={}", p.fref, p.item_id));
                 emit_replayable_signal(app, "feedback-misaddressed-changed");
             }
-            misaddressed_json(200, serde_json::json!({ "ok": true }))
+            json_reply(200, serde_json::json!({ "ok": true }))
         }
-        _ => misaddressed_json(
+        _ => json_reply(
             400,
             serde_json::json!({
                 "error": "op must be flag, resend, flag-chat, resend-as-feedback, flag-item, resend-to-item or dismiss"
@@ -106618,11 +106515,7 @@ fn handle_iterate_end<R: tauri::Runtime>(
     let req_json: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                format!("{{\"error\":\"invalid JSON: {}\"}}", e).into_bytes(),
-            );
+            return json_error(400, format!("invalid JSON: {}", e));
         }
     };
     let ids: Vec<String> = req_json
@@ -106635,11 +106528,7 @@ fn handle_iterate_end<R: tauri::Runtime>(
         })
         .unwrap_or_default();
     if ids.is_empty() {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            br#"{"error":"ids[] required"}"#.to_vec(),
-        );
+        return json_error(400, "ids[] required");
     }
     record_turn_completion_monitor(
         "iterate-end",
@@ -107434,13 +107323,7 @@ fn handle_git_init<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
                 "git-init",
                 &format!("op=init branch={} source=git-tab", branch),
             );
-            (
-                200,
-                "application/json; charset=utf-8",
-                serde_json::json!({ "ok": true, "branch": branch })
-                    .to_string()
-                    .into_bytes(),
-            )
+            json_reply(200, serde_json::json!({ "ok": true, "branch": branch }))
         }
         Err(e) if e == "already a git repository" => (409, TEXT, e.into_bytes()),
         Err(e) => (500, TEXT, e.into_bytes()),
@@ -107524,12 +107407,9 @@ fn handle_git_commit<R: tauri::Runtime>(
                     req.paths.len()
                 ),
             );
-            (
+            json_reply(
                 200,
-                "application/json; charset=utf-8",
-                serde_json::json!({ "ok": true, "sha": sha, "subject": subject })
-                    .to_string()
-                    .into_bytes(),
+                serde_json::json!({ "ok": true, "sha": sha, "subject": subject }),
             )
         }
         Err(e) if e.starts_with("nothing to commit") || e.starts_with("path outside") => bad(&e),
@@ -108401,16 +108281,6 @@ fn worklist_git_lock_retry<R: tauri::Runtime>(
     result
 }
 
-fn worklist_json_error(status: u16, message: impl Into<String>) -> (u16, &'static str, Vec<u8>) {
-    (
-        status,
-        "application/json; charset=utf-8",
-        serde_json::json!({ "error": message.into() })
-            .to_string()
-            .into_bytes(),
-    )
-}
-
 fn apply_worklist_mutation(
     items: &mut Vec<serde_json::Value>,
     op: &str,
@@ -108461,11 +108331,11 @@ fn handle_worklist_drop_direct<R: tauri::Runtime>(
 ) -> (u16, &'static str, Vec<u8>) {
     let req: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return worklist_json_error(400, format!("invalid JSON: {}", e)),
+        Err(e) => return json_error(400, format!("invalid JSON: {}", e)),
     };
     let ids = worklist_json_ids(&req, "ids");
     if ids.is_empty() {
-        return worklist_json_error(400, "ids[] required");
+        return json_error(400, "ids[] required");
     }
     // delegated-work-action-gates: the prune below refuses bound ids too
     // (handle_worklist_mutate's gate); this early check only keeps a refused
@@ -108484,7 +108354,7 @@ fn handle_worklist_drop_direct<R: tauri::Runtime>(
         app.clone(),
         serde_json::json!({ "kind": "drop", "items": auth_items }),
     ) {
-        return worklist_json_error(500, format!("auth: {}", e));
+        return json_error(500, format!("auth: {}", e));
     }
     // resolve consumes the auth and writes the drop sentinel; prune clears it.
     let _ = handle_worklist_resolve(app, Some(ids.clone()));
@@ -108960,11 +108830,11 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
     let _mutate_guard = worklist_mutate_cell().lock();
     let req: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return worklist_json_error(400, format!("invalid JSON: {}", e)),
+        Err(e) => return json_error(400, format!("invalid JSON: {}", e)),
     };
     let ids = worklist_json_ids(&req, "ids");
     if ids.is_empty() {
-        return worklist_json_error(400, "ids[] required");
+        return json_error(400, "ids[] required");
     }
     // Who asked: "pane" (the Clear button) or "agent" (asked in chat). The
     // chat share is the #406 phase-two demand signal.
@@ -108978,14 +108848,14 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
         .collect();
     let wl_path = match worklist_file(app) {
         Some(p) => p,
-        None => return worklist_json_error(500, "no project root"),
+        None => return json_error(500, "no project root"),
     };
     let mut wl: serde_json::Value = match std::fs::read_to_string(&wl_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
     {
         Some(v) => v,
-        None => return worklist_json_error(500, "worklist unreadable"),
+        None => return json_error(500, "worklist unreadable"),
     };
     let items = wl
         .get("items")
@@ -109036,12 +108906,9 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
                 refused.len()
             ),
         );
-        return (
+        return json_reply(
             409,
-            "application/json; charset=utf-8",
-            serde_json::json!({ "ok": false, "cleared": [], "refused": refused })
-                .to_string()
-                .into_bytes(),
+            serde_json::json!({ "ok": false, "cleared": [], "refused": refused }),
         );
     }
     let cleared_ids: Vec<String> = cleared.iter().map(|(id, _)| id.clone()).collect();
@@ -109079,7 +108946,7 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
         if let Ok(mut guard) = last_worklist_cell().lock() {
             *guard = prior_cache;
         }
-        return worklist_json_error(500, format!("write failed: {}", e));
+        return json_error(500, format!("write failed: {}", e));
     }
     prune_claim_intervals(app);
     prune_worklist_wait_to_board(app);
@@ -109096,16 +108963,13 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
         ),
     );
     emit_replayable_signal(app, "worklist-changed");
-    (
+    json_reply(
         200,
-        "application/json; charset=utf-8",
         serde_json::json!({
             "ok": true,
             "cleared": cleared.iter().map(|(id, sha)| serde_json::json!({ "id": id, "sha": sha })).collect::<Vec<_>>(),
             "refused": refused,
-        })
-        .to_string()
-        .into_bytes(),
+        }),
     )
 }
 
@@ -109123,20 +108987,20 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
     let _mutate_guard = worklist_mutate_cell().lock();
     let req: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return worklist_json_error(400, format!("invalid JSON: {}", e)),
+        Err(e) => return json_error(400, format!("invalid JSON: {}", e)),
     };
     let ids = worklist_json_ids(&req, "ids");
     let base_version = req.get("baseVersion").and_then(|v| v.as_i64());
     let wl_path = match worklist_file(app) {
         Some(p) => p,
-        None => return worklist_json_error(500, "no project root"),
+        None => return json_error(500, "no project root"),
     };
     let mut wl: serde_json::Value = match std::fs::read_to_string(&wl_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
     {
         Some(v) => v,
-        None => return worklist_json_error(500, "worklist unreadable"),
+        None => return json_error(500, "worklist unreadable"),
     };
     let prior_version = worklist_version_from_doc(&wl);
     if base_version != Some(prior_version) {
@@ -109149,11 +109013,11 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
             ),
         );
         emit_replayable_signal(app, "worklist-changed");
-        return worklist_json_error(409, "stale worklist version; refetch and retry");
+        return json_error(409, "stale worklist version; refetch and retry");
     }
     let items = match wl.get("items").and_then(|v| v.as_array()) {
         Some(arr) => arr.clone(),
-        None => return worklist_json_error(500, "worklist has no items"),
+        None => return json_error(500, "worklist has no items"),
     };
     let current: Vec<String> = items
         .iter()
@@ -109174,7 +109038,7 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
             ),
         );
         emit_replayable_signal(app, "worklist-changed");
-        return worklist_json_error(409, "ids must be exactly the current items");
+        return json_error(409, "ids must be exactly the current items");
     }
     if ids == current {
         return (
@@ -109211,7 +109075,7 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
         if let Ok(mut guard) = last_worklist_cell().lock() {
             *guard = prior_cache;
         }
-        return worklist_json_error(500, format!("write failed: {}", e));
+        return json_error(500, format!("write failed: {}", e));
     }
     append_bram_trace_line(
         app,
@@ -109223,12 +109087,9 @@ fn handle_worklist_reorder<R: tauri::Runtime>(
         ),
     );
     emit_replayable_signal(app, "worklist-changed");
-    (
+    json_reply(
         200,
-        "application/json; charset=utf-8",
-        serde_json::json!({ "ok": true, "changed": true, "version": prior_version + 1 })
-            .to_string()
-            .into_bytes(),
+        serde_json::json!({ "ok": true, "changed": true, "version": prior_version + 1 }),
     )
 }
 
@@ -109256,28 +109117,16 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     let req_json: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => {
-            return (
-                400,
-                "application/json; charset=utf-8",
-                format!("{{\"error\":\"invalid JSON: {}\"}}", e).into_bytes(),
-            );
+            return json_error(400, format!("invalid JSON: {}", e));
         }
     };
     let op = req_json.get("op").and_then(|v| v.as_str()).unwrap_or("");
     let ids = worklist_json_ids(&req_json, "ids");
     if ids.is_empty() {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            br#"{"error":"ids[] required"}"#.to_vec(),
-        );
+        return json_error(400, "ids[] required");
     }
     if let Err(e) = worklist_mutate_required_kind(op) {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            serde_json::json!({ "error": e }).to_string().into_bytes(),
-        );
+        return json_error(400, e);
     }
     // delegated-work-action-gates: the one prune refusal, shared by the HTTP
     // route, Codex's worklist-mutate intent and host-direct Drop. Advance on a
@@ -109295,11 +109144,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     let auth_path = match worklist_auth_file(app) {
         Some(p) => p,
         None => {
-            return (
-                500,
-                "application/json; charset=utf-8",
-                br#"{"error":"no project root"}"#.to_vec(),
-            );
+            return json_error(500, "no project root");
         }
     };
     // parked-grants-survive-a-later-click: the record that holds the ids,
@@ -109366,11 +109211,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
             if e.contains("authorization expired") {
                 let _ = shrink_inflight_claim_sentinel(app, &ids, "auth-expired");
             }
-            return (
-                400,
-                "application/json; charset=utf-8",
-                serde_json::json!({ "error": e }).to_string().into_bytes(),
-            );
+            return json_error(400, e);
         }
     };
 
@@ -109378,11 +109219,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     let wl_path = match worklist_file(app) {
         Some(p) => p,
         None => {
-            return (
-                500,
-                "application/json; charset=utf-8",
-                br#"{"error":"no project root"}"#.to_vec(),
-            );
+            return json_error(500, "no project root");
         }
     };
     let mut wl: serde_json::Value = std::fs::read_to_string(&wl_path)
@@ -109392,11 +109229,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     let items = match wl.get_mut("items").and_then(|v| v.as_array_mut()) {
         Some(arr) => arr,
         None => {
-            return (
-                500,
-                "application/json; charset=utf-8",
-                br#"{"error":"worklist missing items[]"}"#.to_vec(),
-            );
+            return json_error(500, "worklist missing items[]");
         }
     };
 
@@ -109405,11 +109238,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
     // blocks an agent from pruning an as-yet-unapplied approved item,
     // which would lose the work.
     if let Err(e) = validate_post_commit_prune_status(op, &auth_kind, commit_too, &ids, items) {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            serde_json::json!({ "error": e }).to_string().into_bytes(),
-        );
+        return json_error(400, e);
     }
 
     let new_status = req_json
@@ -109417,11 +109246,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
         .and_then(|v| v.as_str())
         .unwrap_or("applied");
     if let Err(e) = validate_worklist_advance_status(op, new_status) {
-        return (
-            400,
-            "application/json; charset=utf-8",
-            serde_json::json!({ "error": e }).to_string().into_bytes(),
-        );
+        return json_error(400, e);
     }
     let affected = apply_worklist_mutation(items, op, &ids, new_status);
 
@@ -109466,11 +109291,7 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
         if let Ok(mut guard) = last_worklist_cell().lock() {
             *guard = prior_cache;
         }
-        return (
-            500,
-            "application/json; charset=utf-8",
-            format!("{{\"error\":\"write failed: {}\"}}", e).into_bytes(),
-        );
+        return json_error(500, format!("write failed: {}", e));
     }
 
     // issue-327 hygiene: the board just shrank, so boundaries whose intervals
@@ -110390,11 +110211,11 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     let _commit_guard = worklist_commit_cell().lock();
     let req_json: serde_json::Value = match serde_json::from_slice(body) {
         Ok(v) => v,
-        Err(e) => return worklist_json_error(400, format!("invalid JSON: {}", e)),
+        Err(e) => return json_error(400, format!("invalid JSON: {}", e)),
     };
     let ids = worklist_json_ids(&req_json, "ids");
     if ids.is_empty() {
-        return worklist_json_error(400, "ids[] required");
+        return json_error(400, "ids[] required");
     }
     let message = req_json
         .get("message")
@@ -110402,7 +110223,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         .unwrap_or("")
         .trim();
     if message.is_empty() {
-        return worklist_json_error(400, "message required");
+        return json_error(400, "message required");
     }
     // close-authority-dialog-only: forge closing keywords in a commit
     // message auto-close the referenced issue at push time on BOTH
@@ -110412,7 +110233,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // authority; reject here, before the commit exists, so the agent
     // rephrases ("Refs #N") and retries.
     if let Some(phrase) = commit_message_closing_keyword(message) {
-        return worklist_json_error(
+        return json_error(
             400,
             format!(
                 "commit message contains the forge closing keyword \"{}\" — the forge would auto-close that issue at push, bypassing the close-on-commit dialog. Rephrase as \"Refs #N\" (closing is decided in the dialog) and retry.",
@@ -110428,7 +110249,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // PreToolUse guard covers direct git/forge writes for sessions that
     // never reach this route.
     if guard_policy::contains_session_url(message) {
-        return worklist_json_error(
+        return json_error(
             400,
             "commit message contains an agent session URL or Claude-Session trailer — \
              session links are private telemetry and must not enter repository history. \
@@ -110444,7 +110265,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     }
 
     let Some(auth_path) = worklist_auth_file(app) else {
-        return worklist_json_error(500, "no project root");
+        return json_error(500, "no project root");
     };
     // parked-grants-survive-a-later-click: a parked Start is checked with its
     // own commitToo, never the live Commit's.
@@ -110475,19 +110296,19 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                     ),
                 );
             }
-            return worklist_json_error(400, e);
+            return json_error(400, e);
         }
     }
 
     let Some(wl_path) = worklist_file(app) else {
-        return worklist_json_error(500, "no project root");
+        return json_error(500, "no project root");
     };
     let wl: serde_json::Value = std::fs::read_to_string(&wl_path)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_else(|| serde_json::json!({"items":[]}));
     let Some(items) = wl.get("items").and_then(|v| v.as_array()) else {
-        return worklist_json_error(500, "worklist missing items[]");
+        return json_error(500, "worklist missing items[]");
     };
     // rung6-commit-gate-accepts-proposed-with-work: a proposed item is
     // committable under ANY commit-gate authorization — not just the
@@ -110520,7 +110341,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 .and_then(|(_, s)| s.get("changed").and_then(|v| v.as_u64()))
                 .unwrap_or(0);
             if changed == 0 {
-                return worklist_json_error(
+                return json_error(
                     400,
                     format!(
                         "{} is proposed with no changes on disk; nothing to commit",
@@ -110537,7 +110358,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         // "worklist item not found", which reads as a failed commit.
         Err(e) => {
             let msg = worklist_commit_consumed_retry_message(&e, &ids, items, &auth).unwrap_or(e);
-            return worklist_json_error(400, msg);
+            return json_error(400, msg);
         }
     };
     // worklist-commit-refuses-unformatted-rust: keep EVERY commit fmt-clean at
@@ -110560,7 +110381,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             if unformatted {
                 append_bram_trace_line(app, "worklist-commit", "op=refuse-unformatted-rust");
                 release_claim_on_commit_refusal(app, &ids, "Rust is not formatted; run cargo fmt");
-                return worklist_json_error(
+                return json_error(
                     409,
                     "commit refused: Rust is not formatted. Run `cargo fmt` in src-tauri and retry."
                         .to_string(),
@@ -110582,7 +110403,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             Ok(s) => s,
             Err(e) => {
                 release_claim_on_commit_refusal(app, &ids, "the worktree snapshot failed");
-                return worklist_json_error(500, format!("worktree snapshot failed: {}", e));
+                return json_error(500, format!("worktree snapshot failed: {}", e));
             }
         }
     };
@@ -110614,7 +110435,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             &ids,
             "Bram couldn't check this commit; try Commit again, and if it's refused again, ask the agent why",
         );
-        return worklist_json_error(
+        return json_error(
             409,
             "commit refused: Bram couldn't work out which lines belong to which item, so it \
              can't tell whether this commit would take another item's work. Nothing was \
@@ -110666,7 +110487,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 owners.join(" and ")
             ),
         );
-        return worklist_json_error(409, commit_together_refusal_message(&owners, &paths));
+        return json_error(409, commit_together_refusal_message(&owners, &paths));
     }
     // Per-id declared files, for the untracked-file check after the commit.
     let mut item_files_map: std::collections::HashMap<String, Vec<String>> = Default::default();
@@ -110728,10 +110549,10 @@ fn handle_worklist_commit<R: tauri::Runtime>(
 
     let staged_before = match git_staged_files(app) {
         Ok(files) => files,
-        Err(e) => return worklist_json_error(500, e),
+        Err(e) => return json_error(500, e),
     };
     if let Err(e) = ensure_no_unrelated_staged_files(&staged_before, &files) {
-        return worklist_json_error(400, e);
+        return json_error(400, e);
     }
 
     // Stage per-file, tolerating paths git cannot match at all — even
@@ -110751,7 +110572,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             if index_lock_gave_up(&e) {
                 // Files staged earlier in this loop stay staged; the
                 // next attempt re-adds them and is idempotent.
-                return worklist_json_error(
+                return json_error(
                     500,
                     format!(
                         "git add failed: {}. Nothing was committed; files this request already staged stay staged, and a retry picks them up.",
@@ -110783,7 +110604,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                         &format!("op=refuse-ignored-path path={}", file),
                     );
                 }
-                return worklist_json_error(
+                return json_error(
                     409,
                     format!(
                         "this item declares `{}`, which git will not stage because .gitignore excludes it. Correct the item's files list and retry; nothing was committed.",
@@ -110791,7 +110612,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                     ),
                 );
             }
-            return worklist_json_error(500, format!("git add failed: {}", e.trim()));
+            return json_error(500, format!("git add failed: {}", e.trim()));
         }
     }
     if !skipped_unmatched.is_empty() && bram_trace_enabled() {
@@ -110803,10 +110624,10 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     }
     let staged_after = match git_staged_files(app) {
         Ok(files) => files,
-        Err(e) => return worklist_json_error(500, e),
+        Err(e) => return json_error(500, e),
     };
     if let Err(e) = ensure_no_unrelated_staged_files(&staged_after, &files) {
-        return worklist_json_error(400, e);
+        return json_error(400, e);
     }
     // A deletion staged before this call also fails `git add` as
     // unmatched, yet the commit carries it through `staged_after`; only
@@ -110825,7 +110646,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             );
         }
         release_claim_on_commit_refusal(app, &ids, "no changes to commit");
-        return worklist_json_error(
+        return json_error(
             409,
             "commit refused: this item's declared files carry no changes to commit \
              (its work may be parked or already committed)."
@@ -110841,11 +110662,11 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // issue-434: decided from raw bytes plus git's own index-vs-file
     // check, not a predicted staged blob (wrong for CRLF index blobs).
     let Some(root) = project_root(Some(app)) else {
-        return worklist_json_error(500, "no project root");
+        return json_error(500, "no project root");
     };
     let drift_check = match gate_drift_after_staging(&root, &worktree_snapshot, &staged_after) {
         Ok(d) => d,
-        Err(e) => return worklist_json_error(500, e),
+        Err(e) => return json_error(500, e),
     };
     if let Some((reason, drift)) = drift_check {
         let mut unstage = vec!["reset".to_string(), "-q".to_string(), "--".to_string()];
@@ -110866,7 +110687,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             &ids,
             "files changed while the commit was being prepared; try Commit again",
         );
-        return worklist_json_error(
+        return json_error(
             409,
             format!(
                 "commit refused: {} changed while the commit was being prepared, so \
@@ -110920,7 +110741,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 &format!("op=left-behind count={}", left_behind.len()),
             );
         }
-        return worklist_json_error(
+        return json_error(
         500,
         format!(
             "refusing to commit: {} staged path(s) the approved items declared are not covered by the commit pathspec (e.g. {}). This is a Bram bug, not a policy decision; the index is unchanged.",
@@ -110940,7 +110761,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     let commit_refs: Vec<&str> = commit_args.iter().map(|a| a.as_str()).collect();
     if let Err(e) = worklist_git_lock_retry(app, &commit_refs) {
         if index_lock_gave_up(&e) {
-            return worklist_json_error(
+            return json_error(
                 500,
                 format!(
                     "git commit failed: {}. Nothing was committed; the items' files are staged, and a retry commits them.",
@@ -110948,12 +110769,12 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 ),
             );
         }
-        return worklist_json_error(500, format!("git commit failed: {}", e.trim()));
+        return json_error(500, format!("git commit failed: {}", e.trim()));
     }
     sha = match git_run(app, &["rev-parse", "HEAD"]) {
         Ok(s) => s.trim().to_string(),
         Err(e) => {
-            return worklist_json_error(
+            return json_error(
                 500,
                 format!("commit created but sha lookup failed: {}", e.trim()),
             )
@@ -110991,7 +110812,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             append_bram_trace_line(app, "worklist-commit", "op=refuse-empty-commit");
         }
         release_claim_on_commit_refusal(app, &ids, "no changes to commit");
-        return worklist_json_error(
+        return json_error(
             409,
             "commit refused: the commit would create no new revision — this item's declared \
              files carry no changes to commit (its work may be parked or already committed)."
@@ -120484,13 +120305,7 @@ fn handle_test_drive(path: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) {
             "application/json; charset=utf-8",
             b"{\"ok\":true}".to_vec(),
         ),
-        Err(e) => (
-            409,
-            "application/json; charset=utf-8",
-            serde_json::json!({ "ok": false, "error": e })
-                .to_string()
-                .into_bytes(),
-        ),
+        Err(e) => json_reply(409, serde_json::json!({ "ok": false, "error": e })),
     }
 }
 
@@ -120840,13 +120655,7 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             b"forbidden: cross-origin caller".to_vec(),
         )
     } else if let Some(obstacle) = held_refusal {
-        (
-            409,
-            "application/json; charset=utf-8",
-            serde_json::json!({ "ok": false, "held": obstacle })
-                .to_string()
-                .into_bytes(),
-        )
+        json_reply(409, serde_json::json!({ "ok": false, "held": obstacle }))
     } else if path == "__self-update" {
         // clickable-update-from-banner: start the install flow (idempotent
         // guard: 409 while one runs). Progress rides /__self-update/status +
@@ -120970,11 +120779,7 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             let _ = request.as_reader().read_to_end(&mut buf);
             handle_mode_choice(app, &root, &buf, unix_now_ms())
         } else {
-            (
-                409,
-                "application/json; charset=utf-8",
-                b"{\"error\":\"no project root\"}".to_vec(),
-            )
+            json_error(409, "no project root")
         }
     } else if path == "__state-dir/decision" {
         // issue-469-mixed-folder-dialog: the banner's Move / Not now.

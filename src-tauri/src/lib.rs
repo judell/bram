@@ -11313,6 +11313,12 @@ mod askuserquestion_menu_tests {
 }
 
 fn split_shell_words_limited(input: &str, limit: usize) -> Vec<String> {
+    split_words(input, limit, false)
+}
+
+// `windows`: a backslash is an ordinary character (a path's separator), except
+// before a double quote, which it escapes.
+fn split_words(input: &str, limit: usize, windows: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut chars = input.chars().peekable();
@@ -11322,7 +11328,7 @@ fn split_shell_words_limited(input: &str, limit: usize) -> Vec<String> {
         match ch {
             '\'' if !double => single = !single,
             '"' if !single => double = !double,
-            '\\' if !single => {
+            '\\' if !single && (!windows || chars.peek() == Some(&'"')) => {
                 if let Some(next) = chars.next() {
                     current.push(next);
                 }
@@ -11367,11 +11373,15 @@ fn unwrap_codex_shell_command(command: &str) -> Option<String> {
 // are skipped up to the command flag; `-EncodedCommand` is base64-encoded
 // UTF-16LE. `-File` runs a script from disk, not an inline command — None.
 fn unwrap_windows_shell_command(command: &str) -> Option<String> {
-    let words = split_shell_words_limited(command, 64);
+    let words = split_words(command, usize::MAX, true);
     if words.len() < 3 {
         return None;
     }
-    let mut shell = shell_basename(&words[0]).to_ascii_lowercase();
+    let mut shell = words[0]
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase();
     if let Some(stripped) = shell.strip_suffix(".exe") {
         shell = stripped.to_string();
     }
@@ -11505,6 +11515,27 @@ mod codex_windows_shell_tests {
     #[test]
     fn unknown_wrapper_stays_none() {
         assert_eq!(unwrap_codex_shell_command("python -c 'print(1)'"), None);
+    }
+
+    #[test]
+    fn windows_paths_keep_their_backslashes() {
+        for (wrapped, command) in [
+            (
+                r#"powershell.exe -NoProfile -Command "Get-Content C:\Users\jon\x""#,
+                r"Get-Content C:\Users\jon\x",
+            ),
+            (r"cmd /c dir C:\Users", r"dir C:\Users"),
+            (
+                r#"C:\Windows\System32\cmd.exe /c "type a.txt""#,
+                "type a.txt",
+            ),
+            (r#"pwsh -c "echo \"hi\" x""#, r#"echo "hi" x"#),
+        ] {
+            assert_eq!(
+                unwrap_codex_shell_command(wrapped).as_deref(),
+                Some(command)
+            );
+        }
     }
 
     // Pinned to the 2026-08-13 record from a native-Windows Codex session:

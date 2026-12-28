@@ -332,6 +332,12 @@ coverage can satisfy the general write check. #387 added observation to
 previously unseen surfaces; logging did not turn the observation into a
 blocking rule. The policy to wait for approval still binds.
 
+**Git's own options don't hide the verb.** `git -C <path> commit`,
+`git -c k=v push` and the like are judged as the plain verb is
+(`git_verb_start`), on all four providers. The check doesn't ask which
+repository `-C` names, as it doesn't for `cd <path> && git commit`: a git
+write in another repository also needs an active item here or a direct edit.
+
 **A patch is checked at every path it writes.** For Codex and OpenCode,
 `patch_targets` returns a move's destination as well as its source, so a
 rename needs both paths covered. Every patch or edit of `worklist.json` is

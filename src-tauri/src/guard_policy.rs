@@ -714,39 +714,71 @@ fn open_write_mode(c: &[char]) -> bool {
     false
 }
 
-/// `(^|[\s;&|`(])git\s+(-C\s+\S+\s+)?push\b`
-fn push_cmd(command: &str) -> bool {
-    let c = chars(command);
-    for i in 0..c.len() {
-        if !at_boundary(c.as_slice(), i) {
+/// Git's options before the verb that take their value as the next word.
+const GIT_VALUE_OPTIONS: &[&str] = &[
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--attr-source",
+];
+
+/// Where the shell word starting at `i` ends: at whitespace or a separator
+/// outside quotes and `$(...)`.
+fn shell_word_end(c: &[char], mut i: usize) -> usize {
+    let mut quote: Option<char> = None;
+    let mut depth = 0usize;
+    while i < c.len() {
+        let ch = c[i];
+        if ch == '\\' && quote != Some('\'') {
+            i += 2;
             continue;
         }
-        let Some(j) = lit(&c, i, "git") else { continue };
-        let Some(j) = ws1(&c, j) else { continue };
-        // Optional `-C <path> `.
-        let mut candidates = vec![j];
-        if let Some(k) = lit(&c, j, "-C") {
-            if let Some(k) = ws1(&c, k) {
-                let mut e = k;
-                while e < c.len() && !c[e].is_whitespace() {
-                    e += 1;
-                }
-                if e > k {
-                    if let Some(k2) = ws1(&c, e) {
-                        candidates.push(k2);
-                    }
+        match quote {
+            Some(q) => {
+                if ch == q {
+                    quote = None;
                 }
             }
+            None => match ch {
+                '\'' | '"' | '`' => quote = Some(ch),
+                '(' => depth += 1,
+                ')' if depth > 0 => depth -= 1,
+                ')' | ';' | '&' | '|' if depth == 0 => break,
+                _ if depth == 0 && ch.is_whitespace() => break,
+                _ => {}
+            },
         }
-        for cand in candidates {
-            if let Some(k) = lit(&c, cand, "push") {
-                if word_end(&c, k) {
-                    return true;
-                }
-            }
+        i += 1;
+    }
+    i.min(c.len())
+}
+
+/// Where the verb of a `git` command starting at `i` begins, past any options
+/// before it (`git -C <path> -c k=v --no-pager commit`).
+fn git_verb_start(c: &[char], i: usize) -> Option<usize> {
+    if !at_boundary(c, i) {
+        return None;
+    }
+    let mut j = ws1(c, lit(c, i, "git")?)?;
+    while j < c.len() && c[j] == '-' {
+        let end = shell_word_end(c, j);
+        let option: String = c[j..end].iter().collect();
+        j = ws1(c, end)?;
+        if GIT_VALUE_OPTIONS.contains(&option.as_str()) {
+            j = ws1(c, shell_word_end(c, j))?;
         }
     }
-    false
+    Some(j)
+}
+
+fn push_cmd(command: &str) -> bool {
+    let c = chars(command);
+    (0..c.len())
+        .filter_map(|i| lit(&c, git_verb_start(&c, i)?, "push"))
+        .any(|end| word_end(&c, end))
 }
 
 // --- redirect scanning (quote-aware, #299 case 3) ---------------------------
@@ -1212,11 +1244,9 @@ fn mask_quoted_spans(command: &str) -> Option<String> {
 fn git_verb_segments(c: &[char]) -> Vec<(&'static str, Vec<String>)> {
     let mut out = Vec::new();
     for i in 0..c.len() {
-        if !at_boundary(c, i) {
+        let Some(j) = git_verb_start(c, i) else {
             continue;
-        }
-        let Some(j) = lit(c, i, "git") else { continue };
-        let Some(j) = ws1(c, j) else { continue };
+        };
         for verb in GIT_WRITE_VERBS {
             let Some(k) = lit(c, j, verb) else { continue };
             if !word_end(c, k) {
@@ -10760,6 +10790,47 @@ mod guard_gap_tests {
         );
         for provider in ["codex-rs", "opencode-rs"] {
             assert_eq!(mv(provider, "app/a.txt", "app/new.txt").decision, "allow");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_options_before_the_verb_do_not_hide_a_write() {
+        for cmd in [
+            "git -C /repo commit -am x",
+            "git -C . checkout -- f",
+            "git -C \"/a b/repo\" reset --hard",
+            "git -C $(git rev-parse --show-toplevel) add f",
+            "git -c user.name=x commit -m y",
+            "git --no-pager -C .. stash",
+            "git --git-dir=/r/.git --work-tree /r restore f",
+            "git status; git -C x push",
+        ] {
+            assert!(bash_writes(cmd), "must be a write: {cmd}");
+            assert!(codex_bash_writes(cmd), "must be a write: {cmd}");
+        }
+        for cmd in [
+            "git -C /repo status",
+            "git -C /repo log --oneline -5 -- commit",
+            "git --no-pager diff",
+            "git -C /repo branch --show-current",
+            "git -c color.ui=false stash list",
+            "git --version; ls add",
+            "grep 'git -C x commit' notes.md",
+        ] {
+            assert!(!bash_writes(cmd), "must stay a read: {cmd}");
+        }
+        assert!(push_cmd("git -c a=b push"));
+        assert!(push_cmd("git -C \"/a b\" push origin main"));
+        assert!(!push_cmd("git -C push status"));
+
+        let root = project("git-c");
+        std::fs::remove_file(root.join(WORKLIST_REL)).unwrap();
+        for provider in PROVIDERS {
+            let input = json!({"command": "git -C . commit -am x"});
+            assert_eq!(decide(provider, &root, "Bash", input).decision, "deny");
+            let input = json!({"command": "git -C . status"});
+            assert_eq!(decide(provider, &root, "Bash", input).decision, "allow");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

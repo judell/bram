@@ -315,17 +315,18 @@ pub(crate) fn strip_claude_settings(v: &mut Value) -> bool {
     changed
 }
 
-/// Removes every well-formed `start … end` block. A start with no end after
-/// it is an error, never "to the end of the file". Ok(None): nothing to cut.
+/// Removes every well-formed `start … end` block (`managed_block_range`: a
+/// mention of a marker in the user's text isn't one). A start with no end
+/// after it is an error, never "to the end of the file". Ok(None): nothing to
+/// cut.
 pub(crate) fn strip_blocks(text: &str, pairs: &[(&str, &str)]) -> Result<Option<String>, String> {
     let mut out = text.to_string();
     let mut changed = false;
     for (start, end) in pairs {
-        while let Some(s) = out.find(start) {
-            let Some(e_off) = out[s..].find(end) else {
-                return Err(format!("its {start} has no {end} after it"));
-            };
-            let mut cut = s + e_off + end.len();
+        while let Some(block) = crate::managed_block_range(&out, start, end)
+            .map_err(|_| format!("its {start} has no {end} after it"))?
+        {
+            let (s, mut cut) = (block.start, block.end);
             if out.as_bytes().get(cut) == Some(&b'\n') {
                 cut += 1;
             }
@@ -951,6 +952,15 @@ mod tests {
         );
         assert_eq!(strip_blocks("# Mine\n", &pairs).unwrap(), None);
         assert!(strip_blocks("# Mine\n<!-- bram:start -->\nlost end\n", &pairs).is_err());
+    }
+
+    #[test]
+    fn a_mention_of_the_marker_above_the_block_keeps_the_users_text() {
+        let pairs = [("<!-- bram:start -->", "<!-- bram:end -->")];
+        let mine = "Bram's text sits after `<!-- bram:start -->`.\n\n# Mine\nkeep\n";
+        let t = format!("{mine}\n<!-- bram:start -->\n@x\n<!-- bram:end -->\n");
+        assert_eq!(strip_blocks(&t, &pairs).unwrap().unwrap(), mine);
+        assert_eq!(strip_blocks(mine, &pairs).unwrap(), None);
     }
 
     #[test]

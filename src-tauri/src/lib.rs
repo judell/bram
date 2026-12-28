@@ -65922,11 +65922,41 @@ fn seed_reference_docs<R: tauri::Runtime>(
 }
 
 fn extract_marker_block<'a>(disk: &'a str, start: &str, end: &str) -> Option<&'a str> {
-    let start_idx = disk.find(start)?;
-    let tail = &disk[start_idx..];
-    let end_off = tail.find(end)?;
-    let end_idx = start_idx + end_off + end.len();
-    Some(&disk[start_idx..end_idx])
+    managed_block_range(disk, start, end)
+        .ok()
+        .flatten()
+        .map(|r| &disk[r])
+}
+
+// Where Bram's `start … end` block sits. A marker counts only on a line of
+// its own, as Setup writes it: the user's text may mention one. Ok(None): no
+// block. Err(at): the start marker at `at` has no end marker, or another
+// start marker comes first, so the text after it can't be told from the
+// user's and nothing may be replaced.
+fn managed_block_range(
+    content: &str,
+    start: &str,
+    end: &str,
+) -> Result<Option<std::ops::Range<usize>>, usize> {
+    let marker_line = |marker: &str, from: usize| {
+        content[from..]
+            .match_indices(marker)
+            .map(|(i, _)| from + i)
+            .find(|&i| {
+                let before = content[..i].rsplit('\n').next().unwrap_or("");
+                let after = &content[i + marker.len()..];
+                before.trim_start_matches('\u{feff}').trim().is_empty()
+                    && after.split('\n').next().unwrap_or("").trim().is_empty()
+            })
+    };
+    let Some(at) = marker_line(start, 0) else {
+        return Ok(None);
+    };
+    let end_at = marker_line(end, at).ok_or(at)?;
+    match marker_line(start, at + start.len()) {
+        Some(next) if next < end_at => Err(at),
+        _ => Ok(Some(at..end_at + end.len())),
+    }
 }
 
 // True when `disk` still carries the worklist-gate intro sentences the source
@@ -70401,14 +70431,20 @@ fn merge_managed_block(existing: &str, block: &str) -> ManagedBlockMerge {
         (ENHANCE_MARKER_START, ENHANCE_MARKER_END, false),
         (ENHANCE_LEGACY_MARKER_START, ENHANCE_LEGACY_MARKER_END, true),
     ] {
-        if let Some(start_idx) = existing.find(start) {
-            let Some(rel_end) = existing[start_idx..].find(end) else {
-                return ManagedBlockMerge::Unterminated { at: start_idx };
-            };
-            let end_offset = start_idx + rel_end + end.len();
-            let mut s = existing.to_string();
-            s.replace_range(start_idx..end_offset, block);
-            return ManagedBlockMerge::Replaced { content: s, legacy };
+        match managed_block_range(existing, start, end) {
+            Ok(Some(range)) => {
+                let mut s = existing.to_string();
+                s.replace_range(range, block);
+                return ManagedBlockMerge::Replaced { content: s, legacy };
+            }
+            Ok(None) => {}
+            Err(at) => return ManagedBlockMerge::Unterminated { at },
+        }
+    }
+    // Only a mention in the text: skipped, as a lost block would be.
+    for start in [ENHANCE_MARKER_START, ENHANCE_LEGACY_MARKER_START] {
+        if let Some(at) = existing.find(start) {
+            return ManagedBlockMerge::Unterminated { at };
         }
     }
     if existing.is_empty() {
@@ -70427,10 +70463,9 @@ fn outside_managed_block(content: &str) -> Option<String> {
         (ENHANCE_MARKER_START, ENHANCE_MARKER_END),
         (ENHANCE_LEGACY_MARKER_START, ENHANCE_LEGACY_MARKER_END),
     ] {
-        if let Some(start_idx) = content.find(start) {
-            let rel_end = content[start_idx..].find(end)?;
-            let before = content[..start_idx].trim_end();
-            let after = content[start_idx + rel_end + end.len()..].trim();
+        if let Some(range) = managed_block_range(content, start, end).ok()? {
+            let before = content[..range.start].trim_end();
+            let after = content[range.end..].trim();
             return Some(if before.is_empty() || after.is_empty() {
                 format!("{}{}", before, after)
             } else {
@@ -70479,7 +70514,7 @@ fn plan_instruction_file(
         ManagedBlockMerge::Unterminated { at } => {
             return InstructionFilePlan::Skip {
                 reason: format!(
-                    "Bram start marker at byte {} has no matching end marker; left untouched",
+                    "Bram start marker at byte {} has no matching end marker, each on a line of its own; left untouched",
                     at
                 ),
             };
@@ -123385,6 +123420,51 @@ mod instruction_file_plan_tests {
         );
         assert!(matches!(
             plan_instruction_file(Some(existing.as_bytes()), &block(), true),
+            InstructionFilePlan::Skip { .. }
+        ));
+    }
+
+    // A mention above the real block: only the block itself is replaced.
+    #[test]
+    fn a_mention_above_the_block_keeps_the_text_between_them() {
+        let mine = "# My rules\nAlways run tests.";
+        for mention in [
+            format!(
+                "Bram's text sits after `{}`; don't edit it.",
+                ENHANCE_MARKER_START
+            ),
+            format!(
+                "Bram owns `{}` to `{}`.",
+                ENHANCE_MARKER_START, ENHANCE_MARKER_END
+            ),
+        ] {
+            // CRLF as a Windows checkout has it.
+            for nl in ["\n", "\r\n"] {
+                let text = format!(
+                    "{}\n\n{}\n\n{}\nold\n{}\nafter\n",
+                    mention, mine, ENHANCE_MARKER_START, ENHANCE_MARKER_END
+                )
+                .replace('\n', nl);
+                let out = written(plan_instruction_file(Some(text.as_bytes()), &block(), true));
+                let kept = format!("{}\n\n{}\n\n", mention, mine).replace('\n', nl);
+                assert!(out.starts_with(&kept), "{out:?}");
+                assert!(out.contains(&block()) && !out.contains("old"));
+                assert!(out.ends_with(&format!("{nl}after{nl}")));
+            }
+        }
+    }
+
+    // A block whose end was lost, then a whole one: the text between is the
+    // user's, so the file is left alone.
+    #[test]
+    fn a_second_start_before_the_end_is_skipped() {
+        let text = format!(
+            "{}\n@old.md\n\n# Mine\n\n{}\n",
+            ENHANCE_MARKER_START,
+            block()
+        );
+        assert!(matches!(
+            plan_instruction_file(Some(text.as_bytes()), &block(), true),
             InstructionFilePlan::Skip { .. }
         ));
     }

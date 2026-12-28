@@ -23513,12 +23513,7 @@ fn run_startup_autostart(
         agent_launch_command(provider).map(str::to_string)
     };
     if let Some(base_command) = base_command {
-        let args = configured_agent_args(&app, launch.provider);
-        let command = if args.trim().is_empty() {
-            base_command
-        } else {
-            format!("{} {}", base_command, args.trim())
-        };
+        let command = with_configured_agent_args(&app, launch.provider, base_command);
         if launch.resume {
             if let Some(session_id) = launch.session_id.as_deref() {
                 clear_pending_session_title_for_resume(
@@ -27570,12 +27565,7 @@ fn switch_agent(
         Some(id) => agent_resume_command(provider_key, id).unwrap_or(base_command),
         None => base_command,
     };
-    let args = configured_agent_args(&app, target_provider);
-    let command = if args.trim().is_empty() {
-        base_command
-    } else {
-        format!("{} {}", base_command, args.trim())
-    };
+    let command = with_configured_agent_args(&app, target_provider, base_command);
     if bram_trace_enabled() {
         append_bram_trace_line(
             &app,
@@ -30223,6 +30213,7 @@ fn reload_agent_session(
             .ok_or("unknown agent provider")?
             .to_string()
     };
+    let command = with_configured_agent_args(&app, session_provider, command);
     if bram_trace_enabled() {
         append_bram_trace_line(
             &app,
@@ -31395,7 +31386,11 @@ fn create_new_session(
     // provisional current row while the launch waits on the prompt.
     emit_replayable_signal(&app, "sessions-list-changed");
     note_claude_launch_name(provider_key, session_id.as_deref(), &trimmed);
-    let launch = new_session_launch_command(provider_key, &trimmed, session_id.as_deref());
+    let launch = with_configured_agent_args(
+        &app,
+        new_provider,
+        new_session_launch_command(provider_key, &trimmed, session_id.as_deref()),
+    );
     // The shared launch routine gates on the shell's prompt. On timeout: no
     // prompt — the shell never came back, or no marker and a prompt shape the
     // guess can't recognize. Nothing is typed blind: the boot hold stays
@@ -32452,6 +32447,20 @@ fn configured_agent_provider<R: tauri::Runtime>(app: &AppHandle<R>) -> &'static 
         .and_then(|cfg| cfg.shell.and_then(|s| s.agent))
         .map(|agent| agent_provider_from_command(Some(&agent)))
         .unwrap_or("claude")
+}
+
+// A launch command with the user's Launch arguments (`shell.args`) appended.
+// Every launch takes them but Start fresh, which leaves them out on purpose.
+fn with_configured_agent_args(
+    app: &AppHandle,
+    launching: SessionProvider,
+    command: String,
+) -> String {
+    let args = configured_agent_args(app, launching);
+    match args.trim() {
+        "" => command,
+        args => format!("{} {}", command, args),
+    }
 }
 
 // The launch arguments in Settings, for the agent they were written for. Each

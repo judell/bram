@@ -5,7 +5,9 @@
 #
 # Same as `cargo build --manifest-path src-tauri/Cargo.toml`: output and exit
 # status pass through unchanged. Each build appends one JSON line to
-# build-log.jsonl in the state folder (.bram/ or resources/; gitignored):
+# build-log.jsonl in the state folder (.bram/; gitignored). It never makes that
+# folder: Bram takes a .bram/ it didn't make for another tool's and holds the
+# start, so a checkout Bram hasn't run in yet logs nothing.
 #
 #   started, seconds, exit   when, how long, cargo's status
 #   head, head_moved         HEAD, and whether it changed since the last logged
@@ -47,7 +49,6 @@ MANIFEST="$ROOT/src-tauri/Cargo.toml"
 . "$ROOT/scripts/bram-state.sh"
 STATE="$(bram_state_dir "$ROOT")"
 LOG="$STATE/build-log.jsonl"
-mkdir -p "$STATE"
 
 command -v python3 > /dev/null 2>&1 || { exec cargo build --manifest-path "$MANIFEST" "$@"; }
 
@@ -210,8 +211,9 @@ try:
 except ValueError:
     pass
 rec["platform"] = sys.platform
-with open(log, "a") as f:
-    f.write(json.dumps(rec) + "\n")
+if os.path.isdir(os.path.dirname(log)):
+    with open(log, "a") as f:
+        f.write(json.dumps(rec) + "\n")
 
 try:
     limit = int(os.environ.get("BRAM_DEPS_WARN", "100000"))

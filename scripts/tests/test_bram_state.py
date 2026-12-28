@@ -160,5 +160,40 @@ class StateDirTests(unittest.TestCase):
                     os.environ[k] = v
 
 
+class BuildLogTests(unittest.TestCase):
+    """build.sh logs into Bram's folder and never makes one: a `.bram/` with
+    no marker holds Bram's start as another tool's."""
+
+    @unittest.skipIf(os.name == "nt", "Windows builds through build.ps1")
+    def test_a_build_logs_only_where_bram_has_run(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "checkout"
+            (root / "scripts").mkdir(parents=True)
+            for name in ("build.sh", "bram-state.sh"):
+                shutil.copy(SCRIPTS / name, root / "scripts" / name)
+            cargo = Path(folder) / "bin" / "cargo"
+            cargo.parent.mkdir()
+            cargo.write_text("#!/bin/sh\nexit 0\n")
+            cargo.chmod(0o755)
+            env = {
+                **os.environ, "HOME": folder, "CARGO_TARGET_DIR": str(root / "target"),
+                "PATH": f"{cargo.parent}{os.pathsep}{os.environ['PATH']}",
+            }
+
+            def build() -> None:
+                done = subprocess.run(
+                    ["bash", str(root / "scripts" / "build.sh")],
+                    env=env, capture_output=True, text=True,
+                )
+                self.assertEqual((done.returncode, done.stderr), (0, ""))
+
+            build()
+            self.assertFalse((root / ".bram").exists())
+            (root / ".bram").mkdir()
+            build()
+            log = root / ".bram" / "build-log.jsonl"
+            self.assertEqual(len(log.read_text().splitlines()), 1)
+
+
 if __name__ == "__main__":
     unittest.main()

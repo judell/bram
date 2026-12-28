@@ -1676,8 +1676,8 @@ clean-room validation even though the bytes were already fresh.
 
 **Build through `scripts/build.sh`**, the same debug build with a
 record: output and exit status pass through, and each build appends a
-line to `resources/build-log.jsonl` (gitignored). The line has its
-duration, HEAD and whether it moved, `src-tauri/` lines changed since
+line to `.bram/build-log.jsonl` (gitignored) once Bram has made that
+folder. The line has its duration, HEAD and whether it moved, `src-tauri/` lines changed since
 the last logged build, other `cargo`/`rustc` processes running, load,
 and the caller. `scripts/build-timings.sh` times synthetic edits on a
 quiet tree; this log catches the slow real builds it can't (#452:

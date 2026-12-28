@@ -23,9 +23,10 @@
 #     that then fails for lack of space would strand the launch with no exe.
 #     If the build fails anyway and left no exe, the aside copies are moved back.
 #
-# After building, appends one JSON line to <state>\build-log.jsonl (state is
-# .bram\ when it exists under the repo root, else resources\; the rule in
-# scripts/bram_state.py). Field names match build.sh where they overlap.
+# After building, appends one JSON line to .bram\build-log.jsonl. It never
+# makes that folder: Bram takes a .bram\ it didn't make for another tool's and
+# holds the start, so a checkout Bram hasn't run in yet logs nothing. Field
+# names match build.sh where they overlap.
 #
 # It never cleans: a clean forces a full rebuild, which is someone's choice to
 # make (build-warns-on-disk-and-target-size; #452).
@@ -42,13 +43,7 @@ $depsDir = Join-Path $debugDir "deps"
 $staleTree = Join-Path $targetDir "debug"
 
 # State folder: the same rule as scripts/bram_state.py, inlined.
-$stateDir = Join-Path $repoRoot "resources"
-$newState = Join-Path $repoRoot ".bram"
-if (Test-Path -LiteralPath $newState -PathType Container) {
-  $home1 = [System.IO.Path]::GetFullPath($env:USERPROFILE).TrimEnd('\')
-  $root1 = [System.IO.Path]::GetFullPath($repoRoot).TrimEnd('\')
-  if ($home1 -ne $root1) { $stateDir = $newState }
-}
+$stateDir = Join-Path $repoRoot ".bram"
 $logPath = Join-Path $stateDir "build-log.jsonl"
 
 function Write-Warn([string]$msg) { [Console]::Error.WriteLine("[build.ps1] $msg") }
@@ -294,12 +289,13 @@ $rec = [ordered]@{
   platform              = "windows"
 }
 
-try {
-  if (-not (Test-Path -LiteralPath $stateDir)) { New-Item -ItemType Directory -Force -Path $stateDir | Out-Null }
-  $json = ConvertTo-Json -InputObject $rec -Compress -Depth 3
-  [System.IO.File]::AppendAllText($logPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
-} catch {
-  Write-Warn "could not append to ${logPath}: $($_.Exception.Message)"
+if (Test-Path -LiteralPath $stateDir -PathType Container) {
+  try {
+    $json = ConvertTo-Json -InputObject $rec -Compress -Depth 3
+    [System.IO.File]::AppendAllText($logPath, $json + "`n", (New-Object System.Text.UTF8Encoding($false)))
+  } catch {
+    Write-Warn "could not append to ${logPath}: $($_.Exception.Message)"
+  }
 }
 
 if ($oldHeld -gt 0) { Write-Warn "$oldHeld earlier bram.exe.old-* copies are still held by a running process; the next build retries them." }

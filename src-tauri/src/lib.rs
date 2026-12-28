@@ -68524,11 +68524,13 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         ),
         &mut skipped,
     ) {
-        install_codex_worklist_guard(&mut wrote, &mut skipped)?;
-        // Developer-instructions install — top-level config.toml scalar carrying
-        // the gate prose. Replaced the per-turn UserPromptSubmit injection after
-        // verifying developer-role context is salient enough on its own.
-        install_codex_developer_instructions()?;
+        let home = home_dir().ok_or("no HOME or USERPROFILE")?;
+        install_codex_config(
+            &home.join(ENHANCE_CODEX_CONFIG_REL),
+            guard_link_if_installed().as_deref(),
+            &mut wrote,
+            &mut skipped,
+        )?;
     }
     // opencode-worklist-guard: the OpenCode guard plugin. Runs on the source
     // repo too: it is the guard's registration, not a seeded doc.
@@ -70290,36 +70292,41 @@ mod antigravity_rules_tests {
     }
 }
 
-fn install_codex_worklist_guard(
+// Bram's blocks in Codex's config.toml: the hook block and the
+// `developer_instructions` scalar. As with the instruction files (issue-396),
+// a config that can't be read, or a block whose end marker is lost, leaves
+// the file as it is and is reported in `skipped`: the rest is the user's
+// model, MCP servers and hook trust.
+fn install_codex_config(
+    config_path: &Path,
+    guard_link: Option<&Path>,
     wrote: &mut Vec<String>,
     skipped: &mut Vec<String>,
 ) -> Result<(), String> {
-    let home = home_dir().ok_or("no HOME or USERPROFILE")?;
-    let config_path = home.join(ENHANCE_CODEX_CONFIG_REL);
-
+    let existing = match std::fs::read_to_string(config_path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            skipped.push(format!(
+                "{} (read error: {}; left untouched)",
+                config_path.display(),
+                e
+            ));
+            return Ok(());
+        }
+    };
     // retire-python-hooks-rust-only: no Python scripts are installed to
     // ~/.bram; the config block references only the bram-guard link.
-
-    // Matcher covers codex's canonical apply_patch + Bash, the Claude-style
-    // Write/Edit aliases codex accepts, and any MCP tool (mcp__<server>__<tool>).
-    // The MCP surface matters: a user with [mcp_servers.filesystem] configured
-    // can route file edits through mcp__filesystem__write_text_file / edit_file
-    // and bypass apply_patch entirely. The guard branches by tool_name
-    // and only blocks MCP calls whose names signal mutation (write/edit/create/
-    // delete/move/...).
-    //
-    // The pre-emptive nudge (was UserPromptSubmit injection earlier) is now
-    // carried by `developer_instructions` at top-level config — verified to
-    // be rendered in the developer-role context part, higher priority than
-    // AGENTS.md (which is user-role). install_codex_developer_instructions
-    // writes that field; this function only installs the runtime backstop.
-    let toml_block = codex_hook_toml_block(guard_link_if_installed().as_deref());
-
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
-    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+    let hook_block = codex_hook_toml_block(guard_link);
+    let new_content = match codex_config_with_hooks(&existing, hook_block.as_deref())
+        .and_then(|text| codex_config_with_instructions(&text))
+    {
+        Ok(text) => text,
+        Err(reason) => {
+            skipped.push(format!("{} ({})", config_path.display(), reason));
+            return Ok(());
+        }
+    };
     // issue-443: switch Bram's own hooks back on if Codex recorded them off.
     let disabled = codex_disabled_bram_hooks(&existing);
     if !disabled.is_empty() {
@@ -70328,118 +70335,173 @@ fn install_codex_worklist_guard(
             disabled.join(", ")
         ));
     }
-    let existing = strip_disabled_bram_hook_flags(&existing);
-    let cleaned = strip_marker_block(
-        &existing,
-        ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
-        ENHANCE_CODEX_LEGACY_TOML_MARKER_END,
-    );
-    let new_content = match &toml_block {
-        // No bram-guard link: no valid hook commands exist, so remove any
-        // previously installed block (its commands would fail per call)
-        // and surface the condition. run_enhance errors out on the Claude
-        // side before reaching here, so this arm is defensive.
-        None => {
-            skipped.push("bram-guard link not installed; Codex hook block removed".to_string());
-            strip_marker_block(
-                &cleaned,
-                ENHANCE_CODEX_TOML_MARKER_START,
-                ENHANCE_CODEX_TOML_MARKER_END,
-            )
-        }
-        Some(toml_block) => {
-            if let Some(start_idx) = cleaned.find(ENHANCE_CODEX_TOML_MARKER_START) {
-                let tail = &cleaned[start_idx..];
-                let end_offset = tail
-                    .find(ENHANCE_CODEX_TOML_MARKER_END)
-                    .map(|i| start_idx + i + ENHANCE_CODEX_TOML_MARKER_END.len())
-                    .unwrap_or(cleaned.len());
-                // codex-hook-trust-survives-setup-and-is-visible: keep the
-                // trust records Codex wrote inside the old block.
-                let state = codex_hooks_state_tables(&cleaned[start_idx..end_offset]);
-                let mut s = cleaned.clone();
-                s.replace_range(
-                    start_idx..end_offset,
-                    &codex_block_with_state(toml_block, &state),
-                );
-                s
-            } else if cleaned.trim().is_empty() {
-                format!("{}\n", toml_block)
-            } else {
-                format!("{}\n\n{}\n", cleaned.trim_end(), toml_block)
-            }
-        }
-    };
-    // Force-write the merged result so bundle-format changes (matcher regex,
-    // timeout, command shape) land on existing installs. The strip-and-insert
-    // merge above already preserves user-authored TOML outside the marker
-    // block. Issue #174.
-    write_template_if_changed(&config_path, new_content.as_bytes(), wrote)?;
-
-    Ok(())
-}
-
-fn install_codex_developer_instructions() -> Result<(), String> {
-    let home = home_dir().ok_or("no HOME or USERPROFILE")?;
-    let config_path = home.join(ENHANCE_CODEX_CONFIG_REL);
+    if hook_block.is_none() {
+        skipped.push("bram-guard link not installed; Codex hook block removed".to_string());
+    }
     if let Some(parent) = config_path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("create {}: {}", parent.display(), e))?;
     }
-    let existing = std::fs::read_to_string(&config_path).unwrap_or_default();
+    write_template_if_changed(config_path, new_content.as_bytes(), wrote)
+}
 
+// Matcher covers codex's canonical apply_patch + Bash, the Claude-style
+// Write/Edit aliases codex accepts, and any MCP tool (mcp__<server>__<tool>).
+// The MCP surface matters: a user with [mcp_servers.filesystem] configured
+// can route file edits through mcp__filesystem__write_text_file / edit_file
+// and bypass apply_patch entirely. The guard branches by tool_name
+// and only blocks MCP calls whose names signal mutation (write/edit/create/
+// delete/move/...).
+//
+// The pre-emptive nudge (was UserPromptSubmit injection earlier) is now
+// carried by `developer_instructions` at top-level config — verified to
+// be rendered in the developer-role context part, higher priority than
+// AGENTS.md (which is user-role). codex_config_with_instructions
+// adds that field; this function only adds the runtime backstop.
+//
+// `block` None means no bram-guard link: no valid hook commands exist, so any
+// previously installed block (its commands would fail per call) goes.
+// run_enhance errors out on the Claude side before reaching here, so that arm
+// is defensive.
+fn codex_config_with_hooks(existing: &str, block: Option<&str>) -> Result<String, String> {
+    let (start, end) = (
+        ENHANCE_CODEX_TOML_MARKER_START,
+        ENHANCE_CODEX_TOML_MARKER_END,
+    );
+    let cleaned = strip_marker_block(
+        &strip_disabled_bram_hook_flags(existing),
+        ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
+        ENHANCE_CODEX_LEGACY_TOML_MARKER_END,
+    )?;
+    let Some(block) = block else {
+        return strip_marker_block(&cleaned, start, end);
+    };
+    Ok(match toml_block_range(&cleaned, start, end)? {
+        Some(range) => {
+            // codex-hook-trust-survives-setup-and-is-visible: keep the
+            // trust records Codex wrote inside the old block.
+            let state = codex_hooks_state_tables(&cleaned[range.clone()]);
+            let mut s = cleaned;
+            s.replace_range(range, &codex_block_with_state(block, &state));
+            s
+        }
+        None if cleaned.trim().is_empty() => format!("{}\n", block),
+        None => format!("{}\n\n{}\n", cleaned.trim_end(), block),
+    })
+}
+
+fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
+    let (start, end) = (
+        ENHANCE_CODEX_INSTR_MARKER_START,
+        ENHANCE_CODEX_INSTR_MARKER_END,
+    );
     // Strip managed legacy blocks so setup replaces them with the Bram block
     // instead of creating duplicate top-level `developer_instructions` keys.
     let cleaned = strip_marker_block(
-        &existing,
+        existing,
         ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
         ENHANCE_CODEX_LEGACY_INSTR_MARKER_END,
-    );
-
+    )?;
     let block = format!(
         "{start}\ndeveloper_instructions = {body}\n{end}",
-        start = ENHANCE_CODEX_INSTR_MARKER_START,
-        end = ENHANCE_CODEX_INSTR_MARKER_END,
         body = toml_basic_string(ENHANCE_CODEX_GATE_PROSE),
     );
-
-    let new_content = if let Some(start_idx) = cleaned.find(ENHANCE_CODEX_INSTR_MARKER_START) {
-        let tail = &cleaned[start_idx..];
-        let end_offset = tail
-            .find(ENHANCE_CODEX_INSTR_MARKER_END)
-            .map(|i| start_idx + i + ENHANCE_CODEX_INSTR_MARKER_END.len())
-            .unwrap_or(cleaned.len());
-        let mut s = cleaned.clone();
-        s.replace_range(start_idx..end_offset, &block);
-        s
-    } else if cleaned.trim().is_empty() {
-        format!("{}\n", block)
-    } else {
+    Ok(match toml_block_range(&cleaned, start, end)? {
+        Some(range) => {
+            let mut s = cleaned;
+            s.replace_range(range, &block);
+            s
+        }
+        None if cleaned.trim().is_empty() => format!("{}\n", block),
         // Prepend at top of file. developer_instructions is a top-level scalar
         // and TOML requires those before any [section] table.
-        format!("{}\n\n{}", block, cleaned.trim_start_matches('\n'))
-    };
-    std::fs::write(&config_path, &new_content)
-        .map_err(|e| format!("write codex config.toml: {}", e))?;
-    Ok(())
+        None => format!("{}\n\n{}", block, cleaned.trim_start_matches('\n')),
+    })
 }
 
-fn strip_marker_block(content: &str, start: &str, end: &str) -> String {
+fn toml_block_range(
+    content: &str,
+    start: &str,
+    end: &str,
+) -> Result<Option<std::ops::Range<usize>>, String> {
+    managed_block_range(content, start, end).map_err(|_| {
+        format!("a line `{start}` has no `{end}` line after it; left untouched. Put that line back at the end of Bram's block, then run Setup again")
+    })
+}
+
+fn strip_marker_block(content: &str, start: &str, end: &str) -> Result<String, String> {
     let mut result = content.to_string();
-    while let Some(start_idx) = result.find(start) {
-        let tail = &result[start_idx..];
-        let end_offset = match tail.find(end) {
-            Some(i) => start_idx + i + end.len(),
-            None => result.len(),
-        };
+    while let Some(range) = toml_block_range(&result, start, end)? {
         // Also consume the trailing newline if present, so we don't leave a blank line.
-        let mut cut_to = end_offset;
+        let mut cut_to = range.end;
         if result.as_bytes().get(cut_to) == Some(&b'\n') {
             cut_to += 1;
         }
-        result.replace_range(start_idx..cut_to, "");
+        result.replace_range(range.start..cut_to, "");
     }
-    result
+    Ok(result)
+}
+
+#[cfg(test)]
+mod codex_config_install_tests {
+    use super::*;
+
+    const MINE: &str = "model = \"gpt\"\n\n[mcp_servers.fs]\ncommand = \"fs\"\n";
+
+    fn install(path: &Path) -> (Vec<String>, Vec<String>) {
+        let (mut wrote, mut skipped) = (Vec::new(), Vec::new());
+        let link = Path::new("/Users/x/.bram/bram-guard");
+        install_codex_config(path, Some(link), &mut wrote, &mut skipped).unwrap();
+        (wrote, skipped)
+    }
+
+    #[test]
+    fn a_config_that_cannot_be_merged_is_left_alone() {
+        let path = test_scratch("codex-config-damaged").join(".codex/config.toml");
+        install(&path);
+        let bram_only = std::fs::read_to_string(&path).unwrap();
+        let full = format!("{bram_only}\n{MINE}");
+        let mut cases = vec![[MINE.as_bytes(), b"# caf\xe9\n"].concat()];
+        for end in [
+            ENHANCE_CODEX_TOML_MARKER_END,
+            ENHANCE_CODEX_INSTR_MARKER_END,
+        ] {
+            assert!(full.contains(end));
+            cases.push(full.replace(&format!("{end}\n"), "").into_bytes());
+        }
+        for start in [
+            ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
+            ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
+        ] {
+            cases.push(format!("{start}\n{MINE}").into_bytes());
+        }
+        for bytes in cases {
+            std::fs::write(&path, &bytes).unwrap();
+            let (wrote, skipped) = install(&path);
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+            assert!(wrote.is_empty());
+            assert!(
+                skipped.len() == 1 && skipped[0].contains("left untouched"),
+                "{skipped:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_users_config_keeps_its_text_and_a_second_run_writes_nothing() {
+        let path = test_scratch("codex-config-ok").join(".codex/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, MINE).unwrap();
+        assert_eq!(install(&path).0.len(), 1);
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains(MINE.trim_end()));
+        assert!(codex_hook_block_current(
+            &path,
+            Some(Path::new("/Users/x/.bram/bram-guard"))
+        ));
+        assert!(codex_instr_block_current(&path));
+        assert!(install(&path).0.is_empty());
+    }
 }
 
 // issue-396-setup-never-shrinks-instruction-files: the managed-block merge,
@@ -84035,7 +84097,7 @@ fn marker_block_row(
 // One row per Setup-managed file. Each row shows expected (bundle / marker
 // format) vs actual (disk state) so the Status tab can surface stale or
 // legacy state without requiring a synthetic verification dance. Mirrors the
-// invariants enforced by run_enhance + install_codex_worklist_guard. Refs #174.
+// invariants enforced by run_enhance + install_codex_config. Refs #174.
 fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_json::Value> {
     use serde_json::json;
     let proj = match project_root(Some(app)) {

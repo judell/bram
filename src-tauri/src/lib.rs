@@ -67742,7 +67742,32 @@ struct SetupRun {
 
 #[cfg(test)]
 mod setup_run_tests {
-    use super::SetupRun;
+    use super::*;
+
+    // Every reason an instruction file is left alone reaches the user with
+    // something to do, by the file's path in the project. An absent agent and
+    // a skill of the user's don't.
+    #[test]
+    fn a_notice_is_a_skip_the_user_can_act_on() {
+        let root = Path::new("proj");
+        let block = "<!-- bram:start -->\n@a.md\n<!-- bram:end -->";
+        let edited = b"<!-- bram:start -->\n@mine.md\n<!-- bram:end -->\n";
+        let mut skipped = vec![
+            "codex: not installed".to_string(),
+            root.join(".claude/skills/x/SKILL.md").display().to_string(),
+        ];
+        for bytes in [&edited[..], b"\xff\xfe", b"<!-- bram:start -->\nmy text\n"] {
+            let InstructionFilePlan::Skip { reason } =
+                plan_instruction_file(Some(bytes), block, false)
+            else {
+                panic!("not skipped");
+            };
+            skipped.push(format!("{} ({})", root.join("CLAUDE.md").display(), reason));
+        }
+        let notices = setup_notices(&skipped, root);
+        assert_eq!(notices.len(), 3, "{notices:?}");
+        assert!(notices.iter().all(|n| n.starts_with("CLAUDE.md (")));
+    }
 
     // Auto-setup counts the skips from the same body the route serves.
     #[test]
@@ -67766,17 +67791,34 @@ mod setup_run_tests {
 struct LastSetup {
     at_ms: i64,
     wrote: Vec<String>,
+    // What Setup left for the user to put right (setup_notices).
+    notices: Vec<String>,
     source: String,
 }
 
 static LAST_SETUP: std::sync::Mutex<Option<LastSetup>> = std::sync::Mutex::new(None);
 static AGENT_LAUNCHED_AT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-fn record_last_setup(wrote: &[String], source: &str) {
+// How a `skipped` entry the user can act on ends: it says what to do first.
+// Only those reach the pane; the rest (an absent agent, a skill of the user's
+// that was kept) ask nothing of anyone.
+const SETUP_AGAIN: &str = "then run Setup again";
+
+fn setup_notices(skipped: &[String], root: &Path) -> Vec<String> {
+    let root = format!("{}{}", root.display(), std::path::MAIN_SEPARATOR);
+    skipped
+        .iter()
+        .filter(|s| s.contains(SETUP_AGAIN))
+        .map(|s| s.replacen(&root, "", 1))
+        .collect()
+}
+
+fn record_last_setup(wrote: &[String], notices: Vec<String>, source: &str) {
     if let Ok(mut slot) = LAST_SETUP.lock() {
         *slot = Some(LastSetup {
             at_ms: unix_now_ms(),
             wrote: wrote.to_vec(),
+            notices,
             source: source.to_string(),
         });
     }
@@ -68782,10 +68824,8 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     let is_source_repo = proj.join(ENHANCE_SOURCE_BUNDLE_REL).exists();
 
     let mut wrote: Vec<String> = Vec::new();
-    // Paths whose on-disk content diverges from the bundle and which Setup
-    // chose to preserve (default behavior). Empty when force=true or when
-    // disk == bundle at every managed path. Surfaced in the response so the
-    // agent-tools-drawer can warn the user.
+    // What Setup left alone or couldn't do, by path or reason. An entry the
+    // user can act on says how and ends with SETUP_AGAIN: the pane shows it.
     let mut skipped: Vec<String> = Vec::new();
 
     // Provider-neutral worklist authorization cache. Bram records the
@@ -69051,7 +69091,10 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         if cfg!(windows) {
             if let Some(link) = guard_link_if_installed() {
                 if let Err(e) = ensure_antigravity_deny_file(&link) {
-                    skipped.push(format!("antigravity deny file: {}", e));
+                    skipped.push(format!(
+                        "Antigravity's guard file couldn't be written ({}). Close Antigravity, {}",
+                        e, SETUP_AGAIN
+                    ));
                 }
             }
         }
@@ -69103,7 +69146,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // last Setup wrote, and when, so /__enhance/status can say whether the
     // running agent session predates the instructions. Pane state alone
     // forgot it on every reload.
-    record_last_setup(&wrote, "run");
+    record_last_setup(&wrote, setup_notices(&skipped, &proj), "run");
     serde_json::to_vec(&SetupRun {
         diverged_skipped: skipped,
         enhanced: true,
@@ -69707,11 +69750,18 @@ fn seed_opencode_instructions(
     skipped: &mut Vec<String>,
 ) -> Result<(), String> {
     let path = proj.join(ENHANCE_OPENCODE_CONFIG_REL);
+    let not_editable = || {
+        format!(
+            "{} (OpenCode isn't told to load Bram's conventions; left untouched). Make it plain JSON with no comments, and \"instructions\" a list, {}",
+            path.display(),
+            SETUP_AGAIN
+        )
+    };
     let (mut value, existed) = match std::fs::read_to_string(&path) {
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(v) if v.is_object() => (v, true),
             _ => {
-                skipped.push(path.display().to_string());
+                skipped.push(not_editable());
                 return Ok(());
             }
         },
@@ -69728,7 +69778,7 @@ fn seed_opencode_instructions(
         .entry("instructions".to_string())
         .or_insert_with(|| serde_json::json!([]));
     let Some(entries) = list.as_array_mut() else {
-        skipped.push(path.display().to_string());
+        skipped.push(not_editable());
         return Ok(());
     };
     let mut changed = !existed;
@@ -70113,7 +70163,11 @@ fn seed_antigravity_hooks(
         Ok(text) => match serde_json::from_str::<serde_json::Value>(&text) {
             Ok(v) if v.is_object() => v,
             _ => {
-                skipped.push(path.display().to_string());
+                skipped.push(format!(
+                    "{} (not a JSON object, so Bram's guard isn't registered for Antigravity; left untouched). Correct the file, {}",
+                    path.display(),
+                    SETUP_AGAIN
+                ));
                 return Ok(());
             }
         },
@@ -70802,9 +70856,10 @@ fn install_codex_config(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
         Err(e) => {
             skipped.push(format!(
-                "{} (read error: {}; left untouched)",
+                "{} (read error: {}; left untouched). Save it as UTF-8, {}",
                 config_path.display(),
-                e
+                e,
+                SETUP_AGAIN
             ));
             return Ok(());
         }
@@ -71096,15 +71151,15 @@ fn plan_instruction_file(
     // overwritten by the bare block -- #396's candidate cause.
     let Ok(text) = std::str::from_utf8(bytes) else {
         return InstructionFilePlan::Skip {
-            reason: "not valid UTF-8; left untouched".to_string(),
+            reason: format!("not valid UTF-8; left untouched. Save it as UTF-8, {SETUP_AGAIN}"),
         };
     };
     let (content, outcome) = match merge_managed_block(text, block) {
         ManagedBlockMerge::Unterminated { at } => {
             return InstructionFilePlan::Skip {
                 reason: format!(
-                    "Bram start marker at byte {} has no matching end marker, each on a line of its own; left untouched",
-                    at
+                    "Bram start marker at byte {} has no matching end marker, each on a line of its own; left untouched. Put the end marker back, or delete the start marker, {}",
+                    at, SETUP_AGAIN
                 ),
             };
         }
@@ -71119,7 +71174,7 @@ fn plan_instruction_file(
         } => {
             if content != text && !refresh_existing_block {
                 return InstructionFilePlan::Skip {
-                    reason: "managed block diverged; run Setup with force to refresh".to_string(),
+                    reason: format!("managed block diverged; your edit to it was kept. To take Bram's version, delete the block, {SETUP_AGAIN}"),
                 };
             }
             (content, "refreshed")
@@ -71211,9 +71266,10 @@ fn apply_instruction_file_plan<R: tauri::Runtime>(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => {
             skipped.push(format!(
-                "{} (read error: {}; left untouched)",
+                "{} (read error: {}; left untouched). Make it readable, {}",
                 path.display(),
-                e
+                e,
+                SETUP_AGAIN
             ));
             append_bram_trace_line(
                 app,
@@ -71240,8 +71296,9 @@ fn apply_instruction_file_plan<R: tauri::Runtime>(
                 }
                 InstructionFileWrite::AppearedDuringSetup => {
                     skipped.push(format!(
-                        "{} (appeared during Setup; left untouched)",
-                        path.display()
+                        "{} (appeared during Setup; left untouched). Look it over, {}",
+                        path.display(),
+                        SETUP_AGAIN
                     ));
                     ("skipped:appeared-during-setup".to_string(), before)
                 }

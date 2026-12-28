@@ -1,4 +1,4 @@
-<App layout="vertical-sticky" scrollWholePage="false" persistTheme="true" noScrollbarGutters="true" var.updateBannerDismissedVersion="{window.__bramRestoreUpdateBannerDismissed ? window.__bramRestoreUpdateBannerDismissed() : ''}" var.toplevelBannerDismissed="{false}" var.strayScaffoldBannerDismissed="{false}" var.codexTrustBannerDismissed="{false}" var.stageManagerBannerDismissed="{false}" var.setupCompleteProvider="{''}" var.setupBannerDismissedAt="{0}" var.transcriptAgentId="{''}" var.worklistOpen="{window.__bramRestoreWorklistPaneOpen()}" var.sendNoticeDismissed="{window.__bramRestoreSendNoticeDismissed()}" var.dismissedAgentIds="{window.__bramRestoreDismissedAgents()}"
+<App layout="vertical-sticky" scrollWholePage="false" persistTheme="true" noScrollbarGutters="true" var.updateBannerDismissedVersion="{window.__bramRestoreUpdateBannerDismissed ? window.__bramRestoreUpdateBannerDismissed() : ''}" var.toplevelBannerDismissed="{false}" var.strayScaffoldBannerDismissed="{false}" var.codexTrustBannerDismissed="{false}" var.stageManagerBannerDismissed="{false}" var.setupCompleteProvider="{''}" var.setupBannerDismissedAt="{0}" var.setupNoticesDismissedAt="{0}" var.transcriptAgentId="{''}" var.worklistOpen="{window.__bramRestoreWorklistPaneOpen()}" var.sendNoticeDismissed="{window.__bramRestoreSendNoticeDismissed()}" var.dismissedAgentIds="{window.__bramRestoreDismissedAgents()}"
   onInit="startBramLatestJsonlPush(() => (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || '')">
   <PushSource
     id="mainAgentStatus"
@@ -1284,6 +1284,29 @@
 </HStack>
   </VStack>
 
+  <!-- What Setup left for the user to put right. It comes before the
+       banner below, which asks for a restart: running Setup again would only
+       ask for that a second time. The Setup banner above has its own button. -->
+  <HStack
+    when="{window.__bramSetupNotices(enhanceStatus.value, setupNoticesDismissedAt)}"
+    backgroundColor="$color-info-100"
+    padding="$space-2"
+    gap="$space-3"
+    verticalAlignment="center">
+    <Text fontSize="$fontSize-sm" width="*" overflowMode="flow" preserveLinebreaks="true">{window.__bramSetupNotices(enhanceStatus.value, setupNoticesDismissedAt)}</Text>
+    <Button
+      when="{enhanceStatus.value &amp;&amp; !enhanceStatus.value.providerNeedsSetup}"
+      label="Run Setup again"
+      size="xs"
+      onClick="window.__bramPaneAction('runEnhanceSetup', '/__enhance/run')" />
+    <Button
+      label="✕"
+      variant="ghost"
+      size="xs"
+      tooltip="Dismiss"
+      onClick="setupNoticesDismissedAt = window.__bramMarkSetupBannerDismissed(enhanceStatus.value)" />
+  </HStack>
+
   <!-- setup-banner-survives-reload (Jon, 2026-11-22): the banner reads the
        host's own record (status.lastSetup vs status.agentLaunchedAtMs), not
        the click, so a pane reload keeps it while the running session still
@@ -1292,7 +1315,7 @@
        run for this pane instance only; a reload shows it again while the
        condition holds (Jon, 2026-11-22: a remembered dismissal lied). -->
   <HStack
-    when="{window.__bramSetupPendingMessage(enhanceStatus.value, setupBannerDismissedAt)}"
+    when="{!window.__bramSetupNotices(enhanceStatus.value, setupNoticesDismissedAt) &amp;&amp; window.__bramSetupPendingMessage(enhanceStatus.value, setupBannerDismissedAt)}"
     backgroundColor="$color-info-100"
     padding="$space-2"
     gap="$space-3"

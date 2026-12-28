@@ -7931,6 +7931,15 @@ window.__bramSetupPendingMessage = function (status, dismissedAt) {
   }
   return msg;
 };
+// What the last Setup left for the user to put right, one line each, or ""
+// (status.lastSetup.notices; the host lists only what says what to do).
+// Reads only its arguments.
+window.__bramSetupNotices = function (status, dismissedAt) {
+  var last = (status && status.lastSetup) || {};
+  var notices = Array.isArray(last.notices) ? last.notices : [];
+  if (!notices.length || (dismissedAt && dismissedAt === last.atMs)) return "";
+  return ["Setup ran, but left this for you:"].concat(notices).join("\n");
+};
 // The banner's "Start a new session" button shows for a Setup run by a mode
 // choice: that first-wake session has nothing worth keeping, and a new one
 // loads the instructions without a relaunch. The general Setup banner keeps

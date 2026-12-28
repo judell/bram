@@ -37208,11 +37208,8 @@ fn apply_claude_title_lines(state: &mut ClaudeTitleState, slice: &str) {
                 }
             }
             Some("user") if state.first_user.is_none() => {
-                if let Some(content) = record.pointer("/message/content") {
-                    let text = match content {
-                        serde_json::Value::String(s) => s.clone(),
-                        _ => content.to_string(),
-                    };
+                let text = content_parts_text(record.pointer("/message/content"));
+                if !text.trim().is_empty() {
                     state.first_user = Some(text.chars().take(120).collect());
                 }
             }
@@ -42575,6 +42572,16 @@ mod claude_title_incremental_tests {
         let f = format!("{}\n", user("hello world"));
         let (_, s) = claude_incremental_title(None, &f);
         assert_eq!(s.resolved().as_deref(), Some("hello world"));
+    }
+
+    #[test]
+    fn a_first_message_with_an_image_is_titled_with_its_text() {
+        let f = concat!(
+            r#"{"type":"user","message":{"content":[{"type":"image","source":{}},{"type":"text","text":"why is this red?"}]}}"#,
+            "\n"
+        );
+        let (_, s) = claude_incremental_title(None, f);
+        assert_eq!(s.resolved().as_deref(), Some("why is this red?"));
     }
 
     // A later /title (custom-title) mid-session must win, and the warm result

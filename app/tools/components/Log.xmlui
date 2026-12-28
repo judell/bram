@@ -148,12 +148,6 @@
             <!-- The message, then Open in Queue at its stable id
                  (https://www.xmlui.org/docs/reference/components/Link), then
                  the context recorded with its draft, in small print. -->
-            <!-- The message as an inline Text run inside an outer Text, with
-                 the compact Link as the next child: one line-breaking
-                 context, so the icon hugs the end of the message's last line
-                 however it wraps (Text `inline`:
-                 https://www.xmlui.org/docs/reference/components/Text).
-                 The link shows only when there is a saved draft to open. -->
             <!-- The message as a Markdown blockquote; while it's still
                  queued it ends in ↗ to Open in Queue
                  (https://www.xmlui.org/docs/reference/components/Markdown). -->

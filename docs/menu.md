@@ -302,9 +302,8 @@ The failure classes, with the history of each, are in
 
 ## Display
 
-`app/tools/components/AgentMenuView.xmlui` renders the resolved menu on two
-surfaces: inline in the Transcript and in the Worklist agent dock
-(`surface` prop). The preview is open by default and single-scroller: the
+`app/tools/components/AgentMenuView.xmlui` renders the resolved menu once, in
+the footer, under every tab. The preview is open by default and single-scroller: the
 inline body uses a compact `DiffView` and spills longer content to a
 component-owned modal (`67bcc80`).
 

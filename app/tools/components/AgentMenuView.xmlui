@@ -1,15 +1,9 @@
 <Component name="AgentMenuView">
-  <!-- Presentational pending-menu box. Takes the parsed menu as $props.menu
-       so it can be rendered both as a standalone banner and inline in the
-       Transcript event flow (where $item shadowing would otherwise collide
-       with the per-option Items below).
-
-       Preview is open by default and single-scroller: the inline body hugs
-       its content (compact DiffView = plain rows, no virtualized 60vh List,
-       no inner scrollbar) and, past an inline line cap, spills the full
-       diff/content to a component-owned modal so nothing double-scrolls. The
-       modal lives here (not on the host page) so it works identically on the
-       Transcript and the Worklist-dock surfaces. -->
+  <!-- Presentational pending-menu box, mounted once, in the footer (Main.xmlui).
+       Preview is open by default and single-scroller: the inline body hugs its
+       content (compact DiffView = plain rows, no virtualized 60vh List, no inner
+       scrollbar) and, past an inline line cap, spills the full diff/content to a
+       component-owned modal so nothing double-scrolls. -->
   <VStack
     when="{$props.menu}"
     gap="$space-2"
@@ -202,9 +196,8 @@
       <Button label="3. No, and tell agent what to do" variant="outlined" size="sm" enabled="{!!promptId}" onClick="window.__bramSendMenuAnswer('3\r', promptId)" />
     </HStack>
 
-    <!-- Overflow modal (component-owned so it works on both surfaces). The
-         full DiffView here uses its default 60vh virtualized List; a modal is
-         allowed its own single scroller. -->
+    <!-- Overflow modal. The full DiffView here uses its default 60vh virtualized
+         List; a modal is allowed its own single scroller. -->
     <Theme maxWidth-ModalDialog="90vw">
       <ModalDialog
         when="{previewModalOpen}"

@@ -372,19 +372,12 @@
               value="{window.__bramOverlapRowCount($item, worklist.value &amp;&amp; worklist.value.items) + ($item.planned ? ' · planned' : '')}" />
           </HStack>
         </Column>
-        <!-- Natural-width badges that wrap: `wrapContent="true"`, the same
-             property the shared-with Column below already uses. The one
-             surviving colour tie is row badge <-> here, so these keep the
-             item's own colour; the short label carries identity when two
-             items collide on a hue, which they do past six items. -->
-        <!-- Static on purpose: a binding expression in Column `header`
-             silently unmounts the whole Table (observed live, 2026-09-03; no
-             console error, no render). Filed as xmlui-org/xmlui#3867 — when
-             dynamic headers land, this label follows its rows' tense
-             ("planned by" / "claimed by"), as does the file table's
-             "files expected to change" header below (expected vs changed,
-             the same tense problem). Until then the two-tense label plus the
-             per-row `· planned` marker carry the distinction. -->
+        <!-- Static on purpose: a binding expression in Column `header` silently
+             unmounts the whole Table (observed live, 2026-09-03; no console
+             error, no render). Filed as xmlui-org/xmlui#3867; once dynamic
+             headers work, this label and the file table's "files expected to
+             change" could follow their rows' tense. The per-row `· planned`
+             marker carries the distinction. -->
         <Column header="which items" width="3*">
           <HStack
             width="100%"
@@ -498,13 +491,10 @@
       data="{window.__bramWorklistOrdered(worklist.value, worklistPendingOrder)}"
       dragHandle="true"
       onReorder="(newOrder) => worklistPendingOrder = window.__bramWorklistReorder(newOrder, worklist.value)">
-      <!-- Row separation (review 2026-08-20): breathing room between
-           items, which matters most when rows are expanded. Tightened
-           2026-08-24 from $space-4 to $space-2 — with the stage glyph column
-           gone (6d5d05b) each collapsed row is a single line of text, and
-           four units of padding under a one-line row read as a gap rather
-           than as separation. Expanded rows still get their air from the
-           inner gap. -->
+      <!-- Row separation (review 2026-08-20): breathing room between items,
+           which matters most when rows are expanded. $space-2, because a
+           collapsed row is a single line of text. Expanded rows still get their
+           air from the inner gap. -->
       <VStack
         gap="$space-1"
         paddingBottom="$space-2"
@@ -559,66 +549,18 @@
               name="circle-pause"
               size="sm" />
           </Tooltip>
-          <!-- Badge's text prop is `value` (not `label` — the
-               ExpandableItem doc's summary example is wrong, filed
-               upstream as xmlui-org/xmlui#3814). Contrast matched to
-               Search's facet chips via theme vars:
-               https://www.xmlui.org/docs/howto/theme-badge-colors-and-sizes -->
-          <!-- The stage glyph column is GONE (2026-08-24). It sat in a
-               fixed-width slot precisely so state could be read vertically
-               without reading any row - but the strip beside it already names
-               the same state in words, three characters to the right, so the
-               glyph said nothing the word did not and cost a legend to learn.
-               Same argument that retired the per-item colours: an accelerator
-               that stopped paying for itself.
-               The four designed states collapsed to three in practice (Jon:
-               "with the agent, proposed, and will commit are the only three
-               states you are likely to see"), and encoding that few as shapes
-               is a legend for a distinction nobody needed help with.
-               What was genuinely lost: the glyphs formed a straight left edge,
-               and the strip text cannot, since it trails a variable-length id.
-               That was judged not load-bearing because the states differ by
-               length and colour, not subtly - a lone "Will commit +70 -2 ..."
-               row is unmissable among "Proposed" rows. If state-scanning ever
-               does get hard at higher density, the fix is an aligned column for
-               the TEXT, not new glyphs - and note the 18rem fixed-width badge
-               slot tried earlier wrapped to two lines and was worse than the
-               raggedness it fixed.
-               `__bramWorklist2Stage` went with it - the icon was its only
-               caller, so `.icon`, `.label` and `.yours` all lost their
-               consumers at once. The four-state logic it carried is not lost:
-               the committable-before-needsStart precedence it established
-               lives on in `__bramSelectionAllNeedStart`. -->
+          <!-- No state glyphs in this row: the strip beside the id already names
+               the state in words, and a glyph would only add a legend to learn. -->
 
-            <!-- The id, not a derived short label. Rung 3 shortened these to
-                 `#278 · SEMANTIC` and it did fix the measured problem - badge
-                 width spread fell 22 -> 12 chars, which is what made the
-                 strip's left edge ragged at ten items. But it invented a
-                 SECOND NAME for something that already had one, and the alias
-                 leaked into prose: "commit #278 · OVERLAP" is not an
-                 instruction anyone can act on without translating it back.
-                 Jon: "The short names are making it hard for me to follow your
-                 instructions and that is an indictment of the method."
-
-                 Truncation preserves identity; a derived label creates an
-                 alias. So the raggedness is fixed with WIDTH - a fixed slot
-                 the badge clips inside - and the name stays the id. -->
-          <!-- Plain primary text, no background. This was the last Badge in
-               the Worklist; the grey chip was the residue of the colour
-               encoding after the colour itself was removed, and a chip with no
-               colour is just a background asking to be read as one.
-               Natural width, so it never wraps (Jon: "make the main badges not
-               wrap"); the earlier fixed-width slot is what forced two-line
-               ids. -->
+            <!-- The real id, never a derived short label: an alias leaked into
+                 prose ("commit #278 · OVERLAP"), which nobody can act on (Jon:
+                 "The short names are making it hard for me to follow your
+                 instructions"). -->
           <!-- worklist2-id-column (2026-09-03, Jon: "align the messages in a
                second column"): a fixed-width slot so every strip starts at the
-               same x. This is the aligned-column fix the comments above (L426,
-               L449) always pointed to. It first truncated the id to one line
-               (maxLines=1 + ellipsis) to avoid two-line ids; reversed by
-               worklist-ids-wrap-not-truncate (Jon, 2026-12-05: "These names
-               should not truncate."): the id wraps inside the 17rem slot
-               (overflowMode=flow), strips stay aligned, long ids take two
-               lines, and the tooltip still carries the full id.
+               same x. The id wraps inside the 17rem slot (overflowMode=flow;
+               worklist-ids-wrap-not-truncate, Jon, 2026-12-05: "These names
+               should not truncate."), and the tooltip carries the full id.
                https://www.xmlui.org/docs/reference/components/Link -->
           <!-- The id reads as a link (Jon: "render the labels to look like
                links"), so the row invites the click that expands it. No
@@ -669,25 +611,9 @@
               overflowMode="flow"
               value="{window.__bramWorklist2Strip($item, inflightClaim.value, worklist.value &amp;&amp; worklist.value.items, window.__bramOwnershipRunsByPath(worklist.value), agentStatus.value, nowTick)}" />
           </Tooltip>
-          <!-- issue-278: the row backlink is GONE, on live evidence.
-               It was redundant and, worse, it put a SECOND meaning of "shared"
-               on a line that already had one. Live board, 2026-08-24:
-
-                 Will commit +323 -2 in 2 of 2 planned - 1 shared - last: ...
-                                                        ^ shared CHANGED files
-                                        ... shares 2 files with 2 items
-                                                   ^ shared CLAIMED files
-
-               Two numbers, two meanings, one line. Jon: "I don't think the
-               colorized message is helping us here ... they just make the whole
-               message row too long ... a more compact and less misleading
-               solution."
-
-               The expanded row's SHARED WITH column already does this job and
-               does it better: colour-matched claimant badges, per file, where
-               the file is the subject. Overlap is a property of files, so the
-               file table is where it belongs; the scan line keeps one sentence
-               with one meaning. Board-level total stays in the header. -->
+          <!-- Overlap belongs in the file table below, not in this line:
+               "shared" would mean both shared changed files and shared claimed
+               files here (issue-278). -->
           </HStack>
           <!-- landed-row-clear-button: a row whose work landed outside the
                Worklist carries its own Clear, beside the text that says "if it
@@ -709,10 +635,6 @@
           when="{(expandedKeys || []).includes($item.id)}"
           gap="$space-2"
           paddingLeft="$space-6">
-          <!-- No section header: the table renders directly on row expand
-               (review 2026-08-20: "On expand the table tells the story with
-               one less click"). Plan-vs-activity survives in the CONTENT:
-               plain name list for plans, activity table for begun rows. -->
           <VStack
             when="{($item.changedFiles || window.__bramWorklistItemFiles($item)).length > 0}"
             gap="$space-1"
@@ -737,18 +659,9 @@
                  work happens (it is the plan) and stays true after (it is what
                  changed), so one label covers the whole lifecycle and the
                  empty cells read as not-yet rather than missing. -->
-            <!-- worklist-diff-shared-file-provenance: an Items loop, not a
-                 Table, because each file row opens its own diff beneath it and
-                 Table has no row-expansion affordance (filed upstream as
-                 xmlui-org/xmlui#3857). Nothing Table gave us here is in use —
-                 no sorting, selection, pagination or inference — only header
-                 labels and proportional widths, and star sizing is the same
-                 vocabulary in HStack:
-                 https://www.xmlui.org/docs/howto/set-width-for-input-fields-in-a-horizontal-layout
-
-                 The diff belongs on the file row for the same reason the
-                 shared-with column does: it is a property of the file. Attaching
-                 it here is what stops a shared file's neighbouring hunks from
+            <!-- The diff belongs on the file row for the same reason the shared-
+                 with column does: it is a property of the file. Attaching it
+                 here is what stops a shared file's neighbouring hunks from
                  reading as this item's work — they are never concatenated into
                  one body — and turns a 2,000-line untracked file into a row you
                  may decline to open rather than a wall. -->
@@ -1015,17 +928,9 @@
             paddingLeft="$space-6">
             <Markdown content="{$item.after}" interpolateBindings="false" allowHtml="false" />
           </VStack>
-          <!-- worklist-diff-shared-file-provenance: the item-level Diff
-               section is gone. Each file's diff now opens on its own row in the
-               table above, where the shared-with column that says whose work it
-               is sits beside it. Concatenating every declared file into one body
-               is what made a neighbour's hunks read as this item's, and what
-               rendered a single large untracked file as a wall. The begun-gate
-               that used to live on this section moved onto the rows. -->
-          <!-- worklist2-commit-action: the close declaration as stated fact
-               with tickbox override on begun rows (default ticked; untick
-               to keep an issue open) — the old tab's inline pattern, at
-               its final home. Plan rows keep the plain declaration. -->
+          <!-- Each file's diff opens on its own row in the table above. Never
+               concatenate them into one item-level body: a neighbour's hunks in
+               a shared file then read as this item's. -->
           <!-- worklist2-dim-sent-feedback (as clarified): a Feedback
                SECTION under Diff - multiple entries, reverse
                chronological, rendered exactly as worklist-history does.
@@ -1055,12 +960,6 @@
               </VStack>
             </Items>
           </VStack>
-          <!-- issue-328 single surface: the expansion's whole closes block
-               is GONE — checkbox first (gate-only toggle, 5e0618d), then
-               label and comment box too ("i thought we got rid of the
-               double closer"). The gate line carries consent AND the
-               optional closing comment; the strip's "· closes #N" remains
-               as information, not a control. -->
         </VStack>
       </VStack>
     </DndItems>
@@ -1124,19 +1023,7 @@
          header's Review overlaps disclosure — which remains the one home
          of the whole-board view. -->
 
-    <!-- The commit-granularity share-mode radio moved to the footer
-         (WorklistGateBar.xmlui), above the gate buttons, so it can never
-         sit below the fold. -->
     </VStack>
-    <!-- prototype-gate-on-transcript round 4 (docs/transcript-gate-unification.md):
-         the You/Agent last-exchange dock is GONE. The drive's finding: an
-         excerpt on the Worklist never carried enough evidence, and the
-         evidence surface already exists — the Transcript. The loop closes
-         from the other side now: a gate button press auto-switches to the
-         Transcript (__bramGateAct in helpers.js), so acting hands you the
-         full conversation instead of a peek. This reverses the earlier
-         dock-and-dim design (2026-08 era) by the same author's live verdict;
-         the dock's markup is in git history if the pendulum swings back. -->
     </PinnedHeader>
   </VStack>
 </Component>

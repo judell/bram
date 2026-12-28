@@ -135,23 +135,11 @@
         </VStack>
       </property>
     </FindableList>
-    <!-- history-file-links-local-at-commit: the file opens INLINE, not in a
-         second ModalDialog. HistoryDetail is itself rendered in the browse-tab
-         detail modal, so the shared LocalLinkPreview stacked a modal on a
-         modal. One modal deep is the house style; two is not. Rendering goes
-         through __bramFormatLocalLinkPreview, the same helper LocalLinkPreview
-         uses, so markdown-vs-code and fencing stay identical across both
-         surfaces.
-
-         The fetch lives here, at component scope, while the panel renders up
-         in the Files row — the response is threaded INTO the row data by
-         __bramHistoryBlockRows rather than read from this DataSource inside
-         the template. Naming `atCommitFile` from within the row template
-         silently aborted analysis of that whole subtree, including the Link's
-         onClick, so clicking a file did nothing. State is keyed by path on the
-         component, not per row: the list is virtualized with a find spine, and
-         row-scoped state would be positional — the trap keyed expansion exists
-         to avoid. -->
+    <!-- The file opens inline, not through the shared LocalLinkPreview: this is
+         already inside the detail modal, and one modal deep is the house style.
+         Don't name `atCommitFile` inside the row template, which silently aborts
+         analysis of that whole subtree, Link onClick included;
+         __bramHistoryBlockRows threads the response into the row data. -->
     <DataSource
       id="atCommitFile"
       when="{!!atCommitPath}"

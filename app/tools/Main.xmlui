@@ -17,18 +17,11 @@
     id="transcriptUnseen"
     initial="{window.__bramUnseenValue ? window.__bramUnseenValue() : 0}"
     subscribe="{window.bramSubscribeTranscriptUnseen ? window.bramSubscribeTranscriptUnseen() : null}" />
-  <!-- alerts-pulse-and-startup-check: the Alerts nav link's pulse needs the
-       Needs-you lanes on every tab; the source now lives in AlertsPulse.xmlui
-       beside the dot that reads it (pane-sources-move-to-their-readers). -->
-  <!-- PTY-throughput subscription now lives inside ActivitySparkline so its
-       per-chunk churn is isolated from the footer composer. -->
 
   <PushSource
     id="enhanceStatusEvt"
     initial="{0}"
     subscribe="{window.bramSubscribeEnhanceStatusTick()}" />
-  <!-- rightPaneSizeEvt lives in RightPaneSizeText.xmlui with its only reader
-       (pane-sources-move-to-their-readers). -->
   <!-- top-banner-wraps: how far the header has stacked (0 one row, 1 two
        groups, 2 the left group stacked too). Measured in helpers.js. -->
   <PushSource
@@ -109,21 +102,6 @@
   <!-- issue-221-skill-launcher: project skills from .claude/skills/*/SKILL.md.
        Refetched on open and when enhance-status-changed fires. -->
   <DataSource id="skillsList" url="/__context/skills" />
-  <!-- App-scope read of the inflight worklist claim, so the header can show
-       "Approving/Iterating/Dropping <item>" even when you've left the Worklist tab.
-       issue-265: the url carries NO cache-busting tick. DataSource shares one
-       cache entry across every instance with the same url/queryParams/body
-       (https://www.xmlui.org/docs/reference/components/DataSource — "mounting
-       two DataSource instances with the same url ... calls the handler once and
-       shares the result across consumers"), so this and Workspace's
-       inflightClaim are one source of truth. A per-component tick in the url
-       silently split them into two cache entries that drifted apart, which was
-       the whole of #265. Refresh via refetch(), which invalidates the shared
-       entry for all consumers. -->
-  <!-- The inflight-claim source and both its refetch drivers now live in
-       FooterContextLine.xmlui with their only reader
-       (pane-sources-move-to-their-readers); same url, so the cache sharing
-       described above still holds. -->
   <DataSource id="appInfo" url="/__app-info" />
   <!-- clickable-update-from-banner: self-update progress for the banner.
        Pushed, never polled: the host emits self-update-changed on every
@@ -163,9 +141,6 @@
   <ChangeListener
     listenTo="{footerSessionsChangedEvt.value &amp;&amp; footerSessionsChangedEvt.value.tick}"
     onDidChange="() => { footerSessions.refetch(); footerAgents.refetch(); }" />
-  <!-- footer-indexing-status: the search-indexer source lives in
-       FooterIndexLabel.xmlui with the indicator that reads it
-       (pane-sources-move-to-their-readers). -->
   <!-- Subagent roster for the footer chips strip, and main-model metadata
        for the footer session line. subagent-state-spine: the host holds
        the roster and emits subagent-state-changed only when a row's
@@ -216,14 +191,6 @@
   <ChangeListener
     listenTo="{sendLedgerEvt.value &amp;&amp; sendLedgerEvt.value.tick}"
     onDidChange="() => sendLedgerDs.refetch()" />
-  <!-- issue-234 terminal-attention banner: host-detected unattended boot
-       prompt (no open turn + PTY byte-silence + prompt-shaped tail),
-       joined client-side with terminal-pane visibility — only the parent
-       shell knows that half. Sibling to the suspicious-silence PushSource
-       in FooterAgentStatus.xmlui; its source now lives in
-       TerminalAttentionBanner.xmlui with the banner
-       (pane-sources-move-to-their-readers). The compaction banner's source
-       likewise lives in CompactionBanner.xmlui. -->
   <!-- toast-issue-closed-on-push: toast when the user's Push auto-closes a
        queued issue. Host emits issues-closed-on-push after the close flush. -->
   <PushSource
@@ -705,8 +672,6 @@
     <property name="footerTemplate">
       <Fragment/>
     </property>
-    <!-- worklist2 cutover complete: the legacy Workspace tab and its
-         Show legacy Worklist setting were retired in the 0.5.3 run. -->
     <!-- Transcript first: it is home (Jon, 2026-11-22). -->
     <NavLink label="Transcript" to="/transcript" tooltip="The current agent session, turn by turn" />
     <NavLink label="Worklist" to="/worklist2" tooltip="Proposed and in-progress changes: start, commit or drop them" />
@@ -1365,9 +1330,6 @@
       onClick="setupBannerDismissedAt = window.__bramMarkSetupBannerDismissed(enhanceStatus.value)" />
   </HStack>
 
-  <!-- The tool-descriptions launch banner was retired here
-       (retire-tool-desc-launch-banner): its copy predated keyless native
-       descriptions, and the footer tip carries the enhancement pitch. -->
 
   <!-- Explicit warn-scale highlight colors for the Markdown find <mark>
        (active match a shade darker), set app-side so the color is guaranteed
@@ -1518,9 +1480,6 @@
                (pane-sources-move-to-their-readers). -->
           <FooterContextLine width="*" agentStatus="{mainAgentStatus.value}" />
         </HStack>
-        <!-- switch-to-transcript-on-action: the indexing status moved to the
-             bottom session-info row (flush right), clearing this row's right
-             edge — it was clipping against the status zone. -->
       </HStack>
       <!-- Canonical pending-menu surface: menus render HERE — below the
            status verb, above the message box — the same place on every tab,

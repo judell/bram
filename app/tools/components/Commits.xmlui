@@ -34,14 +34,10 @@
       <CommitDetail sha="{linkedSha}" url="" height="70vh" />
     </ModalDialog>
   </Theme>
-  <!-- The filter is local-fields only: sha, author, and the FULL commit
-       message (subject + body). The former FTS union (commits-issues-
-       filter-use-fts) was retired at the browse-tabs-adopt-searchresults
-       iterate: since search-index-commit-diffs, commit FTS docs include
-       patch text, so common terms matched nearly every commit ("search":
-       260 of ~250 indexed) and the browse filter read as inert. Diff-text
-       matching is the Search tab's job — one click away, with the query
-       carried both directions. -->
+  <!-- The filter is local-fields only: sha, author, and the FULL commit message
+       (subject + body). Not full-text search: commit FTS docs include patch
+       text, so common terms match nearly every commit. Diff-text matching is the
+       Search tab's job — one click away, with the query carried both directions. -->
 
   <DataSource id="gitStatus" url="/__git/status" />
   <!-- The needle/filter/rows chain lives in ROOT var. attributes (above),
@@ -285,9 +281,8 @@
     <VStack gap="$space-1" when="{commits.value &amp;&amp; commits.value.length > 0}">
       <!-- browse-tabs-adopt-searchresults: rows render through the shared
            ResultList shell; the commit row anatomy (pushed check, sha, date,
-           author, +/- stats, pending-close annotation) stays Commits-owned
-           in the slot. Inline CommitDetail expansion and selectedSha retire
-           in favor of the shell's modal. -->
+           author, +/- stats, pending-close annotation) stays Commits-owned in
+           the slot. -->
       <!-- pinKey: a search change replaces the rows wholesale; pin the page
            to top so virtua's re-anchor can't drag it down the new list. -->
       <Text fontSize="$fontSize-xs" color="$textColor-secondary"

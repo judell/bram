@@ -250,25 +250,13 @@
     </Text>
 
     <VStack gap="0" width="100%" when="{pageIssues.length > 0}">
-      <!-- The column-header row is in the pinned header above
-           (pinned-header-standard-everywhere). -->
       <!-- browse-tabs-adopt-searchresults: rows render through the shared
            ResultList shell (hover Cards, whole-row click → detail modal,
            virtualized). Row anatomy (state / title+meta / age) and the
-           comment/close controls stay Issues-owned via the two slots; the
-           inline expansion and its expandedNumber state retire. -->
-      <!-- result-list-tabs-virtualize: pinKey pins the page to top whenever
-           the rows are replaced wholesale (state filter, sort, search).
-           Without it, once the list virtualizes against the App scroller,
-           virtua re-anchors on a previously visible row and drags the page
-           down the new list — open→closed landed at row 362 of 388
-           (2026-10-06 03:46Z). That drag was List's useShift reading any
-           first-row change as a prepend (xmlui-org/xmlui#3936), fixed in the
-           vendored List: switches from the top now land on row 0 on their
-           own (retest, #3936). The pin stays as intent — a filter, sort or
-           search change starts at the top — and fires immediately.
-           issues-single-fetch-no-load-jump: the load phase is in the key too,
-           so the pin also fires once when the data first arrives. -->
+           comment/close controls stay Issues-owned via the two slots. -->
+      <!-- result-list-tabs-virtualize: pinKey sends the page to the top on a
+           filter, sort or search change (see ResultList.xmlui). The load phase
+           is in the key too, so it also fires once when the data first arrives. -->
 
       <ResultList
         id="issueResults"

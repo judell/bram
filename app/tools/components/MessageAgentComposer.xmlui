@@ -212,23 +212,7 @@
             voiceRecording = toggleVoiceForCurrentTarget(voiceRecording);
           </event>
         </Button>
-        <!-- composer-addressee-line: the Chat button retired; the addressee
-             in the placeholder replaces it (its "Send as chat instead" line
-             went in composer-drop-chat-toggle-line).
-             switch-to-transcript-on-action: the Feedback button retired one
-             round after it arrived — with a selection, Enter and every gate
-             button already send the message as feedback, so a third
-             affordance was redundant (Jon: "clicking any button already
-             sends Feedback"). The placeholder carries the teaching; Chat
-             stays as the per-message escape to general discussion. Enter's
-             selection routing (__bramComposerEnterSubmit) is unchanged.
-             The skip-worklist button also remains retired (the typed
-             skip-worklist: prefix and the "just do it" phrase are the
-             direct-edit grants until that design settles). Idle-Chat is
-             retired too: with no Worklist selection the button is hidden
-             entirely, so there is deliberately no pointer-device send
-             affordance — Enter is the whole story (counterpoint recorded
-             in the item draft). -->
+        <!-- Enter is the only way to send: there is deliberately no Send button. -->
         <Button
           label="Esc"
           variant="ghost"
@@ -270,21 +254,6 @@
           </event>
         </TextArea>
       </Theme>
-      <!-- composer-addressee-hugs-box (Jon): ▲ and ▼ as one tight stack,
-           centered on the box like the mic/Esc stack on the left. They used
-           to ride opposite ends of a 6rem column (SpaceFiller, explicit
-           height); that column was taller than the box, and centering the box
-           against it opened the gap under the addressee line.
-
-           The glyph size does NOT come from the `size` prop. Button's
-           `size` selects padding only — the docs define
-           paddingVertical-Button-{xs,sm,md,lg} but a single
-           fontSize-Button ($fontSize-sm) shared by every size, so
-           xs → sm → md moved the box and left the arrow identical.
-           Making the arrows bigger means fontSize-Button; making them
-           hug the ends means zero padding. Both go through this Theme
-           wrapper, which is why size stays xs.
-           https://docs.xmlui.org/components/Button -->
       <!-- transcript-you-message-nav (Peggy; Jon 2026-11-05: "lose the
            buttons next to the message box, put the new ones there"): the
            find bar's buttons (FindBar.xmlui: outlined, xs, same glyphs),

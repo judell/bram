@@ -13,32 +13,16 @@
        This tab renders it; the reconciliation lives host-side. -->
   <DataSource id="inbox" url="/__needs-you" />
 
-  <!-- inbox-dismiss-forge-items: the dismiss POST + refetch is driven
-       directly from the button click by window.__bramDismissForgeItem (a
-       real-JS fetch). Not because the XMLUI event path is broken — it
-       isn't, it clears the row — but because on the 2026-09-05 testbed
-       drive it did so ~30 s after the click (root cause unestablished; an
-       exact 30 s reads like a timer, NOT the general PushSource latency the
-       rest of the pane disproves daily). A user action should drive its own
-       feedback synchronously regardless: never round-trip through the host
-       event bus to learn what you just did. The needs-you-changed listener
-       below still catches background "new activity". -->
+  <!-- inbox-dismiss-forge-items: Dismiss posts and refetches from its own click
+       (window.__bramDismissForgeItem, a plain fetch), never waiting on the host
+       event it causes. -->
 
 
-  <!-- issue-338 live-refresh: refetch on the same host events the engine's
-       ground-truth lanes derive from — no poll (push-over-polling).
-       Canonical __bramRefetchOnLiveEvent at top-level attribute position
-       (the earlier `() => inbox.refetch()` arrow was the silent-abort trap,
-       docs/developing-bram.md). These DO fire — the 2026-09-05 testbed
-       drive traced event → __bramRefetchOnLiveEvent → GET — but ~30 s after
-       the triggering event (root cause not isolated). Acceptable for
-       background updates (an item appearing a beat late is invisible); NOT
-       acceptable as the response to a Dismiss click, which is why that path
-       is click-driven above. Remeasured 2026-09-30 23:11:37Z with the
-       push-fanout / live-refetch trace lines (helpers.js): event to refetch
-       in 19 ms, list served 100 ms later, so the ~30 s did not reproduce.
-       A tab that isn't showing gets no refetch (push_subscribers=0) and
-       loads fresh when it's opened again. -->
+  <!-- issue-338 live-refresh: refetch on the same host events the lanes derive
+       from, with no poll. A tab that isn't showing gets no refetch
+       (push_subscribers=0) and loads fresh when it's opened again. The handler
+       is a single __bramRefetchOnLiveEvent call: an `() => inbox.refetch()`
+       arrow here aborted silently. -->
 
   <PushSource id="inboxWorklistEvt" initial="{null}"
     subscribe="{window.bramSubscribeTauriEvent('worklist-changed')}" />
@@ -52,9 +36,8 @@
     subscribe="{window.bramSubscribeTauriEvent('issues-changed')}" />
   <ChangeListener listenTo="{inboxIssuesEvt.value &amp;&amp; inboxIssuesEvt.value.tick}"
     onDidChange="window.__bramRefetchOnLiveEvent(inboxIssuesEvt.value, inbox)" />
-  <!-- needs-you-changed also fires from the background forge refresher when
-       new activity appears; this listener catches that (latency invisible
-       for the appear case). The dismiss click does NOT wait on it. -->
+  <!-- needs-you-changed also fires from the background forge refresher when new
+       activity appears; this listener catches that. -->
   <PushSource id="inboxDismissEvt" initial="{null}"
     subscribe="{window.bramSubscribeTauriEvent('needs-you-changed')}" />
   <ChangeListener listenTo="{inboxDismissEvt.value &amp;&amp; inboxDismissEvt.value.tick}"

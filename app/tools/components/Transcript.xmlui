@@ -8,16 +8,9 @@
   var.firstCommitClicked="{false}"
   var.freestyleNoteSeen="{window.__bramProjectMark('bram.freestyleNoteSeen')}"
   var.fullscreenImage="{null}">
-  <!-- (#427: the List now sits at height="100%" inside the measured
-       Stack below, which bounds it; the history that follows still
-       explains why a bounded List is required.)
-       Bounded List as the sole scroller. The List gets height="*" inside a
-       height="100%" parent, so it fills the remaining viewport and scrolls
-       within its OWN virtua container (footer stays docked, page does not
-       grow) -- the star-fill-through-Page pattern proven by Workspace's
-       HSplitter height="*". A bounded List is required for the new native
-       scroll event to fire: in the prior unbounded Items/page-scroll layout
-       the PAGE scrolled, so the List reported nothing.
+  <!-- The List is the sole scroller. It must stay bounded (height="100%" in
+       the measured Stack below, #427): in an unbounded one the PAGE scrolls
+       and the List reports no scroll events.
 
        Follow + read-pause are driven explicitly from the List's `scroll`
        event (no DOM access, no opaque scrollAnchor heuristic): onScroll
@@ -136,20 +129,6 @@
          Renaming is safe here because only the legacy names were declared -
          had both been present XMLUI would run the canonical one and warn.
 
-         This is step 1 of the lifecycle-violation fix, done alone so it can be
-         falsified alone. The violation is "async unmount handler is not
-         awaited"; the contract is that `onUnmount` is synchronous only. The
-         remaining suspect is the two-statement body below, which is also
-         against this repo's own rule that attribute handlers stay a single
-         call. If the violation survives this rename, the fix is collapsing
-         those two statements into one `window.*` helper - which lives in
-         helpers.js and therefore costs a rebuild.
-
-         NOT `onBeforeDispose`, which the item originally proposed: that hook
-         is exposed only by container components (App, Page, Form, NestedApp,
-         Container). This is a VStack, so moving the body there would silently
-         do nothing.
-
          new-below-chip-dead-before-transcript-mount: one call now. The two
          closures stay here because they assign this component's xs vars
          (atBottom) and reach transcriptList; __bramTranscriptOnMount
@@ -180,31 +159,16 @@
     var.appliedNeedle="{''}"
     var.findCursor="{0}"
     var.findPlan="{null}">
-    <!-- transcript-stream-switch-mount-keyed: a chip switch REMOUNTS this
-         component (transcript-mount-pin/-restore fire per switch), so
-         98b9f84's ChangeListener on $props.agentId never fired — zero
-         cause=stream-switch traces in the field. The stream-switch landing
-         now lives in the MOUNT decision: __bramTranscriptUnmount stashes
-         which stream saved the return state, and mountFollow
-         (__bramMountFollow) forces the follow branch when the mounting
-         stream differs — the pin machinery below already owns
-         retry-until-landed. Same-stream returns keep today's read-position
-         restore. -->
-    <!-- transcript-find-in-page-v2: inline find row, no UDC — the FindBar
-         factoring is parked (stash@{0}) on the xmlui #3584 emitEvent-in-UDC
-         silent-failure family. The pane's scroller is the App's
-         mainContentArea, so the heading + find row pin via StickySection —
-         CSS position:sticky against that scrollport. In vertical-sticky the
-         AppHeader is ALSO sticky at top:0 inside the same scroller, so
-         without an offset the pinned row is hidden exactly behind it (the
-         2026-07-29 'still not sticky' failure, reproduced + fixed in a
-         standalone replica); top=$height-AppHeader pins it flush below
-         instead — the same theme var the framework itself uses to align
-         NavPanel with the header (NavPanel.module.scss), present from
-         first paint (unlike the engine's measured --header-height, whose
-         size observer races at load). Needs an explicit backgroundColor
-         or scrolled content shows through (per the sticky-header
-         how-to). -->
+    <!-- transcript-stream-switch-mount-keyed: a chip switch from another route
+         REMOUNTS this component, so that landing lives in the MOUNT decision:
+         __bramTranscriptUnmount stashes which stream saved the return state, and
+         mountFollow (__bramMountFollow) forces the follow branch when the
+         mounting stream differs; the pin machinery below owns retry-until-
+         landed. A switch made while on /transcript only changes the prop, and
+         the ChangeListener on $props.agentId below lands it. Same-stream returns
+         restore the read position. -->
+    <!-- The pinned row needs an explicit backgroundColor or scrolled content
+         shows through (per the sticky-header how-to). -->
     <StickySection stickTo="top" backgroundColor="$backgroundColor"
       paddingHorizontal="$space-4">
       <!-- header-wraps-instead-of-overflowing: with the terminal open the
@@ -232,14 +196,8 @@
           showCount="{findText.trim().length >= 2}"
           onNeedleChange="(v) => findText = v"
           onStep="(d) => findCursor = window.__bramFindCursorStep(findPlan ? findPlan.total : 0, findCursor, d)" />
-        <!-- transcript-worklist-expander-bar: the Show/Hide worklist button
-             that lived here is now the bar at the bottom of the transcript,
-             where the pane it opens appears (#427's split, below). -->
       </HStack>
     </StickySection>
-    <!-- transcript-session-line-removed (Jon, 2026-11-07): the session line
-         under the header ("CLAUDE peggy asks · id … · size") duplicated the
-         footer's status line, so it and its /__sessions/list source are gone. -->
     <!-- Subagent-view banner: which agent's stream is showing and whether
          it is still running. The footer's Main chip swaps back. -->
     <Text
@@ -407,11 +365,9 @@
          worklist-bar-on-every-page.) -->
     <PushSource id="splitHeight" initial="{0}"
       subscribe="{window.bramSubscribeTranscriptSplitHeight()}" />
-    <!-- worklist-bar-on-every-page: the Worklist bar and pane moved to the
-         App Footer, under every tab, so this tab no longer splits. The
-         List keeps its measured, bounded height (the Footer's height, pane
-         included, is one of the measured terms), and it no longer remounts
-         when the pane opens or closes: only its height changes. -->
+    <!-- The List's measured, bounded height counts the Footer's, Worklist pane
+         included, so opening the pane only changes the height; the List never
+         remounts. -->
     <Stack automationId="transcript-split" height="{window.__bramTranscriptSplitHeightCss(splitHeight.value)}" gap="0">
     <List
       id="transcriptList"
@@ -785,8 +741,7 @@
       onDidChange="window.__bramBottomJumpRetry(transcriptList, 'worklist-resize', $props.agentId, null)" />
     <!-- Explicit follow-bottom (replaces scrollAnchor="bottom" and its
          content-wrapper re-stick ResizeObserver, xmlui #3599). onScroll keeps
-         atBottom in sync (fires only on user scrolls; programmatic scrolls are
-         guarded), and we re-pin to the end on new content only while the user
+         atBottom in sync (see the contract at the top), and we re-pin to the end on new content only while the user
          is parked there — so following never fights reading, and there's no
          RO-driven re-stick to loop or yank the viewport. -->
     <!-- transcript-find-in-page-v2 wiring. Match recompute + cursor reset +
@@ -867,9 +822,8 @@
          every mount. mountReturnState snapshots the window-side stash the
          previous mount wrote at cleanup (atBottom + visible range), BEFORE
          this mount's own range events overwrite it. Following: pin until
-         confirmed - the List's scroll event is user-driven only, so landing
-         is confirmed via the visible range reaching the last index
-         (https://docs.xmlui.org/components/List#scroll), bounded at 8
+         confirmed - landing is confirmed via the visible range reaching the
+         last index (https://docs.xmlui.org/components/List#scroll), bounded at 8
          ticks. Reading: one scrollToIndex back to the stored first visible
          row (https://docs.xmlui.org/components/List#scrolltoindex), and
          follow stays off so arrivals never yank the reader. Armed in the

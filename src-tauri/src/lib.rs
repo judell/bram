@@ -18045,15 +18045,54 @@ fn fetch_app_info() -> AppInfo {
     }
 }
 
+// An answer from GitHub is kept for the life of the process. A failed check
+// (offline, rate limited) is asked again after this long.
+const APP_INFO_RETRY_MS: i64 = 10 * 60 * 1000;
+
+fn app_info_still_good(info: &AppInfo, now_ms: i64, retry_at_ms: i64) -> bool {
+    info.latest.is_some() || now_ms < retry_at_ms
+}
+
 fn get_app_info() -> AppInfo {
+    use std::sync::atomic::{AtomicI64, Ordering};
+    static RETRY_AT_MS: AtomicI64 = AtomicI64::new(0);
     let cache = APP_INFO_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().unwrap();
+    let now = unix_now_ms();
     if let Some(cached) = guard.as_ref() {
-        return cached.clone();
+        if app_info_still_good(cached, now, RETRY_AT_MS.load(Ordering::Relaxed)) {
+            return cached.clone();
+        }
+        // Everyone else keeps getting the old answer while this one asks:
+        // the fetch can take 5 s, and /__app-info is also the port probe.
+        RETRY_AT_MS.store(now + APP_INFO_RETRY_MS, Ordering::Relaxed);
+        drop(guard);
+        let info = fetch_app_info();
+        *cache.lock().unwrap() = Some(info.clone());
+        return info;
     }
     let info = fetch_app_info();
+    RETRY_AT_MS.store(unix_now_ms() + APP_INFO_RETRY_MS, Ordering::Relaxed);
     *guard = Some(info.clone());
     info
+}
+
+#[cfg(test)]
+mod app_info_retry_tests {
+    use super::{app_info_still_good, AppInfo};
+
+    #[test]
+    fn only_a_failed_check_is_asked_again() {
+        let info = |latest: Option<&str>| AppInfo {
+            current: "0.9.4".into(),
+            latest: latest.map(str::to_string),
+            has_update: false,
+            release_url: None,
+        };
+        assert!(app_info_still_good(&info(Some("0.9.5")), 100, 50));
+        assert!(app_info_still_good(&info(None), 40, 50));
+        assert!(!app_info_still_good(&info(None), 50, 50));
+    }
 }
 
 // ---- self-update (clickable-update-from-banner) ----

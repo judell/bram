@@ -28873,7 +28873,7 @@ fn switch_agent(
 // launch fresh again, keeping the title for its first confirmed session. Never
 // silently turn that request into `resume <previous>` or `resume --last`.
 // provider-session-counterparts: record that two sessions of different
-// providers go together (worklist_state::record_session_pair). Called once a
+// providers go together (worklist_state::join_group). Called once a
 // switch's launch is confirmed, or when an explicit cross-provider resume is.
 fn record_pair_for<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -28888,8 +28888,7 @@ fn record_pair_for<R: tauri::Runtime>(
     let Some(conn) = worklist_state_open(app) else {
         return;
     };
-    let result =
-        worklist_state::record_session_pair(&conn, al, &a.1, bl, &b.1, unix_now_ms(), source);
+    let result = worklist_state::join_group(&conn, (al, &a.1), (bl, &b.1), unix_now_ms(), source);
     // session-groups: whoever joined takes the group's name.
     if matches!(result, Ok(true)) {
         if let Ok(Some(group)) = worklist_state::session_group(&conn, al, &a.1) {
@@ -43361,11 +43360,6 @@ fn worklist_state_db_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathB
 static WORKLIST_STATE_DB_OPENED_ONCE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-// session-groups: the pairs-to-groups migration runs on the first open per
-// process (it is itself once-only per db).
-static SESSION_GROUPS_MIGRATED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 // state-mirror-divergence-tripwire: count of distinct (deduped)
 // `[state-mirror] op=divergence` lines emitted this process. Read by the
 // Status tab's "State Mirror" section ("Divergences (this process)") so
@@ -43395,44 +43389,6 @@ fn worklist_state_open<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<rusqlite
                         if existed { "existing" } else { "created" }
                     ),
                 );
-            }
-            // session-groups: convert the pairs still holding, once per db.
-            if !SESSION_GROUPS_MIGRATED.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                let outcome = worklist_state::migrate_pairs_to_groups(&conn, unix_now_ms());
-                if bram_trace_enabled() {
-                    let line = match &outcome {
-                        Ok(None) => None,
-                        Ok(Some(dropped)) => Some(format!(
-                            "op=group-migrate result=ok dropped={}",
-                            if dropped.is_empty() {
-                                "none".to_string()
-                            } else {
-                                dropped.join(",")
-                            }
-                        )),
-                        Err(e) => Some(format!("op=group-migrate result=error detail={}", e)),
-                    };
-                    if let Some(line) = line {
-                        append_bram_trace_line(app, "state-mirror", &line);
-                    }
-                }
-                // Converted groups take their names too, off this thread:
-                // renaming reads each agent's session list.
-                if matches!(outcome, Ok(Some(_))) {
-                    let app = app.clone();
-                    std::thread::spawn(move || {
-                        let Some(conn) = worklist_state_open(&app) else {
-                            return;
-                        };
-                        let Ok(snap) = worklist_state::group_snapshot(&conn) else {
-                            return;
-                        };
-                        for group in snap.groups() {
-                            harmonize_group_names(&app, &group, "migrate-pairs");
-                        }
-                        emit_replayable_signal(&app, "sessions-list-changed");
-                    });
-                }
             }
             Some(conn)
         }

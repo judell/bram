@@ -249,13 +249,12 @@ pub fn record_item_session(
 //   {"op":"join","group":<g>,"provider":<p>,"id":<id>}  moves (p, id) out of
 //       any other group into g, replacing g's current member for p
 //   {"op":"leave","provider":<p>,"id":<id>}
-//   {"op":"migrated"}  the old pair rows were converted (once)
+//   {"op":"migrated"}  written by the old pairs-to-groups conversion; ignored
 // A group left with fewer than two members dissolves.
 //
 // The old `kind='pair'` rows ({"claude": <id>, "codex": <id>}, an empty side
-// for an unpair) stay as history; `migrate_pairs_to_groups` converts the
-// pairs still holding when it first runs, and `session_never_paired` still
-// reads them.
+// for an unpair) stay as history; only `session_never_paired` still reads
+// them.
 
 const PAIR_PROVIDERS: [&str; 4] = ["claude", "codex", "opencode", "antigravity"];
 
@@ -519,40 +518,6 @@ pub fn session_partners(
         .collect())
 }
 
-/// Pair-shaped entry point, kept for the switch paths that think in pairs.
-/// Both ids: `join_group` with `a` as the anchor. One id empty: the other
-/// agent's member of that session's group leaves it (the old per-pair
-/// unpair). Ok(false) when nothing changed.
-pub fn record_session_pair(
-    conn: &Connection,
-    a: &str,
-    a_id: &str,
-    b: &str,
-    b_id: &str,
-    at_ms: i64,
-    source: &str,
-) -> Result<bool> {
-    if !is_pair_provider(a) || !is_pair_provider(b) || a == b {
-        return Ok(false);
-    }
-    let plain_or_empty = |s: &str| s.is_empty() || session_id_is_plain(s);
-    if !plain_or_empty(a_id) || !plain_or_empty(b_id) || (a_id.is_empty() && b_id.is_empty()) {
-        return Ok(false);
-    }
-    if !a_id.is_empty() && !b_id.is_empty() {
-        return join_group(conn, (a, a_id), (b, b_id), at_ms, source);
-    }
-    let ((kept, kept_id), gone) = if b_id.is_empty() {
-        ((a, a_id), b)
-    } else {
-        ((b, b_id), a)
-    };
-    match session_partner(conn, kept, kept_id, gone)? {
-        Some(id) => leave_group(conn, gone, &id, at_ms, source),
-        None => Ok(false),
-    }
-}
-
 // The `other` side of the latest legacy pair row naming (`side`, `sid`)
 // together with `other`: Some("") for an unpair, None when no such row.
 fn latest_pair_row_for(
@@ -578,174 +543,6 @@ fn latest_pair_row_for(
         }
     }
     Ok(None)
-}
-
-// A legacy pair that still held: the partner's own latest row names it back.
-fn legacy_pair_holds(conn: &Connection, a: &str, a_id: &str, b: &str, b_id: &str) -> Result<bool> {
-    Ok(
-        latest_pair_row_for(conn, a, a_id, b)?.as_deref() == Some(b_id)
-            && latest_pair_row_for(conn, b, b_id, a)?.as_deref() == Some(a_id),
-    )
-}
-
-/// Convert the legacy pairs still holding into groups, once (no group rows
-/// yet). Pairs that share a session merge into one group; when a merge would
-/// put two sessions of one agent in a group, the more recent pair wins and
-/// the older one is returned as dropped ("<p>=<id>+<q>=<id>").
-///
-/// group-migration-atomic (OpenCode's review of 116cded): the check and every
-/// write run in one IMMEDIATE transaction. A failure partway rolls back, so
-/// "any group row exists" means the migration finished and the next launch
-/// retries from scratch; a second Bram process on the same project blocks on
-/// the write lock, then sees the committed rows and skips (bounded by the
-/// connection's busy_timeout; on timeout it errors and retries next launch).
-pub fn migrate_pairs_to_groups(conn: &Connection, at_ms: i64) -> Result<Option<Vec<String>>> {
-    migrate_pairs_to_groups_tx(conn, at_ms, None)
-}
-
-fn migrate_pairs_to_groups_tx(
-    conn: &Connection,
-    at_ms: i64,
-    fail_after_rows: Option<usize>,
-) -> Result<Option<Vec<String>>> {
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    match migrate_pairs_to_groups_in_tx(conn, at_ms, fail_after_rows) {
-        Ok(out) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(out)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
-}
-
-// The migration body, run inside migrate_pairs_to_groups_tx's transaction.
-// `fail_after_rows` is a test hook: fail after writing that many rows.
-fn migrate_pairs_to_groups_in_tx(
-    conn: &Connection,
-    at_ms: i64,
-    fail_after_rows: Option<usize>,
-) -> Result<Option<Vec<String>>> {
-    let mut written = 0usize;
-    let wrote = |written: &mut usize| -> Result<()> {
-        *written += 1;
-        if fail_after_rows.is_some_and(|n| *written >= n) {
-            return Err(rusqlite::Error::QueryReturnedNoRows);
-        }
-        Ok(())
-    };
-    let n: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM transitions WHERE kind = 'group' AND item_id IS NULL",
-        [],
-        |r| r.get(0),
-    )?;
-    if n > 0 {
-        return Ok(None);
-    }
-    let pairs: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT detail FROM transitions WHERE kind = 'pair' AND item_id IS NULL ORDER BY id DESC",
-        )?;
-        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
-        rows.collect::<Result<_>>()?
-    };
-    if pairs.is_empty() {
-        return Ok(None);
-    }
-    // Newest first, so a more recent pair claims its agent slots first.
-    let mut edges: Vec<(SessionKey, SessionKey)> = Vec::new();
-    for detail in &pairs {
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(detail) else {
-            continue;
-        };
-        let sides: Vec<SessionKey> = PAIR_PROVIDERS
-            .iter()
-            .filter_map(|p| {
-                v.get(*p)
-                    .and_then(|x| x.as_str())
-                    .filter(|s| !s.is_empty())
-                    .map(|s| (p.to_string(), s.to_string()))
-            })
-            .collect();
-        let [a, b] = sides.as_slice() else {
-            continue;
-        };
-        if edges
-            .iter()
-            .any(|(x, y)| (x == a && y == b) || (x == b && y == a))
-        {
-            continue;
-        }
-        if legacy_pair_holds(conn, &a.0, &a.1, &b.0, &b.1)? {
-            edges.push((a.clone(), b.clone()));
-        }
-    }
-    // Components with at most one session per agent.
-    let mut comps: Vec<std::collections::BTreeMap<usize, SessionKey>> = Vec::new();
-    let mut comp_of: std::collections::HashMap<SessionKey, usize> = Default::default();
-    let mut dropped = Vec::new();
-    for (a, b) in edges {
-        let desc = format!("{}={}+{}={}", a.0, a.1, b.0, b.1);
-        match (comp_of.get(&a).copied(), comp_of.get(&b).copied()) {
-            (Some(x), Some(y)) if x == y => {}
-            (Some(x), Some(y)) => {
-                if comps[y].keys().any(|r| comps[x].contains_key(r)) {
-                    dropped.push(desc);
-                    continue;
-                }
-                let moved = std::mem::take(&mut comps[y]);
-                for (r, k) in moved {
-                    comp_of.insert(k.clone(), x);
-                    comps[x].insert(r, k);
-                }
-            }
-            (Some(i), None) | (None, Some(i)) => {
-                let k = if comp_of.contains_key(&a) { b } else { a };
-                let r = provider_rank(&k.0);
-                if comps[i].contains_key(&r) {
-                    dropped.push(desc);
-                    continue;
-                }
-                comps[i].insert(r, k.clone());
-                comp_of.insert(k, i);
-            }
-            (None, None) => {
-                let i = comps.len();
-                comps.push(Default::default());
-                comps[i].insert(provider_rank(&a.0), a.clone());
-                comps[i].insert(provider_rank(&b.0), b.clone());
-                comp_of.insert(a, i);
-                comp_of.insert(b, i);
-            }
-        }
-    }
-    for (n, comp) in comps.iter().enumerate() {
-        if comp.len() < 2 {
-            continue;
-        }
-        // Named for its Claude member when it has one (the first agent).
-        let origin = comp.values().next().cloned().unwrap_or_default();
-        let gid = format!("{}-m{}", new_group_id(at_ms, &origin), n);
-        for k in std::iter::once(&origin).chain(comp.values().filter(|k| **k != origin)) {
-            append_group_row(
-                conn,
-                serde_json::json!({ "op": "join", "group": gid, "provider": k.0, "id": k.1 }),
-                at_ms,
-                "migrate-pairs",
-            )?;
-            wrote(&mut written)?;
-        }
-    }
-    append_group_row(
-        conn,
-        serde_json::json!({ "op": "migrated", "dropped": dropped }),
-        at_ms,
-        "migrate-pairs",
-    )?;
-    wrote(&mut written)?;
-    Ok(Some(dropped))
 }
 
 /// Whether (`provider`, `sid`) was never grouped (or, before groups, paired)
@@ -2205,8 +2002,7 @@ mod tests {
     #[test]
     fn session_pairs_follow_the_latest_row_on_both_sides() {
         let conn = open_in_memory().unwrap();
-        let cx =
-            |c: &str, x: &str, at| record_session_pair(&conn, "claude", c, "codex", x, at, "test");
+        let cx = |c: &str, x: &str, at| join_group(&conn, ("claude", c), ("codex", x), at, "test");
         assert_eq!(
             session_partner(&conn, "claude", "c1", "codex").unwrap(),
             None
@@ -2239,7 +2035,7 @@ mod tests {
             Some("c2")
         );
         // Unpair c2.
-        assert!(cx("c2", "", 4).unwrap());
+        assert!(leave_group(&conn, "codex", "x1", 4, "test").unwrap());
         assert_eq!(
             session_partner(&conn, "claude", "c2", "codex").unwrap(),
             None
@@ -2254,11 +2050,9 @@ mod tests {
     #[test]
     fn a_session_keeps_one_partner_per_other_provider() {
         let conn = open_in_memory().unwrap();
-        record_session_pair(&conn, "claude", "c1", "codex", "x1", 1, "test").unwrap();
-        // Argument order doesn't matter; the row is written claude-first.
-        assert!(
-            record_session_pair(&conn, "opencode", "ses_o1", "claude", "c1", 2, "test").unwrap()
-        );
+        join_group(&conn, ("claude", "c1"), ("codex", "x1"), 1, "test").unwrap();
+        // Argument order doesn't matter.
+        assert!(join_group(&conn, ("opencode", "ses_o1"), ("claude", "c1"), 2, "test").unwrap());
         assert_eq!(
             session_partners(&conn, "claude", "c1").unwrap(),
             vec![
@@ -2279,7 +2073,7 @@ mod tests {
                 .as_deref(),
             Some("c1")
         );
-        record_session_pair(&conn, "claude", "c1", "opencode", "", 3, "test").unwrap();
+        leave_group(&conn, "opencode", "ses_o1", 3, "test").unwrap();
         assert_eq!(
             session_partners(&conn, "claude", "c1").unwrap(),
             vec![("codex", "x1".to_string())]
@@ -2290,15 +2084,15 @@ mod tests {
         assert!(!session_never_paired(&conn, "codex", "x1", "opencode").unwrap());
         assert!(session_never_paired(&conn, "codex", "x9", "opencode").unwrap());
         // Same-provider and unknown-provider pairs are refused.
-        assert!(!record_session_pair(&conn, "claude", "c1", "claude", "c2", 4, "test").unwrap());
-        assert!(!record_session_pair(&conn, "claude", "c1", "other", "z", 4, "test").unwrap());
+        assert!(!join_group(&conn, ("claude", "c1"), ("claude", "c2"), 4, "test").unwrap());
+        assert!(!join_group(&conn, ("claude", "c1"), ("other", "z"), 4, "test").unwrap());
     }
 
     #[test]
     fn session_pairs_refuse_ids_they_would_have_to_escape() {
         let conn = open_in_memory().unwrap();
-        assert!(!record_session_pair(&conn, "claude", "a\"b", "codex", "x1", 1, "test").unwrap());
-        assert!(!record_session_pair(&conn, "claude", "", "codex", "", 1, "test").unwrap());
+        assert!(!join_group(&conn, ("claude", "a\"b"), ("codex", "x1"), 1, "test").unwrap());
+        assert!(!join_group(&conn, ("claude", ""), ("codex", ""), 1, "test").unwrap());
         assert_eq!(
             session_partner(&conn, "claude", "a\"b", "codex").unwrap(),
             None
@@ -2335,16 +2129,16 @@ mod tests {
         record_session_born(&conn, "claude", "c1", 1, "test").unwrap();
         assert!(session_wants_fresh_partner(&conn, "claude", "c1").unwrap());
         // Paired, then unpaired: an Unpair must survive the next switch.
-        record_session_pair(&conn, "claude", "c1", "codex", "x1", 2, "test").unwrap();
+        join_group(&conn, ("claude", "c1"), ("codex", "x1"), 2, "test").unwrap();
         assert!(!session_wants_fresh_partner(&conn, "claude", "c1").unwrap());
-        record_session_pair(&conn, "claude", "c1", "codex", "", 3, "test").unwrap();
+        leave_group(&conn, "codex", "x1", 3, "test").unwrap();
         assert!(!session_wants_fresh_partner(&conn, "claude", "c1").unwrap());
         assert!(session_never_paired(&conn, "claude", "c0", "codex").unwrap());
         assert!(!session_never_paired(&conn, "claude", "c1", "codex").unwrap());
         // Unpaired from the other side leaves the earlier row naming it.
         record_session_born(&conn, "claude", "c2", 4, "test").unwrap();
-        record_session_pair(&conn, "claude", "c2", "codex", "x2", 5, "test").unwrap();
-        record_session_pair(&conn, "claude", "", "codex", "x2", 6, "test").unwrap();
+        join_group(&conn, ("claude", "c2"), ("codex", "x2"), 5, "test").unwrap();
+        leave_group(&conn, "claude", "c2", 6, "test").unwrap();
         assert!(!session_wants_fresh_partner(&conn, "claude", "c2").unwrap());
     }
 
@@ -2485,79 +2279,6 @@ mod tests {
         assert_eq!(session_group(&conn, "claude", "new").unwrap(), None);
         // Having been grouped still counts against a fresh partner.
         assert!(!session_never_paired(&conn, "claude", "new", "codex").unwrap());
-    }
-
-    // group-migration-atomic: a migration that fails after its first row
-    // leaves nothing, and a rerun completes it; a rerun after success writes
-    // nothing.
-    #[test]
-    fn a_failed_migration_rolls_back_and_a_rerun_completes_it() {
-        let conn = open_in_memory().unwrap();
-        let pair = |a: &str, ai: &str, b: &str, bi: &str, at: i64| {
-            let detail = serde_json::json!({ a: ai, b: bi }).to_string();
-            append_transition(&conn, at, None, "pair", &detail, "test").unwrap();
-        };
-        pair("claude", "c1", "opencode", "o1", 1);
-        pair("claude", "c1", "codex", "x1", 2);
-        let groups = |conn: &Connection| -> i64 {
-            conn.query_row(
-                "SELECT COUNT(*) FROM transitions WHERE kind = 'group'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
-        assert!(migrate_pairs_to_groups_tx(&conn, 10, Some(1)).is_err());
-        assert_eq!(
-            groups(&conn),
-            0,
-            "a failed migration must leave no group rows"
-        );
-        assert!(migrate_pairs_to_groups(&conn, 11).unwrap().is_some());
-        let after = groups(&conn);
-        assert_eq!(after, 4, "three joins and the migrated marker");
-        assert_eq!(
-            session_group(&conn, "codex", "x1")
-                .unwrap()
-                .unwrap()
-                .members
-                .len(),
-            3
-        );
-        assert_eq!(migrate_pairs_to_groups(&conn, 12).unwrap(), None);
-        assert_eq!(groups(&conn), after, "a second migration writes nothing");
-    }
-
-    #[test]
-    fn migration_merges_holding_pairs_and_the_newer_pair_wins_a_slot() {
-        let conn = open_in_memory().unwrap();
-        let pair = |a: &str, ai: &str, b: &str, bi: &str, at: i64| {
-            let detail = serde_json::json!({ a: ai, b: bi }).to_string();
-            append_transition(&conn, at, None, "pair", &detail, "test").unwrap();
-        };
-        // 2026-10-28's ledger, simplified: Claude c1 with OpenCode o1 and with
-        // Codex x1; OpenCode o1 also still with an old Codex x0 (older).
-        pair("codex", "x0", "opencode", "o1", 1);
-        pair("claude", "c1", "opencode", "o1", 2);
-        pair("claude", "c1", "codex", "x1", 3);
-        // A pair that was later unpaired doesn't migrate.
-        pair("claude", "c9", "codex", "x9", 4);
-        pair("claude", "c9", "codex", "", 5);
-        let dropped = migrate_pairs_to_groups(&conn, 10).unwrap().unwrap();
-        assert_eq!(dropped, vec!["codex=x0+opencode=o1".to_string()]);
-        let g = session_group(&conn, "opencode", "o1").unwrap().unwrap();
-        assert_eq!(
-            g.members,
-            vec![
-                ("claude".to_string(), "c1".to_string()),
-                ("codex".to_string(), "x1".to_string()),
-                ("opencode".to_string(), "o1".to_string()),
-            ]
-        );
-        assert_eq!(session_group(&conn, "codex", "x0").unwrap(), None);
-        assert_eq!(session_group(&conn, "claude", "c9").unwrap(), None);
-        // Once only.
-        assert_eq!(migrate_pairs_to_groups(&conn, 11).unwrap(), None);
     }
 
     #[test]

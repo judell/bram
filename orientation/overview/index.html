@@ -5,23 +5,11 @@
     <!-- A copy of ../index.html. The base tag makes every relative path
          (Main.xmlui, arch.js, the content files, the nav links) resolve in
          the parent folder, so this page shares the site; only the page name
-         and the nav's bold entry differ. -->
+         and the nav's bold entry differ. The notes on serving and the
+         engine are in ../index.html. -->
     <base href="../" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Overview and architecture</title>
-    <!-- A static orientation site: an overview and architecture diagrams of
-         this repo, from Bram's orientation template
-         (.claude/bram-reference/orientation.md). Serve this folder with any
-         static server; all paths are relative. Not part of the project
-         unless the user chose to commit it.
-         XMLUI is the standalone engine Bram itself ships. pages.yml copies
-         app/vendor/xmlui-standalone.umd.js to site/extras/vendor/, so this
-         absolute URL tracks the engine in the repo and moves only when Bram
-         re-vendors and Pages deploys; it replaces the unversioned
-         xmlui.org/xmlui.js, which an upstream release could change under a
-         published site. It needs network, as Mermaid does. Mermaid is pinned.
-         arch.js loads first: the engine snapshots window at boot, so Arch
-         must exist by then. -->
     <script src="https://cdn.jsdelivr.net/npm/mermaid@11.12.1/dist/mermaid.min.js"></script>
     <script>window.ORIENTATION_PAGE = "overview";</script>
     <script src="arch.js"></script>

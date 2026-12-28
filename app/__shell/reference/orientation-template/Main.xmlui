@@ -100,12 +100,10 @@
                 <Text variant="caption">{$item.alt}</Text>
               </VStack>
             </Items>
-            <!-- The docs a section reads (arch.js: read directives), after the
-                 prose, one line each: "Read <doc> here or on GitHub", the forge
-                 link in a new tab, "here" the reader below, fetched at the pin. -->
             <Items items="{detail?.reads || []}">
-              <!-- One link per doc the section reads: the whole label is the
-                   click target, opening the reader below (fetched at the pin).
+              <!-- One link per doc the section reads (arch.js: read
+                   directives): the whole label is the click target, opening the
+                   reader below (fetched at the pin).
                    A Link's own text wraps like prose:
                    https://www.xmlui.org/docs/howto/wrap-long-text-in-a-link
                    With no `to` it renders as a span and still fires onClick

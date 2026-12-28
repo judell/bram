@@ -114418,6 +114418,8 @@ mod describe_error_retryable_tests {
         assert!(!describe_error_retryable(400));
         assert!(!describe_error_retryable(401));
         assert!(!describe_error_retryable(403));
+        // A mistyped or retired model id.
+        assert!(!describe_error_retryable(404));
     }
 
     #[test]
@@ -114951,14 +114953,15 @@ mod menu_prompt_identity_transport_tests {
 // suppression would swallow a host-side signal.
 // describe-latch-persistent-api-errors: classify an upstream describe
 // failure as retryable. Persistent conditions (bad request / billing 400,
-// auth 401, forbidden 403) will not recover within a session, so the client
+// auth 401, forbidden 403, an unknown or retired model id 404, any other
+// 4xx) will not recover within a session, so the client
 // latches and stops the eager-scan re-POST storm (3,704 identical 400s in
 // one session on a credit-less key, 2026-08-10). Transient conditions
 // (408, 409, 429, all 5xx, and the non-HTTP transport/parse/empty one-offs)
 // may recover, so the client keeps retrying. A manual tool-row expand
 // bypasses the latch regardless, so a fixed key revives without relaunch.
 fn describe_error_retryable(status: u16) -> bool {
-    !matches!(status, 400 | 401 | 403)
+    matches!(status, 408 | 409 | 429) || !(400..500).contains(&status)
 }
 
 fn handle_describe_command<R: tauri::Runtime>(

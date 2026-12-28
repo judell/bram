@@ -46996,9 +46996,19 @@ fn uninstall_outside_records<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path)
         out.push(repo_startup_greeting_marker_path(&cache, root));
     }
     if let Ok(data) = app.path().app_local_data_dir() {
-        out.push(token_accounting::ledger_db_path_in(&data, root));
+        out.extend(uninstall_local_data_records(&data, root));
     }
     out
+}
+
+// The ones under app_local_data_dir: the token ledger, and the leave to run
+// the repo's launch command, which a fresh clone at this path must ask for
+// again.
+fn uninstall_local_data_records(data: &Path, root: &Path) -> [PathBuf; 2] {
+    [
+        token_accounting::ledger_db_path_in(data, root),
+        launch_run_consent_path(data, root),
+    ]
 }
 
 // fresh-clone-asks-again: when this run forgot a stale record, the pane
@@ -47488,6 +47498,37 @@ mod launch_run_tests {
         let mut none = view(LaunchRunDecision::NotConfigured, None);
         none.command = None;
         assert!(launch_run_status_row(&none).is_none());
+    }
+
+    // Uninstall, and a fresh clone at a path Bram has seen, drop the leave to
+    // run the launch command with the rest of the path's records.
+    #[test]
+    fn forgetting_a_path_forgets_its_launch_consent() {
+        let data = std::env::temp_dir().join(format!("bram-consent-{}", uuid::Uuid::new_v4()));
+        let root = data.join("studio");
+        std::fs::create_dir_all(&root).unwrap();
+        let root_str = launch_run_canonical_root(&root)
+            .to_string_lossy()
+            .to_string();
+        let path = launch_run_consent_path(&data, &root);
+        let decide = || {
+            launch_run_decision(
+                Some("./start.sh"),
+                true,
+                &root_str,
+                read_launch_run_consent(&path).as_ref(),
+            )
+        };
+        write_launch_run_consent(
+            &path,
+            &consent(&root_str, "./start.sh", LaunchRunChoice::Allow),
+        )
+        .unwrap();
+        assert_eq!(decide(), LaunchRunDecision::Allow);
+        let (gone, failed) = uninstall::remove_outside(&uninstall_local_data_records(&data, &root));
+        assert_eq!((gone, failed), (1, Vec::new()));
+        assert_eq!(decide(), LaunchRunDecision::Ask);
+        let _ = std::fs::remove_dir_all(&data);
     }
 
     // The command returns at once; what it backgrounds keeps running. That is

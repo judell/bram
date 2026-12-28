@@ -35575,7 +35575,7 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
     // pull-rebase-stash-safety: wait for an in-flight Pull/Push rebase
     // before reading local refs rather than race it (see
     // git_rebase_exclusive_cell).
-    let _exclusive = match git_rebase_exclusive_cell().lock() {
+    let exclusive = match git_rebase_exclusive_cell().lock() {
         Ok(guard) => guard,
         Err(error) => error.into_inner(),
     };
@@ -35592,6 +35592,9 @@ fn git_status_summary<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, 
         .unwrap_or(false);
     let branch = git_current_branch(app).unwrap_or_else(|_| "HEAD".to_string());
     let upstream = git_upstream_branch(app);
+    // The local reads are done; what follows may ask the forge, and a slow
+    // answer must not block Pull or Push.
+    drop(exclusive);
     let push_withheld = if has_origin && ahead > 0 {
         push_withheld_for_status(app, &branch, fetch_error.is_some())
     } else {

@@ -17721,12 +17721,13 @@ window.__bramGitStatusTranscript = function (raw) {
   return "$ git status\n" + (raw || "");
 };
 // The commands the commit route runs, as the user would type them. The
-// message is single-quoted with any single quote closed and reopened, the
-// shell's own spelling. Reads only its arguments.
+// message, and a path that needs it, is single-quoted with any single quote
+// closed and reopened, the shell's own spelling. Reads only its arguments.
 window.__bramGitCommitCommands = function (selected, message) {
-  var paths = (selected || []).join(" ");
-  var m = String(message == null ? "" : message).replace(/'/g, "'\\''");
-  return "$ git add -- " + paths + "\n$ git commit -m '" + m + "'";
+  var quote = function (s) { return "'" + String(s == null ? "" : s).replace(/'/g, "'\\''") + "'"; };
+  var paths = (selected || []).map(function (p) { return /^[\w.\/@%+=:,-]+$/.test(p) ? p : quote(p); }).join(" ");
+  // The paths again on the commit: it takes only these, whatever else is staged.
+  return "$ git add -- " + paths + "\n$ git commit -m " + quote(message) + " -- " + paths;
 };
 // The tracked-files fold: its title with the count, and `git ls-files` as a
 // transcript. Both read only their argument.

@@ -492,6 +492,12 @@ test("Status plans a move only for a folder still to move", () => {
   same(dry({ stateDir: "resources", migrated: null }), true); // held start
 });
 
+test("the Git dialog's commands commit only the ticked paths", () => {
+  const w = loadHelpers();
+  same(w.__bramGitCommitCommands(["a.txt", "my notes.md"], "it's in"),
+    "$ git add -- a.txt 'my notes.md'\n$ git commit -m 'it'\\''s in' -- a.txt 'my notes.md'");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

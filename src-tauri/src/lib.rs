@@ -89191,6 +89191,9 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
             return Err("parse");
         }
     };
+    // What the last good pass showed, for a thread whose lookup fails below.
+    let previous = forge_awaiting_items_cached().unwrap_or_default();
+    let mut lookups_failed = 0;
     // GitHub returns threads newest-first; the cap bounds the per-thread
     // author lookups the all=true universe would otherwise admit.
     for t in threads.iter().take(30) {
@@ -89254,6 +89257,7 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
         // comments; comment-shaped reasons REQUIRE a confirmed other-author,
         // because all=true would otherwise admit every read thread ever.
         let mut verified = asked;
+        let row_id = format!("forge-{}", subj_url);
         // See needs_you_replier_phrase above: the same verification call now
         // also takes the comment body's first line, so the row can NAME the
         // replier instead of discarding the author it just fetched (the
@@ -89266,7 +89270,7 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
             subj_url.replace("/pulls/", "/issues/")
         );
         if let Some(login) = me.as_ref() {
-            if let Ok(cout) = gh_json_out(
+            let looked_up = gh_json_out(
                 &root,
                 &[
                     "api",
@@ -89275,7 +89279,18 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
                     ".[-1] | ((.user.login // \"\") + \"\\n\" + ((.body // \"\")[0:4000]))",
                 ],
                 "gh last comment author",
-            ) {
+            );
+            if looked_up.is_err() {
+                lookups_failed += 1;
+                // A failed call isn't "nobody replied": a thread shown last
+                // time stays until a call answers. One never confirmed stays
+                // out, so a thread that always fails can't sit here.
+                if !asked {
+                    out.extend(previous.iter().find(|(_, v)| v["id"] == row_id).cloned());
+                    continue;
+                }
+            }
+            if let Ok(cout) = looked_up {
                 let raw = String::from_utf8_lossy(&cout).to_string();
                 // alerts-show-whats-new-and-what-was-said: the same call now
                 // returns the body's head (not just its first line); the
@@ -89346,7 +89361,7 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
             lane,
             serde_json::json!({
                 "source": "forge",
-                "id": format!("forge-{}", subj_url),
+                "id": row_id,
                 // needs-you-row-timestamps: the marker is an identity (often
                 // a comment URL), so the display time is its own field —
                 // the thread's updated_at.
@@ -89378,9 +89393,10 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
         app,
         "needs-you",
         &format!(
-            "op=forge-fetch threads={} kept={}",
+            "op=forge-fetch threads={} kept={} lookups_failed={}",
             threads.len(),
-            out.len()
+            out.len(),
+            lookups_failed
         ),
     );
     Ok(out)

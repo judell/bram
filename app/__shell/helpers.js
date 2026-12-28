@@ -723,7 +723,10 @@ window.__bramRestoreRefusedWords = function (refusal, box) {
 window.recordWorklistActionAuthorization = function (payload, words) {
   var invoke = getTauriInvoke();
   if (!invoke || !payload) return Promise.resolve(false);
-  return invoke("record_worklist_action_authorization", { payload: payload })
+  var none = !(payload.items && payload.items.length);
+  return (none
+    ? Promise.reject("The items you picked have changed since that click. Look at them in the Worklist and click again.")
+    : invoke("record_worklist_action_authorization", { payload: payload }))
     .then(function () { return true; })
     .catch(function (e) {
       console.error("recordWorklistActionAuthorization invoke", e);

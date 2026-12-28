@@ -126,12 +126,16 @@ test("a refused gate click tells the pane why, and sends no turn", async () => {
   );
   let seen = null;
   w.bramSubscribeGateRefusal()((v) => (seen = v));
-  w.submitAuthorizedWorklistTurn({ turnText: "approved: {}", authorizationPayload: { kind: "approved", items: [] } });
+  w.submitAuthorizedWorklistTurn({ turnText: "approved: {}", authorizationPayload: { kind: "approved", items: [{ id: "a" }] } });
   await wait(5);
   const said = [];
   w.__bramToastGateRefusal(seen, { error: (m) => said.push(m) });
   same(said, ["Nothing was sent to the agent. " + reason]);
   same(writes, []);
+  // Nothing left to approve: said in the user's terms, without asking the host.
+  w.submitAuthorizedWorklistTurn({ turnText: "approved: {}", authorizationPayload: { kind: "approved", items: [] } });
+  await wait(5);
+  assert.match(seen.message, /click again/);
 });
 
 test("a refused Start puts the message box's words back, once", async () => {

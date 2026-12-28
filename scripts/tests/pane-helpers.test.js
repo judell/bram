@@ -622,6 +622,21 @@ test("a History link finds an item past the tab's rows", () => {
   same([id("new", [{ id: "new" }], null), id("old", [{ id: "new" }], [{ id: "new" }, { id: "old" }]), id("", [{ id: "" }], null), id("gone", undefined, undefined)], ["new", "old", undefined, undefined]);
 });
 
+test("voice setup gives each platform its own commands", () => {
+  const w = loadHelpers();
+  const view = (platform, missing) => w.__bramVoiceSetupView({ blocking: true, missing, report: { platform } });
+  const all = ["whisper-server", "model", "ffmpeg"];
+  const text = (v) => v.commands.map((c) => c.text).join("\n");
+  const win = view("windows", all);
+  assert.ok(!/brew|mkdir -p|\\\n/.test(text(win)));
+  assert.match(text(win), /^winget install Gyan\.FFmpeg\nmkdir -Force "\$env:LOCALAPPDATA\\Programs\\whisper"\n/);
+  assert.match(text(win), /^curl\.exe -L -o "\$env:USERPROFILE\\.*ggml-small\.en\.bin" https:/m);
+  assert.match(win.intro, /then relaunch Bram and click/);
+  same([win.after, view("windows", ["model"]).after, view("macos", all).after], ["Then relaunch Bram and click 🎤 again.", "Then click 🎤 again.", "Then click 🎤 again."]);
+  assert.match(text(view("macos", all)), /^brew install whisper-cpp ffmpeg\nmkdir -p /);
+  assert.match(text(view("linux", all)), /apt install -y ffmpeg/);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

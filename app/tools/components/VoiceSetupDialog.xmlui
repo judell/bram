@@ -37,7 +37,7 @@
           </HStack>
         </VStack>
       </Items>
-      <Text>Then click 🎤 again.</Text>
+      <Text value="{window.__bramVoiceSetupView($props.notice).after}" />
     </VStack>
   </VStack>
 </Component>

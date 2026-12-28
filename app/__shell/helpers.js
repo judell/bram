@@ -11333,6 +11333,10 @@ window.__bramVoiceSetupView = function (notice) {
       "Bram transcribes the whole recording in one go, and that recording needs converting first. " +
       "Without ffmpeg, dictation works, but a failed dictation can't be rescued."),
   ];
+  var linux = r.platform === "linux", windows = r.platform === "windows";
+  // An installed tool is on the PATH of programs started after it, so a
+  // running Bram doesn't see it there.
+  var relaunch = windows && (has("whisper-server") || has("ffmpeg"));
   // Name only what blocks dictation in the first sentence; ffmpeg doesn't.
   var label = { "whisper-server": "whisper-server", model: "the model", ffmpeg: "ffmpeg" };
   var blockers = missing.filter(function (m) { return m !== "ffmpeg"; }).map(function (m) { return label[m] || m; });
@@ -11341,13 +11345,28 @@ window.__bramVoiceSetupView = function (notice) {
     : blockers.join("");
   var intro = n.blocking
     ? "Voice input can't start: " + list + (blockers.length > 1 ? " are" : " is") +
-      " missing. Install " + (blockers.length > 1 ? "them" : "it") + ", then click 🎤 again." +
+      " missing. Install " + (blockers.length > 1 ? "them" : "it") + ", then " + (relaunch ? "relaunch Bram and " : "") + "click 🎤 again." +
       (has("ffmpeg") ? " ffmpeg is missing too; dictation works without it, but the safety pass is off." : "")
     : "Voice input works, but ffmpeg is missing, so the safety pass is off. " +
       "Install it whenever you like; this notice won't show again this session.";
   var commands = [];
-  var linux = r.platform === "linux";
-  if (!linux) {
+  if (windows) {
+    // PowerShell, as the README's Windows voice section has it.
+    if (has("ffmpeg")) {
+      commands.push({ id: "winget-ffmpeg", label: "Install ffmpeg", text: "winget install Gyan.FFmpeg" });
+    }
+    if (has("whisper-server")) {
+      commands.push({
+        id: "windows-whisper",
+        label: "Install whisper-server: run this in PowerShell, then extract whisper-blas-bin-x64.zip into the new folder. " +
+          "The zip is on whisper.cpp's releases page (github.com/ggml-org/whisper.cpp/releases), under a release that lists Windows files.",
+        text: [
+          'mkdir -Force "$env:LOCALAPPDATA\\Programs\\whisper"',
+          "[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + \";$env:LOCALAPPDATA\\Programs\\whisper\", 'User')",
+        ].join("\n"),
+      });
+    }
+  } else if (!linux) {
     var pkgs = [];
     if (has("whisper-server")) pkgs.push("whisper-cpp");
     if (has("ffmpeg")) pkgs.push("ffmpeg");
@@ -11385,7 +11404,10 @@ window.__bramVoiceSetupView = function (notice) {
     commands.push({
       id: "model",
       label: "Download the model (466 MB)",
-      text: "mkdir -p ~/.local/share/whisper-models\n" +
+      text: windows
+        ? 'mkdir -Force "$env:USERPROFILE\\.local\\share\\whisper-models"\n' +
+          'curl.exe -L -o "$env:USERPROFILE\\.local\\share\\whisper-models\\ggml-small.en.bin" ' + __BRAM_WHISPER_MODEL_URL
+        : "mkdir -p ~/.local/share/whisper-models\n" +
         "curl -L -o ~/.local/share/whisper-models/ggml-small.en.bin \\\n  " +
         __BRAM_WHISPER_MODEL_URL,
     });
@@ -11396,6 +11418,7 @@ window.__bramVoiceSetupView = function (notice) {
     components: components,
     commands: commands,
     hasCommands: commands.length > 0,
+    after: "Then " + (relaunch ? "relaunch Bram and " : "") + "click 🎤 again.",
   };
 };
 

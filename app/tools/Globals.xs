@@ -368,11 +368,6 @@ function bumpWorklistVoiceSeq() {
   window.__bramIframeTrace('voice-trace', { stage: 'bumpSeq', before: before, after: worklistVoiceSeq });
 }
 
-var bramFocusedFeedbackItemId = '';
-function setFocusedFeedbackItemId(id) {
-  bramFocusedFeedbackItemId = id || '';
-  window.bramSetActiveFocusedFeedbackItemIdMirror(id || '');
-}
 const ESC_TOOLBAR_DEDUPE_MS = 200;
 var lastEscToolbarClickAtMs = 0;
 

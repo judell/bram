@@ -264,7 +264,6 @@
           onDidChange="(value) => window.__bramMessageAgentInputChanged(value)">
           <event name="gotFocus">
             setWorklistVoiceTarget('message-agent');
-            setFocusedFeedbackItemId('');
           </event>
           <event name="lostFocus">
             window.__bramMessageAgentBlur();

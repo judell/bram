@@ -4897,12 +4897,7 @@ window.__bramWithStagedImageMarkers = function (text, target, voiceTarget) {
   var requestedTarget = target || voiceTarget || "";
   var consumeTarget = requestedTarget;
   if (requestedTarget === "feedback") {
-    var focusedFeedback = window.bramActiveFocusedFeedbackItemIdMirror || "";
-    if (focusedFeedback) {
-      consumeTarget = "feedback:" + focusedFeedback;
-    } else if (window.bramCurrentPasteTarget) {
-      consumeTarget = window.bramCurrentPasteTarget() || requestedTarget;
-    }
+    consumeTarget = window.bramCurrentPasteTarget() || requestedTarget;
   }
   bramTracePasteImage("with-markers", {
     requestedTarget: requestedTarget,
@@ -10705,43 +10700,14 @@ window.bramSubscribePasteState = function (target) {
   return cached;
 };
 window.bramActiveVoiceTargetMirror = window.bramActiveVoiceTargetMirror || "";
-window.bramActiveFocusedFeedbackItemIdMirror = window.bramActiveFocusedFeedbackItemIdMirror || "";
 window.bramSetActiveVoiceTargetMirror = function (v) {
   var prev = window.bramActiveVoiceTargetMirror || "";
   var next = v || "";
   window.bramActiveVoiceTargetMirror = next;
   if (window.__bramIframeTrace) window.__bramIframeTrace("paste-target-mirror", { kind: "voice", value: next, prev: prev });
 };
-window.bramSetActiveFocusedFeedbackItemIdMirror = function (v) {
-  var prev = window.bramActiveFocusedFeedbackItemIdMirror || "";
-  var next = v || "";
-  window.bramActiveFocusedFeedbackItemIdMirror = next;
-  if (window.__bramIframeTrace) window.__bramIframeTrace("paste-target-mirror", { kind: "focused-feedback-item", value: next, prev: prev });
-};
 window.bramCurrentPasteTarget = function () {
-  var voice = window.bramActiveVoiceTargetMirror || "";
-  var focusedFeedback = window.bramActiveFocusedFeedbackItemIdMirror || "";
-  var active = document.activeElement;
-  var placeholder = active && active.getAttribute && (active.getAttribute("placeholder") || "");
-  var activeLooksLikeFeedback = placeholder === "Message to agent";
-  var activeLooksLikeMessage = placeholder.indexOf("Message agent") === 0;
-  var result;
-  if (activeLooksLikeFeedback && focusedFeedback) {
-    result = "feedback:" + focusedFeedback;
-  } else if (activeLooksLikeMessage) {
-    result = "message-agent";
-  } else {
-    result = voice;
-  }
-  if (window.__bramIframeTrace) window.__bramIframeTrace("paste-current-target", {
-    voice: voice,
-    focusedFeedback: focusedFeedback,
-    placeholder: placeholder,
-    activeLooksLikeFeedback: activeLooksLikeFeedback,
-    activeLooksLikeMessage: activeLooksLikeMessage,
-    result: result
-  });
-  return result;
+  return window.bramActiveVoiceTargetMirror || "";
 };
 window.bramPastedImageForCurrentTurn = window.bramPastedImageForCurrentTurn || false;
 window.bramPastedImageTarget = window.bramPastedImageTarget || "";

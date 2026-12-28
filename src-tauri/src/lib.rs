@@ -83481,11 +83481,18 @@ fn delegated_inflight_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
                     .find(|f| &f.agent_id == agent)?;
                 st_read_subagent_meta(&file.dir, agent)
             });
-            let description = meta
-                .as_ref()
-                .and_then(|m| m.get("description"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+            // An OpenCode child has no sidecar; its session's title names the
+            // task. Codex's and agy's label is in `agent_type`, from the hook:
+            // their binding is keyed by the call, not the child.
+            let description = if agent.starts_with("ses_") {
+                opencode_session_title_from_db(agent)
+            } else {
+                meta.as_ref()
+                    .and_then(|m| m.get("description"))
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+            }
+            .unwrap_or_default();
             let agent_type = if b.agent_type.is_empty() {
                 meta.as_ref()
                     .and_then(|m| m.get("agentType"))

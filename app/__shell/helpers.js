@@ -642,16 +642,6 @@ window.sendIterateWithFeedbackDraft = function (items, selectedId, text) {
   });
 };
 
-// issue-221-skill-launcher: build and submit a `/skill args` turn from the
-// Skills launcher — straight to the agent via toTurn. One trace line per launch.
-window.__bramRunSkill = function (name, argsRaw) {
-  if (!name) return;
-  var args = String(argsRaw || "").trim();
-  var cmd = args ? "/" + name + " " + args : "/" + name;
-  window.__bramIframeTrace("skill-invoke", { name: name, args_len: args.length });
-  window.toTurn(cmd);
-};
-
 window.toShell = function (text) {
   var s = String(text);
   // Trace the entry so #86's "click swallowed" diagnostic flow can
@@ -4153,11 +4143,6 @@ window.__bramSubmitMessageAgentComposer = function (box, mode) {
   return true;
 };
 
-window.__bramOpenSkillsLauncher = function (skillsList, skillsDialog) {
-  try { if (skillsList && typeof skillsList.refetch === "function") skillsList.refetch(); } catch (e) {}
-  try { if (skillsDialog && typeof skillsDialog.open === "function") skillsDialog.open(); } catch (e) {}
-};
-
 // issue-271-storage-classification-rule: DECISION, correctly in localStorage —
 // a pane-layout preference (splitter position) the user would be annoyed to
 // re-drag every session.
@@ -6819,22 +6804,6 @@ window.__bramJoinIds = function (ids) {
   return (ids || []).join(" \u00b7 ");
 };
 
-// Changed files no item declares. The host computes the set (the client
-// cannot -- /__worklist carries changedFiles per item, scoped to that item's
-// own paths, so a path nobody declares appears in nobody's payload).
-//
-// TRIPWIRE, not a soak observer: the normal state is zero rows, so zero is
-// success rather than absent evidence -- and a tripwire's zero looks identical
-// to a dead instrument's zero. Its provenance check is a deliberate fire:
-// change a file no item declares, see the row, revert, see it clear.
-window.__bramUnclaimedChangedFiles = function (worklistValue) {
-  return (worklistValue && worklistValue.unclaimedChangedFiles) || [];
-};
-
-window.__bramHasUnclaimedChanges = function (worklistValue) {
-  return window.__bramUnclaimedChangedFiles(worklistValue).length > 0;
-};
-
 // commit-granularity-and-start-consequence part C: does the SELECTION itself
 // contain two or more items claiming one path? __bramOverlapIndex is board-wide
 // and selection-blind, which is right for the Shared files table and wrong for
@@ -8083,6 +8052,14 @@ window.__bramChooseMode = function (mode) {
 // that ran Setup (workflow). Reads only its argument.
 window.__bramModeRanOk = function (act) {
   return !!(act && !act.busy && act.ok && act.data && typeof act.data === "object" && act.data.ran);
+};
+// setup-failure-says-so: the line for a Setup run or mode choice that failed,
+// or "" when the last one didn't. The host's reason names the file to put
+// right. The next click publishes busy, which clears it. Reads only its argument.
+window.__bramSetupFailedMessage = function (act) {
+  if (!act || act.busy || act.ok) return "";
+  var why = String(act.error || "no reason given").replace(/^Setup failed: /, "").replace(/[.\s]+$/, "");
+  return "Setup didn't finish: " + why + ". Put that right, then try again.";
 };
 // freestyle-mode-pane: the tabs that have nothing to show in a mode or a
 // folder state say why, in plain words, instead of hiding or showing an
@@ -23648,9 +23625,8 @@ window.__bramLimitsModelSwitchTip = function (data, session, nowTick) {
     + ", so your next message goes to " + name + " while " + cap.model
     + " is at its limit. An item the agent is working on may need its button clicked again.";
 };
-// The click: the `/model <name>` line goes as a turn, the path the Skills
-// launcher uses for slash commands. The host marks the send so the picker's
-// close doesn't void a live grant.
+// Send `/model <name>` as a turn. The host marks the send so closing the picker
+// doesn't void a live grant.
 window.__bramSwitchModel = function (model) {
   if (!model) return;
   window.__bramIframeTrace("limits-client", { op: "model-switch", model: model });

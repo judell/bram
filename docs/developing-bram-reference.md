@@ -534,9 +534,11 @@ into their parent, a note when the peak passed `sessions.suggestAtContextTokens`
 Open mounting `SessionDetail`), By item with chat as the last row, and two
 fixed-cost sentences (the instruction floor's share of what main threads
 re-sent; the subagents' share). The constrained-environment readings
-(`constrained.byModel`), the per-file reads and the `lib.rs` coverage below
-are **CLI and JSON only** now; the baselines that follow were taken from the
-JSON and remain the way to repeat the comparison. The this-session story is
+(`constrained.byModel`) and the per-file reads are **CLI and JSON only** now;
+the baselines that follow were taken from the JSON and remain the way to repeat
+the comparison. They also quote which lines of `lib.rs` were read (`coverage`,
+`libRsNow`), which the report no longer measures; the last commit that does is
+`8e61fc41`. The this-session story is
 the footer's context figure and its modal. Each turn end also traces `[session-context] op=sample … tokens=`
 (the last call's context), so the log carries the curve as it happens. The
 shapes and definitions are in `apis.md`. Two matter most: context is
@@ -710,7 +712,7 @@ and 73.2M cache-read tokens match exactly.
 - Uncached tokens per call, p50: 787 on `claude-opus-5-5`, 1,426 on `claude-fable-5-1`.
 - `src-tauri/src/lib.rs` now: 119,544 lines, 31,476 inside test modules (26%, 221 spans). In the window, agents read it in 7 sessions: 70 `Read` calls for 339 KB (26 main-thread, 44 subagent) against 1.6 MB through the shell; 1,644 of the lines read were test lines; `Read` and shell together touched 17.8% of the file's lines.
 
-The comparison this baseline exists for: after the trim has been live for a week of new sessions, the Claude floor should fall by roughly the trimmed bytes' token count (18,819 bytes, about 4,700 tokens at the report's 4 bytes per token), visible in `floorParts.project`; after tests leave `lib.rs`, `libRsNow.testLines` goes to near zero and the per-session bytes read from it should fall. Compare the same window length, by model.
+The comparison this baseline exists for: after the trim has been live for a week of new sessions, the Claude floor should fall by roughly the trimmed bytes' token count (18,819 bytes, about 4,700 tokens at the report's 4 bytes per token), visible in `floorParts.project`; after tests leave `lib.rs`, its test lines go to near zero and the per-session bytes read from it should fall. Compare the same window length, by model.
 
 ### Measuring build time, not guessing at it
 
@@ -1566,8 +1568,8 @@ Each passed on the Mac and failed only on Windows:
 
 - `token_accounting::resolve_read_path` gave up on any backslash and matched
   only a `<root>/` prefix, so no Windows read was made relative: 20 files
-  appeared twice in the Files table, and `lib.rs` coverage counted 1 read of
-  about 130.
+  appeared twice in the Files table, and the `lib.rs` line count of the time
+  counted 1 read of about 130.
 - `search_index::mark_missing_sources` selected only `path LIKE '/%'`, so on
   Windows a session whose transcript was gone was never marked gone.
 - The Antigravity summaries test built `file://{root}`, a shape agy never

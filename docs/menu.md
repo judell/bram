@@ -336,7 +336,6 @@ terminal arbitration. The catalog numbers these Gen 0–5.
 | [`pty-menu-hook-catalog.md`](pty-menu-hook-catalog.md) | Hook payload shapes per tool | Current |
 | [`pty-menu-specimens/`](pty-menu-specimens/README.md) | Raw observations, one per file | Current (human intake) |
 | [`pty-menu-tunables.md`](pty-menu-tunables.md) | June 2026 byte-scanner knobs, plus the current threshold table | Historical, table current |
-| [`pty-menu-tools.md`](pty-menu-tools.md) | Analysis scripts | Both scripts retired |
 | [`claude-permissions.md`](claude-permissions.md), [`codex-permissions.md`](codex-permissions.md) | Provider prompt strings | Pinned to 2026-06 builds |
 | [`terminal-attention-shapes.md`](terminal-attention-shapes.md) | Non-menu prompts that need the user | Separate topic |
 | [`upstream-asks.md`](upstream-asks.md) | What we've asked the providers for | Current |

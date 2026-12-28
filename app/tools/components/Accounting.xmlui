@@ -12,7 +12,7 @@
        let's dial back"): the page is a bill for a period. Period first, the
        total second, the top lines third: by session, by item, two fixed-cost
        sentences. The research readings the earlier page carried (Models,
-       Files, lib.rs coverage, This session's stretches) live in the CLI's
+       Files, This session's stretches) live in the CLI's
        token-accounting flag's JSON and docs/developing-bram-reference.md
        §What the agents spend; the footer's context modal tells the
        this-session story.

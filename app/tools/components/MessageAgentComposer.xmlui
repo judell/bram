@@ -1,7 +1,6 @@
 <Component
   name="MessageAgentComposer"
   var.voiceRecording="{false}"
-  var.skillsRequestTick="{0}"
   var.multiAsk="{false}">
   <!-- A user-defined component is the deliberate performance boundary: the
        TextArea's high-frequency internal state cannot invalidate Main.xmlui's
@@ -228,17 +227,6 @@
           size="xs"
           tooltip="Send the Escape key"
           onClick="escToolbarClick()" />
-        <Button
-          when="{false}"
-          label="skills"
-          variant="ghost"
-          size="xs"
-          tooltip="Launch a project skill (.claude/skills)">
-          <event name="click">
-            emitEvent('skillsRequested');
-            skillsRequestTick = skillsRequestTick + 1;
-          </event>
-        </Button>
       </VStack>
       <!-- switch-to-transcript-on-action: quieter placeholder — it carries
            the addressee signal now, and instruction-sized text read as

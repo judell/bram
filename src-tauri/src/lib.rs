@@ -38603,9 +38603,16 @@ fn retire_stale_opencode_exports(dir: &Path) {
 
 // opencode-replies-from-session-part: raise the suffix when the projection
 // changes, as for ANTIGRAVITY_EXPORT_DIR. v2: replies read from `session_part`.
-// v3: compactions, subagents' reports, patches, and a call's subagent.
-const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v3";
-const OPENCODE_RETIRED_EXPORT_DIRS: &[&str] = &["opencode-sessions", "opencode-sessions-v2"];
+// v3: compactions, subagents' reports, patches, and a call's subagent. v4: a
+// background command's end as a note. v3 and v4 were made on separate branches;
+// v5 is the first with both.
+const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v5";
+const OPENCODE_RETIRED_EXPORT_DIRS: &[&str] = &[
+    "opencode-sessions",
+    "opencode-sessions-v2",
+    "opencode-sessions-v3",
+    "opencode-sessions-v4",
+];
 
 fn opencode_directory_spellings(canonical: &str, raw: &str) -> [String; 4] {
     let normalized = |path: &str| {
@@ -38993,6 +39000,23 @@ fn opencode_session_jsonl(
                     "type": "user", "uuid": id, "sessionId": sid, "timestamp": timestamp,
                     "isCompactSummary": true,
                     "message": { "role": "user", "content": d["summary"] },
+                }));
+            }
+            // A background command's end, in the envelope Claude writes for
+            // one, so it reads as the same note (st_notification_turn).
+            "synthetic" if d["metadata"]["source"] == "shell" => {
+                let state = d["metadata"]["state"].as_str().unwrap_or("completed");
+                let exit = d["metadata"]["exit"]
+                    .as_i64()
+                    .map(|n| format!(" (exit code {n})"))
+                    .unwrap_or_default();
+                lines.push(serde_json::json!({
+                    "type": "user", "uuid": id, "sessionId": sid, "timestamp": timestamp,
+                    "message": { "role": "user", "content": format!(
+                        "<task-notification>\n<task-id>{}</task-id>\n<status>{state}</status>\n<summary>Background command \"{}\" {state}{exit}</summary>\n</task-notification>",
+                        d["metadata"]["shellID"].as_str().unwrap_or(""),
+                        d["description"].as_str().unwrap_or(""),
+                    ) },
                 }));
             }
             _ => skipped += 1,
@@ -39906,6 +39930,19 @@ fn antigravity_system_message(content: &str) -> &str {
     }
 }
 
+fn antigravity_edits(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let edits: Vec<serde_json::Value> = match args.get("Edits")? {
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        v => v.as_array()?.clone(),
+    };
+    Some(
+        edits
+            .iter()
+            .map(|e| serde_json::json!({ "old_string": e["Target"], "new_string": e["Replacement"] }))
+            .collect(),
+    )
+}
+
 // agy-file-edits-in-pane: the four tools the local transcripts actually hold
 // file and shell work in, in Claude's names and fields, so the Transcript's
 // existing rows and diffs work. Any other tool keeps agy's name and arguments.
@@ -39930,14 +39967,26 @@ fn antigravity_translate_tool_call(
             }
             ("Write".to_string(), serde_json::Value::Object(input))
         }
-        "edit_file" => (
-            "Edit".to_string(),
-            serde_json::json!({
-                "file_path": str_opt("Path").unwrap_or_default(),
-                "old_string": str_opt("Target").unwrap_or_default(),
-                "new_string": str_opt("Replacement").unwrap_or_default(),
-            }),
-        ),
+        // Several changes in one call come as `Edits`: an array in the full
+        // log, the same array as a string in the compact one. A string the
+        // compact log cut short doesn't parse, and reads as no change.
+        "edit_file" => {
+            let file_path = str_opt("Path").unwrap_or_default();
+            match antigravity_edits(args) {
+                Some(edits) => (
+                    "MultiEdit".to_string(),
+                    serde_json::json!({ "file_path": file_path, "edits": edits }),
+                ),
+                None => (
+                    "Edit".to_string(),
+                    serde_json::json!({
+                        "file_path": file_path,
+                        "old_string": str_opt("Target").unwrap_or_default(),
+                        "new_string": str_opt("Replacement").unwrap_or_default(),
+                    }),
+                ),
+            }
+        }
         "run_command" => {
             let mut input = serde_json::Map::new();
             input.insert(
@@ -40154,14 +40203,18 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // v4: the planner step's model on the assistant record, and a message from
 // another conversation (a parent's brief, a child's report) as a user turn;
 // v5: keep `sender=system` notices as notes rather than user speech;
-// v6: an MCP call under its server and tool, and a call's subagent.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v6";
+// v6: an MCP call under its server and tool, and a call's subagent; v7: every
+// change of a multi-change edit. v6 and v7 were made on separate branches; v8
+// is the first with both.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v8";
 const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions",
     "antigravity-sessions-v2",
     "antigravity-sessions-v3",
     "antigravity-sessions-v4",
     "antigravity-sessions-v5",
+    "antigravity-sessions-v6",
+    "antigravity-sessions-v7",
 ];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
@@ -40755,6 +40808,37 @@ mod antigravity_transcript_tests {
         assert_eq!(turns[0]["role"], "system");
         assert_eq!(turns[0]["notification"], true);
         assert!(!turns.iter().any(|turn| turn["role"] == "user"));
+    }
+
+    // Session 5dbf916b, cut down: the full log's array and the compact log's
+    // string of the same call.
+    #[test]
+    fn an_edit_with_several_changes_shows_each_one() {
+        let edits =
+            r#"[{"Replacement":"one\nnew A","Target":"one"},{"Replacement":"","Target":"gone B"}]"#;
+        let compact = serde_json::Value::String(edits.to_string()).to_string();
+        for form in [edits, compact.as_str()] {
+            let source = format!(
+                r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"edit_file","args":{{"Path":"/p/a.rs","Edits":{form}}}}}]}}"#
+            );
+            let (jsonl, _) = antigravity_transcript_jsonl("x", &source).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+            let call = &record["message"]["content"][0];
+            assert_eq!(call["name"], "MultiEdit");
+            assert_eq!(call["input"]["file_path"], "/p/a.rs");
+            let diff = super::st_edit_tool_diff("MultiEdit", &call["input"]);
+            assert!(
+                diff.contains("+new A") && diff.contains("-gone B"),
+                "{diff}"
+            );
+        }
+        // Cut short by the compact log: still a row, with no diff.
+        let (name, _) = super::antigravity_translate_tool_call(
+            "edit_file",
+            &serde_json::json!({ "Path": "/p/a.rs", "Edits": "[{\"Repl\n<truncated 9 bytes>" }),
+        );
+        assert_eq!(name, "Edit");
     }
 
     #[test]
@@ -41832,6 +41916,26 @@ mod opencode_export_tests {
             (true.into(), "interrupted".into())
         );
         assert_eq!(empty, 1, "m4 is empty; m3's error finish is not counted");
+    }
+
+    // Copied from session ses_d6b83de1affebn9ekJ4KYSmzR1.
+    #[test]
+    fn a_background_commands_end_is_a_note_not_the_users_words() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m10', 'ses_a', 'synthetic', 10, ?1)",
+            [r#"{"metadata":{"source":"shell","shellID":"sh_2947","jobID":"sh_2947","state":"completed","truncated":false,"exit":0},"time":{"created":1797787525811},"text":"<background-result kind=\"shell\" id=\"sh_2947\" state=\"completed\" command=\"sleep 30 && echo Alpha-done\">\nAlpha-done\n\n</background-result>","description":"sleep 30 && echo Alpha-done"}"#],
+        )
+        .unwrap();
+        let (text, skipped, _) = opencode_session_jsonl(&conn, "ses_a", "").unwrap();
+        assert_eq!(skipped, 1, "only the unknown row");
+        let turns = st_parse_lines_to_turns(&text);
+        let note = turns.last().unwrap();
+        assert_eq!(note["role"], "system");
+        assert_eq!(
+            note["text"],
+            "Background command \"sleep 30 && echo Alpha-done\" completed (exit code 0)"
+        );
     }
 
     #[test]
@@ -47781,7 +47885,8 @@ fn handle_safekeeping_copy<R: tauri::Runtime>(
 fn uninstall_outside_records<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     out.extend(worklist_state_db_path(app));
-    out.extend(pending_advance_state_path(app).ok());
+    // Older builds cached pending Worklist advances here.
+    out.extend(project_cache_path(app, "worklist-advance-pending", ".json").ok());
     out.extend(last_active_session_path(app).ok());
     out.extend(active_agent_hint_path(app).ok());
     if let Ok(cache) = app.path().app_cache_dir() {
@@ -56840,6 +56945,8 @@ fn st_session_record_model(r: &serde_json::Value) -> Option<&str> {
                 .and_then(|v| v.as_str())
         })
         .or_else(|| r.get("model").and_then(|v| v.as_str()))
+        // Claude's own API-error record, which no model wrote.
+        .filter(|m| *m != "<synthetic>")
 }
 
 // Model the MAIN session is currently running on. Prefer the tail so
@@ -57215,6 +57322,42 @@ struct SubagentSpine {
     session_path: Option<PathBuf>,
     agents: Vec<SubagentState>,
     scan: ParentScan,
+    main_model: MainModel,
+}
+
+// The main session's model as last reported to the pane (#535), and the
+// session file's time and size when it was read.
+#[derive(Default)]
+struct MainModel {
+    seen: Option<(PathBuf, std::time::SystemTime, u64)>,
+    model: String,
+}
+
+impl MainModel {
+    // The (old, new) pair when the model moved. `read` runs only when the
+    // file did. No model found keeps the held one, unless the session is new.
+    fn moved(
+        &mut self,
+        path: &Path,
+        mtime: std::time::SystemTime,
+        len: u64,
+        read: impl FnOnce() -> String,
+    ) -> Option<(String, String)> {
+        let key = (path.to_path_buf(), mtime, len);
+        if self.seen.as_ref() == Some(&key) {
+            return None;
+        }
+        if self.seen.as_ref().is_some_and(|(p, ..)| p != path) {
+            self.model.clear();
+        }
+        self.seen = Some(key);
+        let model = read();
+        if model.is_empty() || model == self.model {
+            return None;
+        }
+        let old = std::mem::replace(&mut self.model, model.clone());
+        Some((old, model))
+    }
 }
 
 #[derive(Default)]
@@ -57617,9 +57760,25 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
                         || moved_rows_signal && o.updated_at_ms != r.updated_at_ms)
             })
         });
+    // Every provider's footer model comes from main_session_model, so its
+    // change is signalled here for all of them (#535).
+    let model_moved = session_path.as_deref().and_then(|p| {
+        let meta = std::fs::metadata(p).ok()?;
+        spine
+            .main_model
+            .moved(p, meta.modified().ok()?, meta.len(), || {
+                main_session_model(app, p)
+            })
+    });
     spine.session_path = session_path;
     spine.agents = rows;
     drop(spine);
+    if let Some((from, to)) = &model_moved {
+        app.trace(
+            "subagents",
+            &format!("op=main-model from={from} to={to} source={source}"),
+        );
+    }
     if content_moved {
         emit_replayable_signal(app, "subagents-changed");
     }
@@ -57630,7 +57789,7 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
     if !evidence.is_empty() {
         delegated_settle_deferrals(app, evidence);
     }
-    if transitions.is_empty() && !session_changed {
+    if transitions.is_empty() && !session_changed && model_moved.is_none() {
         return false;
     }
     emit_replayable_signal(app, "subagent-state-changed");
@@ -57677,7 +57836,10 @@ fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod subagent_spine_tests {
-    use super::{st_spine_apply, st_spine_reason, ParentScan, SubagentState, WorkflowJournal};
+    use super::{
+        st_last_session_model, st_spine_apply, st_spine_reason, MainModel, ParentScan,
+        SubagentState, WorkflowJournal,
+    };
 
     const NOW: i64 = 10_000_000_000;
 
@@ -57692,6 +57854,40 @@ mod subagent_spine_tests {
             updated_at_ms: NOW - 1_000,
             ..Default::default()
         }
+    }
+
+    // #535: a model switch moves no subagent row, so it signals on its own.
+    #[test]
+    fn a_changed_main_model_signals_once() {
+        let path = std::env::temp_dir().join(format!("bram-main-model-{}", uuid::Uuid::new_v4()));
+        let other = std::path::Path::new("/other.jsonl");
+        let at = std::time::SystemTime::UNIX_EPOCH;
+        let rec = |m: &str| format!("{{\"message\":{{\"model\":\"{m}\"}}}}\n");
+        let mut held = MainModel::default();
+        let mut text = String::new();
+        let mut append = |held: &mut MainModel, model: &str| {
+            text.push_str(&rec(model));
+            std::fs::write(&path, &text).unwrap();
+            held.moved(&path, at, text.len() as u64, || {
+                st_last_session_model(&path)
+            })
+        };
+        let pair = |a: &str, b: &str| Some((a.to_string(), b.to_string()));
+        assert_eq!(append(&mut held, "opus"), pair("", "opus"));
+        assert_eq!(append(&mut held, "opus"), None);
+        assert_eq!(append(&mut held, "fable"), pair("opus", "fable"));
+        // Claude's API-error record names no real model.
+        assert_eq!(append(&mut held, "<synthetic>"), None);
+        assert_eq!(held.model, "fable");
+        let len = std::fs::metadata(&path).unwrap().len();
+        assert_eq!(
+            held.moved(&path, at, len, || panic!("an unchanged file is not read")),
+            None
+        );
+        // Another session starts over, even on the same model.
+        assert_eq!(held.moved(other, at, 1, String::new), None);
+        assert_eq!(held.model, "");
+        let _ = std::fs::remove_file(&path);
     }
 
     // The wire shape /__agents served before the spine, plus the stamps.
@@ -58572,9 +58768,7 @@ const SEND_LEDGER_CAP: usize = 50;
 // generous while the ledger soaked and false-strand risk was uncharacterized
 // (issue #372 ask 1's self-scheduled sweep, a040828, is what made this
 // soak observable at all). That characterization now exists (#372 ask 3):
-// `scripts/notification-boundary-census.py` is the precedent for deriving a
-// constant like this from the rotated trace archives rather than guessing,
-// and this bound was derived the same way.
+// the bound comes from the rotated trace archives.
 //
 // 341 `settled_after_ms` measurements were pulled from
 // `resources/bram-traces/bram-trace-*.log.gz` over 2026-08-29..2026-09-14,
@@ -59176,11 +59370,9 @@ fn send_ledger_payload_in_tail_detail(preview: &str, sent: &str) -> (bool, &'sta
 // route handler so it is a pure, unit-testable function. `payloadInTail` /
 // `payloadInTailBasis` are computed live on every call rather than only at
 // strand-verdict time — this is observation only, it does not touch strand
-// logic — and it is what makes the predicate samplable over time from
-// outside: scripts/send-ledger-settle-probe.py polls this route to measure
-// how long after injection the predicate first flips true, a question the
-// rotated trace archives can never answer (they only ever recorded this
-// value at the 60s/120s verdict, never at T+200ms).
+// logic. Polling this route can reveal how soon after injection the
+// predicate first becomes true. Archived traces only recorded its value
+// at the 60s/120s verdict.
 fn send_ledger_entry_to_json(e: &SendLedgerEntry) -> serde_json::Value {
     let (payload_in_tail, payload_in_tail_basis) =
         send_ledger_payload_in_tail_detail(&e.preview, &e.payload);
@@ -67429,114 +67621,6 @@ fn context_memory_files<R: tauri::Runtime>(
     paths
 }
 
-// issue-221-skill-launcher: one project skill (`.claude/skills/<name>/SKILL.md`).
-#[derive(serde::Serialize)]
-struct SkillInfo {
-    name: String,
-    description: String,
-    #[serde(rename = "argHint")]
-    arg_hint: String,
-    path: String,
-}
-
-// Pull name / description / argument-hint from a SKILL.md's leading `---`
-// YAML frontmatter block. Line-based (the three scalar keys we need), so no
-// YAML dependency; returns ("", "", "") when there's no frontmatter.
-fn parse_skill_frontmatter(content: &str) -> (String, String, String) {
-    let mut lines = content.lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return (String::new(), String::new(), String::new());
-    }
-    let unquote = |s: &str| -> String {
-        let s = s.trim();
-        let bytes = s.as_bytes();
-        if s.len() >= 2
-            && ((bytes[0] == b'"' && bytes[s.len() - 1] == b'"')
-                || (bytes[0] == b'\'' && bytes[s.len() - 1] == b'\''))
-        {
-            s[1..s.len() - 1].to_string()
-        } else {
-            s.to_string()
-        }
-    };
-    let (mut name, mut desc, mut hint) = (String::new(), String::new(), String::new());
-    for line in lines {
-        let t = line.trim();
-        if t == "---" {
-            break;
-        }
-        if let Some(v) = t.strip_prefix("name:") {
-            name = unquote(v);
-        } else if let Some(v) = t.strip_prefix("description:") {
-            desc = unquote(v);
-        } else if let Some(v) = t.strip_prefix("argument-hint:") {
-            hint = unquote(v);
-        }
-    }
-    (name, desc, hint)
-}
-
-// Scan <root>/.claude/skills/*/SKILL.md, sorted by name. Falls back to the
-// directory name when frontmatter omits `name`.
-fn collect_claude_skills<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<SkillInfo> {
-    let Some(root) = project_root(Some(app)) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(root.join(".claude").join("skills")) else {
-        return Vec::new();
-    };
-    let mut out: Vec<SkillInfo> = Vec::new();
-    for entry in entries.flatten() {
-        let dir = entry.path();
-        if !dir.is_dir() {
-            continue;
-        }
-        let skill_md = dir.join("SKILL.md");
-        let Ok(content) = std::fs::read_to_string(&skill_md) else {
-            continue;
-        };
-        let (fm_name, description, arg_hint) = parse_skill_frontmatter(&content);
-        let name = if fm_name.is_empty() {
-            dir.file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default()
-        } else {
-            fm_name
-        };
-        if name.is_empty() {
-            continue;
-        }
-        out.push(SkillInfo {
-            name,
-            description,
-            arg_hint,
-            path: skill_md.to_string_lossy().to_string(),
-        });
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
-}
-
-#[cfg(test)]
-mod skill_frontmatter_tests {
-    use super::parse_skill_frontmatter;
-
-    #[test]
-    fn parses_name_description_and_hint() {
-        let md = "---\nname: capture-chat\ndescription: \"distill the session's idea thread\"\nargument-hint: idea name\n---\n# body\n";
-        let (n, d, h) = parse_skill_frontmatter(md);
-        assert_eq!(n, "capture-chat");
-        assert_eq!(d, "distill the session's idea thread");
-        assert_eq!(h, "idea name");
-    }
-
-    #[test]
-    fn no_frontmatter_returns_empty() {
-        let (n, d, h) = parse_skill_frontmatter("# just a heading\nno fm\n");
-        assert!(n.is_empty() && d.is_empty() && h.is_empty());
-    }
-}
-
 // context-stack-viewer: the sending view of a session (src/context_stack.rs).
 // The file resolves the way /__turns resolves it: no id is the active
 // session (or the given provider's latest), an id is looked up in that
@@ -70694,8 +70778,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // Setup doesn't seed them yet. Ownership is marker-based: Setup
     // writes/refreshes only files carrying BRAM_SKILL_MARKER; a same-named
     // user skill without the marker is preserved and reported in `skipped`.
-    // Best-effort by design — skill staleness never flips providerNeedsSetup;
-    // the Skills launcher's file read picks up refreshed content live.
+    // Best-effort by design — skill staleness never flips providerNeedsSetup.
     // Skipped on the source repo like the sidecar: build.rs syncs bram's own
     // installed copy so the source repo dogfoods the same layout.
     if !is_source_repo {
@@ -73449,7 +73532,7 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned("bram-port.lock", File),
         // Written by scripts/build.sh, in the source repo only.
         owned("build-log.jsonl", File),
-        // Written by scripts/codex-permission-capture.py.
+        // Legacy output of the retired Codex permission capture script.
         owned("codex-permission-hook-capture.jsonl", File),
         // Startup forensics dumps; nothing writes them today.
         owned("startup-traces", Dir),
@@ -93688,127 +93771,6 @@ fn write_worklist_authorization_record<R: tauri::Runtime>(
     Ok(record)
 }
 
-// Write `begunAtMs` onto each named item in worklist.json, once. Never
-// cleared while the item lives; pruned with it. Existing stamps are left
-// alone -- the first approval is when work began, and a later re-approval
-// (an iterate, a second gate) must not move the timestamp.
-// reconcile-dropped-advance, phase 1 (observe only).
-//
-// Applying an approved item is two agent-driven steps -- edit the files, then
-// `mutate op:"advance"` -- and nothing reconciles them. If the turn ends
-// between, the item sits `proposed` with its work on disk indefinitely: no
-// detector notices, nothing ages out or retries, and the only signal is a
-// person reading a row and thinking the button looks wrong. That happened at
-// least three times on 2026-08-22, twice from mid-apply interrupts and once
-// from an agent that resumed and dropped the outstanding advance.
-//
-// The state is cheap to recognise -- `proposed`, begun, and carrying changes --
-// but "mid-apply right now" and "abandoned" are the SAME observation in a
-// single sample. They differ only in what happens next, which is why this
-// ships as an observer rather than a fix. `op=pending` is rate-limited per
-// item and carries the discriminators; `op=cleared` fires when an item leaves
-// the state, so the soak is a grep rather than an inference:
-//
-//   short age + live claim + recent change   -> mid-apply, expect a clear
-//   long age + no claim + stale change       -> a dropped advance
-//
-// Graduation (from the item's draft, falsifiable against the soak): every fire
-// that is genuinely mid-apply resolves within one turn, and fires that persist
-// past a turn boundary correspond to a real dropped advance. Phase 2 -- surface
-// or reconcile -- is deliberately undecided until that data exists, because
-// auto-advancing work that is merely INCOMPLETE would assert a completeness
-// nobody checked.
-//
-// The map is persisted to the app cache dir and hydrated on first use, so a
-// restart does not break the pairing: an item advanced while Bram was down
-// still emits `op=cleared` on the next observation, and `pending_ms` keeps
-// counting from the original sighting. Entries that outlived a process carry
-// `carried=true` on both ops, because their `pending_ms` includes downtime and
-// the "resolved within one turn" reading does not apply to them as written.
-#[derive(Clone, Copy)]
-struct PendingAdvanceEntry {
-    first_seen_ms: i64,
-    last_emit_ms: i64,
-    // True when this entry was loaded from a previous process. Its
-    // `pending_ms` then spans downtime, so the soak's "resolved within one
-    // turn" reading does not apply to it unmodified.
-    carried: bool,
-}
-
-fn pending_advance_state_cell(
-) -> &'static Mutex<std::collections::HashMap<String, PendingAdvanceEntry>> {
-    // id -> PendingAdvanceEntry
-    static CELL: OnceLock<Mutex<std::collections::HashMap<String, PendingAdvanceEntry>>> =
-        OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
-}
-
-fn pending_advance_state_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<PathBuf, String> {
-    project_cache_path(app, "worklist-advance-pending", ".json")
-}
-
-fn load_pending_advance_state<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-) -> std::collections::HashMap<String, PendingAdvanceEntry> {
-    let mut out = std::collections::HashMap::new();
-    let Ok(path) = pending_advance_state_path(app) else {
-        return out;
-    };
-    let Ok(raw) = std::fs::read_to_string(&path) else {
-        return out;
-    };
-    let Ok(doc) = serde_json::from_str::<serde_json::Value>(&raw) else {
-        return out;
-    };
-    let Some(map) = doc.as_object() else {
-        return out;
-    };
-    for (id, rec) in map {
-        let first_seen_ms = rec.get("firstSeenMs").and_then(|v| v.as_i64()).unwrap_or(0);
-        if first_seen_ms <= 0 {
-            continue;
-        }
-        out.insert(
-            id.clone(),
-            PendingAdvanceEntry {
-                first_seen_ms,
-                last_emit_ms: rec.get("lastEmitMs").and_then(|v| v.as_i64()).unwrap_or(0),
-                carried: true,
-            },
-        );
-    }
-    out
-}
-
-fn save_pending_advance_state<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    tracked: &std::collections::HashMap<String, PendingAdvanceEntry>,
-) {
-    let Ok(path) = pending_advance_state_path(app) else {
-        return;
-    };
-    if let Some(parent) = path.parent() {
-        if std::fs::create_dir_all(parent).is_err() {
-            return;
-        }
-    }
-    let mut doc = serde_json::Map::new();
-    for (id, entry) in tracked {
-        doc.insert(
-            id.clone(),
-            serde_json::json!({
-                "firstSeenMs": entry.first_seen_ms,
-                "lastEmitMs": entry.last_emit_ms,
-            }),
-        );
-    }
-    if let Ok(text) = serde_json::to_string(&serde_json::Value::Object(doc)) {
-        let _ = std::fs::write(&path, text);
-    }
-}
-
-const PENDING_ADVANCE_EMIT_INTERVAL_MS: i64 = 60_000;
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LocalFileGithubLink {
     github_url: String,
@@ -94291,130 +94253,10 @@ fn local_file_preview_in_dir(
     })
 }
 
-fn observe_pending_advances<R: tauri::Runtime>(app: &AppHandle<R>, doc: &serde_json::Value) {
-    if !bram_trace_enabled() {
-        return;
-    }
-    let now_ms = unix_now_ms();
-    let claimed: std::collections::HashSet<String> = inflight_claim_ids_and_claimed_at(app)
-        .map(|(ids, _)| ids.into_iter().collect())
-        .unwrap_or_default();
-
-    let mut in_state: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    if let Some(items) = doc.get("items").and_then(|v| v.as_array()) {
-        for item in items {
-            let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
-                continue;
-            };
-            if worklist_item_status(item) != "proposed" {
-                continue;
-            }
-            // Durable begun (1b74dc3). Before that stamp this check would have
-            // keyed on a displaceable authorization and silently stopped
-            // noticing as soon as another item was approved.
-            let Some(begun_at_ms) = item.get("begunAtMs").and_then(|v| v.as_i64()) else {
-                continue;
-            };
-            let summary = item.get("changeSummary");
-            let changed = summary
-                .and_then(|s| s.get("changed"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            if changed <= 0 {
-                continue;
-            }
-            let total = summary
-                .and_then(|s| s.get("total"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let last_change_ms = summary
-                .and_then(|s| s.get("lastChangeMs"))
-                .and_then(|v| v.as_i64())
-                .unwrap_or(0);
-            let last_change_ago = if last_change_ms > 0 {
-                now_ms - last_change_ms
-            } else {
-                -1
-            };
-            in_state.insert(
-                id.to_string(),
-                format!(
-                    "age_ms={} claim={} files_changed={} files_total={} last_change_ago_ms={}",
-                    now_ms - begun_at_ms,
-                    if claimed.contains(id) { "live" } else { "none" },
-                    changed,
-                    total,
-                    last_change_ago
-                ),
-            );
-        }
-    }
-
-    let Ok(mut tracked) = pending_advance_state_cell().lock() else {
-        return;
-    };
-    // Hydrate once per process. Without this a restart between an `op=pending`
-    // emit and the advance drops the `op=cleared` half -- and "fired pending,
-    // never cleared" is exactly the dropped-advance signature, so every
-    // relaunch mid-apply would mint a permanent false positive in the log.
-    static HYDRATED: OnceLock<()> = OnceLock::new();
-    if HYDRATED.set(()).is_ok() {
-        for (id, entry) in load_pending_advance_state(app) {
-            tracked.entry(id).or_insert(entry);
-        }
-    }
-    let mut dirty = false;
-    // Left the state: advanced, pruned, or its changes went away.
-    let gone: Vec<String> = tracked
-        .keys()
-        .filter(|id| !in_state.contains_key(*id))
-        .cloned()
-        .collect();
-    for id in gone {
-        if let Some(entry) = tracked.remove(&id) {
-            dirty = true;
-            append_bram_trace_line(
-                app,
-                "worklist-advance",
-                &format!(
-                    "op=cleared item={} pending_ms={} carried={}",
-                    id,
-                    now_ms - entry.first_seen_ms,
-                    entry.carried
-                ),
-            );
-        }
-    }
-    for (id, fields) in in_state {
-        let entry = tracked.entry(id.clone()).or_insert_with(|| {
-            dirty = true;
-            PendingAdvanceEntry {
-                first_seen_ms: now_ms,
-                last_emit_ms: 0,
-                carried: false,
-            }
-        });
-        if now_ms - entry.last_emit_ms < PENDING_ADVANCE_EMIT_INTERVAL_MS {
-            continue;
-        }
-        entry.last_emit_ms = now_ms;
-        dirty = true;
-        let pending_ms = now_ms - entry.first_seen_ms;
-        let carried = entry.carried;
-        append_bram_trace_line(
-            app,
-            "worklist-advance",
-            &format!(
-                "op=pending item={} pending_ms={} carried={} {}",
-                id, pending_ms, carried, fields
-            ),
-        );
-    }
-    if dirty {
-        save_pending_advance_state(app, &tracked);
-    }
-}
-
+// Write `begunAtMs` onto each named item in worklist.json, once. Never
+// cleared while the item lives; pruned with it. Existing stamps are left
+// alone -- the first approval is when work began, and a later re-approval
+// (an iterate, a second gate) must not move the timestamp.
 fn stamp_worklist_items_begun<R: tauri::Runtime>(app: &AppHandle<R>, ids: &[String]) {
     if ids.is_empty() {
         return;
@@ -99202,17 +99044,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body);
     }
 
-    if path == "__context/skills" {
-        // issue-221-skill-launcher: project skills from .claude/skills/*/SKILL.md.
-        return json_reply(
-            200,
-            serde_json::json!({
-                "provider": current_provider(app).map(session_provider_label),
-                "skills": collect_claude_skills(app),
-            }),
-        );
-    }
-
     if path == "__context/file" {
         let file_path = query_param(query, "path").unwrap_or_default();
         // Allowlist (security C3): /__context/file serves the files
@@ -100863,73 +100694,6 @@ fn route_request<R: tauri::Runtime>(
                 }
             }
         }
-        // Changed files that NO item declares.
-        //
-        // Every other surface reasons about changed files through item.files,
-        // so a path no item declares is not shown as belonging to nobody -- it
-        // is credited to whichever begun item happens to declare it, and is
-        // committable under that item's id (see the drop convention landed in
-        // d44e112, and the two live cases behind it). This is the one set
-        // nothing computed: the client cannot derive it, because /__worklist
-        // carries changedFiles per item scoped to that item's own paths.
-        //
-        // Ambient churn is excluded or the indicator is never zero, and a
-        // tripwire whose normal state is non-zero is noise rather than signal:
-        // `resources/` is host-managed runtime state (worklist, drafts,
-        // traces, port files) and the settings files are the user's, so
-        // neither is ever item work. Everything else counts -- including an
-        // untracked file nobody declared, which is exactly the orphan case
-        // (the dropped explorer left vendored bundles that way).
-        let claimed: std::collections::HashSet<String> = doc
-            .get("items")
-            .and_then(|v| v.as_array())
-            .map(|items| {
-                items
-                    .iter()
-                    .flat_map(|item| {
-                        let mut out: Vec<String> = Vec::new();
-                        if let Some(fs) = item.get("files").and_then(|v| v.as_array()) {
-                            for f in fs {
-                                if let Some(p) = f.as_str() {
-                                    out.push(p.to_string());
-                                }
-                            }
-                        }
-                        if let Some(p) = item.get("file").and_then(|v| v.as_str()) {
-                            out.push(p.to_string());
-                        }
-                        out
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut unclaimed: Vec<serde_json::Value> = Vec::new();
-        let porcelain =
-            git_run(app, &["status", "--porcelain", "--no-renames"]).unwrap_or_default();
-        let state_root = project_root(Some(app)).unwrap_or_default();
-        for line in porcelain.lines() {
-            if line.len() < 4 {
-                continue;
-            }
-            let path = git_unquote_path(line[2..].trim_start());
-            if path.is_empty()
-                || bram_state_rel_strip(&state_root, &path).is_some()
-                || path == ".bram.json"
-                || path == ".xmlui-desktop.json"
-                || claimed.contains(&path)
-            {
-                continue;
-            }
-            unclaimed.push(serde_json::Value::String(path));
-        }
-        unclaimed.sort_by(|a, b| a.as_str().unwrap_or("").cmp(b.as_str().unwrap_or("")));
-        if let Some(obj) = doc.as_object_mut() {
-            // Always present, so the pane never has to tell absent from empty.
-            obj.insert(
-                "unclaimedChangedFiles".to_string(),
-                serde_json::Value::Array(unclaimed),
-            );
-        }
         // issue-425-retire-replay: ownership comes from membership alone (the
         // claim-interval replay that fed `attribution` / `attributionTotals`
         // is deleted). The pane reads runs from `membership.byPath[*].runs`.
@@ -101099,7 +100863,6 @@ fn route_request<R: tauri::Runtime>(
                 serde_json::Value::Array(claimed_ids),
             );
         }
-        observe_pending_advances(app, &doc);
         observe_state_mirror_divergence(app, &doc);
         // issue-413: the agent's recommended next steps, while they still
         // apply to this board.
@@ -125482,10 +125245,6 @@ pub fn run() {
                             || (in_claude_dir
                                 && (name == "settings.json"
                                     || name == "settings.local.json"))
-                            // issue-221-skill-launcher: refresh the Skills list
-                            // when a .claude/skills/**/SKILL.md changes.
-                            || (in_claude_dir
-                                && p.components().any(|c| c.as_os_str() == "skills"))
                             || in_current_agent
                             || in_bram_dir
                     });

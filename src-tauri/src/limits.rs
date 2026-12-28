@@ -1448,12 +1448,29 @@ fn claude_compaction_point_of(data: &ClaudeStatus) -> Option<(u64, u8)> {
     Some((point, pct.round() as u8))
 }
 
+/// Claude rounds the percentage to a whole number. Inverting the two
+/// half-point bounds gives the range of possible compaction points.
+fn claude_point_bounds(point: u64, percent: u8) -> (f64, f64) {
+    let pct = f64::from(percent);
+    let scaled_tokens = point as f64 * pct;
+    (scaled_tokens / (pct + 0.5), scaled_tokens / (pct - 0.5))
+}
+
+/// Whether two rounded readings can describe the same compaction point.
+fn claude_points_agree(a: (u64, u8), b: (u64, u8)) -> bool {
+    let (a_min, a_max) = claude_point_bounds(a.0, a.1);
+    let (b_min, b_max) = claude_point_bounds(b.0, b.1);
+    a_min <= b_max && b_min <= a_max
+}
+
 /// Record the point `data` implies for `session` unless the stored one came
 /// from a higher `used_percentage`: a later, sharper reading replaces an
-/// earlier one, and the coarse readings after a compaction don't undo it. A
-/// post naming another window (`/model` to a larger one) drops the stored
-/// point, which was the old window's; a post naming none says nothing about
-/// it. True when the stored point changed.
+/// earlier one, and the coarse readings after a compaction don't undo it.
+/// Two things do: a coarser reading that can't describe the stored point (a
+/// new /autocompact setting, with the model's window unchanged), and a post
+/// naming another window (`/model` to a larger one), which drops the stored
+/// point as the old window's. A post naming none says nothing about it. True
+/// when the stored point changed.
 fn note_claude_status(session: &str, data: &ClaudeStatus) -> bool {
     let window = claude_window_size(data);
     let map = CLAUDE_POINTS.get_or_init(|| Mutex::new(Default::default()));
@@ -1465,7 +1482,10 @@ fn note_claude_status(session: &str, data: &ClaudeStatus) -> bool {
     }
     let prev = g.get(session).copied();
     if let Some((point, percent)) = claude_compaction_point_of(data) {
-        if !matches!(prev, Some((_, p, _)) if p > percent) {
+        let keep = prev.is_some_and(|(stored, p, _)| {
+            p > percent && claude_points_agree((stored, p), (point, percent))
+        });
+        if !keep {
             let window = window.or(prev.and_then(|(_, _, w)| w));
             g.insert(session.to_string(), (point, percent, window));
         }

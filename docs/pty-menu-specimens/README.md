@@ -19,16 +19,10 @@ Both terminate here, then feed curated rows in `../pty-menu-shapes.md`:
    produces nothing today. Recent specimens are taken from `[pty-out]` and
    `send-capture` trace lines, and from `iframe-trace
    subkind=xterm-grid-miss` lines when the grid gate rejects a menu-shaped
-   block (see `../pty-menu-tools.md`). The original description follows._
-   The `[pty-menu-scan]` trace in
-   `resources/bram-traces/bram-trace.log`. On `op=fire` it carries a
-   stripped `excerpt='…'`; on `op=skip` it carries `menu_bearing=` and,
-   when that is `true`, an `excerpt='…'` (the "looks cataloged but the
-   scanner skipped" high-signal case). Workflow: run
-   `python3 scripts/pty-menu-scan-report.py` to classify trace excerpts
-   as covered, missed, or unknown. Use
-   `python3 scripts/pty-menu-scan-report.py --write-specimens` only when
-   you want missed/unknown excerpts written as draft specimen files.
+   block. The script that sorted the old trace lines is deleted too;
+   `c20c4fc3` is the last commit that has it
+   (`scripts/pty-menu-scan-report.py`, described in
+   `docs/pty-menu-tools.md`)._
 2. **Human paste-in** — paste a screenshot or text of a menu you see;
    the agent routes it here (see *Routing* below).
 

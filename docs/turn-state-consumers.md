@@ -44,8 +44,9 @@ turn**. **Fixing the source is therefore sufficient; no consumer holds
 independently of it.** That was the open question this inventory existed to
 answer, and the answer is no.
 
-Which consumers are live depends on the turn. Two samples from
-`scripts/archive/turn-state-probe.sh` make the distinction concrete.
+Which consumers are live depends on the turn. Two samples from a probe script,
+since deleted, make the distinction concrete. (`c20c4fc3` is the last commit
+that has it, as `scripts/archive/turn-state-probe.sh`.)
 
 An ordinary message turn — no approved item in flight:
 
@@ -121,12 +122,13 @@ every gate releases.** That is the cheapest way to produce the condition
 deliberately, and it exercises the shared root rather than each consumer's
 plumbing.
 
-`scripts/archive/turn-state-probe.sh` samples all four inputs at once and prints what
-each consumer derives. It is read-only and takes no arguments; `--watch` samples
-on an interval, since the observation that matters is a transition or its
-absence.
+The probe sampled all four inputs at once and printed what each consumer
+derives, once or on an interval, since the observation that matters is a
+transition or its absence.
 
-### What the probe can establish, and what it cannot yet
+### What the probe could establish, and what it could not
+
+This section is kept as written while the probe was in use.
 
 - **Testable now — coupling.** Interrupt a turn, probe, and confirm
   `agent-status` stays `working` and `awaitingTurn` stays `true` while the

@@ -373,7 +373,7 @@
         <Button
           label="Create"
           enabled="{newSessionDraft &amp;&amp; newSessionDraft.trim().length > 0}"
-          onClick="let name = newSessionDraft; let next = window.__bramComposeNext(newSessionSuggested, newSessionNext, newSessionNextEditor.getValue()); let offered = newSessionDecisions; let ticked = window.__bramTickedDecisions(newSessionDecisions, newSessionDecisionTicks); window.__bramSuggestTrace('suggest-created', newSessionSuggested, name, next, newSessionSuggestedName, newSessionSuggestedNext); clearNewSessionForm(); window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent'); window.__bramCreateNewSessionClick(currentProvider, name, toast, next, window.__bramCurrentSessionOf(sessionsFirstPage.value), ticked, offered, newSessionCause)" />
+          onClick="let name = newSessionDraft; let cause = newSessionCause; let next = window.__bramComposeNext(newSessionSuggested, newSessionNext, newSessionNextEditor.getValue()); let offered = newSessionDecisions; let ticked = window.__bramTickedDecisions(newSessionDecisions, newSessionDecisionTicks); window.__bramSuggestTrace('suggest-created', newSessionSuggested, name, next, newSessionSuggestedName, newSessionSuggestedNext); clearNewSessionForm(); window.__bramVoiceStopOnSend('new-session'); setWorklistVoiceTarget('message-agent'); window.__bramCreateNewSessionClick(currentProvider, name, toast, next, window.__bramCurrentSessionOf(sessionsFirstPage.value), ticked, offered, cause)" />
       </HStack>
     </VStack>
   </ModalDialog>

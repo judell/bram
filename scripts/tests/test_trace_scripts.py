@@ -20,19 +20,6 @@ def run(script, *args, stdin=""):
     )
 
 
-class NormalizeTraceTests(unittest.TestCase):
-    def test_a_polling_route_does_not_take_its_sub_routes(self):
-        ts = "[2026-12-20T00:00:00.000Z] [route] "
-        lines = [
-            f"{ts}phase={phase} method=GET path={path} {rest}"
-            for path in ("__worklist", "__worklist/resolve")
-            for phase, rest in (("entry", "query= correlation_id=1"), ("exit", "status=200"))
-        ]
-        out = run("normalize-trace.py", stdin="\n".join(lines) + "\n").stdout.splitlines()
-        self.assertEqual(len(out), 2, out)
-        self.assertTrue(all("path=__worklist/resolve" in line for line in out), out)
-
-
 class TruncatedArchiveTests(unittest.TestCase):
     def test_a_cut_archive_is_read_as_far_as_it_goes(self):
         text = "".join(
@@ -85,28 +72,6 @@ class PaneAgeTests(unittest.TestCase):
             )
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn("ticks used 5 of 5, 4 with a session size", done.stdout)
-
-
-class DiffTraceTests(unittest.TestCase):
-    def diff(self, before, after):
-        with tempfile.TemporaryDirectory() as folder:
-            files = [Path(folder) / name for name in ("before", "after")]
-            for file, text in zip(files, (before, after)):
-                file.write_text(text)
-            return subprocess.run(
-                ["bash", str(SCRIPTS / "diff-trace.sh"), *map(str, files)],
-                capture_output=True,
-                text=True,
-            )
-
-    def test_snapshots_with_nothing_to_match_are_still_compared(self):
-        same = self.diff("[turn] op=a\n", "[turn] op=a\n")
-        self.assertIn("No structural differences detected.", same.stdout)
-        self.assertEqual(same.returncode, 0)
-        added = self.diff("plain\n", "[turn] op=a\n")
-        self.assertIn("+ [turn]", added.stdout)
-        self.assertIn("~ [turn]  before=0  after=1", added.stdout)
-        self.assertEqual(added.returncode, 1)
 
 
 class ArchivedReportTests(unittest.TestCase):

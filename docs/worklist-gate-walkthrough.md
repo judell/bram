@@ -223,10 +223,10 @@ Each is a deliberate attempt to wedge the UI.
    - `grep '\[inflight-sentinel\] op=write' | grep prior_ids` → **zero**
      (a live claim displaced; a same-ids, same-kind rewrite on the drop
      path is benign, so read the line before scoring it);
-   - `grep '\[auth-record\] op=consume-already-consumed'` → **zero**
-     (double consume);
-   - `grep '\[worklist-advance\] op=pending'` → every one has a matching
-     `op=cleared` by teardown;
+   - `grep '\[auth-record\] op=consume-already-consumed'` → an agent
+     reading its approval with `resolve` marks it used, so its later
+     advance logs this line once, which is normal (more than one line
+     for the same approval is still worth a look);
    - refusals (`op=refuse-commit-together`,
      `op=refuse-state-drift`, `op=refuse-empty-commit`) → only the ones a
      phase deliberately provoked;

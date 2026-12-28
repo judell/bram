@@ -542,6 +542,39 @@ fn claude_compaction_point_is_derived_and_recorded_per_session() {
     assert_eq!(claude_window_size(&no_window), None);
 }
 
+/// Post a status with an unchanged 1M model window; whether the point changed.
+fn note_tokens_at(session: &str, tokens: u64, pct: u64) -> bool {
+    let data: ClaudeStatus = serde_json::from_value(serde_json::json!({
+        "session_id": session,
+        "context_window": {"context_window_size": 1_000_000, "total_input_tokens": tokens, "used_percentage": pct}
+    }))
+    .unwrap();
+    note_claude_status(session, &data)
+}
+
+#[test]
+fn claude_compaction_point_follows_autocompact_changes_in_both_directions() {
+    let session = "s-autocompact-change";
+    assert!(note_tokens_at(session, 273_978, 68));
+    assert!(note_tokens_at(session, 273_978, 27));
+    assert_eq!(claude_compaction_point(session), Some(1_014_733));
+    assert!(note_tokens_at(session, 273_978, 68));
+    assert_eq!(claude_compaction_point(session), Some(402_909));
+    // A smaller window can also arrive at a lower percentage after compaction.
+    assert!(note_tokens_at(session, 20_000, 10));
+    assert_eq!(claude_compaction_point(session), Some(200_000));
+}
+
+#[test]
+fn claude_compaction_point_allows_for_rounding_in_both_readings() {
+    // At a 400k limit, 49.6% rounds to 50% and 25.4% rounds to 25%.
+    // Neither reading alone accounts for the whole difference.
+    let session = "s-autocompact-rounding";
+    assert!(note_tokens_at(session, 198_400, 50));
+    assert!(!note_tokens_at(session, 101_600, 25));
+    assert_eq!(claude_compaction_point(session), Some(396_800));
+}
+
 fn switch_history(
     partners: &[&str],
     paired: &[(&str, usize)],
@@ -897,7 +930,7 @@ fn a_changed_window_drops_the_old_compaction_point() {
     assert!(post(200_000, 160_000, 80));
     assert_eq!(point(), Some(200_000));
     // A post that names no window says nothing about a change.
-    assert!(!post(0, 100_000, 10));
+    assert!(!post(0, 20_000, 10));
     assert_eq!(point(), Some(200_000));
     // `/model` to a 1M model: the same tokens are a lower percentage.
     assert!(post(1_000_000, 160_000, 16));

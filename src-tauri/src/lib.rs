@@ -124011,8 +124011,13 @@ pub fn run() {
                     eprintln!("[watcher] watching {:?}", watch_path);
                 }
 
-                let mut last_emit = Instant::now() - Duration::from_secs(1);
-                let mut last_config_emit = Instant::now() - Duration::from_secs(1);
+                // App-pane and config reloads: one per burst, fired this long
+                // after its first event. A save that lands later starts the
+                // next one, so the last save always gets a reload.
+                let right_pane_debounce = Duration::from_millis(100);
+                let mut pending_right_pane_since: Option<Instant> = None;
+                let config_debounce = Duration::from_millis(300);
+                let mut pending_config_since: Option<Instant> = None;
                 // Debounce tools-pane reloads: defer the emit until 500ms
                 // after the last tools-pane event, so a rapid burst of
                 // saves coalesces into a single reload (single flash
@@ -124133,6 +124138,24 @@ pub fn run() {
                             emit_or_defer_tools_pane_reload(&app_handle, false);
                             pending_tools_since = None;
                         }
+                    }
+                    if pending_config_since.is_some_and(|since| since.elapsed() >= config_debounce)
+                    {
+                        pending_config_since = None;
+                        // Quit may have begun since the event.
+                        if !quitting() {
+                            eprintln!("[project-config] change detected");
+                            handle_project_config_reload(&app_handle, &proj_root_path);
+                            app_data = load_app_data(&app_handle, &proj_root_path);
+                        }
+                    }
+                    if pending_right_pane_since
+                        .is_some_and(|since| since.elapsed() >= right_pane_debounce)
+                    {
+                        pending_right_pane_since = None;
+                        eprintln!("[watcher] change detected, emitting right-pane-reload");
+                        trace_emit_signal(&app_handle, "right-pane-reload");
+                        let _ = app_handle.emit("right-pane-reload", ());
                     }
                     if let Some(since) = pending_worklist_since {
                         if since.elapsed() >= worklist_debounce {
@@ -124672,15 +124695,11 @@ pub fn run() {
                             eprintln!("[project-config] op=skipped reason=quitting");
                             continue;
                         }
-                        if last_config_emit.elapsed() < Duration::from_millis(300) {
-                            trace_dispatch("skip", &[("reason", "config-debounce-300ms".to_string())]);
-                            continue;
-                        }
-                        last_config_emit = Instant::now();
-                        trace_dispatch("config-reload", &[]);
-                        eprintln!("[project-config] change detected");
-                        handle_project_config_reload(&app_handle, &proj_root_path);
-                        app_data = load_app_data(&app_handle, &proj_root_path);
+                        trace_dispatch(
+                            "config-reload",
+                            &[("deferred", pending_config_since.is_some().to_string())],
+                        );
+                        pending_config_since.get_or_insert_with(Instant::now);
                         continue;
                     }
 
@@ -124722,12 +124741,6 @@ pub fn run() {
                         trace_dispatch("skip", &[("reason", reason.to_string())]);
                         continue;
                     }
-                    // Editors often write twice (atomic save). Debounce 100ms.
-                    if last_emit.elapsed() < Duration::from_millis(100) {
-                        trace_dispatch("skip", &[("reason", "debounce-100ms".to_string())]);
-                        continue;
-                    }
-                    last_emit = Instant::now();
                     // Classify: any path under a tools_pane_paths root → tools event.
                     // Otherwise, right-pane-reload requires a POSITIVE match
                     // rather than being the catch-all `else` (issue-385): the
@@ -124782,10 +124795,12 @@ pub fn run() {
                     } else if only_app_data {
                         trace_dispatch("skip", &[("reason", "app-data".to_string())]);
                     } else if is_in_project_change {
-                        trace_dispatch("right-pane", &[]);
-                        eprintln!("[watcher] change detected, emitting right-pane-reload");
-                        trace_emit_signal(&app_handle, "right-pane-reload");
-                        let _ = app_handle.emit("right-pane-reload", ());
+                        // Editors often write twice (atomic save): one reload.
+                        trace_dispatch(
+                            "right-pane",
+                            &[("deferred", pending_right_pane_since.is_some().to_string())],
+                        );
+                        pending_right_pane_since.get_or_insert_with(Instant::now);
                     } else {
                         // Name why, since `dispatch_trace_path` (the `path=`
                         // field on `trace_dispatch`) falls back to a bare

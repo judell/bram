@@ -5701,14 +5701,19 @@ and other agents or the /__worklist/mutate route.",
 
 fn codex_decision(payload: &Value) -> ShadowVerdict {
     let cwd = payload_cwd(payload);
+    let tool_name = str_field(payload, "tool_name");
+    let ti = tool_input(payload);
+    // freestyle-mode-host: before the marker check, because the record is
+    // outside every project and a freestyle folder has no marker.
+    if let Some(hit) = codex_writes_user_mode_record(&tool_name, &ti) {
+        return codex_deny(USER_MODE_RECORD_BODY, &hit);
+    }
     // PreToolUse path: the managed-repo marker is required, and unlike the
     // Claude guard there is no walk — cwd is the root or nothing is.
     if !state_path(&cwd, AUTH_LEAF).exists() {
         return codex_allow("passed-checks", "-");
     }
 
-    let tool_name = str_field(payload, "tool_name");
-    let ti = tool_input(payload);
     let covered = worklist_covered_files(&cwd);
 
     let agent_id = str_field(payload, "agent_id");
@@ -5728,6 +5733,25 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
         return codex_mcp_branch(&cwd, &tool_name, &ti, &covered);
     }
     codex_allow("passed-checks", "-")
+}
+
+/// The trace target when a patch, shell write or MCP write names the user's mode
+/// record.
+fn codex_writes_user_mode_record(tool_name: &str, tool_input: &Value) -> Option<String> {
+    let named = if tool_name == "apply_patch" {
+        patch_targets(tool_input)
+    } else if tool_name == "Bash" {
+        let command = str_field(tool_input, "command");
+        let writes = codex_bash_writes(&command) || has_redirect(&command);
+        return (writes && bash_names_user_mode_record(&command)).then(|| "-".to_string());
+    } else if tool_name.starts_with("mcp__") && mcp_is_mutation(tool_name) {
+        let mut strings = Vec::new();
+        collect_strings(tool_input, &mut strings);
+        strings
+    } else {
+        return None;
+    };
+    named.into_iter().find(|s| is_user_mode_record(s))
 }
 
 /// codex-patch-subagent-rules: the two subagent rules for a call that carries
@@ -5812,10 +5836,6 @@ fn codex_apply_patch_branch(
     covered: &HashSet<String>,
 ) -> ShadowVerdict {
     let raw_targets = patch_targets(tool_input);
-    // freestyle-mode-host: the user's mode record is never an agent's to patch.
-    if let Some(hit) = raw_targets.iter().find(|t| is_user_mode_record(t)) {
-        return codex_deny(USER_MODE_RECORD_BODY, hit);
-    }
     let trace_target = raw_targets
         .first()
         .map(|t| codex_normalize_target(cwd, t).unwrap_or_else(|| t.clone()))
@@ -5973,13 +5993,6 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    // freestyle-mode-host: same refusal as the Claude Bash site.
-    if bash_names_user_mode_record(&command)
-        && (codex_bash_writes(&command) || has_redirect(&command))
-    {
-        return codex_deny(USER_MODE_RECORD_BODY, "-");
-    }
-
     if is_gh_body_at_antipattern(&command) {
         // The matched text is not filled in here, unlike at the Claude site.
         return codex_deny(
@@ -10601,7 +10614,7 @@ mod state_dir_tests {
 #[cfg(test)]
 mod user_mode_record_tests {
     use super::{
-        bash_names_user_mode_record, codex_apply_patch_branch, is_user_mode_record,
+        bash_names_user_mode_record, is_user_mode_record, shadow_worklist_decision_for,
         write_edit_branch,
     };
     use serde_json::json;
@@ -10644,18 +10657,48 @@ mod user_mode_record_tests {
         assert_eq!(v.reason, "host-owned-mode-record");
         assert!(v.message.contains("an agent never does"));
 
-        // And on Codex's apply_patch.
+        // And on Codex's surfaces and OpenCode's patch, in a folder Bram doesn't
+        // manage (`dir` has no marker), as a freestyle folder is.
         let patch = format!(
             "*** Begin Patch\n*** Update File: {}\n@@\n-x\n+y\n*** End Patch\n",
             record_s
         );
-        let v = codex_apply_patch_branch(
-            &dir,
-            &json!({ "patch": patch, "input": patch }),
-            &std::collections::HashSet::new(),
+        let moved = format!(
+            "*** Begin Patch\n*** Update File: a\n*** Move to: {}\n*** End Patch\n",
+            record_s
         );
-        assert_eq!(v.decision, "deny");
-        assert!(v.reason.starts_with("host-owned-mode-record"));
+        let judge = |caller: &str, tool: &str, input: serde_json::Value| {
+            let payload =
+                json!({ "tool_name": tool, "tool_input": input, "cwd": dir.to_string_lossy() });
+            shadow_worklist_decision_for("codex-rs", caller, &payload).unwrap()
+        };
+        let mcp = json!({ "path": record_s, "content": "{}" });
+        for v in [
+            judge("codex-rs", "apply_patch", json!({ "command": patch })),
+            judge("codex-rs", "apply_patch", json!({ "command": moved })),
+            judge("opencode-rs", "apply_patch", json!({ "input": patch })),
+            judge(
+                "codex-rs",
+                "Bash",
+                json!({ "command": format!("echo x > {record_s}") }),
+            ),
+            judge("codex-rs", "mcp__fs__write_file", mcp.clone()),
+        ] {
+            assert_eq!(v.decision, "deny");
+            assert!(v.reason.starts_with("host-owned-mode-record"));
+        }
+        // Reading it, and writing something else there, are not Bram's business.
+        for v in [
+            judge("codex-rs", "mcp__fs__read_file", mcp),
+            judge(
+                "codex-rs",
+                "Bash",
+                json!({ "command": format!("cat {record_s}") }),
+            ),
+            judge("codex-rs", "Bash", json!({ "command": "rm stale.txt" })),
+        ] {
+            assert_eq!(v.decision, "allow");
+        }
 
         std::env::remove_var("BRAM_USER_STATE_DIR");
         let _ = std::fs::remove_dir_all(&dir);

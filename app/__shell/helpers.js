@@ -18864,7 +18864,8 @@ window.__bramGuardRoutingLine = function (r) {
 window.__bramStateDirPlanMoved = function (p, part) {
   var m = p && p.migrated;
   if (part === "show") return !!m;
-  // Only a folder still in resources/ has a move ahead of it.
+  // The dry run is about a folder still to move: not one already moved, nor
+  // one that began as .bram/.
   if (part === "dryRun") return !!p && !m && p.stateDir !== ".bram";
   if (!m) return "";
   if (part === "settings") {

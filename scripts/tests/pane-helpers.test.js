@@ -484,6 +484,14 @@ test("only Claude's thinking is told as unreadable and sent again", () => {
   for (const p of ["codex", "opencode", "antigravity"]) same(line(p), "Thinking: 250 tokens (25%).");
 });
 
+test("Status plans a move only for a folder still to move", () => {
+  const w = loadHelpers();
+  const dry = (p) => w.__bramStateDirPlanMoved(p, "dryRun");
+  same(dry({ stateDir: ".bram", migrated: null }), false); // began as .bram/
+  same(dry({ stateDir: ".bram", migrated: { at: "2026-11-05T00:00:00Z" } }), false);
+  same(dry({ stateDir: "resources", migrated: null }), true); // held start
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

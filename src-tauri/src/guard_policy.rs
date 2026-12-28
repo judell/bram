@@ -4581,6 +4581,18 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
                 SUBAGENT_LIFECYCLE_BODY,
             );
         }
+        if !is_lifecycle_path(&project_root, &rel) {
+            if let Some(w) = active_withdrawn_approval(&project_root) {
+                return deny_msg(
+                    "withdrawn-approval",
+                    rel.clone(),
+                    tool_name,
+                    &rel,
+                    &cwd_s,
+                    &withdrawn_approval_body(&w),
+                );
+            }
+        }
         let (is_covered, _) = coverage_verdict(&covered, &rel);
         if is_lifecycle_path(&project_root, &rel) || is_covered || fresh_bypass(&project_root, &rel)
         {
@@ -6192,6 +6204,11 @@ shape whose resulting content the guard can inspect.",
             || is_coordination_file(cwd, &rel)
         {
             continue;
+        }
+        if let Some(w) = active_withdrawn_approval(cwd) {
+            let mut v = deny("withdrawn-approval", codex_target(&rel));
+            v.message = withdrawn_approval_body(&w);
+            return v;
         }
         let (is_covered, worktree) = coverage_verdict(covered, &rel);
         if is_covered || fresh_bypass(cwd, &rel) {
@@ -10882,6 +10899,36 @@ mod guard_gap_tests {
             for route in ["/__search?q=x", "/__worklist/will-commit?ids=a"] {
                 assert_eq!(call(provider, route, true).decision, "allow", "{route}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_withdrawn_approval_stops_mcp_edits_too() {
+        let root = project("withdrawn-mcp");
+        let write = |provider: &str, rel: &str| {
+            let path = root.join(rel).to_string_lossy().into_owned();
+            let input = json!({"path": path, "content": "x"});
+            decide(provider, &root, "mcp__fs__write_file", input)
+        };
+        for provider in PROVIDERS {
+            assert_eq!(write(provider, "app/a.txt").decision, "allow");
+        }
+        let withdrawn = json!({
+            "atMs": now_ms() as i64,
+            "ids": ["i1"],
+            "reason": "interrupted",
+            "source": "test",
+        });
+        let sidecar = state_path(&root, WITHDRAWN_APPROVAL_LEAF);
+        std::fs::write(sidecar, withdrawn.to_string()).unwrap();
+        assert!(active_withdrawn_approval(&root).is_some());
+        for provider in PROVIDERS {
+            let v = write(provider, "app/a.txt");
+            assert_eq!(v.reason, "withdrawn-approval", "{provider}");
+            // Prose for the item is still the agent's to write.
+            let v = write(provider, ".bram/worklist-drafts/i1.md");
+            assert_eq!(v.decision, "allow", "{provider}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

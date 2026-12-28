@@ -82,6 +82,12 @@ DEFAULT_BARE_REPO = SOURCE_ROOT.parent / "bram-freestyle-survey"
 BARE_STATE_DIR = ".bram"
 SCENARIO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
+# What each CLI tells its own shells about the session they belong to. A demo
+# launched from one of those shells must not pass it on. Claude's are needed:
+# it reads them, takes itself for a child session and saves no transcript
+# (#339). The others only name the wrong session; none is known to change how
+# its CLI starts. Names from the installed binaries on 2026-12-28 (Codex
+# 0.180.0, OpenCode 2.4.3, Antigravity 1.6.1).
 AGENT_ENV_KEYS = (
     "CLAUDE_CODE_CHILD_SESSION",
     "CLAUDE_CODE_SESSION_ID",
@@ -90,6 +96,10 @@ AGENT_ENV_KEYS = (
     "CLAUDE_CODE_MESSAGING_TOKEN",
     "CLAUDE_CODE_ENTRYPOINT",
     "CLAUDE_CODE_EXECPATH",
+    "CODEX_THREAD_ID",
+    "OPENCODE_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "ANTIGRAVITY_ROOT_CONVERSATION_ID",
 )
 
 STARTERS = (

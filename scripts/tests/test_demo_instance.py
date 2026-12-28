@@ -413,10 +413,24 @@ class DemoInstanceTests(unittest.TestCase):
             demo.reset_scenario(self.repo)
 
     def test_environment_scrub_removes_every_parent_session_marker(self) -> None:
-        env = {key: "secret" for key in demo.AGENT_ENV_KEYS}
+        # Spelled out, not read from AGENT_ENV_KEYS: a missing name must fail.
+        markers = (
+            "CLAUDE_CODE_CHILD_SESSION",
+            "CLAUDE_CODE_SESSION_ID",
+            "CLAUDE_CODE_BRIDGE_SESSION_ID",
+            "CLAUDE_CODE_MESSAGING_SOCKET",
+            "CLAUDE_CODE_MESSAGING_TOKEN",
+            "CLAUDE_CODE_ENTRYPOINT",
+            "CLAUDE_CODE_EXECPATH",
+            "CODEX_THREAD_ID",
+            "OPENCODE_SESSION_ID",
+            "ANTIGRAVITY_CONVERSATION_ID",
+            "ANTIGRAVITY_ROOT_CONVERSATION_ID",
+        )
+        env = {key: "secret" for key in markers}
         env["KEEP_ME"] = "yes"
         clean = demo.scrub_agent_environment(env)
-        self.assertTrue(all(key not in clean for key in demo.AGENT_ENV_KEYS))
+        self.assertEqual([key for key in markers if key in clean], [])
         self.assertEqual(clean["KEEP_ME"], "yes")
         self.assertEqual(clean["BRAM_TRACE"], "1")
         self.assertEqual(clean["BRAM_DEMO_INSTANCE"], "1")

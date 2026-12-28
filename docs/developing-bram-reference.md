@@ -1083,7 +1083,10 @@ human drove an instrumented instance.
   `CLAUDE_CODE_CHILD_SESSION`, `CLAUDE_CODE_SESSION_ID`,
   `CLAUDE_CODE_BRIDGE_SESSION_ID`, `CLAUDE_CODE_MESSAGING_SOCKET`,
   `CLAUDE_CODE_MESSAGING_TOKEN`, `CLAUDE_CODE_ENTRYPOINT`, and
-  `CLAUDE_CODE_EXECPATH` unset (`env -u …`). (#339)
+  `CLAUDE_CODE_EXECPATH` unset (`env -u …`). (#339) `demo_instance.py`
+  does this, and drops the session ids the other agents' shells carry
+  (`CODEX_THREAD_ID`, `OPENCODE_SESSION_ID`,
+  `ANTIGRAVITY_CONVERSATION_ID`, `ANTIGRAVITY_ROOT_CONVERSATION_ID`).
 - **Kill by PID, never `pkill bram`** — your working session is a
   `bram` process too (the same trap the startup-dance section names).
 

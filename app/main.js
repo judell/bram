@@ -1569,6 +1569,7 @@ let __gridStatusVerbKey = null;
 // Whether the last grid read saw a foreground command's "Running…" row, so
 // grid-running traces fire on start/stop only, not per tick.
 let __gridRunningOn = false;
+let __gridRetryOn = false;
 function __gridReadStatus() {
   try {
     const buf = term.buffer && term.buffer.active;
@@ -1613,11 +1614,13 @@ function __gridReadStatus() {
         retry = {
           attempt: Number(rm[1]),
           max: Number(rm[2]),
-          kind: /ConnectionRefused|ECONN|ENOTFOUND|ETIMEDOUT|time ?out|can.?t reach|unable to connect/i.test(
-            rows[r],
-          )
-            ? "connect"
-            : "api",
+          kind: /model unavailable/i.test(rows[r])
+            ? "model"
+            : /ConnectionRefused|ECONN|ENOTFOUND|ETIMEDOUT|time ?out|can.?t reach|unable to connect/i.test(
+                  rows[r],
+                )
+              ? "connect"
+              : "api",
         };
         break;
       }
@@ -1733,7 +1736,11 @@ function __gridReadStatus() {
     // Not beside the other agent's status row: that agent is the one running,
     // the words are text on its screen, and this report would replace its own
     // in the host's one status cell. The same goes for the reconnect row below.
-    if (retry && !reportedClaudeStatus && !reportedCodexStatus) {
+    // Reported once more when the line goes, which is all that clears it for
+    // Antigravity: Bram reads no other status row there.
+    const retryGone = __gridRetryOn && !retry;
+    __gridRetryOn = !!retry;
+    if ((retry || retryGone) && !reportedClaudeStatus && !reportedCodexStatus) {
       invoke("report_grid_status", {
         payload: { provider: "claude", verb: "working", elapsed: "", substate: null, retry, running },
       }).catch(() => {});

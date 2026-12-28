@@ -15409,7 +15409,8 @@ fn latest_fresh_grid_status_for(
 // issue-519: the "API Error · Retrying in Ns (attempt k/10)" line main.js read
 // from the grid. `kind` is "connect" when the line names a connection failure,
 // "reconnect" for Codex's "Reconnecting... waiting for network" row (which has
-// no counts), else "api".
+// no counts), "model" for Antigravity's "Model unavailable (attempt 2/10),
+// retrying in 12s" (agy 1.6.1's changelog), else "api".
 #[derive(serde::Deserialize)]
 struct GridRetry {
     #[serde(default)]
@@ -15425,10 +15426,10 @@ fn grid_retry_substate(retry: &GridRetry) -> String {
     if retry.kind == "reconnect" {
         return "Can't reach the network, reconnecting\u{2026}".to_string();
     }
-    let what = if retry.kind == "connect" {
-        "Can't reach the API"
-    } else {
-        "API error"
+    let what = match retry.kind.as_str() {
+        "connect" => "Can't reach the API",
+        "model" => "Model unavailable",
+        _ => "API error",
     };
     match (retry.attempt, retry.max) {
         (Some(a), Some(m)) => format!("{}, retrying ({}/{})", what, a, m),
@@ -15449,17 +15450,22 @@ fn opencode_retry_substate(attempt: u32, error_type: &str) -> String {
     format!("{}, retrying ({})", what, attempt)
 }
 
-// Set (Some) or clear (None) the OpenCode retry substate on the working
-// status, tracing on change only.
-fn opencode_set_retry<R: tauri::Runtime>(app: &AppHandle<R>, substate: Option<String>) {
+// Set (Some) or clear (None) the retry substate on the working status of a
+// provider whose status row Bram doesn't read off the screen (OpenCode's event,
+// Antigravity's retry line), tracing on change only.
+fn set_retry_substate<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider: &str,
+    substate: Option<String>,
+) {
     static LAST: OnceLock<Mutex<Option<String>>> = OnceLock::new();
     let mut changed = false;
     if let Ok(mut last) = LAST.get_or_init(|| Mutex::new(None)).lock() {
         if *last != substate {
             if bram_trace_enabled() {
                 let line = match &substate {
-                    Some(text) => format!("op=retry provider=opencode substate=\"{}\"", text),
-                    None => "op=retry-clear provider=opencode".to_string(),
+                    Some(text) => format!("op=retry provider={} substate=\"{}\"", provider, text),
+                    None => format!("op=retry-clear provider={}", provider),
                 };
                 append_bram_trace_line(app, "agent-status", &line);
             }
@@ -15472,7 +15478,7 @@ fn opencode_set_retry<R: tauri::Runtime>(app: &AppHandle<R>, substate: Option<St
     }
     let mut emit_payload: Option<AgentStatus> = None;
     if let Ok(mut cur) = agent_status_cell().lock() {
-        if cur.provider.as_deref() == Some("opencode")
+        if cur.provider.as_deref() == Some(provider)
             && cur.state == "working"
             && cur.substate != substate
         {
@@ -15514,6 +15520,11 @@ fn report_grid_status(app: AppHandle, payload: serde_json::Value) {
         .filter(|r| {
             r.kind != "reconnect" || current_provider(&app) == Some(SessionProvider::Codex)
         });
+    if current_provider(&app) == Some(SessionProvider::Antigravity) {
+        let own = retry.filter(|r| r.kind == "model");
+        set_retry_substate(&app, "antigravity", own.as_ref().map(grid_retry_substate));
+        return;
+    }
     if let Some(retry) = &retry {
         substate = Some(grid_retry_substate(retry));
     }
@@ -15536,6 +15547,10 @@ fn report_grid_status(app: AppHandle, payload: serde_json::Value) {
             }
             *last = now_retry;
         }
+    }
+    // A bare "the retry line is gone" report has no status to store.
+    if retry.is_none() && elapsed.as_deref() == Some("") {
+        return;
     }
     if let (Some(verb), Some(elapsed)) = (verb, elapsed) {
         if let Ok(mut cell) = latest_grid_status_cell().lock() {
@@ -80580,6 +80595,13 @@ mod claude_api_error_tests {
             kind: String::new(),
         };
         assert_eq!(super::grid_retry_substate(&r), "API error, retrying (1/10)");
+        // agy: "Model unavailable (attempt 2/10), retrying in 12s".
+        let r: super::GridRetry =
+            serde_json::from_str(r#"{"attempt":2,"max":10,"kind":"model"}"#).unwrap();
+        assert_eq!(
+            super::grid_retry_substate(&r),
+            "Model unavailable, retrying (2/10)"
+        );
     }
 
     #[test]
@@ -116850,7 +116872,7 @@ fn retire_claim_at_turn_end<R: tauri::Runtime>(
 
 fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
     agent_clear_api_error_for_new_turn(app, "opencode", at_ms);
-    opencode_set_retry(app, None);
+    set_retry_substate(app, "opencode", None);
     if let Ok(mut g) = opencode_turn_cell().lock() {
         // Delivery and start can arrive in either order; keep the later input.
         let input = g
@@ -117009,7 +117031,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
         .and_then(|mut g| g.take())
         .filter(|(s, _, _)| s == sid)
         .map(|(_, _, input)| input);
-    opencode_set_retry(app, None);
+    set_retry_substate(app, "opencode", None);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
     emit_agent_turn_end(app);
     token_accounting::sample_opencode_turn_end(app, sid);
@@ -119591,6 +119613,7 @@ fn start_antigravity_turn_watch<R: tauri::Runtime>(app: &AppHandle<R>) {
 }
 
 fn antigravity_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, at_ms: i64) {
+    set_retry_substate(app, "antigravity", None);
     agent_turn_working(app, "antigravity", "osc7501", "antigravity-working", at_ms);
     start_antigravity_turn_watch(app);
     if bram_trace_enabled() {
@@ -119626,6 +119649,7 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
     state: &str,
 ) {
     stop_antigravity_turn_watch();
+    set_retry_substate(app, "antigravity", None);
     agent_status_emit_finished(app, "antigravity", None, None, "osc7501");
     emit_agent_turn_end(app);
     token_accounting::sample_antigravity_turn_end(app);
@@ -120645,11 +120669,15 @@ fn handle_opencode_event<R: tauri::Runtime>(
                 .and_then(|r| r.get("errorType"))
                 .and_then(|t| t.as_str())
                 .unwrap_or("");
-            opencode_set_retry(app, Some(opencode_retry_substate(attempt, error_type)));
+            set_retry_substate(
+                app,
+                "opencode",
+                Some(opencode_retry_substate(attempt, error_type)),
+            );
             return (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec());
         }
         "session.step.started" => {
-            opencode_set_retry(app, None);
+            set_retry_substate(app, "opencode", None);
             return (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec());
         }
         "session.execution.failed" => {

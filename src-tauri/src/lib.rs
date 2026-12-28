@@ -66488,17 +66488,7 @@ fn settings_event_hook_current(
 // calls, so a non-literal matcher demonstrably fires there).
 const CLAUDE_GUARD_MATCHERS: [&str; 4] = ["Write", "Edit", "Bash", "mcp__.*"];
 
-// True iff the guard is registered under every matcher in
-// CLAUDE_GUARD_MATCHERS with `expected_command`, and no guard command sits
-// under any other matcher.
-//
-// This is separate from the command-equality check because a legacy list-form
-// entry ("Write|Edit") carries the *correct* command — command equality alone
-// reads it as current, so `claudeNeedsSetup` stays false, Setup never runs, and
-// the migration that would split it never fires. Same class of bug as the
-// presence-based check that hid the stale `py -3` commands in #247.
-// issue-415: the same reading as guard_matcher_shape_current, reported
-// rather than judged: which of CLAUDE_GUARD_MATCHERS carry the guard command,
+// issue-415: which of CLAUDE_GUARD_MATCHERS carry the guard command,
 // and which other matchers do (legacy "Write|Edit", or none at all), so the
 // self-test can say "Bash not registered" instead of "needs Setup".
 fn guard_matcher_report(
@@ -66547,37 +66537,18 @@ fn guard_matcher_report(
     (missing, extra)
 }
 
+// True iff the guard is registered under every matcher in
+// CLAUDE_GUARD_MATCHERS with `expected_command`, and no guard command sits
+// under any other matcher.
+//
+// This is separate from the command-equality check because a legacy list-form
+// entry ("Write|Edit") carries the *correct* command — command equality alone
+// reads it as current, so `claudeNeedsSetup` stays false, Setup never runs, and
+// the migration that would split it never fires. Same class of bug as the
+// presence-based check that hid the stale `py -3` commands in #247.
 fn guard_matcher_shape_current(value: &serde_json::Value, expected_command: &str) -> bool {
-    let Some(arr) = value
-        .get("hooks")
-        .and_then(|h| h.get("PreToolUse"))
-        .and_then(|p| p.as_array())
-    else {
-        return false;
-    };
-    let mut seen: Vec<&str> = Vec::new();
-    for entry in arr {
-        let Some(hooks) = entry.get("hooks").and_then(|h| h.as_array()) else {
-            continue;
-        };
-        let carries_guard = hooks
-            .iter()
-            .any(|h| h.get("command").and_then(|c| c.as_str()) == Some(expected_command));
-        if !carries_guard {
-            continue;
-        }
-        match entry.get("matcher").and_then(|m| m.as_str()) {
-            Some(m) if CLAUDE_GUARD_MATCHERS.contains(&m) => {
-                if !seen.contains(&m) {
-                    seen.push(m);
-                }
-            }
-            // Guard registered under an unexpected matcher (legacy "Write|Edit",
-            // or no matcher at all) — stale, needs migration.
-            _ => return false,
-        }
-    }
-    seen.len() == CLAUDE_GUARD_MATCHERS.len()
+    let (missing, extra) = guard_matcher_report(value, expected_command);
+    missing.is_empty() && extra.is_empty()
 }
 
 fn settings_has_worklist_guard_hook(settings_path: &Path, expected_command: Option<&str>) -> bool {
@@ -66615,11 +66586,23 @@ fn settings_has_worklist_guard_marker(settings_path: &Path) -> bool {
     settings_event_has_marker(&value, "PreToolUse", "claude-worklist-guard.py")
 }
 
-// True iff settings.json registers the permission-menu hook on all four events
-// it needs: PermissionRequest (surface), PostToolUse + PermissionDenied (clear),
-// and PreToolUse (AskUserQuestion surface). Mirrors
-// settings_has_worklist_guard_hook; requiring the full set means a partial or
-// pre-cutover (2-event) install is correctly flagged as still needing Setup.
+// The events the permission-menu hook registers on, with their matchers.
+const CLAUDE_MENU_HOOK_EVENTS: [(&str, &str); 8] = [
+    ("PermissionRequest", ".*"),
+    ("PostToolUse", ".*"),
+    ("PermissionDenied", ".*"),
+    ("PreToolUse", "AskUserQuestion"),
+    // current-session-from-events: the guard reports the session id.
+    ("SessionStart", ".*"),
+    ("UserPromptSubmit", ".*"),
+    // delegated-work-action-gates: the guard reports subagent start and
+    // stop so the host can bind and release delegated claims.
+    ("SubagentStart", ".*"),
+    ("SubagentStop", ".*"),
+];
+
+// True iff settings.json registers the permission-menu hook on every event it
+// needs, so a partial install is flagged as still needing Setup.
 fn settings_has_permission_menu_hook(
     settings_path: &Path,
     marker: &str,
@@ -66633,83 +66616,18 @@ fn settings_has_permission_menu_hook(
         Ok(v) => v,
         Err(_) => return false,
     };
-    let event_has_menu_hook = |event: &str| -> bool {
-        settings_event_hook_current(&value, event, marker, expected_command)
-    };
-    event_has_menu_hook("PermissionRequest")
-        && event_has_menu_hook("PostToolUse")
-        && event_has_menu_hook("PermissionDenied")
-        && event_has_menu_hook("PreToolUse")
-        && event_has_menu_hook("SessionStart")
-        && event_has_menu_hook("UserPromptSubmit")
-        && event_has_menu_hook("SubagentStart")
-        && event_has_menu_hook("SubagentStop")
+    CLAUDE_MENU_HOOK_EVENTS
+        .iter()
+        .all(|(event, _)| settings_event_hook_current(&value, event, marker, expected_command))
 }
 
-fn prune_claude_hook_commands_from_settings(settings_path: &Path) -> Result<bool, String> {
-    let existing = match std::fs::read_to_string(settings_path) {
-        Ok(s) => s,
-        Err(_) => return Ok(false),
-    };
-    if existing.trim().is_empty() {
-        return Ok(false);
-    }
-    let mut value: serde_json::Value = serde_json::from_str(&existing)
-        .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?;
-    let mut changed = false;
-    let remove_hooks_container = {
-        let Some(hooks_obj) = value.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
-            return Ok(false);
-        };
-        hooks_obj.retain(|_, event_value| {
-            let Some(event_arr) = event_value.as_array_mut() else {
-                return true;
-            };
-            event_arr.retain_mut(|entry| {
-                let Some(hooks_arr) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
-                    return true;
-                };
-                let before = hooks_arr.len();
-                hooks_arr.retain(|h| {
-                    !h.get("command")
-                        .and_then(|c| c.as_str())
-                        .map(|cmd| {
-                            cmd.contains("claude-worklist-guard.py")
-                                || cmd.contains("claude-permission-menu-hook.py")
-                                || cmd.contains("hooks/worklist-guard.py")
-                                || cmd.contains("hooks/permission-menu-hook.py")
-                        })
-                        .unwrap_or(false)
-                });
-                if hooks_arr.len() != before {
-                    changed = true;
-                }
-                !hooks_arr.is_empty()
-            });
-            if event_arr.is_empty() {
-                changed = true;
-                false
-            } else {
-                true
-            }
-        });
-        hooks_obj.is_empty()
-    };
-    if remove_hooks_container {
-        value.as_object_mut().unwrap().remove("hooks");
-        changed = true;
-    }
-    if !changed {
-        return Ok(false);
-    }
-    let serialized = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("serialize settings.json: {}", e))?;
-    std::fs::write(settings_path, format!("{}\n", serialized))
-        .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
-    Ok(true)
-}
-
-fn merge_claude_curl_allowlist_into_settings(settings_path: &Path) -> Result<bool, String> {
+// Edits a Claude settings file in place. `edit` gets the root object ({} for a
+// missing or blank file) and says whether it changed anything; the file is
+// written only then.
+fn edit_settings_json(
+    settings_path: &Path,
+    edit: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>) -> Result<bool, String>,
+) -> Result<bool, String> {
     let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
     let mut value: serde_json::Value = if existing.trim().is_empty() {
         serde_json::json!({})
@@ -66717,52 +66635,13 @@ fn merge_claude_curl_allowlist_into_settings(settings_path: &Path) -> Result<boo
         serde_json::from_str(&existing)
             .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?
     };
-    if !value.is_object() {
+    let Some(root) = value.as_object_mut() else {
         return Err(format!(
             "{} root is not a JSON object",
             settings_path.display()
         ));
-    }
-    let root = value.as_object_mut().unwrap();
-    let permissions = root
-        .entry("permissions".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !permissions.is_object() {
-        return Err(format!(
-            "{}: permissions is not a JSON object",
-            settings_path.display()
-        ));
-    }
-    let permissions_obj = permissions.as_object_mut().unwrap();
-    let allow = permissions_obj
-        .entry("allow".to_string())
-        .or_insert_with(|| serde_json::json!([]));
-    if !allow.is_array() {
-        return Err(format!(
-            "{}: permissions.allow is not a JSON array",
-            settings_path.display()
-        ));
-    }
-    let allow_arr = allow.as_array_mut().unwrap();
-    let before = allow_arr.len();
-    allow_arr.retain(|entry| {
-        let Some(s) = entry.as_str() else {
-            return true;
-        };
-        !(s.starts_with("Bash(curl -sS")
-            && (s.contains("__worklist") || s.contains("__iterate") || s.contains("__enhance")))
-    });
-    let mut changed = allow_arr.len() != before;
-    for pattern in CLAUDE_CURL_ALLOW_PATTERNS {
-        if !allow_arr
-            .iter()
-            .any(|entry| entry.as_str() == Some(*pattern))
-        {
-            allow_arr.push(serde_json::Value::String((*pattern).to_string()));
-            changed = true;
-        }
-    }
-    if !changed {
+    };
+    if !edit(root)? {
         return Ok(false);
     }
     if let Some(parent) = settings_path.parent() {
@@ -66774,6 +66653,50 @@ fn merge_claude_curl_allowlist_into_settings(settings_path: &Path) -> Result<boo
     std::fs::write(settings_path, format!("{}\n", serialized))
         .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
     Ok(true)
+}
+
+fn merge_claude_curl_allowlist_into_settings(settings_path: &Path) -> Result<bool, String> {
+    edit_settings_json(settings_path, |root| {
+        let permissions = root
+            .entry("permissions".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !permissions.is_object() {
+            return Err(format!(
+                "{}: permissions is not a JSON object",
+                settings_path.display()
+            ));
+        }
+        let permissions_obj = permissions.as_object_mut().unwrap();
+        let allow = permissions_obj
+            .entry("allow".to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        if !allow.is_array() {
+            return Err(format!(
+                "{}: permissions.allow is not a JSON array",
+                settings_path.display()
+            ));
+        }
+        let allow_arr = allow.as_array_mut().unwrap();
+        let before = allow_arr.len();
+        allow_arr.retain(|entry| {
+            let Some(s) = entry.as_str() else {
+                return true;
+            };
+            !(s.starts_with("Bash(curl -sS")
+                && (s.contains("__worklist") || s.contains("__iterate") || s.contains("__enhance")))
+        });
+        let mut changed = allow_arr.len() != before;
+        for pattern in CLAUDE_CURL_ALLOW_PATTERNS {
+            if !allow_arr
+                .iter()
+                .any(|entry| entry.as_str() == Some(*pattern))
+            {
+                allow_arr.push(serde_json::Value::String((*pattern).to_string()));
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })
 }
 
 // Ensure settings.json contains exactly one PreToolUse hook entry whose
@@ -66788,114 +66711,91 @@ fn merge_worklist_guard_into_settings(
     settings_path: &Path,
     expected_command: &str,
 ) -> Result<bool, String> {
-    let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
-    let mut value: serde_json::Value = if existing.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&existing)
-            .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?
-    };
-    if !value.is_object() {
-        return Err(format!(
-            "{} root is not a JSON object",
-            settings_path.display()
-        ));
-    }
-    let root = value.as_object_mut().unwrap();
-    let hooks = root
-        .entry("hooks".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    if !hooks.is_object() {
-        return Err(format!(
-            "{}: hooks is not a JSON object",
-            settings_path.display()
-        ));
-    }
-    let hooks_obj = hooks.as_object_mut().unwrap();
-    let pre = hooks_obj
-        .entry("PreToolUse".to_string())
-        .or_insert_with(|| serde_json::json!([]));
-    if !pre.is_array() {
-        return Err(format!(
-            "{}: hooks.PreToolUse is not a JSON array",
-            settings_path.display()
-        ));
-    }
-    let pre_arr = pre.as_array_mut().unwrap();
+    edit_settings_json(settings_path, |root| {
+        let hooks = root
+            .entry("hooks".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        if !hooks.is_object() {
+            return Err(format!(
+                "{}: hooks is not a JSON object",
+                settings_path.display()
+            ));
+        }
+        let hooks_obj = hooks.as_object_mut().unwrap();
+        let pre = hooks_obj
+            .entry("PreToolUse".to_string())
+            .or_insert_with(|| serde_json::json!([]));
+        if !pre.is_array() {
+            return Err(format!(
+                "{}: hooks.PreToolUse is not a JSON array",
+                settings_path.display()
+            ));
+        }
+        let pre_arr = pre.as_array_mut().unwrap();
 
-    // Drop worklist-guard.py entries that are stale in either dimension:
-    //
-    // - command differs from the currently expected command — migrates legacy
-    //   installs (bare-path Windows, `py -3 ...`) to the resolved-interpreter
-    //   form, and handles a project moving between platforms;
-    // - matcher is not one of CLAUDE_GUARD_MATCHERS — migrates the legacy
-    //   list form ("Write|Edit"), which carries the right command but is never
-    //   invoked on some Claude Code builds (#249).
-    //
-    // Only the guard's own command is removed; any co-registered user hook in
-    // the same entry survives, and the entry itself is dropped only once it
-    // holds nothing else.
-    let mut migrated = false;
-    pre_arr.retain_mut(|entry| {
-        let matcher_ok = entry
-            .get("matcher")
-            .and_then(|m| m.as_str())
-            .map(|m| CLAUDE_GUARD_MATCHERS.contains(&m))
-            .unwrap_or(false);
-        let Some(hooks_arr) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
-            return true;
-        };
-        let before = hooks_arr.len();
-        hooks_arr.retain(|h| {
-            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+        // Drop worklist-guard.py entries that are stale in either dimension:
+        //
+        // - command differs from the currently expected command — migrates legacy
+        //   installs (bare-path Windows, `py -3 ...`) to the resolved-interpreter
+        //   form, and handles a project moving between platforms;
+        // - matcher is not one of CLAUDE_GUARD_MATCHERS — migrates the legacy
+        //   list form ("Write|Edit"), which carries the right command but is never
+        //   invoked on some Claude Code builds (#249).
+        //
+        // Only the guard's own command is removed; any co-registered user hook in
+        // the same entry survives, and the entry itself is dropped only once it
+        // holds nothing else.
+        let mut migrated = false;
+        pre_arr.retain_mut(|entry| {
+            let matcher_ok = entry
+                .get("matcher")
+                .and_then(|m| m.as_str())
+                .map(|m| CLAUDE_GUARD_MATCHERS.contains(&m))
+                .unwrap_or(false);
+            let Some(hooks_arr) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
                 return true;
             };
-            !(cmd.contains("worklist-guard.py") && (cmd != expected_command || !matcher_ok))
+            let before = hooks_arr.len();
+            hooks_arr.retain(|h| {
+                let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+                    return true;
+                };
+                !(cmd.contains("worklist-guard.py") && (cmd != expected_command || !matcher_ok))
+            });
+            if hooks_arr.len() != before {
+                migrated = true;
+            }
+            !hooks_arr.is_empty()
         });
-        if hooks_arr.len() != before {
-            migrated = true;
-        }
-        !hooks_arr.is_empty()
-    });
 
-    // Register under each literal matcher independently.
-    let mut added = false;
-    for matcher in CLAUDE_GUARD_MATCHERS {
-        let present = pre_arr.iter().any(|entry| {
-            entry.get("matcher").and_then(|m| m.as_str()) == Some(matcher)
-                && entry
-                    .get("hooks")
-                    .and_then(|h| h.as_array())
-                    .map(|hs| {
-                        hs.iter().any(|h| {
-                            h.get("command").and_then(|c| c.as_str()) == Some(expected_command)
+        // Register under each literal matcher independently.
+        let mut added = false;
+        for matcher in CLAUDE_GUARD_MATCHERS {
+            let present = pre_arr.iter().any(|entry| {
+                entry.get("matcher").and_then(|m| m.as_str()) == Some(matcher)
+                    && entry
+                        .get("hooks")
+                        .and_then(|h| h.as_array())
+                        .map(|hs| {
+                            hs.iter().any(|h| {
+                                h.get("command").and_then(|c| c.as_str()) == Some(expected_command)
+                            })
                         })
-                    })
-                    .unwrap_or(false)
-        });
-        if !present {
-            pre_arr.push(serde_json::json!({
-                "matcher": matcher,
-                "hooks": [{
-                    "type": "command",
-                    "command": expected_command,
-                }]
-            }));
-            added = true;
+                        .unwrap_or(false)
+            });
+            if !present {
+                pre_arr.push(serde_json::json!({
+                    "matcher": matcher,
+                    "hooks": [{
+                        "type": "command",
+                        "command": expected_command,
+                    }]
+                }));
+                added = true;
+            }
         }
-    }
-    if !added && !migrated {
-        return Ok(false);
-    }
-    if let Some(parent) = settings_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
-    let serialized = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("serialize settings.json: {}", e))?;
-    std::fs::write(settings_path, format!("{}\n", serialized))
-        .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
-    Ok(true)
+        Ok(added || migrated)
+    })
 }
 
 // Ensure `hooks_obj[event]` contains an entry whose hooks[].command equals
@@ -66965,165 +66865,60 @@ fn merge_guard_menu_hook_into_settings(
     settings_path: &Path,
     command: &str,
 ) -> Result<bool, String> {
-    let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
-    let mut value: serde_json::Value = if existing.trim().is_empty() {
-        serde_json::json!({})
-    } else {
-        serde_json::from_str(&existing)
-            .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?
-    };
-    let Some(root) = value.as_object_mut() else {
-        return Err(format!(
-            "{} root is not a JSON object",
-            settings_path.display()
-        ));
-    };
-    let hooks = root
-        .entry("hooks".to_string())
-        .or_insert_with(|| serde_json::json!({}));
-    let Some(hooks_obj) = hooks.as_object_mut() else {
-        return Err(format!(
-            "{}: hooks is not a JSON object",
-            settings_path.display()
-        ));
-    };
-    // Marker is the subcommand, not the binary name: two bram-guard hooks
-    // can share an event array (the menu hook on PreToolUse/AskUserQuestion,
-    // the worklist guard on its matchers), and a binary-name marker
-    // would make each merge evict the other.
-    let marker = "guard claude-permission-menu";
-    let mut changed = false;
-    for (event, matcher) in [
-        ("PermissionRequest", ".*"),
-        ("PostToolUse", ".*"),
-        ("PermissionDenied", ".*"),
-        ("PreToolUse", "AskUserQuestion"),
-        // current-session-from-events: the guard reports the session id.
-        ("SessionStart", ".*"),
-        ("UserPromptSubmit", ".*"),
-        // delegated-work-action-gates: the guard reports subagent start and
-        // stop so the host can bind and release delegated claims.
-        ("SubagentStart", ".*"),
-        ("SubagentStop", ".*"),
-    ] {
-        changed |= merge_command_hook_into_event(hooks_obj, event, matcher, command, marker);
-    }
-    if !changed {
-        return Ok(false);
-    }
-    if let Some(parent) = settings_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
-    let serialized = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("serialize settings.json: {}", e))?;
-    std::fs::write(settings_path, format!("{}\n", serialized))
-        .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
-    Ok(true)
-}
-
-// bram-guard-authority-flip: remove PreToolUse hook commands whose command
-// contains `needle` (and, when `unless` is set, does NOT contain that) —
-// the toggle's two prune directions: shadow entries when authority is on,
-// authority entries when it is off. Ok(true) if anything was removed.
-fn prune_pretooluse_hooks_containing(
-    settings_path: &Path,
-    needle: &str,
-    unless: Option<&str>,
-) -> Result<bool, String> {
-    let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
-    if existing.trim().is_empty() {
-        return Ok(false);
-    }
-    let mut value: serde_json::Value = serde_json::from_str(&existing)
-        .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?;
-    let Some(arr) = value
-        .get_mut("hooks")
-        .and_then(|h| h.get_mut("PreToolUse"))
-        .and_then(|a| a.as_array_mut())
-    else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    arr.retain_mut(|entry| {
-        let Some(hs) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
-            return true;
+    edit_settings_json(settings_path, |root| {
+        let hooks = root
+            .entry("hooks".to_string())
+            .or_insert_with(|| serde_json::json!({}));
+        let Some(hooks_obj) = hooks.as_object_mut() else {
+            return Err(format!(
+                "{}: hooks is not a JSON object",
+                settings_path.display()
+            ));
         };
-        let before = hs.len();
-        hs.retain(|h| {
-            let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
-                return true;
-            };
-            let matches = cmd.contains(needle) && unless.map_or(true, |keep| !cmd.contains(keep));
-            !matches
-        });
-        if hs.len() != before {
-            changed = true;
+        // Marker is the subcommand, not the binary name: two bram-guard hooks
+        // can share an event array (the menu hook on PreToolUse/AskUserQuestion,
+        // the worklist guard on its matchers), and a binary-name marker
+        // would make each merge evict the other.
+        let marker = "guard claude-permission-menu";
+        let mut changed = false;
+        for (event, matcher) in CLAUDE_MENU_HOOK_EVENTS {
+            changed |= merge_command_hook_into_event(hooks_obj, event, matcher, command, marker);
         }
-        !hs.is_empty()
-    });
-    if !changed {
-        return Ok(false);
-    }
-    let serialized = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("serialize settings.json: {}", e))?;
-    std::fs::write(settings_path, format!("{}\n", serialized))
-        .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
-    Ok(true)
+        Ok(changed)
+    })
 }
 
-// guards-rust-authority-covers-menu-hooks: the cross-event generalization of
-// prune_pretooluse_hooks_containing — the Python menu hook is registered on
-// FOUR event arrays (PermissionRequest, PostToolUse, PermissionDenied,
-// PreToolUse), so pruning it under authority must sweep them all. Hooks
-// arrays emptied by the prune are dropped, entries with no remaining hooks
-// removed. Ok(true) if anything was removed.
-fn prune_hook_commands_containing(
-    settings_path: &Path,
-    needle: &str,
-    unless: Option<&str>,
-) -> Result<bool, String> {
-    let existing = std::fs::read_to_string(settings_path).unwrap_or_default();
-    if existing.trim().is_empty() {
-        return Ok(false);
-    }
-    let mut value: serde_json::Value = serde_json::from_str(&existing)
-        .map_err(|e| format!("parse {}: {}", settings_path.display(), e))?;
-    let Some(hooks_obj) = value.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
-        return Ok(false);
-    };
-    let mut changed = false;
-    for (_, event_value) in hooks_obj.iter_mut() {
-        let Some(arr) = event_value.as_array_mut() else {
-            continue;
+// Removes the hook commands that contain `needle` from every event array, and
+// any entry left with no hooks. Ok(true) if anything was removed.
+fn prune_hook_commands_containing(settings_path: &Path, needle: &str) -> Result<bool, String> {
+    edit_settings_json(settings_path, |root| {
+        let Some(hooks_obj) = root.get_mut("hooks").and_then(|h| h.as_object_mut()) else {
+            return Ok(false);
         };
-        arr.retain_mut(|entry| {
-            let Some(hs) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
-                return true;
+        let mut changed = false;
+        for (_, event_value) in hooks_obj.iter_mut() {
+            let Some(arr) = event_value.as_array_mut() else {
+                continue;
             };
-            let before = hs.len();
-            hs.retain(|h| {
-                let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+            arr.retain_mut(|entry| {
+                let Some(hs) = entry.get_mut("hooks").and_then(|h| h.as_array_mut()) else {
                     return true;
                 };
-                let matches =
-                    cmd.contains(needle) && unless.map_or(true, |keep| !cmd.contains(keep));
-                !matches
+                let before = hs.len();
+                hs.retain(|h| {
+                    let Some(cmd) = h.get("command").and_then(|c| c.as_str()) else {
+                        return true;
+                    };
+                    !cmd.contains(needle)
+                });
+                if hs.len() != before {
+                    changed = true;
+                }
+                !hs.is_empty()
             });
-            if hs.len() != before {
-                changed = true;
-            }
-            !hs.is_empty()
-        });
-    }
-    if !changed {
-        return Ok(false);
-    }
-    let serialized = serde_json::to_string_pretty(&value)
-        .map_err(|e| format!("serialize settings.json: {}", e))?;
-    std::fs::write(settings_path, format!("{}\n", serialized))
-        .map_err(|e| format!("write {}: {}", settings_path.display(), e))?;
-    Ok(true)
+        }
+        Ok(changed)
+    })
 }
 
 #[cfg(test)]
@@ -67238,8 +67033,8 @@ mod guard_shadow_registration_tests {
 
     #[test]
     fn python_menu_prune_sweeps_all_events_and_spares_the_guard() {
-        // The Python menu hook rides FOUR event arrays; the authority prune
-        // must sweep them all while leaving the worklist registration alone.
+        // The prune must sweep every event array while leaving the worklist
+        // registration alone.
         let mut hooks = serde_json::Map::new();
         for ev in MENU_EVENTS {
             hooks.insert(
@@ -67258,11 +67053,11 @@ mod guard_shadow_registration_tests {
             ));
         let seeded = serde_json::json!({ "hooks": hooks });
         let path = temp_settings("menu-prune", Some(&seeded.to_string()));
-        assert!(prune_hook_commands_containing(&path, "permission-menu-hook.py", None).unwrap());
+        assert!(prune_hook_commands_containing(&path, "permission-menu-hook.py").unwrap());
         assert!(events_with_command(&path, MENU_PY).is_empty());
         assert_eq!(events_with_command(&path, SHADOW), vec!["PreToolUse"]);
         // Idempotent second run.
-        assert!(!prune_hook_commands_containing(&path, "permission-menu-hook.py", None).unwrap());
+        assert!(!prune_hook_commands_containing(&path, "permission-menu-hook.py").unwrap());
     }
 }
 
@@ -70487,7 +70282,8 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     // names, before merging the current commands into the local file.
     let settings_path = proj.join(ENHANCE_SETTINGS_REL);
     let hook_settings_path = claude_hook_settings_path(&proj);
-    prune_claude_hook_commands_from_settings(&settings_path)?;
+    prune_hook_commands_containing(&settings_path, "worklist-guard.py")?;
+    prune_hook_commands_containing(&settings_path, "permission-menu-hook.py")?;
     merge_claude_curl_allowlist_into_settings(&settings_path)?;
     // The deciding registrations. Registration strings dropped the
     // transitional `--authority` token (the guard accepts and ignores it, so
@@ -70500,14 +70296,13 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         Some(link) => {
             let worklist_command = guard::guard_hook_command(&link, "claude-worklist");
             merge_worklist_guard_into_settings(&hook_settings_path, &worklist_command)?;
-            prune_pretooluse_hooks_containing(
+            prune_hook_commands_containing(
                 &hook_settings_path,
                 "guard claude-worklist --authority",
-                None,
             )?;
             let menu_command = guard::guard_hook_command(&link, "claude-permission-menu");
             merge_guard_menu_hook_into_settings(&hook_settings_path, &menu_command)?;
-            prune_hook_commands_containing(&hook_settings_path, "permission-menu-hook.py", None)?;
+            prune_hook_commands_containing(&hook_settings_path, "permission-menu-hook.py")?;
         }
         None => {
             return Err(

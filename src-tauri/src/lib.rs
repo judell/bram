@@ -124487,7 +124487,13 @@ pub fn run() {
                         // final emit after the burst quiets, so it coalesces the
                         // storm WITHOUT the wedge. The per-event turn-end
                         // detection above is unaffected.
-                        pending_session_emit_paths = event.paths.clone();
+                        // Added, not replaced: a Codex write in another project
+                        // must not push out Claude's last one here.
+                        for p in &event.paths {
+                            if !pending_session_emit_paths.contains(p) {
+                                pending_session_emit_paths.push(p.clone());
+                            }
+                        }
                         pending_session_emit_since = Some(Instant::now());
                         continue;
                     }

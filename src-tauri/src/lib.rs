@@ -93907,8 +93907,8 @@ fn worklist_history_item_state(doc: &serde_json::Value, id: &str) -> Option<serd
 fn worklist_lifecycle_item_issue_numbers(item: &serde_json::Value) -> Vec<u64> {
     let mut out: Vec<u64> = Vec::new();
     if let Some(nums) = item.get("closesIssues").and_then(|v| v.as_array()) {
-        for n in nums {
-            if let Some(value) = n.as_u64() {
+        for entry in nums {
+            if let Some(value) = entry.get("number").and_then(|v| v.as_u64()) {
                 if value > 0 && !out.contains(&value) {
                     out.push(value);
                 }
@@ -112396,11 +112396,14 @@ mod worklist_authorization_tests {
 
     #[test]
     fn lifecycle_issue_numbers_prefer_closes_issues_then_id_prefix() {
-        let with_closes = json!({"id":"issue-209-mirror", "closesIssues":[209, 210, 209]});
+        let with_closes = json!({"id":"issue-209-mirror", "closesIssues":[
+            {"number": 209, "title": "a"}, {"number": 210, "title": "b"}, {"number": 209}]});
         assert_eq!(
             worklist_lifecycle_item_issue_numbers(&with_closes),
             vec![209, 210]
         );
+        let other = json!({"id":"parser-cleanup", "closesIssues":[{"number": 15, "title": "c"}]});
+        assert_eq!(worklist_lifecycle_item_issue_numbers(&other), vec![15]);
         let from_id = json!({"id":"issue-211-parser-cleanup"});
         assert_eq!(worklist_lifecycle_item_issue_numbers(&from_id), vec![211]);
         let none = json!({"id":"parser-cleanup"});

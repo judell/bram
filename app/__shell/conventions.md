@@ -145,8 +145,8 @@ truly closes the issue.
 
 1. **Propose** — write the draft to `<state>/worklist-drafts/<id>.md`,
    then the metadata item to `<state>/worklist.json`, **both with the
-   Write or Edit tool** (the guard refuses a shell redirect or heredoc
-   into either file). Each item small, discrete, independently
+   Write or Edit tool**, never a shell redirect or heredoc: only a file
+   tool's write gets the guard's version, status and prose checks. Each item small, discrete, independently
    rejectable. Writing the item is *asking*, not a Start. Don't show or
    instruct on raw `approved:` / `drop:` / `iterate:` payloads — the
    buttons generate them.

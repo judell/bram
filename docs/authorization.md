@@ -332,6 +332,13 @@ coverage can satisfy the general write check. #387 added observation to
 previously unseen surfaces; logging did not turn the observation into a
 blocking rule. The policy to wait for approval still binds.
 
+**A shell write skips the Worklist's own checks.** A command naming the
+drafts folder is allowed outright (the drafts are the agent's to write), and
+a redirect into `worklist.json` passes on any active coverage, so neither
+gets the version, status and prose checks a file tool's write does. A
+subagent's redirect into either is refused. The seeded rule to use the file
+tools is therefore an instruction, not a refusal.
+
 **Git's own options don't hide the verb.** `git -C <path> commit`,
 `git -c k=v push` and the like are judged as the plain verb is
 (`git_verb_start`), on all four providers. The check doesn't ask which

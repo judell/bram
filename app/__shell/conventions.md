@@ -422,7 +422,8 @@ Every agent's guard **denies** unsigned forge writes; sign by default.
 - Summarize the driving item, multiline. Reference its issue in
   **non-closing phrasing**: "Refs #N", "see #N", or bare "#N". **Never
   use forge closing keywords** (`close/closes/closed`,
-  `fix/fixes/fixed`, `resolve/resolves/resolved` + `#N`): the forge
+  `fix/fixes/fixed`, `resolve/resolves/resolved` + `#N`, `owner/repo#N`
+  or an issue URL, in parentheses too): the forge
   would auto-close the issue, bypassing the close dialog's consent. The
   gate rejects them; rephrase and retry.
 - **No session URLs in public artifacts.** Never include agent session

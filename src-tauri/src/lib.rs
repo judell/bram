@@ -105548,10 +105548,10 @@ fn worklist_commit_add_args(files: &[String]) -> Vec<String> {
 }
 
 // close-authority-dialog-only: detect a forge closing keyword followed
-// by an issue reference ("Closes #1", "fixes: #22"). Token-adjacency
-// matches how GitHub/GitLab keyword automation works; any issue number
-// counts — keywords close whatever they reference, not just this item's
-// closesIssues. Returns the offending "keyword #N" phrase.
+// by an issue reference ("Closes #1", "fixes: #22", "(fixes o/r#22)", an
+// issue URL). Token-adjacency matches how GitHub/GitLab keyword automation
+// works; any issue counts — keywords close whatever they reference, not just
+// this item's closesIssues. Returns the offending "keyword #N" phrase.
 fn commit_message_closing_keyword(message: &str) -> Option<String> {
     const KEYWORDS: [&str; 9] = [
         "close", "closes", "closed", "fix", "fixes", "fixed", "resolve", "resolves", "resolved",
@@ -105559,16 +105559,29 @@ fn commit_message_closing_keyword(message: &str) -> Option<String> {
     let tokens: Vec<&str> = message.split_whitespace().collect();
     for pair in tokens.windows(2) {
         let word = pair[0]
+            .trim_start_matches(|c: char| !c.is_alphanumeric())
             .trim_end_matches(|c: char| c == ':' || c == ',')
             .to_ascii_lowercase();
         if !KEYWORDS.contains(&word.as_str()) {
             continue;
         }
         let target = pair[1].trim_end_matches(|c: char| !c.is_ascii_digit());
-        if let Some(num) = target.strip_prefix('#') {
-            if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
-                return Some(format!("{} #{}", pair[0], num));
+        let in_repo = |repo: &str| {
+            repo.is_empty()
+                || repo.contains('/')
+                    && repo
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+        };
+        let num = match target.split_once('#') {
+            Some((repo, num)) if in_repo(repo) => num,
+            None if target.starts_with("http") => {
+                target.rsplit_once("/issues/").map_or("", |(_, num)| num)
             }
+            _ => "",
+        };
+        if !num.is_empty() && num.chars().all(|c| c.is_ascii_digit()) {
+            return Some(format!("{} {}", pair[0], target));
         }
     }
     None
@@ -106296,6 +106309,17 @@ mod closing_keyword_tests {
         assert!(commit_message_closing_keyword("fixes #22 in the parser").is_some());
         assert!(commit_message_closing_keyword("Resolved: #7").is_some());
         assert!(commit_message_closing_keyword("fix #3.").is_some());
+        for message in [
+            "Add parser (fixes #12)",
+            "Fixes owner/repo#12",
+            "Closes https://github.com/owner/repo/issues/12.",
+            "closes https://gitlab.com/group/sub/repo/-/issues/12",
+        ] {
+            assert!(
+                commit_message_closing_keyword(message).is_some(),
+                "{message}"
+            );
+        }
     }
 
     #[test]
@@ -106306,6 +106330,8 @@ mod closing_keyword_tests {
         assert!(commit_message_closing_keyword("see #217 for lineage").is_none());
         assert!(commit_message_closing_keyword("bare #217 mention").is_none());
         assert!(commit_message_closing_keyword("prefix-fixes #9 hyphenated").is_none());
+        assert!(commit_message_closing_keyword("Refs owner/repo#12 (see #13)").is_none());
+        assert!(commit_message_closing_keyword("fixed https://x.dev/pull/12").is_none());
     }
 }
 

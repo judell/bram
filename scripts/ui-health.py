@@ -75,6 +75,14 @@ def open_log(path):
     return gzip.open(path, "rt", errors="replace") if path.endswith(".gz") else open(path, errors="replace")
 
 
+def until_cut(f, path):
+    """The lines of `f`; a truncated .gz gives what decompressed, and says so."""
+    try:
+        yield from f
+    except EOFError:
+        print(f"note: {path} is cut short; reading what decompressed", file=sys.stderr)
+
+
 def epoch(ts):
     return datetime.fromisoformat(ts.replace("Z", "+00:00")).timestamp()
 
@@ -109,7 +117,7 @@ def report(paths):
 
     for path in paths:
         with open_log(path) as f:
-            for line in f:
+            for line in until_cut(f, path):
                 m = LINE.match(line)
                 if not m:
                     continue

@@ -29,3 +29,23 @@ class NormalizeTraceTests(unittest.TestCase):
         out = run("normalize-trace.py", stdin="\n".join(lines) + "\n").stdout.splitlines()
         self.assertEqual(len(out), 2, out)
         self.assertTrue(all("path=__worklist/resolve" in line for line in out), out)
+
+
+class TruncatedArchiveTests(unittest.TestCase):
+    def test_a_cut_archive_is_read_as_far_as_it_goes(self):
+        text = "".join(
+            f'[2026-12-20T00:{i // 60:02}:{i % 60:02}.000Z] [iframe] subkind=heartbeat-drift '
+            f'{{"drift_ms": {i * 7919 % 5000}, "focused": true}}\n'
+            for i in range(3000)
+        )
+        with tempfile.TemporaryDirectory() as folder:
+            cut = Path(folder) / "cut.log.gz"
+            cut.write_bytes(gzip.compress(text.encode())[:-2000])
+            for script, args in (
+                ("ui-health.py", []),
+                ("pane-age-health.py", ["--projects-dir", folder]),
+            ):
+                done = run(script, str(cut), *args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertIn("is cut short", done.stderr)
+                self.assertTrue(done.stdout)

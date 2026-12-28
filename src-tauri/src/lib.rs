@@ -37452,17 +37452,9 @@ fn claude_session_title(path: &Path) -> std::io::Result<Option<String>> {
 // worth buying that twice in an evening.
 const SEARCH_TOOL_PART_CAP: usize = 4 * 1024;
 
-/// Truncate `s` to at most `cap` bytes on a char boundary (house style: the
-/// same is_char_boundary walk used elsewhere in this file).
+/// Truncate `s` to at most `cap` bytes on a char boundary.
 fn cap_search_part(s: &str, cap: usize) -> String {
-    if s.len() <= cap {
-        return s.to_string();
-    }
-    let mut end = cap;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
+    s[..s.floor_char_boundary(cap)].to_string()
 }
 
 /// Collect every string leaf of a JSON value into `out` (recursive) — used to
@@ -45766,14 +45758,9 @@ mod doorway_context_tests {
 
 // Cap the repo's text at a char boundary; true when truncated.
 fn cap_greeting_text(text: &str) -> (String, bool) {
-    if text.len() <= REPO_AUTHORED_GREETING_MAX_BYTES {
-        return (text.to_string(), false);
-    }
-    let mut end = REPO_AUTHORED_GREETING_MAX_BYTES;
-    while end > 0 && !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    (text[..end].to_string(), true)
+    let capped = cap_search_part(text, REPO_AUTHORED_GREETING_MAX_BYTES);
+    let truncated = capped.len() < text.len();
+    (capped, truncated)
 }
 
 // repo-authored-first-run-greeting: a committed `.bram.json` makes
@@ -51948,11 +51935,7 @@ fn st_fenced_code_block(lang: &str, content: &str) -> String {
     let mut body = all[..shown].join("\n");
     let mut footer = String::new();
     if body.len() > MAX_BYTES {
-        let mut cut = MAX_BYTES;
-        while cut > 0 && !body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        body.truncate(cut);
+        body.truncate(body.floor_char_boundary(MAX_BYTES));
         footer = "\n… (truncated)".to_string();
     } else if all.len() > shown {
         footer = format!("\n… ({} more lines)", all.len() - shown);
@@ -51978,11 +51961,7 @@ fn st_capped_markdown(content: &str) -> String {
     let shown = all.len().min(MAX_LINES);
     let mut body = all[..shown].join("\n");
     if body.len() > MAX_BYTES {
-        let mut cut = MAX_BYTES;
-        while cut > 0 && !body.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        body.truncate(cut);
+        body.truncate(body.floor_char_boundary(MAX_BYTES));
         body.push_str("\n\n… (truncated)");
     } else if all.len() > shown {
         body.push_str(&format!("\n\n… ({} more lines)", all.len() - shown));
@@ -58528,16 +58507,6 @@ fn clear_stale_terminal_input_for_switch<R: tauri::Runtime>(
     mark_stale_terminal_input_cleared(app, source, key);
 }
 
-// Largest char-boundary index <= offset, so a byte offset captured from
-// file metadata can safely slice the UTF-8 session text.
-fn char_floor(text: &str, offset: usize) -> usize {
-    let mut i = offset.min(text.len());
-    while i > 0 && !text.is_char_boundary(i) {
-        i -= 1;
-    }
-    i
-}
-
 // The needle whose appearance in the session JSONL confirms landing.
 // Framed sends: the frame's envelope reference (carried verbatim into the
 // recorded user turn). Inline sends: the collapsed text as it appears
@@ -58910,7 +58879,7 @@ fn send_ledger_unresolved_reason(needle: &str, text: &str, rel_offset: usize) ->
     if rel_offset >= text.len() {
         return "offset-past-end";
     }
-    let start = char_floor(text, rel_offset);
+    let start = text.floor_char_boundary(rel_offset);
     if !text[start..].contains(needle) {
         return "needle-absent";
     }
@@ -59165,12 +59134,12 @@ fn send_ledger_find_delivery(
     anchor: SendLedgerAnchor<'_>,
 ) -> Option<bool> {
     let start = match anchor {
-        SendLedgerAnchor::Offset => char_floor(text, rel_offset),
+        SendLedgerAnchor::Offset => text.floor_char_boundary(rel_offset),
         SendLedgerAnchor::AfterRecord(None) => 0,
         SendLedgerAnchor::AfterRecord(Some(uuid)) => {
             match send_ledger_anchor_line_end(text, uuid) {
                 Some(end) => end,
-                None => char_floor(text, rel_offset),
+                None => text.floor_char_boundary(rel_offset),
             }
         }
     };
@@ -88961,14 +88930,6 @@ mod session_turn_tests {
     }
 
     #[test]
-    fn char_floor_respects_utf8_boundaries() {
-        let s = "ab—cd"; // em-dash is 3 bytes starting at index 2
-        assert_eq!(super::char_floor(s, 3), 2);
-        assert_eq!(super::char_floor(s, 2), 2);
-        assert_eq!(super::char_floor(s, 99), s.len());
-    }
-
-    #[test]
     fn collapse_whitespace_matches_client_totrn_normalization() {
         assert_eq!(
             super::st_collapse_whitespace("  a\n\nb\t c  "),
@@ -96762,10 +96723,7 @@ fn cap_feedback_body(body: &str) -> String {
     if body.len() <= CAP {
         return body.to_string();
     }
-    let mut end = CAP;
-    while end > 0 && !body.is_char_boundary(end) {
-        end -= 1;
-    }
+    let end = body.floor_char_boundary(CAP);
     let omitted = body.len() - end;
     format!(
         "{}\n\n… feedback truncated: {} bytes omitted",

@@ -1659,6 +1659,7 @@ fn schedule_hook_claim_optimism<R: tauri::Runtime>(app: &AppHandle<R>, id_key: S
 // per shown. No new detection — only unification, recorded in the
 // [prompt-lifecycle] trace category. If Claude Code ever ships real lifecycle events, the
 // producer swaps and consumers keep their shape.
+#[derive(Clone)]
 struct OpenPrompt {
     prompt_id: String,
     tool: String,
@@ -1692,14 +1693,6 @@ struct LastResolvedPromptInfo {
 }
 static LAST_RESOLVED_PROMPT: std::sync::Mutex<Option<LastResolvedPromptInfo>> =
     std::sync::Mutex::new(None);
-
-struct PromptShownEvent {
-    prompt_id: String,
-    tool: String,
-    tool_use_id: Option<String>,
-    labels: Vec<String>,
-    source: &'static str,
-}
 
 struct PromptResolvedEvent {
     open: OpenPrompt,
@@ -1736,7 +1729,7 @@ fn prompt_shown_in(
     labels: Vec<String>,
     source: &'static str,
     now: i64,
-) -> (Option<PromptResolvedEvent>, Option<PromptShownEvent>) {
+) -> (Option<PromptResolvedEvent>, Option<OpenPrompt>) {
     if let Some(o) = open.as_mut() {
         if o.tool == tool && o.labels == labels {
             // Same prompt re-emitted (enrichment, redetect). Adopt a
@@ -1750,26 +1743,18 @@ fn prompt_shown_in(
     // A different prompt: the open one is superseded first.
     let superseded = prompt_resolved_in(open, None, "superseded", source, now);
     let seq = PROMPT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let prompt_id = format!("p{}-{}", now, seq);
-    let ev = PromptShownEvent {
-        prompt_id: prompt_id.clone(),
-        tool: tool.to_string(),
-        tool_use_id: tool_use_id.map(|s| s.to_string()),
-        labels: labels.clone(),
-        source,
-    };
     *open = Some(OpenPrompt {
-        prompt_id,
+        prompt_id: format!("p{}-{}", now, seq),
         tool: tool.to_string(),
         tool_use_id: tool_use_id.map(|s| s.to_string()),
         labels,
         source,
         shown_at_ms: now,
     });
-    (superseded, Some(ev))
+    (superseded, open.clone())
 }
 
-fn record_prompt_shown<R: tauri::Runtime>(app: &AppHandle<R>, ev: PromptShownEvent) {
+fn record_prompt_shown<R: tauri::Runtime>(app: &AppHandle<R>, ev: OpenPrompt) {
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -2517,14 +2502,7 @@ mod grid_rescue_candidate_tests {
                 tool: tool.to_string(),
                 text: String::new(),
                 options: Vec::new(),
-                prompt_id: None,
-                tool_call_signature: None,
-                tool_call_diff: None,
-                tool_call_content: None,
-                cache_source: None,
-                at_host_ms: None,
-                signature_source: None,
-                question_count: None,
+                ..PtyMenu::default()
             },
             at_ms: 0,
             answered: false,
@@ -6785,14 +6763,10 @@ fn grid_rescue_menu(
             }
         },
         options: options.to_vec(),
-        prompt_id: None,
-        tool_call_signature: None,
-        tool_call_diff: None,
-        tool_call_content: None,
         cache_source: Some("grid-rescue".to_string()),
         at_host_ms: Some(now),
         signature_source: Some("grid"),
-        question_count: None,
+        ..PtyMenu::default()
     }
 }
 
@@ -11445,18 +11419,13 @@ fn codex_permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu
             tool: tool_name.to_string(),
             text,
             options,
-            prompt_id: None,
             tool_call_signature: if detail.is_empty() {
                 None
             } else {
                 Some(format!("{}({})", tool_name, detail))
             },
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
             signature_source: Some("hook"),
-            question_count: None,
+            ..PtyMenu::default()
         });
     }
     let ti = value.get("tool_input");
@@ -11509,12 +11478,6 @@ fn codex_permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu
                 answer_keys: Some("p".to_string()),
                 description: None,
             });
-            options.push(MenuOption {
-                key: "3".to_string(),
-                label: "No, and tell Codex what to do differently".to_string(),
-                answer_keys: Some("\u{1b}".to_string()),
-                description: None,
-            });
         }
         "apply_patch" | "Edit" | "Write" => {
             options.push(MenuOption {
@@ -11523,39 +11486,27 @@ fn codex_permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu
                 answer_keys: Some("a".to_string()),
                 description: None,
             });
-            options.push(MenuOption {
-                key: "3".to_string(),
-                label: "No, and tell Codex what to do differently".to_string(),
-                answer_keys: Some("\u{1b}".to_string()),
-                description: None,
-            });
         }
-        _ => {
-            options.push(MenuOption {
-                key: "2".to_string(),
-                label: "No, and tell Codex what to do differently".to_string(),
-                answer_keys: Some("\u{1b}".to_string()),
-                description: None,
-            });
-        }
+        _ => {}
     }
+    options.push(MenuOption {
+        key: (options.len() + 1).to_string(),
+        label: "No, and tell Codex what to do differently".to_string(),
+        answer_keys: Some("\u{1b}".to_string()),
+        description: None,
+    });
 
     Some(PtyMenu {
         tool: visible_tool.to_string(),
         text,
         options,
-        prompt_id: None,
         tool_call_signature: if detail.is_empty() {
             None
         } else {
             Some(format!("{}({})", visible_tool, detail))
         },
-        tool_call_diff: None,
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
         signature_source: Some("hook"),
-        question_count: None,
+        ..PtyMenu::default()
     })
 }
 
@@ -11657,13 +11608,9 @@ fn opencode_permission_request_to_menu(data: &serde_json::Value) -> Option<PtyMe
         tool,
         text,
         options,
-        prompt_id: None,
         tool_call_diff: (!patches.is_empty()).then(|| patches.join("\n")),
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
         signature_source: Some("hook"),
-        question_count: None,
+        ..PtyMenu::default()
     })
 }
 
@@ -11812,14 +11759,8 @@ fn opencode_form_to_menu(form: &serde_json::Value) -> Result<PtyMenu, &'static s
         tool: "Question".to_string(),
         text,
         options,
-        prompt_id: None,
-        tool_call_signature: None,
-        tool_call_diff: None,
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
         signature_source: Some("hook"),
-        question_count: None,
+        ..PtyMenu::default()
     })
 }
 
@@ -12164,58 +12105,27 @@ fn opencode_resources_on_screen(
 // then each choice as "<n>. <label>" over its own description, one after
 // another, and after them the "Type your own answer" or "Skip" row, or the
 // footer.
-fn opencode_form_on_screen(menu: &PtyMenu, question: &str, description: &str, tail: &str) -> bool {
-    let s = opencode_unframed(tail);
-    let q = opencode_unframed(question);
-    let Some(at) = s.rfind(&q).filter(|_| !q.is_empty()) else {
-        return false;
-    };
-    let rest = &s[at + q.len()..];
-    let d = opencode_unframed(description);
-    let rest = rest
-        .strip_prefix(d.as_str())
-        .filter(|_| !d.is_empty())
-        .unwrap_or(rest);
-    let rows: String = menu
-        .options
-        .iter()
-        .enumerate()
-        .map(|(i, o)| {
-            format!(
-                "{}.{}{}",
-                i + 1,
-                opencode_unframed(&o.label),
-                opencode_unframed(o.description.as_deref().unwrap_or(""))
-            )
-        })
-        .collect();
-    rest.strip_prefix(rows.as_str()).is_some_and(|after| {
-        after.is_empty() || after.starts_with(|c: char| c.is_ascii_digit() || c == '↑')
-    })
-}
-
-// opencode-question-grid-screen-match: why a form check failed, for the
-// trace. On 2026-10-28 18:56Z a three-choice question was refused as
-// choices-differ, and nothing recorded what the screen held; a capture of the
-// same form at 100 columns matched. Returns the reason and, for differing
-// rows, short excerpts of what was expected and what was drawn from the first
-// differing character (unframed, so whitespace and ┃ are gone).
-fn opencode_form_mismatch(
+//
+// opencode-question-grid-screen-match: Err says why it isn't there, for the
+// trace: the reason and, for differing rows, short excerpts of what was
+// expected and what was drawn from the first differing character (unframed, so
+// whitespace and ┃ are gone).
+fn opencode_form_check(
     menu: &PtyMenu,
     question: &str,
     description: &str,
     tail: &str,
-) -> (&'static str, String) {
+) -> Result<(), (&'static str, String)> {
     const EXCERPT: usize = 60;
     let s = opencode_unframed(tail);
     let q = opencode_unframed(question);
     if q.is_empty() {
-        return ("no-question", String::new());
+        return Err(("no-question", String::new()));
     }
     let Some(at) = s.rfind(&q) else {
         let n = s.chars().count();
         let end: String = s.chars().skip(n.saturating_sub(EXCERPT)).collect();
-        return ("question-not-drawn", format!("tail_end=\"{}\"", end));
+        return Err(("question-not-drawn", format!("tail_end=\"{}\"", end)));
     };
     let rest = &s[at + q.len()..];
     let d = opencode_unframed(description);
@@ -12236,6 +12146,11 @@ fn opencode_form_mismatch(
             )
         })
         .collect();
+    if rest.strip_prefix(rows.as_str()).is_some_and(|after| {
+        after.is_empty() || after.starts_with(|c: char| c.is_ascii_digit() || c == '↑')
+    }) {
+        return Ok(());
+    }
     let first_diff = rows
         .chars()
         .zip(rest.chars())
@@ -12243,7 +12158,7 @@ fn opencode_form_mismatch(
         .count();
     let expected: String = rows.chars().skip(first_diff).take(EXCERPT).collect();
     let drawn: String = rest.chars().skip(first_diff).take(EXCERPT).collect();
-    (
+    Err((
         "choices-differ",
         format!(
             "at={} expected=\"{}\" drawn=\"{}\"",
@@ -12251,7 +12166,7 @@ fn opencode_form_mismatch(
             expected.replace('"', "'"),
             drawn.replace('"', "'")
         ),
-    )
+    ))
 }
 
 // The card a claim may show once its prompt is on screen. A question card is
@@ -12267,16 +12182,12 @@ fn opencode_card_for_screen(
             question,
             description,
         } => {
-            if opencode_form_on_screen(menu, question, description, tail) {
-                Ok(menu.clone())
-            } else if opencode_form_mismatch(menu, question, description, tail).0
-                == "question-not-drawn"
-            {
-                // opencode-question-grid-screen-match: "choices-differ" also
-                // covered a question absent from the tail (2026-10-28 18:56Z).
-                Err("question-not-drawn")
-            } else {
-                Err("choices-differ")
+            // opencode-question-grid-screen-match: "choices-differ" also
+            // covered a question absent from the tail (2026-10-28 18:56Z).
+            match opencode_form_check(menu, question, description, tail) {
+                Ok(()) => Ok(menu.clone()),
+                Err(("question-not-drawn", _)) => Err("question-not-drawn"),
+                Err(_) => Err("choices-differ"),
             }
         }
         OpencodeScreenCheck::Permission { action, resources } => {
@@ -12424,14 +12335,7 @@ fn permission_request_to_menu(value: &serde_json::Value) -> Option<PtyMenu> {
         tool,
         text,
         options,
-        prompt_id: None,
-        tool_call_signature: None,
-        tool_call_diff: None,
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
-        signature_source: None,
-        question_count: None,
+        ..PtyMenu::default()
     })
 }
 
@@ -15656,14 +15560,7 @@ fn codex_trust_prompt_menu_from_chunk(stripped_chunk: &str) -> Option<PtyMenu> {
             opt("2", "Trust all and continue"),
             opt("3", "Continue without trusting (hooks won't run)"),
         ],
-        prompt_id: None,
-        tool_call_signature: None,
-        tool_call_diff: None,
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
-        signature_source: None,
-        question_count: None,
+        ..PtyMenu::default()
     })
 }
 
@@ -15959,14 +15856,9 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                         tool,
                         text: command,
                         options,
-                        prompt_id: None,
                         tool_call_signature: Some(signature),
-                        tool_call_diff: None,
-                        tool_call_content: None,
-                        cache_source: None,
-                        at_host_ms: None,
                         signature_source: Some("grid"),
-                        question_count: None,
+                        ..PtyMenu::default()
                     });
                 } else if bram_trace_enabled() {
                     append_bram_trace_line(
@@ -16007,14 +15899,8 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                     tool: "Picker".to_string(),
                     text: grid_header.trim().to_string(),
                     options: grid_opts,
-                    prompt_id: None,
-                    tool_call_signature: None,
-                    tool_call_diff: None,
-                    tool_call_content: None,
-                    cache_source: None,
-                    at_host_ms: None,
                     signature_source: Some("grid"),
-                    question_count: None,
+                    ..PtyMenu::default()
                 });
             } else {
                 // Host missed the menu box. Only build when there's a LIVE
@@ -16052,14 +15938,11 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                         tool,
                         text: sig.clone(),
                         options: grid_opts,
-                        prompt_id: None,
                         tool_call_signature: Some(sig),
                         tool_call_diff: lookup.diff,
                         tool_call_content: lookup.content,
-                        cache_source: None,
-                        at_host_ms: None,
                         signature_source: Some("jsonl"),
-                        question_count: None,
+                        ..PtyMenu::default()
                     });
                 } else if grid_menu_is_bash_command_box(&grid_opts, &grid_above, &grid_header) {
                     // No pending tool_use in the JSONL but the grid box is
@@ -16088,14 +15971,8 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                         tool: "Bash".to_string(),
                         text: command,
                         options: grid_opts,
-                        prompt_id: None,
-                        tool_call_signature: None,
-                        tool_call_diff: None,
-                        tool_call_content: None,
-                        cache_source: None,
-                        at_host_ms: None,
                         signature_source: Some("grid"),
-                        question_count: None,
+                        ..PtyMenu::default()
                     });
                 } else if let Some(ew_tool) =
                     grid_menu_edit_write_tool(&grid_opts, &grid_above, &grid_header)
@@ -16125,14 +16002,8 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                         tool: ew_tool.to_string(),
                         text: grid_header.trim().to_string(),
                         options: grid_opts,
-                        prompt_id: None,
-                        tool_call_signature: None,
-                        tool_call_diff: None,
-                        tool_call_content: None,
-                        cache_source: None,
-                        at_host_ms: None,
                         signature_source: Some("grid"),
-                        question_count: None,
+                        ..PtyMenu::default()
                     });
                 } else {
                     // Signature-less and not a recognizable Bash, Edit, or
@@ -61274,16 +61145,13 @@ mod opencode_prompt_tests {
         let mut other = menu.clone();
         other.options[1].label = "Test the app's auth".to_string();
         let (reason, detail) =
-            super::opencode_form_mismatch(&other, q, "Clarify intent", AUTH_QUESTION);
+            super::opencode_form_check(&other, q, "Clarify intent", AUTH_QUESTION).unwrap_err();
         assert_eq!(reason, "choices-differ");
         assert!(detail.contains("expected=\"the"), "{detail}");
         assert!(detail.contains("drawn=\"an"), "{detail}");
-        let (reason, detail) = super::opencode_form_mismatch(
-            &menu,
-            q,
-            "Clarify intent",
-            "? Testing authentication int",
-        );
+        let (reason, detail) =
+            super::opencode_form_check(&menu, q, "Clarify intent", "? Testing authentication int")
+                .unwrap_err();
         assert_eq!(reason, "question-not-drawn");
         assert!(detail.starts_with("tail_end="), "{detail}");
     }
@@ -114709,7 +114577,7 @@ enum AntigravityMenuTransition {
     Show {
         menu: PtyMenu,
         superseded: Option<PromptResolvedEvent>,
-        shown: Option<PromptShownEvent>,
+        shown: Option<OpenPrompt>,
     },
     Clear {
         resolved: Option<PromptResolvedEvent>,
@@ -116741,7 +116609,7 @@ fn schedule_opencode_prompt_display<R: tauri::Runtime>(
         // be painting.
         let mut mismatch: Option<&'static str> = None;
         // opencode-question-grid-screen-match: the last failed form check's
-        // excerpts, traced with the refusal (opencode_form_mismatch).
+        // excerpts, traced with the refusal (opencode_form_check).
         let mut mismatch_detail = String::new();
         let mut dropped_shown = false;
         let result = loop {
@@ -116793,8 +116661,11 @@ fn schedule_opencode_prompt_display<R: tauri::Runtime>(
                             description,
                         }) = check.as_ref()
                         {
-                            mismatch_detail =
-                                opencode_form_mismatch(&menu, q, description, &tail).1;
+                            if let Err((_, detail)) =
+                                opencode_form_check(&menu, q, description, &tail)
+                            {
+                                mismatch_detail = detail;
+                            }
                         }
                     }
                 }

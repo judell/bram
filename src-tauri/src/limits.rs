@@ -448,6 +448,15 @@ fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
         let Some(limits) = v.pointer("/payload/rate_limits").filter(|l| l.is_object()) else {
             continue;
         };
+        // A reading for one model (`codex_model_caps_from_text`) isn't the
+        // account's.
+        if limits
+            .get("limit_id")
+            .and_then(|x| x.as_str())
+            .is_some_and(|id| id != "codex")
+        {
+            continue;
+        }
         // An empty `rate_limits` (no primary or secondary) says nothing
         // about the quota, so keep looking further back.
         let reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));

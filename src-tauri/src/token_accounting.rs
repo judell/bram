@@ -476,6 +476,9 @@ struct CodexRateWindow {
 
 #[derive(Debug, Default, Deserialize)]
 struct CodexRateLimits {
+    /// `codex` for the account; another id is one model's own limit.
+    #[serde(default)]
+    limit_id: Option<String>,
     #[serde(default)]
     primary: Option<CodexRateWindow>,
     #[serde(default)]
@@ -2166,7 +2169,8 @@ impl CodexParser {
     }
 
     fn token_count(&mut self, p: CodexPayload, at_ms: i64, ordinal: u64) {
-        if let Some(r) = p.rate_limits {
+        let account = |r: &CodexRateLimits| r.limit_id.as_deref().is_none_or(|id| id == "codex");
+        if let Some(r) = p.rate_limits.filter(account) {
             let w = |w: CodexRateWindow| QuotaWindow {
                 used_percent: w.used_percent,
                 window_minutes: w.window_minutes,

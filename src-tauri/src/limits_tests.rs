@@ -339,6 +339,19 @@ fn codex_rollout_reading_takes_the_last_rate_limits_line() {
     assert!(r.as_of_ms.is_some());
 }
 
+#[test]
+fn a_single_models_limit_is_not_read_as_codexs() {
+    let line = |id: &str, used: f64| {
+        format!(
+            r#"{{"timestamp":"2026-07-23T21:55:36.273Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"{id}","primary":{{"used_percent":{used},"window_minutes":10080,"resets_at":1785448528}}}}}}}}"#
+        )
+    };
+    let text = [line("codex", 41.0), line("codex_bengalfox", 0.0)].join("\n");
+    let r = codex_reading_from_text(&text).unwrap();
+    assert_eq!(r.windows[0].used_percent, 41.0);
+    assert!(codex_reading_from_text(&line("codex_bengalfox", 0.0)).is_none());
+}
+
 // A live payload, captured 2026-12-09 from Claude Code 2.1.340 by a
 // throwaway session whose statusLine wrote its input to a file (paths and
 // ids replaced). The documented-shape test above is from the docs; this one

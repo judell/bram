@@ -168,7 +168,8 @@
           </HStack>
         </Items>
       </Theme>
-      <HStack when="{!!promptId &amp;&amp; typeSomethingFor === promptId}" gap="$space-2" verticalAlignment="center" width="100%">
+      <!-- The box mounts empty, so the text Send would send starts empty too. -->
+      <HStack when="{!!promptId &amp;&amp; typeSomethingFor === promptId}" onInit="typeSomethingText = ''" gap="$space-2" verticalAlignment="center" width="100%">
         <TextBox
           width="*"
           autoFocus="{true}"

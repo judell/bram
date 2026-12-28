@@ -49382,6 +49382,7 @@ fn rename_session<R: tauri::Runtime>(
     if matches!(preferred, Some(SessionProvider::Antigravity)) {
         let dir = antigravity_data_dir().ok_or("home directory not found")?;
         antigravity_set_title(&dir, id, trimmed)?;
+        reindex_renamed_session(antigravity_export_path(app, id));
         return Ok(b"{\"ok\":true}".to_vec());
     }
     let (provider, sessions) = sessions_for_provider(app, preferred, None)?;
@@ -49403,6 +49404,7 @@ fn rename_session<R: tauri::Runtime>(
         }
         SessionProvider::Codex => {
             append_codex_session_title(&session.id, trimmed)?;
+            reindex_renamed_session(Some(session.path));
         }
         SessionProvider::Opencode => {
             // opencode-session-rename: OpenCode keeps titles in its own
@@ -49413,9 +49415,18 @@ fn rename_session<R: tauri::Runtime>(
         SessionProvider::Antigravity => {
             let dir = antigravity_data_dir().ok_or("home directory not found")?;
             antigravity_set_title(&dir, &session.id, trimmed)?;
+            reindex_renamed_session(Some(session.path));
         }
     }
     Ok(b"{\"ok\":true}".to_vec())
+}
+
+// Codex and Antigravity keep titles outside the file the search index
+// watches, so a rename alone would leave the old one in Search. (Claude's is
+// a line in the transcript; OpenCode's export is dropped and made again.)
+fn reindex_renamed_session(path: Option<PathBuf>) {
+    let path = path.map(|p| p.to_string_lossy().into_owned());
+    queue_search_intent_refresh(&[], path, false);
 }
 
 // Fast lookup for the most-recent Claude session JSONL by mtime alone.

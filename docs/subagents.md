@@ -189,10 +189,11 @@ asking for TaskStop, then reads "Stopping…" until the host releases the
 binding through `reason=task-stopped`. In any other session the line names
 Release alone. Release leaves the command running; Stop ends it.
 
-Only Claude records this task-level deferral. OpenCode keeps the binding
-while a child owns a running job or the job table cannot be read. Its next
-execution end checks again. A missed wake-up leaves **Release** as the manual
-recovery. OpenCode has no stalled hint or **Stop** control. Codex and
+OpenCode records the same deferral when a child ends its turn while it owns a
+running job, and clears it when the child starts again. It keeps no output
+file Bram can read, so "looks stuck" goes by age alone, and there is no
+**Stop**, since TaskStop is Claude's tool: **Release** is the recovery. When
+the job table can't be read, the binding stays with no hint. Codex and
 Antigravity bindings last until the parent hands the work back, so they have
 no deferral either.
 

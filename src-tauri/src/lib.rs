@@ -57075,7 +57075,16 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         let bindings = read_delegated_bindings(app);
         for child in opencode_child_rows_in(&conn, parent_id).ok()? {
             let own_job = opencode_child_busy(&conn, &child.id);
-            let bound = bindings.bindings.contains_key(&child.id);
+            let binding = bindings.bindings.get(&child.id);
+            let bound = binding.is_some();
+            // Lets delegated_settle_deferrals signal when the wait turns stale.
+            if binding.is_some_and(|b| b.deferral.is_some()) {
+                evidence.push(DeferralEvidence {
+                    agent: child.id.clone(),
+                    stopped_at_ms: None,
+                    output_dir: None,
+                });
+            }
             let (state, wait_reason) = opencode_child_state(&child, own_job, bound, now_ms);
             let finished = state == "finished";
             agents.push(SubagentState {
@@ -120145,6 +120154,8 @@ fn opencode_child_event<R: tauri::Runtime>(
 ) {
     match kind {
         "session.created" | "session.execution.started" => {
+            // Its own command woke it: it is working again, not waiting.
+            delegated_update_deferral(app, sid, |d| *d = None);
             // A fresh binding belongs to the spawning turn. A wake after
             // that turn has closed already has its binding.
             if opencode_turn_cell()
@@ -120174,6 +120185,15 @@ fn opencode_child_event<R: tauri::Runtime>(
                     delegated_release(app, ReleaseScope::Agents(&[sid.to_owned()]), "stop");
                 } else {
                     let reason = if busy.is_some() {
+                        // As at Claude's deferred stop. The job row names no
+                        // output file, so "looks stuck" goes by age.
+                        delegated_update_deferral(app, sid, |d| {
+                            *d = Some(DelegatedDeferral {
+                                since_ms: unix_now_ms(),
+                                tasks: Vec::new(),
+                                output_dir: String::new(),
+                            });
+                        });
                         "job-running"
                     } else {
                         "job-unreadable"

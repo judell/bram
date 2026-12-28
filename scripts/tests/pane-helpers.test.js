@@ -208,6 +208,17 @@ test("Release asks first while a subagent runs, whoever named the hold", () => {
   same(asks("dispatch-1", [{ agentId: "rollout-9", state: "finished" }]), []);
 });
 
+test("a stuck subagent offers Stop only where Claude can stop it", () => {
+  const w = loadHelpers();
+  const why = (agentType) => {
+    const deferral = { stalled: true, basis: "age", quietMs: 25 * 60000 };
+    const claim = { delegated: [{ agentId: "c", agentType, ids: ["item"], sessionId: "s", deferral }] };
+    return w.__bramDelegatedWhy(claim, ["item"], { sessionId: "s", agents: [] });
+  };
+  assert.match(why("general-purpose"), /Click Stop/);
+  assert.match(why("OpenCode"), /for 25 minutes now\. Release if/);
+});
+
 test("the transcript's row snapshot is the main list's, not a subagent peek's", () => {
   const w = loadHelpers();
   const said = (text) => ({ turns: [{ role: "user", text }] });

@@ -4903,8 +4903,10 @@ window.__bramDelegatedQuietSpan = function (d) {
 // whose parent session is the live one (the roster's). Only the Claude that
 // started a subagent can TaskStop it, so in any other session Stop isn't
 // offered and Release is the way out.
+// TaskStop is Claude's tool; a stuck OpenCode child ("OpenCode" is the type its
+// binding is given) has Release only.
 window.__bramDelegatedStoppableIn = function (b, roster) {
-  return !!(b && b.deferral && b.deferral.stalled && b.sessionId &&
+  return !!(b && b.deferral && b.deferral.stalled && b.sessionId && b.agentType !== "OpenCode" &&
     roster && roster.sessionId === b.sessionId);
 };
 

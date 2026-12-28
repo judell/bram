@@ -503,7 +503,7 @@
                 minValue="{0}"
                 initialValue="{window.__bramCompactionFallbackSetting(settingsValue, 'antigravity')}"
                 onDidChange="(v) => saveSettings.execute(window.__bramCompactionFallbackPatch(settingsValue, 'antigravity', v))" />
-              <Text width="*" value="Antigravity, thousands of tokens (shipped: 1000, the window of the Gemini 4 models; Antigravity records no compaction)" />
+              <Text width="*" value="Antigravity, thousands of tokens (shipped: 1000, the window of the Gemini 4 models)" />
             </HStack>
             <HStack gap="$space-3" verticalAlignment="center">
               <NumberBox

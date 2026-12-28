@@ -486,6 +486,29 @@ fn claude_compaction_point_is_derived_and_recorded_per_session() {
     assert_eq!(claude_window_size(&no_window), None);
 }
 
+#[test]
+fn claude_compaction_point_follows_autocompact_changes_in_both_directions() {
+    let session = "s-autocompact-change";
+    assert!(note_claude_point(session, 402_909, 68));
+    assert!(note_claude_point(session, 1_014_733, 27));
+    assert_eq!(claude_compaction_point(session), Some(1_014_733));
+    assert!(note_claude_point(session, 402_909, 68));
+    assert_eq!(claude_compaction_point(session), Some(402_909));
+    // A smaller window can also arrive at a lower percentage after compaction.
+    assert!(note_claude_point(session, 200_000, 10));
+    assert_eq!(claude_compaction_point(session), Some(200_000));
+}
+
+#[test]
+fn claude_compaction_point_allows_for_rounding_in_both_readings() {
+    // At a 400k limit, 49.6% rounds to 50% and 25.4% rounds to 25%.
+    // Neither reading alone accounts for the whole difference.
+    let session = "s-autocompact-rounding";
+    assert!(note_claude_point(session, 396_800, 50));
+    assert!(!note_claude_point(session, 406_400, 25));
+    assert_eq!(claude_compaction_point(session), Some(396_800));
+}
+
 fn switch_history(
     partners: &[&str],
     paired: &[(&str, usize)],

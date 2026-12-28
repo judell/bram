@@ -1389,16 +1389,27 @@ fn claude_compaction_point_of(data: &ClaudeStatus) -> Option<(u64, u8)> {
     Some((point, pct.round() as u8))
 }
 
-/// Record `point` for `session` unless the stored one came from a higher
-/// `used_percentage`: a later, sharper reading replaces an earlier one, and
-/// the coarse readings after a compaction don't undo it. True when the
-/// stored point changed.
+/// Claude rounds the percentage to a whole number. Inverting the two
+/// half-point bounds gives the range of possible compaction points.
+fn claude_point_bounds(point: u64, percent: u8) -> (f64, f64) {
+    let pct = f64::from(percent);
+    let scaled_tokens = point as f64 * pct;
+    (scaled_tokens / (pct + 0.5), scaled_tokens / (pct - 0.5))
+}
+
+/// Keep the sharper reading after compaction if both can describe the same
+/// window. Disjoint ranges indicate a new /autocompact setting, even when
+/// the model window is unchanged. Return whether the stored point changed.
 fn note_claude_point(session: &str, point: u64, percent: u8) -> bool {
     let map = CLAUDE_POINTS.get_or_init(|| Mutex::new(Default::default()));
     let Ok(mut g) = map.lock() else { return false };
     let prev = g.get(session).copied();
-    if matches!(prev, Some((_, p)) if p > percent) {
-        return false;
+    if let Some((stored, p)) = prev.filter(|&(_, p)| p > percent) {
+        let (old_min, old_max) = claude_point_bounds(stored, p);
+        let (new_min, new_max) = claude_point_bounds(point, percent);
+        if old_min <= new_max && new_min <= old_max {
+            return false;
+        }
     }
     g.insert(session.to_string(), (point, percent));
     prev.map(|(stored, _)| stored) != Some(point)

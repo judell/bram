@@ -124526,11 +124526,16 @@ fn reset_state_after_pty_replace<R: tauri::Runtime>(app: &AppHandle<R>) {
     // subagents with it: release their bindings and clear the claim (the
     // force variant).
     delegated_release_all_and_clear(app, "session-end");
-    let provider = match current_provider(app) {
-        Some(SessionProvider::Codex) => "codex",
-        Some(SessionProvider::Opencode) => "opencode",
-        _ => "claude",
-    };
+    // OpenCode's and Antigravity's own record of the open turn: left set, the
+    // dead turn would read as still running.
+    if let Ok(mut g) = opencode_turn_cell().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = antigravity_turn_cell().lock() {
+        *g = None;
+    }
+    stop_antigravity_turn_watch();
+    let provider = current_provider(app).map_or("claude", session_provider_label);
     agent_status_emit_finished(app, provider, None, None, "pty-replace");
     if let Ok(mut g) = shell_foreground_cell().lock() {
         *g = (ShellForeground::default(), Vec::new());

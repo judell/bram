@@ -30468,12 +30468,12 @@ fn apply_pending_session_title<R: tauri::Runtime>(
 mod pending_session_title_tests {
     use super::{
         agent_launch_command, agent_provider_from_command, agent_resume_command,
-        claim_pending_session_title, codex_session_is_visible, fresh_partner_reason,
-        merge_pending_session_entry, new_session_launch_command,
-        pending_session_title_abandoned_by_resume, pending_session_title_can_claim,
-        pending_title_marks_new_session, provider_cli_name, provider_switch_launch,
-        session_change_snapshot, session_provider_label, session_row_context,
-        switch_starts_fresh_partner, PendingSessionTitle, SessionEntry, SessionProvider,
+        claim_pending_session_title, fresh_partner_reason, merge_pending_session_entry,
+        new_session_launch_command, pending_session_title_abandoned_by_resume,
+        pending_session_title_can_claim, pending_title_marks_new_session, provider_cli_name,
+        provider_switch_launch, session_change_snapshot, session_provider_label,
+        session_row_context, switch_starts_fresh_partner, PendingSessionTitle, SessionEntry,
+        SessionProvider,
     };
 
     #[test]
@@ -30962,13 +30962,6 @@ mod pending_session_title_tests {
         assert_eq!(len, content.len() as u64 + 1);
         assert_ne!(sid, path.file_stem().unwrap().to_string_lossy());
         let _ = std::fs::remove_file(path);
-    }
-
-    #[test]
-    fn explicitly_titled_codex_bootstrap_is_visible_before_first_turn() {
-        assert!(!codex_session_is_visible(false, false));
-        assert!(codex_session_is_visible(false, true));
-        assert!(codex_session_is_visible(true, false));
     }
 
     // sessions-table-context-and-floor: a row's context is its last call's,
@@ -37090,20 +37083,6 @@ fn collect_json_strings(v: &serde_json::Value, out: &mut String) {
     }
 }
 
-/// The text of a `tool_result` content part: a bare string, or the joined
-/// `text` of its `{type:"text"}` sub-parts.
-fn claude_tool_result_text(part: &serde_json::Value) -> String {
-    match part.get("content") {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|c| c.get("text").and_then(|v| v.as_str()).map(String::from))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
-}
-
 /// Searchable text of one Claude message record: prose PLUS tool output.
 /// This pulls `tool_result` text, `tool_use` inputs, and `thinking`, so the FTS
 /// index covers what the transcript renders.
@@ -37144,7 +37123,7 @@ fn claude_message_search_text(record: &serde_json::Value) -> String {
                         }
                     }
                     "tool_result" => {
-                        let t = claude_tool_result_text(c);
+                        let t = content_parts_text(c.get("content"));
                         if !t.is_empty() {
                             parts.push(cap_search_part(&t, SEARCH_TOOL_PART_CAP));
                         }
@@ -37327,13 +37306,14 @@ fn codex_file_change_token(path: &Path) -> Option<(u128, u64)> {
 // history accumulates paths, so clear past a generous cap (one extra read
 // per file after a clear — correct, just uncached that once).
 fn codex_cached_read<T: Clone>(
-    cache: &std::sync::Mutex<std::collections::HashMap<String, (u128, u64, T)>>,
+    cache: &CodexMetaCache<T>,
     path: &Path,
     read: impl FnOnce(&Path) -> std::io::Result<T>,
 ) -> std::io::Result<T> {
     let Some((mtime, size)) = codex_file_change_token(path) else {
         return read(path);
     };
+    let cache = cache.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
     let key = path.to_string_lossy().to_string();
     if let Ok(c) = cache.lock() {
         if let Some((cm, cs, v)) = c.get(&key) {
@@ -37356,17 +37336,12 @@ type CodexMetaCache<T> =
     std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, (u128, u64, T)>>>;
 
 static CODEX_META_CACHE: CodexMetaCache<Option<(String, String)>> = std::sync::OnceLock::new();
-fn codex_meta_cache() -> &'static std::sync::Mutex<
-    std::collections::HashMap<String, (u128, u64, Option<(String, String)>)>,
-> {
-    CODEX_META_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
 
 // mtime-gated codex session meta: the project-cwd filter read, cached so a
 // quiescent tree skips the open. The `session_meta` record is in the file
 // head, written once — immutable per (mtime, size).
 fn codex_session_meta(path: &Path) -> std::io::Result<Option<(String, String)>> {
-    codex_cached_read(codex_meta_cache(), path, codex_session_meta_read)
+    codex_cached_read(&CODEX_META_CACHE, path, codex_session_meta_read)
 }
 
 fn codex_session_meta_read(path: &Path) -> std::io::Result<Option<(String, String)>> {
@@ -37444,9 +37419,7 @@ fn codex_payload_child_meta(payload: &serde_json::Value) -> Option<CodexChildMet
 static CODEX_CHILD_CACHE: CodexMetaCache<Option<CodexChildMeta>> = std::sync::OnceLock::new();
 
 fn codex_child_meta(path: &Path) -> std::io::Result<Option<CodexChildMeta>> {
-    let cache =
-        CODEX_CHILD_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    codex_cached_read(cache, path, |p| {
+    codex_cached_read(&CODEX_CHILD_CACHE, path, |p| {
         Ok(codex_session_meta_payload(p)?
             .as_ref()
             .and_then(codex_payload_child_meta))
@@ -37592,33 +37565,15 @@ fn codex_payload_has_real_user_activity(payload: &serde_json::Value) -> bool {
     if payload.get("type").and_then(|v| v.as_str()) != Some("message") {
         return false;
     }
-    let Some(content) = payload.get("content") else {
-        return false;
-    };
-    if let Some(text) = content.as_str() {
-        let text = text.trim();
-        return !text.is_empty() && !codex_startup_context_text(text);
-    }
-    content
-        .as_array()
-        .map(|arr| {
-            arr.iter().any(|part| {
-                let part_type = part.get("type").and_then(|v| v.as_str());
-                if matches!(part_type, Some("input_image")) {
-                    return true;
-                }
-                if !matches!(part_type, Some("input_text") | Some("text")) {
-                    return false;
-                }
-                let text = part
-                    .get("text")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim();
-                !text.is_empty() && !codex_startup_context_text(text)
+    codex_payload_first_user_text(payload).is_some()
+        || payload
+            .get("content")
+            .and_then(|content| content.as_array())
+            .is_some_and(|parts| {
+                parts
+                    .iter()
+                    .any(|part| part.get("type").and_then(|v| v.as_str()) == Some("input_image"))
             })
-        })
-        .unwrap_or(false)
 }
 
 // mtime-gated activity check (search-index-codex-discover-bounded). The
@@ -37627,13 +37582,9 @@ fn codex_payload_has_real_user_activity(payload: &serde_json::Value) -> bool {
 // size) file's verdict is unchanged; a bootstrap-only session that later
 // gains activity bumps mtime+size and re-reads.
 static CODEX_ACTIVITY_CACHE: CodexMetaCache<bool> = std::sync::OnceLock::new();
-fn codex_activity_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, (u128, u64, bool)>> {
-    CODEX_ACTIVITY_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
 fn codex_session_has_real_user_activity(path: &Path) -> std::io::Result<bool> {
     codex_cached_read(
-        codex_activity_cache(),
+        &CODEX_ACTIVITY_CACHE,
         path,
         codex_session_has_real_user_activity_read,
     )
@@ -37666,12 +37617,8 @@ fn codex_session_has_real_user_activity_read(path: &Path) -> std::io::Result<boo
 // fallback scan, used only when the title index misses; cache it on the same
 // (mtime, size) gate so a repeat discovery of an unchanged session is free.
 static CODEX_TITLE_CACHE: CodexMetaCache<Option<String>> = std::sync::OnceLock::new();
-fn codex_title_cache(
-) -> &'static std::sync::Mutex<std::collections::HashMap<String, (u128, u64, Option<String>)>> {
-    CODEX_TITLE_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-}
 fn codex_session_title(path: &Path) -> std::io::Result<Option<String>> {
-    codex_cached_read(codex_title_cache(), path, codex_session_title_read)
+    codex_cached_read(&CODEX_TITLE_CACHE, path, codex_session_title_read)
 }
 
 // The user's first real message in a rollout, for titling.
@@ -37915,10 +37862,6 @@ fn claude_discovery_notes(lookup: &SessionsDirLookup) -> Vec<String> {
     notes
 }
 
-fn codex_session_is_visible(has_real_user_activity: bool, has_explicit_title: bool) -> bool {
-    has_real_user_activity || has_explicit_title
-}
-
 fn discover_codex_sessions<R: tauri::Runtime>(
     app: &AppHandle<R>,
     limit: Option<usize>,
@@ -37962,10 +37905,9 @@ fn discover_codex_sessions<R: tauri::Runtime>(
             }
         }
         let explicit_title = titles.get(&id).cloned();
-        if !codex_session_is_visible(
-            codex_session_has_real_user_activity(&path).unwrap_or(false),
-            explicit_title.is_some(),
-        ) {
+        // A session the user named shows before its first turn.
+        let has_activity = codex_session_has_real_user_activity(&path).unwrap_or(false);
+        if !has_activity && explicit_title.is_none() {
             hidden_bootstrap += 1;
             continue;
         }
@@ -42089,9 +42031,9 @@ fn opencode_session_search_data(path: &Path) -> SessionSearchExtraction {
     }
 }
 
-/// Join the `text` fields of a Codex content/output array (`[{type, text}, …]`),
+/// Join the `text` fields of a content/output array (`[{type, text}, …]`),
 /// or return a bare string as-is.
-fn codex_content_text(value: Option<&serde_json::Value>) -> String {
+fn content_parts_text(value: Option<&serde_json::Value>) -> String {
     match value {
         Some(serde_json::Value::String(s)) => s.clone(),
         Some(serde_json::Value::Array(arr)) => arr
@@ -42129,13 +42071,13 @@ fn codex_message_search_text(record: &serde_json::Value) -> String {
         // while tool traffic indexed normally -- the index looked healthy and
         // covered none of the conversation.
         //
-        // `codex_content_text` takes any part carrying a `text` string rather
+        // `content_parts_text` takes any part carrying a `text` string rather
         // than matching a list of part types. That is deliberate after
         // judell/bram#384: the defect being fixed here IS an enumeration that
         // stopped matching reality, and for an indexer the risk direction is
         // missing text, never surplus. A part with no `text` (an image) drops
         // out naturally.
-        "message" => codex_content_text(payload.get("content")),
+        "message" => content_parts_text(payload.get("content")),
         // Kept although they match nothing in rollouts as of 2026-09-21: older
         // sessions on disk may still carry this flat shape, and deleting a
         // working arm to tidy the match would trade real archive coverage for
@@ -42151,7 +42093,7 @@ fn codex_message_search_text(record: &serde_json::Value) -> String {
             .map(|s| cap_search_part(s, SEARCH_TOOL_PART_CAP))
             .unwrap_or_default(),
         "custom_tool_call_output" => cap_search_part(
-            &codex_content_text(payload.get("output")),
+            &content_parts_text(payload.get("output")),
             SEARCH_TOOL_PART_CAP,
         ),
         "function_call" => {

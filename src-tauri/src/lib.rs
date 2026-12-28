@@ -107037,6 +107037,14 @@ fn worklist_expand_declared_paths(idx: &WorklistChangeIndex, declared: &[String]
     out
 }
 
+// How many files with changes an item's declaration covers, counting those
+// under a declared folder as the board does.
+fn worklist_changed_count(idx: &WorklistChangeIndex, declared: &[String]) -> u64 {
+    worklist_change_activity_for(idx, &worklist_expand_declared_paths(idx, declared))
+        .and_then(|(_, s)| s.get("changed").and_then(|v| v.as_u64()))
+        .unwrap_or(0)
+}
+
 // Pure projection of one item's declared paths out of the shared index.
 fn worklist_change_activity_for(
     idx: &WorklistChangeIndex,
@@ -109418,9 +109426,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             // gate's has-changes check, not the board build, so scoping the
             // union to this item's own paths is both correct and cheapest.
             let changed = worklist_change_index(app, &fps)
-                .and_then(|idx| worklist_change_activity_for(&idx, &fps))
-                .and_then(|(_, s)| s.get("changed").and_then(|v| v.as_u64()))
-                .unwrap_or(0);
+                .map_or(0, |idx| worklist_changed_count(&idx, &fps));
             if changed == 0 {
                 return json_error(
                     400,
@@ -124299,8 +124305,8 @@ mod session_reindex_gate_tests {
 #[cfg(test)]
 mod worklist_change_projection_tests {
     use super::{
-        worklist_change_activity_for, worklist_expand_declared_paths, worklist_status_args,
-        WorklistChangeIndex,
+        worklist_change_activity_for, worklist_changed_count, worklist_expand_declared_paths,
+        worklist_status_args, WorklistChangeIndex,
     };
     use std::collections::HashMap;
 
@@ -124599,6 +124605,8 @@ mod worklist_change_projection_tests {
             ("SampleRun/reports/b.json", "deleted", 0, 60, 1),
             ("elsewhere.rs", "modified", 5, 5, 5),
         ]);
+        assert!(worklist_changed_count(&i, &["SampleRun/".to_string()]) > 0);
+        assert_eq!(worklist_changed_count(&i, &["Other/".to_string()]), 0);
         let paths = worklist_expand_declared_paths(&i, &["SampleRun/".to_string()]);
         assert_eq!(
             paths,

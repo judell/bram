@@ -100702,15 +100702,15 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
     let link = guard_link_if_installed();
     let mut cases: Vec<serde_json::Value> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
-    match (&link, guard_selftest_fixture()) {
-        (None, _) => failed.push("guard-link".to_string()),
-        (Some(_), Err(e)) => {
+    match link.as_ref().map(|l| (l, guard_selftest_fixture())) {
+        None => failed.push("guard-link".to_string()),
+        Some((_, Err(e))) => {
             failed.push("fixture".to_string());
             cases.push(serde_json::json!({
                 "id": "fixture", "pass": false, "got": "error", "reason": e,
             }));
         }
-        (Some(link), Ok(dir)) => {
+        Some((link, Ok(dir))) => {
             let root = dir.to_string_lossy().to_string();
             let file = |rel: &str| dir.join(rel).to_string_lossy().to_string();
             let os = local_machine_identity().0;

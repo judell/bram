@@ -92,10 +92,7 @@ def default_cache_dir() -> Path | None:
         local = os.environ.get("LOCALAPPDATA")
         if not local:
             return None
-        # Tauri's Windows app_cache_dir layout is unconfirmed from this
-        # script; this is a guess (LOCALAPPDATA/<identifier>/cache), not a
-        # verified value. Pass --db explicitly on Windows.
-        return Path(local) / APP_IDENTIFIER / "cache"
+        return Path(local) / APP_IDENTIFIER
     return None
 
 

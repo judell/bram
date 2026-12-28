@@ -1337,6 +1337,16 @@ fn apply_bram_trace_from_config(enabled: bool) {
     BRAM_TRACE_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
+// Apply the trace and menu settings, with their defaults for a missing file or
+// key: traces on, grid parsing off, hook-driven menus on.
+fn apply_config_toggles(config: Option<&ProjectConfig>) {
+    let traces = config.and_then(|c| c.traces.as_ref());
+    let menus = config.and_then(|c| c.menus.as_ref());
+    apply_bram_trace_from_config(traces.and_then(|t| t.enabled).unwrap_or(true));
+    apply_bram_menus_parse_from_config(menus.and_then(|m| m.parse_and_display).unwrap_or(false));
+    apply_bram_menus_hook_driven_from_config(menus.and_then(|m| m.hook_driven).unwrap_or(true));
+}
+
 fn bram_menus_parse_enabled() -> bool {
     BRAM_MENUS_PARSE_ENABLED.load(std::sync::atomic::Ordering::Relaxed)
 }
@@ -24640,6 +24650,11 @@ fn emit_turn_context<R: tauri::Runtime>(app: &AppHandle<R>, ids: &[String], kind
     }
 }
 
+fn read_turn_context<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<TurnContextFile> {
+    let path = resource_relative_path(&project_root(Some(app))?, TURN_CONTEXT_REL);
+    serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()
+}
+
 /// issue-521: what remains of a turn context's addressed ids once `ended`
 /// ids are released. `None` when nothing changes (no overlap), so callers
 /// leave the file and its `atMs` alone.
@@ -24698,6 +24713,7 @@ mod turn_context_end_ids_tests {
         TurnContextFile {
             addressed_ids: ids.iter().map(|s| s.to_string()).collect(),
             kind: "approved".into(),
+            at_ms: 0,
         }
     }
 
@@ -24732,6 +24748,7 @@ mod turn_context_end_ids_tests {
                 .unwrap();
         assert_eq!(c.addressed_ids, vec!["a".to_string()]);
         assert_eq!(c.kind, "iterate");
+        assert_eq!(c.at_ms, 5);
     }
 }
 
@@ -24744,14 +24761,8 @@ mod turn_context_end_ids_tests {
 // cleared), blinding the #368 observer and the addressed-turn advisory for
 // the whole turn. Same 2 s guard here.
 fn end_turn_context_unless_fresh<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) {
-    let set_at_ms = project_root(Some(app))
-        .and_then(|root| {
-            std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()
-        })
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v.get("atMs").and_then(|t| t.as_i64()));
-    if let Some(at) = set_at_ms {
-        let age_ms = unix_now_ms().saturating_sub(at);
+    if let Some(ctx) = read_turn_context(app) {
+        let age_ms = unix_now_ms().saturating_sub(ctx.at_ms);
         if age_ms < 2000 {
             if bram_trace_enabled() {
                 append_bram_trace_line(
@@ -35950,29 +35961,7 @@ fn handle_settings_post<R: tauri::Runtime>(
     // body. PushSource consumers see the canonical state immediately; the
     // filesystem watcher echo is deduplicated by emit_settings_changed.
     let config = load_project_config(&root);
-    // Default ON when the setting is absent; env override still wins
-    // inside apply_bram_trace_from_config.
-    apply_bram_trace_from_config(
-        config
-            .as_ref()
-            .and_then(|c| c.traces.as_ref())
-            .and_then(|t| t.enabled)
-            .unwrap_or(true),
-    );
-    apply_bram_menus_parse_from_config(
-        config
-            .as_ref()
-            .and_then(|c| c.menus.as_ref())
-            .and_then(|m| m.parse_and_display)
-            .unwrap_or(false),
-    );
-    apply_bram_menus_hook_driven_from_config(
-        config
-            .as_ref()
-            .and_then(|c| c.menus.as_ref())
-            .and_then(|m| m.hook_driven)
-            .unwrap_or(true),
-    );
+    apply_config_toggles(config.as_ref());
     let settings = settings_view_from_config(config);
     emit_settings_changed(app, &settings);
     emit_replayable_signal(app, "companion-app-changed");
@@ -102641,12 +102630,7 @@ fn misaddressed_turn_ref_ok(turn_ref: &str) -> bool {
 struct TurnContextFile {
     kind: String,
     addressed_ids: Vec<String>,
-}
-
-fn read_turn_context<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<TurnContextFile> {
-    let root = project_root(Some(app))?;
-    let text = std::fs::read_to_string(resource_relative_path(&root, TURN_CONTEXT_REL)).ok()?;
-    serde_json::from_str(&text).ok()
+    at_ms: i64,
 }
 
 // The items the running turn is feedback to; empty for any other turn.
@@ -103499,6 +103483,7 @@ mod misaddressed_feedback_tests {
         TurnContextFile {
             kind: kind.to_string(),
             addressed_ids: ids.iter().map(|s| s.to_string()).collect(),
+            at_ms: 0,
         }
     }
 
@@ -120230,31 +120215,14 @@ pub fn run() {
     // freshly-cloned project (no .bram.json) with hook_driven=false ->
     // handle_permission_menu early-returns applied:false, and
     // parse_and_display=false disables the grid fallback, so NO menus surface
-    // at all. Read through cfg.as_ref() so None still yields the intended
+    // at all. A missing config still yields the intended
     // defaults (hook_driven=true, parse_and_display=false). Traces default
     // ON: absent setting resolves to true here (init_bram_trace_from_env
     // already seeded the same default pre-config); an explicit false in
     // .bram.json, or a BRAM_TRACE env override (which wins inside
     // apply_bram_trace_from_config), turns tracing off.
     let cfg = load_project_config(&initial_proj);
-    apply_bram_trace_from_config(
-        cfg.as_ref()
-            .and_then(|c| c.traces.as_ref())
-            .and_then(|t| t.enabled)
-            .unwrap_or(true),
-    );
-    apply_bram_menus_parse_from_config(
-        cfg.as_ref()
-            .and_then(|c| c.menus.as_ref())
-            .and_then(|m| m.parse_and_display)
-            .unwrap_or(false),
-    );
-    apply_bram_menus_hook_driven_from_config(
-        cfg.as_ref()
-            .and_then(|c| c.menus.as_ref())
-            .and_then(|m| m.hook_driven)
-            .unwrap_or(true),
-    );
+    apply_config_toggles(cfg.as_ref());
     // Only warn when the target pane is actually enabled (#275). The pane is
     // off by default -- most users preview their app in their own browser --
     // so telling a user that a pane they do not use will fail to load is noise

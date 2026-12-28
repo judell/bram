@@ -459,8 +459,13 @@
          component name). Only the /worklist2 route remembers the preview
          era; the legacy Workspace tab and its setting were retired in the
          0.5.3 run. -->
+    <!-- The file is there but can't be read: not an empty board. -->
     <Text
-      when="{worklist.value &amp;&amp; (!worklist.value.items || worklist.value.items.length === 0)}"
+      when="{worklist.value.schemaErrorMessage}"
+      color="$color-warn-700"
+      value="{worklist.value.schemaErrorMessage}" />
+    <Text
+      when="{worklist.value &amp;&amp; !worklist.value.schemaErrorMessage &amp;&amp; (!worklist.value.items || worklist.value.items.length === 0)}"
       color="$textColor-secondary">
       (no items)
     </Text>

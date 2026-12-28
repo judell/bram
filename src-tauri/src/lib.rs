@@ -84343,21 +84343,34 @@ fn base_worklist_doc_from_parsed(
 ) -> serde_json::Value {
     use serde_json::json;
 
+    let message = format!(
+        "Bram can't read {worklist_rel}, so its items aren't shown. Ask the agent to repair the file."
+    );
     match parsed_doc {
         Some(serde_json::Value::Object(obj)) => serde_json::Value::Object(obj),
         Some(serde_json::Value::Array(_)) => json!({
             "description": "",
             "items": [],
             "schemaError": "root-array",
-            "schemaErrorMessage": format!("{} must be an object with {{ \"description\": string, \"items\": [] }}, not a bare JSON array", worklist_rel),
+            "schemaErrorMessage": message,
         }),
         Some(_) => json!({
             "description": "",
             "items": [],
             "schemaError": "root-non-object",
-            "schemaErrorMessage": format!("{} must be a JSON object with {{ \"description\": string, \"items\": [] }} at the root", worklist_rel),
+            "schemaErrorMessage": message,
         }),
         None => json!({ "description": "", "items": [] }),
+    }
+}
+
+// None only when there is no file. One that can't be read or parsed is null,
+// which base_worklist_doc_from_parsed reports as a schema error.
+fn read_worklist_value(path: &Path) -> Option<serde_json::Value> {
+    match std::fs::read(path) {
+        Ok(raw) => Some(serde_json::from_slice(&raw).unwrap_or(serde_json::Value::Null)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(_) => Some(serde_json::Value::Null),
     }
 }
 
@@ -84372,10 +84385,7 @@ fn worklist_doc<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
         .as_ref()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
-    let parsed_doc: Option<serde_json::Value> = path
-        .as_ref()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|raw| serde_json::from_str(&raw).ok());
+    let parsed_doc = path.as_ref().and_then(|p| read_worklist_value(p));
     let worklist_rel = project_root(Some(app))
         .map(|r| bram_state_rel(&r, "worklist.json"))
         .unwrap_or_else(|| "worklist.json".to_string());
@@ -88507,6 +88517,20 @@ mod worklist_doc_tests {
     use super::{base_worklist_doc_from_parsed, parse_worklist_draft, resolve_worklist_item_draft};
     use serde_json::json;
     use std::fs;
+
+    // A file cut short is not an empty Worklist.
+    #[test]
+    fn a_broken_file_is_an_error_and_a_missing_one_is_not() {
+        let dir = crate::test_scratch("worklist-broken");
+        let path = dir.join("worklist.json");
+        let doc = |p: &std::path::Path| {
+            base_worklist_doc_from_parsed(crate::read_worklist_value(p), ".bram/worklist.json")
+        };
+        assert!(doc(&path).get("schemaErrorMessage").is_none());
+        std::fs::write(&path, r#"{"version": 3, "items": [{"id": "a""#).unwrap();
+        let message = doc(&path)["schemaErrorMessage"].to_string();
+        assert!(message.contains(".bram/worklist.json"), "{message}");
+    }
 
     #[test]
     fn bare_array_root_sets_schema_error() {

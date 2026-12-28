@@ -7671,9 +7671,9 @@ pub enum LiveAt {
     File(PathBuf),
     /// A session id in the provider's own database (OpenCode).
     SessionId(String),
-    /// The project root; the reader picks the newest main-thread
-    /// conversation under it (Antigravity, whose finished cue names none).
-    Project(PathBuf),
+    /// The project root and the conversation Bram knows is live
+    /// (Antigravity); the newest main-thread one when none is named.
+    Project(PathBuf, Option<String>),
 }
 
 /// Which kind of `LiveAt` a provider's reader takes, so a caller can build
@@ -7809,22 +7809,29 @@ fn read_opencode_live(at: &LiveAt) -> Option<LiveCalls> {
     })
 }
 
-/// Antigravity's finished cue names no conversation, so the reader takes
-/// the project's most recently modified main-thread one. Its transcript has
-/// no user-message cue, so a turn is the trailing run of calls with gaps
-/// under `TURN_GAP_MS`.
+/// The live Antigravity conversation's transcript: the named one, never
+/// another in its place, or the most recently modified main-thread one when
+/// nothing named a session (decisions/2026-10-27-bram-chooses-the-session.md).
+fn agy_live_source<'a>(sources: &'a [Source], named: Option<&str>) -> Option<&'a Source> {
+    sources
+        .iter()
+        .filter(|s| {
+            matches!(s, Source::Antigravity { id, parent: None, .. }
+                if named.is_none_or(|n| n == id))
+        })
+        .filter_map(|s| file_key(s.path()).map(|k| (k.0, s)))
+        .max_by_key(|(m, _)| *m)
+        .map(|(_, s)| s)
+}
+
+/// Antigravity's transcript has no user-message cue, so a turn is the
+/// trailing run of calls with gaps under `TURN_GAP_MS`.
 fn read_antigravity_live(at: &LiveAt) -> Option<LiveCalls> {
-    let LiveAt::Project(root) = at else {
+    let LiveAt::Project(root, named) = at else {
         return None;
     };
     let sources = antigravity_sources(root);
-    let newest = sources
-        .iter()
-        .filter(|s| matches!(s, Source::Antigravity { parent: None, .. }))
-        .filter_map(|s| file_key(s.path()).map(|k| (k.0, s)))
-        .max_by_key(|(m, _)| *m)
-        .map(|(_, s)| s)?;
-    let pf = parse_source(newest)?;
+    let pf = parse_source(agy_live_source(&sources, named.as_deref())?)?;
     let mut start = pf.calls.len().saturating_sub(1);
     while start > 0 && pf.calls[start].at_ms - pf.calls[start - 1].at_ms <= TURN_GAP_MS {
         start -= 1;
@@ -8376,8 +8383,7 @@ pub fn sample_opencode_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>, si
 
 /// Antigravity's turn end. The finished cue names no conversation, so this
 /// ingests every conversation of the project that changed (sources keep byte
-/// offsets, so unchanged ones cost a stat) and samples the most recently
-/// modified main-thread one. A turn is its trailing run of calls with gaps
+/// offsets, so unchanged ones cost a stat) and samples the live one. A turn is its trailing run of calls with gaps
 /// under `TURN_GAP_MS`; agy's transcript has no user-message cue to cut on.
 pub fn sample_antigravity_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
     let Some(root) = crate::project_root(Some(app)) else {
@@ -8388,5 +8394,7 @@ pub fn sample_antigravity_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>)
         return;
     }
     ingest_turn_end(app, &root, |ledger, wc| ledger.ingest_sources(&sources, wc));
-    trace_live_sample(app, "antigravity", LiveAt::Project(root));
+    if let Some(at) = crate::live_at_for(app, "antigravity") {
+        trace_live_sample(app, "antigravity", at);
+    }
 }

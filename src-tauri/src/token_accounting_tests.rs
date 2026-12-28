@@ -1763,6 +1763,34 @@ fn agy_step_takes_the_last_selection_at_or_before_it() {
     assert_eq!(pf.calls[0].model, "gemini-4-hydrogen-tiered-high");
 }
 
+#[test]
+fn agy_live_reading_is_the_named_conversations() {
+    let dir = ledger_dir("agy-live");
+    let source = |id: &str, age_s: u64| {
+        let path = dir.join(format!("{id}.jsonl"));
+        std::fs::write(&path, "{}").unwrap();
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(age_s);
+        let file = std::fs::File::options().write(true).open(&path).unwrap();
+        file.set_modified(at).unwrap();
+        Source::Antigravity {
+            id: id.into(),
+            parent: None,
+            path,
+        }
+    };
+    let sources = [source("resumed", 60), source("newest", 0)];
+    let picked = |named| {
+        agy_live_source(&sources, named).map(|s| match s {
+            Source::Antigravity { id, .. } => id.clone(),
+            _ => unreachable!(),
+        })
+    };
+    assert_eq!(picked(Some("resumed")).as_deref(), Some("resumed"));
+    assert_eq!(picked(None).as_deref(), Some("newest"));
+    assert_eq!(picked(Some("not written yet")), None);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // --- token-accounting-files-one-row-per-file: shell line sets, paths, coverage
 
 fn spec(cmd: &str, target: &str, out: &str) -> Option<LineSpec> {

@@ -56162,7 +56162,13 @@ fn live_at_for<R: tauri::Runtime>(
             .ok()
             .and_then(|g| g.clone())
             .map(LiveAt::SessionId),
-        LiveLocate::Project => project_root(Some(app)).map(LiveAt::Project),
+        LiveLocate::Project => {
+            let named = antigravity_live_session_cell()
+                .lock()
+                .ok()
+                .and_then(|g| g.clone());
+            project_root(Some(app)).map(|root| LiveAt::Project(root, named))
+        }
     }
 }
 

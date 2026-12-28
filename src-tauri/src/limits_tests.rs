@@ -339,6 +339,28 @@ fn codex_rollout_reading_takes_the_last_rate_limits_line() {
     assert!(r.as_of_ms.is_some());
 }
 
+// The 2026-12-15 refusal: the reading before it stops at 99%, and the one
+// written with it is the "premium" one, with no windows.
+#[test]
+fn a_codex_refusal_limits_the_window_that_was_nearly_used_up() {
+    let refusal = concat!(
+        r#"{"timestamp":"2026-12-15T18:13:10Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"codex","primary":{"used_percent":99.0,"window_minutes":300,"resets_at":1797374940},"secondary":{"used_percent":58.0,"window_minutes":10080,"resets_at":1797726720}}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-15T18:13:13.905Z","type":"event_msg","payload":{"type":"token_count","rate_limits":{"limit_id":"premium","primary":null,"secondary":null,"rate_limit_reached_type":null}}}"#,
+        "\n",
+        r#"{"timestamp":"2026-12-15T18:13:13.911Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":null,"error":{"message":"You’ve hit your usage limit. Upgrade to Pro (https://chatgpt.com/explore/pro), visit https://chatgpt.com/settings/usage to purchase more credits or try again at 2:49 PM.","codex_error_info":"usage_limit_exceeded"}}}"#,
+    );
+    let limited = |text: &str| codex_reading_from_text(text).unwrap().limited;
+    let l = limited(refusal).unwrap();
+    assert_eq!(l.resets_at_ms, 1_797_374_940_000);
+    assert_eq!(l.message, "5-hour limit used up");
+    // A later turn that ran, or a stale reading, says nothing is used up.
+    let ran = r#"{"timestamp":"2026-12-15T19:00:00Z","type":"event_msg","payload":{"type":"task_complete","last_agent_message":"ok"}}"#;
+    assert!(limited(&format!("{refusal}\n{ran}")).is_none());
+    assert!(limited(&refusal.replace("1797374940", "1797350000")).is_none());
+    assert!(limited(&refusal.replace("99.0", "2.0")).is_none());
+}
+
 #[test]
 fn a_single_models_limit_is_not_read_as_codexs() {
     let line = |id: &str, used: f64| {

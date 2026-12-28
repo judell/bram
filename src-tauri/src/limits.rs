@@ -438,7 +438,12 @@ const CODEX_TAIL_BYTES: u64 = 512 * 1024;
 const CODEX_ROLLOUTS_SEARCHED: usize = 20;
 
 fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
+    // When the newest finished turn was refused for the account's usage limit.
+    let mut refused: Option<Option<i64>> = None;
     for line in text.lines().rev() {
+        if refused.is_none() && line.contains("\"task_complete\"") {
+            refused = codex_turn_refused_at(line);
+        }
         if !line.contains("\"rate_limits\"") {
             continue;
         }
@@ -459,12 +464,44 @@ fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
         }
         // An empty `rate_limits` (no primary or secondary) says nothing
         // about the quota, so keep looking further back.
-        let reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));
+        let mut reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));
         if !reading.windows.is_empty() {
+            if let Some(at) = refused.flatten() {
+                reading.limited = codex_refused_window(&reading.windows, at);
+            }
             return Some(reading);
         }
     }
     None
+}
+
+/// `Some` when the line ends a turn; inside, when, if the account's usage
+/// limit refused it. Codex's `rate_limit_reached_type` stays null then.
+fn codex_turn_refused_at(line: &str) -> Option<Option<i64>> {
+    let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
+    let text = |at: &str| v.pointer(at).and_then(|x| x.as_str());
+    if text("/payload/type") != Some("task_complete") {
+        return None;
+    }
+    let refused = text("/payload/error/codex_error_info") == Some("usage_limit_exceeded");
+    let at = text("/timestamp").and_then(crate::parse_iso_to_epoch_ms);
+    Some(at.filter(|_| refused))
+}
+
+/// The window a refusal at `at` was for. The last reading before one is often
+/// 97 to 99%, so `settle`'s 100% misses it: of 20 recorded refusals with a
+/// reading, 19 had the most used window at 97% or more, and it was the one
+/// Codex's message gave the reset of. The other's reading had expired.
+fn codex_refused_window(windows: &[LimitWindow], at: i64) -> Option<Limited> {
+    let w = windows
+        .iter()
+        .max_by(|a, b| a.used_percent.total_cmp(&b.used_percent))
+        .filter(|w| w.used_percent >= 90.0)?;
+    Some(Limited {
+        resets_at_ms: w.resets_at_ms.filter(|r| *r > at)?,
+        message: format!("{} limit used up", w.label),
+        ..Default::default()
+    })
 }
 
 fn codex_reading(v: &serde_json::Value, timestamp: Option<&str>) -> ProviderLimits {
@@ -1497,6 +1534,10 @@ pub fn claude_post<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> (u16, 
 // API-error record that ends the turn. OpenCode's limit errors
 // (`provider.free-limit`, a 429 with `retryAfterMs`) name no model, and
 // Antigravity's `/usage` reports pools, not a hit, so neither yields a cap.
+//
+// A refusal for Claude's whole account ("You've hit your weekly limit") sets
+// nothing here or in the reading, which then reads used up only at 100%. No
+// such refusal is on record, so whether the statusLine gets there is unknown.
 
 const CAPS_FILE: &str = "model-caps.json";
 

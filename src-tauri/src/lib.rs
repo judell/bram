@@ -65788,11 +65788,16 @@ fn context_stack_response<R: tauri::Runtime>(
     };
     let path_opt = if id.is_empty() {
         match provider.or_else(|| current_provider(app)) {
-            Some(SessionProvider::Codex) => match named_session(SessionProvider::Codex) {
-                Some(id) => cached_codex_session_path_for_id(app, &id),
-                None => latest_codex_session_path(app)?,
+            // A session that has a name but no file yet (the CLI writes it at the
+            // first message) has no stack; the newest file is another session's.
+            Some(p) => match (p, named_session(p)) {
+                (SessionProvider::Codex, Some(id)) => cached_codex_session_path_for_id(app, &id),
+                (SessionProvider::Claude, Some(id)) => {
+                    Some(claude_sessions_dir(app)?.join(format!("{}.jsonl", id)))
+                        .filter(|path| path.exists())
+                }
+                _ => latest_session_path_for_provider(app, p)?,
             },
-            Some(p) => latest_session_path_for_provider(app, p)?,
             None => active_session_path(app)?,
         }
     } else {

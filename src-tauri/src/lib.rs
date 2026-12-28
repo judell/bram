@@ -37266,6 +37266,12 @@ fn codex_main_session_id(path: &Path, project_cwd: &str) -> std::io::Result<Opti
     Ok(Some(id))
 }
 
+// ~/.codex/sessions holds every project's rollouts, main and child alike.
+fn codex_rollout_in_project(path: &Path, project_cwd: &str) -> bool {
+    matches!(codex_session_meta(path), Ok(Some((_, cwd)))
+        if canonical_path_string(Path::new(&cwd)) == project_cwd)
+}
+
 fn codex_startup_context_text(text: &str) -> bool {
     let trimmed = text.trim_start();
     trimmed.starts_with("# AGENTS.md instructions for ")
@@ -79737,7 +79743,7 @@ mod codex_subagent_tests {
     use super::{
         canonical_path_string, codex_child_is_idle, codex_child_label, codex_child_meta,
         codex_child_own_records, codex_child_rollouts_in, codex_main_session_id,
-        codex_session_is_subagent,
+        codex_rollout_in_project, codex_session_is_subagent,
     };
     use std::path::{Path, PathBuf};
 
@@ -79853,6 +79859,19 @@ mod codex_subagent_tests {
         assert_eq!(codex_main_session_id(&main, "/elsewhere").unwrap(), None);
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    // A turn end is read only from this project's rollouts, a child's included.
+    #[test]
+    fn another_projects_rollout_is_not_in_this_project() {
+        let dir = scratch("codex-other-project");
+        let cwd = canonical_path_string(&dir);
+        for (name, specimen) in [("main.jsonl", MAIN), ("child.jsonl", CHILD)] {
+            let path = rollout(&dir, name, specimen);
+            assert!(codex_rollout_in_project(&path, &cwd));
+            assert!(!codex_rollout_in_project(&path, "/elsewhere"));
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 // Observe-only: the newest `turn_duration` system record's
@@ -79951,6 +79970,20 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
             "jsonl-turn-end",
             &format!("op=enter provider={} path={}", provider_label, basename),
         );
+    }
+    // The watcher sees every project's Codex rollouts, and another project's
+    // turn end would finish this window's turn and clear its claim. Claude's
+    // watch is already filtered to this project's folder.
+    if provider == JsonlCompletionProvider::Codex
+        && project_root(Some(app))
+            .is_some_and(|root| !codex_rollout_in_project(path, &canonical_path_string(&root)))
+    {
+        append_bram_trace_line(
+            app,
+            "jsonl-turn-end",
+            &format!("op=skip provider=codex reason=other-project path={basename}"),
+        );
+        return;
     }
 
     let Ok(metadata) = std::fs::metadata(path) else {

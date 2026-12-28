@@ -97548,42 +97548,29 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
     if records.is_empty() {
         return;
     }
+    let note = |body: &str| {
+        eprintln!("[issue-close-queue] {}", body);
+        append_bram_trace_line(app, "issue-close-queue", body);
+    };
     let pending = records.len();
     let pairs_before: std::collections::HashSet<(u64, String)> = records
         .iter()
         .map(|r| (r.issue, r.commit_sha.clone()))
         .collect();
-    eprintln!(
-        "[issue-close-queue] op=flush-attempt trigger={} pending={}",
+    note(&format!(
+        "op=flush-attempt trigger={} pending={}",
         trigger, pending
-    );
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "issue-close-queue",
-            &format!("op=flush-attempt trigger={} pending={}", trigger, pending),
-        );
-    }
+    ));
     // issue-222-forge-adapter: forge-neutral gate. repo_owner_name is
     // GitHub-only (it strips the github.com prefix), which silently
     // disabled close-on-push for any other origin; the html base works
     // for both forges and the visibility check dispatches internally.
     let adapter = forge_adapter(app);
     let Some(html_base) = forge_html_base(app) else {
-        eprintln!(
-            "[issue-close-queue] op=flush-none trigger={} pending={} closed=0 reason=no-forge-base",
+        note(&format!(
+            "op=flush-none trigger={} pending={} closed=0 reason=no-forge-base",
             trigger, pending
-        );
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "issue-close-queue",
-                &format!(
-                    "op=flush-none trigger={} pending={} closed=0 reason=no-forge-base",
-                    trigger, pending
-                ),
-            );
-        }
+        ));
         return;
     };
     let repo_slug = repo_owner_name(app).unwrap_or_default();
@@ -97594,20 +97581,10 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
         // issue the PR flow (or a person) already closed has nothing left
         // for this record to do, regardless of where its commit sits.
         if issue_already_closed(app, record.issue) {
-            eprintln!(
-                "[issue-close-queue] op=retired-already-closed issue={} sha={}",
+            note(&format!(
+                "op=retired-already-closed issue={} sha={}",
                 record.issue, record.commit_sha
-            );
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "issue-close-queue",
-                    &format!(
-                        "op=retired-already-closed issue={} sha={}",
-                        record.issue, record.commit_sha
-                    ),
-                );
-            }
+            ));
             append_audit_record(
                 app,
                 serde_json::json!({
@@ -97655,20 +97632,10 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
         };
         if unknown_default {
             last_reason = Some("deferred-unknown-default");
-            eprintln!(
-                "[issue-close-queue] op=deferred-unknown-default issue={} sha={}",
+            note(&format!(
+                "op=deferred-unknown-default issue={} sha={}",
                 record.issue, record.commit_sha
-            );
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "issue-close-queue",
-                    &format!(
-                        "op=deferred-unknown-default issue={} sha={}",
-                        record.issue, record.commit_sha
-                    ),
-                );
-            }
+            ));
             append_audit_record(
                 app,
                 serde_json::json!({
@@ -97685,20 +97652,10 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
             // verdict is reached, so the banner names what will actually
             // merge rather than what was checked out at enqueue.
             record.merge_branches = issue_close_containing_remote_branches(app, &record.commit_sha);
-            eprintln!(
-                "[issue-close-queue] op=deferred-not-on-default issue={} sha={}",
+            note(&format!(
+                "op=deferred-not-on-default issue={} sha={}",
                 record.issue, record.commit_sha
-            );
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "issue-close-queue",
-                    &format!(
-                        "op=deferred-not-on-default issue={} sha={}",
-                        record.issue, record.commit_sha
-                    ),
-                );
-            }
+            ));
         }
         if !visible && !deferred_unmerged {
             let reanchored = record.patch_id.as_deref().and_then(|pid| {
@@ -97708,20 +97665,10 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
             });
             match reanchored {
                 Some(new_sha) if new_sha != record.commit_sha => {
-                    eprintln!(
-                        "[issue-close-queue] op=re-anchored issue={} {} -> {} (patch-id)",
+                    note(&format!(
+                        "op=re-anchored issue={} old={} new={}",
                         record.issue, record.commit_sha, new_sha
-                    );
-                    if bram_trace_enabled() {
-                        append_bram_trace_line(
-                            app,
-                            "issue-close-queue",
-                            &format!(
-                                "op=re-anchored issue={} old={} new={}",
-                                record.issue, record.commit_sha, new_sha
-                            ),
-                        );
-                    }
+                    ));
                     record.commit_sha = new_sha;
                     visible = match commit_on_origin_default(app, &record.commit_sha) {
                         Some(v) => v,
@@ -97744,78 +97691,23 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
                     if last_reason.is_none() {
                         last_reason = Some("awaiting-push");
                     }
-                    eprintln!(
-                        "[issue-close-queue] op=awaiting-push issue={} sha={} (not on origin, no patch-id match; will retry next push)",
+                    note(&format!(
+                        "op=awaiting-push issue={} sha={}",
                         record.issue, record.commit_sha
-                    );
-                    if bram_trace_enabled() {
-                        append_bram_trace_line(
-                            app,
-                            "issue-close-queue",
-                            &format!(
-                                "op=awaiting-push issue={} sha={}",
-                                record.issue, record.commit_sha
-                            ),
-                        );
-                    }
+                    ));
                 }
             }
         }
-        if visible {
-            {
-                let full_sha = git_full_commit_sha(app, &record.commit_sha)
-                    .unwrap_or_else(|_| record.commit_sha.clone());
-                let subject = git_commit_subject(app, &full_sha).unwrap_or_default();
-                let mut comment =
-                    close_issue_commit_comment(adapter, &html_base, &full_sha, &subject);
-                if let Some(user) = record.comment.as_deref().filter(|s| !s.is_empty()) {
-                    comment = format!("{}\n\n{}", user, comment);
-                }
-                if let Err(e) = gh_issue_close(app, record.issue, &comment) {
-                    eprintln!(
-                        "[issue-close-queue] close #{} sha={} failed: {}",
-                        record.issue, record.commit_sha, e
-                    );
-                    remaining.push(record);
-                } else {
-                    closed.push(record.issue);
-                    if bram_trace_enabled() {
-                        append_bram_trace_line(
-                            app,
-                            "issue-close-queue",
-                            &format!("op=closed issue={} sha={}", record.issue, full_sha),
-                        );
-                    }
-                    append_audit_record(
-                        app,
-                        serde_json::json!({
-                            "kind": "issue-close-fired",
-                            "issue": record.issue,
-                            "commit": full_sha,
-                            "branch": git_current_branch(app).unwrap_or_default(),
-                        }),
-                    );
-                    // issue-index-immediate-refresh: we just changed this
-                    // issue's state, so surface it now rather than waiting
-                    // for the next issues pass to rediscover our own work.
-                    // Best-effort: a failure here leaves the poll to catch
-                    // up, exactly as before.
-                    if let Err(e) = refresh_issue_now(app, record.issue) {
-                        eprintln!(
-                            "[issue-close-queue] refresh #{} after close failed: {}",
-                            record.issue, e
-                        );
-                    }
-                }
-            }
-        } else if let Some((pr_number, pr_url)) = closed_via_pr {
-            // issue-282: same close/audit/refresh bookkeeping as the
-            // visible branch above, but the "Closed by" URL is the merged
-            // PR's html_url rather than a commit URL.
+        if visible || closed_via_pr.is_some() {
             let full_sha = git_full_commit_sha(app, &record.commit_sha)
                 .unwrap_or_else(|_| record.commit_sha.clone());
             let subject = git_commit_subject(app, &full_sha).unwrap_or_default();
-            let mut comment = close_issue_pr_comment(&pr_url, &subject);
+            // issue-282: a close through a merged PR names the PR's html_url
+            // rather than a commit URL.
+            let mut comment = match &closed_via_pr {
+                Some((_, pr_url)) => close_issue_pr_comment(pr_url, &subject),
+                None => close_issue_commit_comment(adapter, &html_base, &full_sha, &subject),
+            };
             if let Some(user) = record.comment.as_deref().filter(|s| !s.is_empty()) {
                 comment = format!("{}\n\n{}", user, comment);
             }
@@ -97827,19 +97719,16 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
                 remaining.push(record);
             } else {
                 closed.push(record.issue);
-                eprintln!(
-                    "[issue-close-queue] op=closed-via-pr issue={} pr={} sha={}",
-                    record.issue, pr_number, full_sha
-                );
-                if bram_trace_enabled() {
-                    append_bram_trace_line(
+                match &closed_via_pr {
+                    Some((pr_number, _)) => note(&format!(
+                        "op=closed-via-pr issue={} pr={} sha={}",
+                        record.issue, pr_number, full_sha
+                    )),
+                    None => append_bram_trace_line(
                         app,
                         "issue-close-queue",
-                        &format!(
-                            "op=closed-via-pr issue={} pr={} sha={}",
-                            record.issue, pr_number, full_sha
-                        ),
-                    );
+                        &format!("op=closed issue={} sha={}", record.issue, full_sha),
+                    ),
                 }
                 append_audit_record(
                     app,
@@ -97850,6 +97739,11 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
                         "branch": git_current_branch(app).unwrap_or_default(),
                     }),
                 );
+                // issue-index-immediate-refresh: we just changed this
+                // issue's state, so surface it now rather than waiting
+                // for the next issues pass to rediscover our own work.
+                // Best-effort: a failure here leaves the poll to catch
+                // up, exactly as before.
                 if let Err(e) = refresh_issue_now(app, record.issue) {
                     eprintln!(
                         "[issue-close-queue] refresh #{} after close failed: {}",
@@ -97896,28 +97790,14 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
     } else {
         "flush-done"
     };
-    eprintln!(
-        "[issue-close-queue] op={} trigger={} pending={} closed={} remaining={}",
+    note(&format!(
+        "op={} trigger={} pending={} closed={} remaining={}",
         op,
         trigger,
         pending,
         closed.len(),
         remaining.len()
-    );
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "issue-close-queue",
-            &format!(
-                "op={} trigger={} pending={} closed={} remaining={}",
-                op,
-                trigger,
-                pending,
-                closed.len(),
-                remaining.len()
-            ),
-        );
-    }
+    ));
     // toast-issue-closed-on-push: announce the auto-close in the agent pane.
     // Only fires when a close actually happened, so no-op pushes stay silent.
     // Plain (non-replayable) emit on purpose: a toast is transient and must

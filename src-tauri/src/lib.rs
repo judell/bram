@@ -81172,6 +81172,15 @@ fn bind_locked(
     if changed && !write_delegated_bindings_at(&files.bindings, &b) {
         return skipped("write-failed");
     }
+    // What it holds now: a narrowed agent takes back none of what it gave up.
+    let held = b.bindings.get(agent).map(|bound| &bound.ids);
+    let ids: Vec<String> = ids
+        .into_iter()
+        .filter(|id| held.is_some_and(|held| held.contains(id)))
+        .collect();
+    if ids.is_empty() {
+        return skipped("narrowed-away");
+    }
     fx.trace(
         "delegated",
         &format!(
@@ -83981,6 +83990,22 @@ mod delegated_binding_tests {
         drop(g);
         retire(&files, &["a"], Retire::Clear);
         assert_eq!(claim_ids(&files), Some(s(&["a"])));
+    }
+
+    // The answer names what the agent holds, not what the claim offered.
+    #[test]
+    fn a_narrowed_subagent_is_answered_with_the_ids_it_kept() {
+        let files = temp_files("continuation-narrowed");
+        seed(&files, &["a", "b"], &[("s1", &["a"])]);
+        let mut b = read_delegated_bindings_at(&files.bindings);
+        b.bindings.get_mut("s1").unwrap().narrowed_from = s(&["a", "b"]);
+        assert!(write_delegated_bindings_at(&files.bindings, &b));
+        let g = claim_lock();
+        let fx = Fx::default();
+        assert_eq!(
+            bind_locked(&g, &files, &fx, "s1", "t", "sess", &[]),
+            Some(s(&["a"]))
+        );
     }
 
     // Same order, but a different agent starts under the claim `s1` held at

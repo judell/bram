@@ -8,7 +8,7 @@ Jon, 2026-09-24: "There are a lot of other situations where chat results in acti
 
 **Decision:** No. Plain chat sends keep their tab. The footer's "▼ N new" chip is the way back to the Transcript.
 
-**Evidence:** `python3 scripts/send-switch-report.py .`, run 2026-10-07.
+**Evidence:** `python3 scripts/archive/send-switch-report.py .`, run 2026-10-07.
 
 - **Where sends come from.** Reconstruction from `tools-route-save` / `to-turn`, 2026-07-20 → 10-07: 4,065 plain chat sends, 2,339 (58%) of them from the Transcript. `send-followup` trace, 2026-09-24 → 10-07: 277 pane sends, **242 (87%) from the Transcript**.
 - **What follows a send from elsewhere.** Of the 35 off-Transcript sends, 20 were followed by a trip to the Transcript: **15 via the chip**, 5 by navigation, **0 automatic**. One bounced straight back.
@@ -22,4 +22,4 @@ Jon, 2026-09-24: "There are a lot of other situations where chat results in acti
 
 **Revisit when:** the split pane has a week of use. If Worklist actions are mostly taken from the split pane, already on the Transcript, the remaining post-action switch (`__bramGateGoTranscript`) may be retirable too. Rerun the report and compare off-Transcript gate actions.
 
-**Known gap:** the report shows kind `?` for every `send-followup` row; it doesn't read the `kind` field. So it can't yet split chat from feedback from gate actions. Fix it before the revisit if that split matters.
+**Known gap, since closed:** when this was decided the report showed kind `?` for every `send-followup` row, because the trace writes the field as `field_kind`. The report now reads it, so a rerun splits chat from feedback from gate actions.

@@ -71,3 +71,19 @@ class DiffTraceTests(unittest.TestCase):
         self.assertIn("+ [turn]", added.stdout)
         self.assertIn("~ [turn]  before=0  after=1", added.stdout)
         self.assertEqual(added.returncode, 1)
+
+
+class ArchivedReportTests(unittest.TestCase):
+    """A decision note asks for this report to be rerun."""
+
+    def test_send_switch_report_runs_and_splits_by_kind(self):
+        with tempfile.TemporaryDirectory() as folder:
+            trace = Path(folder) / ".bram" / "bram-traces" / "bram-trace.log"
+            trace.parent.mkdir(parents=True)
+            trace.write_text(
+                '[2026-12-20T00:00:00.000Z] [iframe] subkind=send-followup '
+                '{"field_kind":"approved","op":"send","sendId":1,"tab":"worklist"}\n'
+            )
+            done = run("archive/send-switch-report.py", folder)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("worklist/approved", done.stdout)

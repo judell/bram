@@ -6,7 +6,7 @@ Evidence for the Transcript auto-switch policy
 
 Usage (from the repo root):
 
-    scripts/send-switch-report.py [PROJECT_ROOT ...]
+    scripts/archive/send-switch-report.py [PROJECT_ROOT ...]
 
 Each root's bram-traces/bram-trace*.log* (rotated .gz archives included),
 in its state folder (.bram/ or resources/), is read. Two reports per root:
@@ -32,7 +32,7 @@ from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import bram_state  # noqa: E402
 
 WINDOW = 60
@@ -155,7 +155,8 @@ def report(root):
     print(f"-- send-followup: {len(sends)} sends")
     by = defaultdict(Counter)
     for sid, d in sends.items():
-        key = (d.get("tab"), d.get("kind"))
+        # The pane's tracer writes a caller's `kind` as `field_kind`.
+        key = (d.get("tab"), d.get("field_kind") or d.get("kind"))
         by[key]["sends"] += 1
         by[key]["image"] += bool(d.get("hasImage"))
         by[key]["savedReading"] += bool(d.get("savedReading"))

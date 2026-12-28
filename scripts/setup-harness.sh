@@ -528,17 +528,6 @@ assert_setup_landed() {
     ok "no machine-specific interpreter in tracked settings.json"
   fi
 
-  # #227: legacy generic names are pruned only when unreferenced.
-  if [ -e "$dir/.claude/hooks/worklist-guard.py" ] || [ -e "$dir/.claude/hooks/permission-menu-hook.py" ]; then
-    if grep -q "hooks/worklist-guard.py\|hooks/permission-menu-hook.py" \
-         "$dir/.claude/settings.json" "$dir/.claude/settings.local.json" 2>/dev/null; then
-      ok "legacy hook shim retained while still referenced"
-    else
-      bad "legacy hook shim pruned when unreferenced" "shim present with no settings reference"
-    fi
-  else
-    ok "no stale legacy hook shims"
-  fi
 }
 
 assert_idempotent() {
@@ -1007,20 +996,6 @@ scenario_antigravity_reasons() {
   shutdown_bram
 }
 
-scenario_legacy_hooks() {
-  # #173: a project carrying the retired generic hook names.
-  local dir="$WORK_ROOT/legacy_hooks"; mkdir -p "$dir/.claude/hooks"
-  # issue-448: Setup runs only at a git repo's root.
-  git -C "$dir" init -q
-  printf '# scratch\n' > "$dir/README.md"
-  printf '#!/usr/bin/env python3\n# legacy\n' > "$dir/.claude/hooks/worklist-guard.py"
-  printf '#!/usr/bin/env python3\n# legacy\n' > "$dir/.claude/hooks/permission-menu-hook.py"
-  launch "$dir" || return
-  run_setup; sleep 1
-  assert_setup_landed "$dir"
-  shutdown_bram
-}
-
 scenario_nested() {
   # A managed parent means this launch is nested, which is near-certainly a
   # mistake (lib.rs:33555). Setup is NOT run here -- the point is the warning.
@@ -1058,7 +1033,7 @@ require_bin
 command -v jq >/dev/null || { echo "jq required"; exit 127; }
 printf 'workdir: %s\n' "$WORK_ROOT"
 
-SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons legacy_hooks nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
+SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
 [ $# -gt 0 ] && SCENARIOS=("$@")
 
 for s in "${SCENARIOS[@]}"; do

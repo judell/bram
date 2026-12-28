@@ -328,15 +328,11 @@ target. Registration strings carry a bare `guard <hook>` subcommand; a
 ignored.
 
 The retired Python hook scripts (`.claude/hooks/claude-*.py` in managed
-projects, `~/.bram/codex-*.py` user-globally) are deleted by Setup once
-**no settings source** references them — project `settings.json`,
-project `settings.local.json`, or the user-global
-`~/.claude/settings.json` for the Claude pair, `~/.codex/config.toml`
-for the Codex pair (the same reference-gated prune that covers the
-older generic names). Bram never rewrites the global files: a stale
-reference there holds the deletion back and is named in the Setup
-result instead. A lingering script is surfaced by the Status tab's
-"Retired Python hooks" rows.
+projects, `~/.bram/codex-*.py` user-globally) are no longer used. Setup
+removes their registrations from the files it manages; a script still on
+disk from an old install is safe to delete. Bram never rewrites the
+user-global `~/.claude/settings.json`, so an entry there that names one
+is the user's to remove.
 
 In the Bram source repo, `app/shell/` holds shell-launch support only
 (`claude-code-shellrc`, `claude-code-profile.ps1` configure the shell

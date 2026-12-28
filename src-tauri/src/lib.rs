@@ -68662,7 +68662,6 @@ const ENHANCE_SIDECAR_LEGACY_REL: &str = ".claude/xmlui-desktop-conventions.md";
 // `resources/worklist.json`), and rejects the old intent/result paths.
 const ENHANCE_CODEX_AGENTS_REL: &str = "AGENTS.md";
 const ENHANCE_CODEX_BUNDLE_REL: &str = "shell/codex-startup-instructions.md";
-const ENHANCE_HOOK_SCRIPT_REL: &str = ".claude/hooks/claude-worklist-guard.py";
 const ENHANCE_SETTINGS_REL: &str = ".claude/settings.json";
 const ENHANCE_SETTINGS_LOCAL_REL: &str = ".claude/settings.local.json";
 const ENHANCE_CODEX_HOOK_INSTALL_REL: &str = ".bram/codex-worklist-guard.py";
@@ -68760,12 +68759,6 @@ const INFLIGHT_CLAIM_REL: &str = ".inflight-claim.json";
 // survive an iframe-reload-mid-click. Drained synchronously by queue_pty_intent;
 // startup cleanup deletes any stale queue from a prior session.
 const PTY_INTENT_REL: &str = ".pty-intent.jsonl";
-// Permission-menu surfacing hook (menus.hookDriven). Installed and registered
-// the same way as the worklist guard: bundle copied to
-// .claude/hooks/claude-permission-menu-hook.py, registered as PermissionRequest +
-// PostToolUse hooks. Observe-only (never blocks); canonical source is
-// app/provider-hooks/claude-permission-menu-hook.py.
-const ENHANCE_MENU_HOOK_SCRIPT_REL: &str = ".claude/hooks/claude-permission-menu-hook.py";
 fn claude_hook_settings_rel() -> &'static str {
     // Hook registration is installed state, even when the POSIX command is
     // portable. Keeping it in the ignored project-local settings layer means
@@ -68998,146 +68991,6 @@ fn settings_has_worklist_guard_marker(settings_path: &Path) -> bool {
 // and PreToolUse (AskUserQuestion surface). Mirrors
 // settings_has_worklist_guard_hook; requiring the full set means a partial or
 // pre-cutover (2-event) install is correctly flagged as still needing Setup.
-// issue-217: prune legacy generic-name installed Claude hooks once no
-// settings source references them. Runs at Bram startup — before any
-// Claude session this Bram spawns, so no hook snapshot from a
-// Bram-managed session can still point at the pruned paths. (A session
-// launched outside Bram against a half-migrated project is the accepted
-// residual edge; re-running Setup restores the transitional copy.)
-// Containment is exact: the new commands contain "hooks/claude-…", which
-// does not match the legacy "hooks/worklist-guard.py" needles.
-//
-// issue-227: Claude Code merges hook config from THREE sources — the
-// project settings.json, the project settings.local.json, and the
-// user-global ~/.claude/settings.json — and a legacy reference in ANY of
-// them keeps the shim load-bearing. Andrew's 2.24→2.26 upgrade proved the
-// failure mode: a pre-#217 entry in his global file, satisfied by the shim
-// for weeks, then a prune keyed off the project file alone deleted the
-// shim and every Write/Edit in every project was blocked by hook spawn
-// failure. Setup migrates both project settings sources, but never rewrites
-// the user-global file. A stale global reference therefore holds the prune
-// back and is surfaced as a named drift warning instead (stderr here; Setup
-// result via stale_legacy_hook_reference_warnings).
-
-const LEGACY_CLAUDE_HOOKS: [(&str, &str); 2] = [
-    (".claude/hooks/worklist-guard.py", "hooks/worklist-guard.py"),
-    (
-        ".claude/hooks/permission-menu-hook.py",
-        "hooks/permission-menu-hook.py",
-    ),
-];
-
-// The three settings sources Claude Code merges hook config from, as
-// (display label, path). Label doubles as the user-facing name in drift
-// warnings, so keep it recognizable as a file path.
-fn claude_settings_sources(proj: &Path) -> Vec<(String, PathBuf)> {
-    let mut v = vec![
-        (
-            format!("{}/{}", proj.display(), ENHANCE_SETTINGS_REL),
-            proj.join(ENHANCE_SETTINGS_REL),
-        ),
-        (
-            format!("{}/{}", proj.display(), ENHANCE_SETTINGS_LOCAL_REL),
-            proj.join(ENHANCE_SETTINGS_LOCAL_REL),
-        ),
-    ];
-    if let Some(home) = home_dir() {
-        v.push((
-            "~/.claude/settings.json".to_string(),
-            home.join(".claude").join("settings.json"),
-        ));
-    }
-    v
-}
-
-// Pure core, testable without a filesystem: which source labels reference
-// the needle?
-fn legacy_hook_referencing_sources(sources: &[(String, String)], needle: &str) -> Vec<String> {
-    sources
-        .iter()
-        .filter(|(_, text)| text.contains(needle))
-        .map(|(label, _)| label.clone())
-        .collect()
-}
-
-fn prune_legacy_claude_hooks(proj: &Path) {
-    let sources: Vec<(String, String)> = claude_settings_sources(proj)
-        .into_iter()
-        .map(|(label, path)| (label, std::fs::read_to_string(&path).unwrap_or_default()))
-        .collect();
-    for (legacy_rel, needle) in LEGACY_CLAUDE_HOOKS {
-        let path = proj.join(legacy_rel);
-        if !path.exists() {
-            continue;
-        }
-        let referencing = legacy_hook_referencing_sources(&sources, needle);
-        if referencing.is_empty() {
-            let _ = std::fs::remove_file(&path);
-            eprintln!("[bram] pruned legacy hook {} (#217 migration)", legacy_rel);
-        } else {
-            eprintln!(
-                "[bram] kept legacy hook {} — still referenced by {} (#227); update or remove that hook entry, then the shim can be pruned",
-                legacy_rel,
-                referencing.join(", ")
-            );
-        }
-    }
-}
-
-// retire-python-hooks-rust-only: delete the previously installed Python
-// hook scripts once no Claude settings source references them (the
-// #173/#227 reference-gated precedent — never delete a file a live config
-// still points at; a kept file is named in the Setup result).
-fn prune_retired_python_hooks(proj: &Path, wrote: &mut Vec<String>, skipped: &mut Vec<String>) {
-    let sources: Vec<(String, String)> = claude_settings_sources(proj)
-        .into_iter()
-        .map(|(label, path)| (label, std::fs::read_to_string(&path).unwrap_or_default()))
-        .collect();
-    for rel in [ENHANCE_HOOK_SCRIPT_REL, ENHANCE_MENU_HOOK_SCRIPT_REL] {
-        let path = proj.join(rel);
-        if !path.exists() {
-            continue;
-        }
-        let needle = Path::new(rel)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or(rel);
-        let referencing = legacy_hook_referencing_sources(&sources, needle);
-        if referencing.is_empty() {
-            let _ = std::fs::remove_file(&path);
-            wrote.push(format!("deleted retired Python hook {}", rel));
-        } else {
-            skipped.push(format!(
-                "kept {} — still referenced by {}; remove that hook entry, then Setup can delete it",
-                rel,
-                referencing.join(", ")
-            ));
-        }
-    }
-}
-
-// Setup-result drift warnings (issue-227): name every settings source Bram
-// does not own that still references a retired legacy hook. Both project
-// settings files are excluded because Setup migrates them before collecting
-// warnings; only the user-global source remains outside Bram's ownership.
-fn stale_legacy_hook_reference_warnings(proj: &Path) -> Vec<String> {
-    let sources: Vec<(String, String)> = claude_settings_sources(proj)
-        .into_iter()
-        .skip(2) // both project settings files are Setup-managed
-        .map(|(label, path)| (label, std::fs::read_to_string(&path).unwrap_or_default()))
-        .collect();
-    let mut warnings = Vec::new();
-    for (_, needle) in LEGACY_CLAUDE_HOOKS {
-        for label in legacy_hook_referencing_sources(&sources, needle) {
-            warnings.push(format!(
-                "{} references {} (retired in #217) — update or remove that hook entry; the legacy shim stays until then",
-                label, needle
-            ));
-        }
-    }
-    warnings
-}
-
 fn settings_has_permission_menu_hook(
     settings_path: &Path,
     marker: &str,
@@ -73737,9 +73590,7 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
     }
 
     // retire-python-hooks-rust-only: Setup no longer installs any Python
-    // hook script — the Rust bram-guard is the only implementation. The
-    // previously installed copies are deleted below (prune_retired_python_
-    // hooks) once no settings source references them.
+    // hook script — the Rust bram-guard is the only implementation.
 
     // Pre-rename leftover script (bc3ee31). Idempotent: NotFound is fine.
     let old_hook_path = proj.join(".claude/hooks/proposal-guard.py");
@@ -73783,9 +73634,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             );
         }
     }
-    // Delete the retired installed Python hooks now that nothing Bram
-    // manages references them.
-    prune_retired_python_hooks(&proj, &mut wrote, &mut skipped);
     wrote.push(settings_path.display().to_string());
     wrote.push(hook_settings_path.display().to_string());
 
@@ -73900,12 +73748,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
                 ),
             );
         }
-    }
-
-    // issue-227: surface stale legacy-hook references in user-global settings.
-    // These block the #217 shim prune; Setup cannot fix them, only name them.
-    for warning in stale_legacy_hook_reference_warnings(&proj) {
-        skipped.push(warning);
     }
 
     // issue-294 ask 3: a Setup scaffold in the home directory (from an
@@ -75741,9 +75583,7 @@ fn install_codex_worklist_guard<R: tauri::Runtime>(
     let mut skipped: Vec<String> = Vec::new();
 
     // retire-python-hooks-rust-only: no Python scripts are installed to
-    // ~/.bram; the config block references only the bram-guard link. The
-    // previously installed scripts are deleted below once the rewritten
-    // config no longer mentions them.
+    // ~/.bram; the config block references only the bram-guard link.
 
     // Matcher covers codex's canonical apply_patch + Bash, the Claude-style
     // Write/Edit aliases codex accepts, and any MCP tool (mcp__<server>__<tool>).
@@ -75826,25 +75666,6 @@ fn install_codex_worklist_guard<R: tauri::Runtime>(
         &mut wrote,
         &mut skipped,
     )?;
-
-    // Delete the retired ~/.bram Python hook scripts once the rewritten
-    // config no longer references them (the #173/#227 reference-gated
-    // precedent: never delete a file a live config still points at).
-    for name in ["codex-worklist-guard.py", "codex-permission-menu-hook.py"] {
-        let path = home.join(".bram").join(name);
-        if !path.exists() {
-            continue;
-        }
-        if new_content.contains(name) {
-            skipped.push(format!(
-                "kept {} — still referenced by config.toml; remove that hook entry, then Setup can delete it",
-                path.display()
-            ));
-        } else {
-            let _ = std::fs::remove_file(&path);
-            wrote.push(format!("deleted retired Python hook {}", path.display()));
-        }
-    }
 
     Ok(CodexHookInstall {
         installed: true,
@@ -90396,29 +90217,6 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         }
     }
 
-    // --- Retired Python hooks (project) ---
-    // retire-python-hooks-rust-only: presence is the anomaly now. Setup
-    // deletes these once no settings source references them; a lingering
-    // file means Setup has not run since the cutover, or a settings source
-    // still references it.
-    {
-        let retired: Vec<&str> = [ENHANCE_HOOK_SCRIPT_REL, ENHANCE_MENU_HOOK_SCRIPT_REL]
-            .into_iter()
-            .filter(|rel| proj.join(rel).exists())
-            .collect();
-        rows.push(json!({
-            "signal": "Retired Python hooks",
-            "level": if retired.is_empty() { "ok" } else { "warn" },
-            "state": if retired.is_empty() { "absent" } else { "present" },
-            "detail": if retired.is_empty() {
-                "No retired Python hook scripts on disk".to_string()
-            } else {
-                format!("Still on disk: {} — run Setup to delete (kept only while a settings source references them)", retired.join(", "))
-            },
-            "seen": "",
-        }));
-    }
-
     // --- settings.json hook registration ---
     {
         let path = claude_hook_settings_path(&proj);
@@ -90501,29 +90299,6 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         }
     }
 
-    // --- Retired ~/.bram Python hooks ---
-    {
-        let retired: Vec<String> = ["codex-worklist-guard.py", "codex-permission-menu-hook.py"]
-            .into_iter()
-            .filter(|name| {
-                home_dir()
-                    .map(|h| h.join(".bram").join(name).exists())
-                    .unwrap_or(false)
-            })
-            .map(|name| format!("~/.bram/{}", name))
-            .collect();
-        rows.push(json!({
-            "signal": "Retired Python hooks (~/.bram)",
-            "level": if retired.is_empty() { "ok" } else { "warn" },
-            "state": if retired.is_empty() { "absent" } else { "present" },
-            "detail": if retired.is_empty() {
-                "No retired Python hook scripts in ~/.bram".to_string()
-            } else {
-                format!("Still on disk: {} — run Setup to delete (kept only while config.toml references them)", retired.join(", "))
-            },
-            "seen": "",
-        }));
-    }
     // --- ~/.codex/config.toml hook block ---
     {
         let path_opt = home_dir().map(|h| h.join(ENHANCE_CODEX_CONFIG_REL));
@@ -119598,9 +119373,8 @@ mod worklist_authorization_tests {
 #[cfg(test)]
 mod project_config_tests {
     use super::{
-        legacy_hook_referencing_sources, project_config_batch_commit_actions,
-        project_config_describe_commands, project_config_mirror_worklist_lifecycle_to_issue,
-        ProjectConfig,
+        project_config_batch_commit_actions, project_config_describe_commands,
+        project_config_mirror_worklist_lifecycle_to_issue, ProjectConfig,
     };
 
     fn flag(json: &str) -> bool {
@@ -119647,47 +119421,6 @@ mod project_config_tests {
             serde_json::from_str::<ProjectConfig>(r#"{}"#).ok()
         ));
         assert!(!project_config_describe_commands(None));
-    }
-
-    // issue-227: the legacy-shim prune must respect every settings source
-    // Claude Code merges, not just the project settings.json.
-    #[test]
-    fn legacy_hook_prune_held_by_any_source_reference() {
-        let needle = "hooks/worklist-guard.py";
-        let sources = vec![
-            ("project settings.json".to_string(), r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"$CLAUDE_PROJECT_DIR/.claude/hooks/claude-worklist-guard.py"}]}]}}"#.to_string()),
-            ("settings.local.json".to_string(), String::new()),
-            ("~/.claude/settings.json".to_string(), r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"$CLAUDE_PROJECT_DIR/.claude/hooks/worklist-guard.py"}]}]}}"#.to_string()),
-        ];
-        // The global reference holds the prune back — and containment is
-        // exact: the new claude- prefixed command in the project file does
-        // NOT match the legacy needle.
-        assert_eq!(
-            legacy_hook_referencing_sources(&sources, needle),
-            vec!["~/.claude/settings.json".to_string()]
-        );
-    }
-
-    #[test]
-    fn legacy_hook_prune_proceeds_when_no_source_references() {
-        let needle = "hooks/worklist-guard.py";
-        let sources = vec![
-            ("project settings.json".to_string(), r#"{"hooks":{"PreToolUse":[{"hooks":[{"command":"$CLAUDE_PROJECT_DIR/.claude/hooks/claude-worklist-guard.py"}]}]}}"#.to_string()),
-            ("settings.local.json".to_string(), String::new()),
-            ("~/.claude/settings.json".to_string(), r#"{"model":"claude-fable-5"}"#.to_string()),
-        ];
-        assert!(legacy_hook_referencing_sources(&sources, needle).is_empty());
-    }
-
-    #[test]
-    fn legacy_hook_prune_missing_sources_read_as_empty() {
-        // Missing files arrive as empty strings (read_to_string fallback):
-        // never a reference, never a crash.
-        let sources = vec![
-            ("project settings.json".to_string(), String::new()),
-            ("settings.local.json".to_string(), String::new()),
-        ];
-        assert!(legacy_hook_referencing_sources(&sources, "hooks/worklist-guard.py").is_empty());
     }
 }
 
@@ -128817,11 +128550,6 @@ pub fn run() {
             let started_at_ms = unix_now_ms();
             let _ = LOOPBACK_STARTED_MS.set(started_at_ms);
             eprintln!("[bram] loopback port={} sticky={}", port, sticky);
-            if let Some(proj) = startup_project_root.as_ref() {
-                // issue-217: startup is the safe cutover point for the
-                // hook rename — no Bram-spawned session exists yet.
-                prune_legacy_claude_hooks(proj);
-            }
             // Must run before the first `append_bram_trace_line` of the
             // process: the first trace caches the log's file handle, and the
             // archive rename below would carry that handle into the archive
@@ -129902,11 +129630,7 @@ pub fn run() {
                                     || p.components().any(|c| c.as_os_str() == "plugins")))
                             || (in_claude_dir
                                 && (name == "settings.json"
-                                    || name == "settings.local.json"
-                                    || name == "claude-worklist-guard.py"
-                                    // legacy generic name: still watched
-                                    // through the #217 transition.
-                                    || name == "worklist-guard.py"))
+                                    || name == "settings.local.json"))
                             // issue-221-skill-launcher: refresh the Skills list
                             // when a .claude/skills/**/SKILL.md changes.
                             || (in_claude_dir

@@ -229,9 +229,8 @@ Hook configs never reference the binary's own location. They reference
 every launch: a symlink on macOS and Linux, a hardlink (or copy) of
 `bram-guard.exe` on Windows. Moving or updating the app therefore never
 orphans the registration. Earlier releases installed Python hook scripts
-(`.claude/hooks/*.py`, `~/.bram/codex-*.py`); Setup deletes each one once
-no Claude settings file (or, for the Codex scripts, `~/.codex/config.toml`)
-still references it.
+(`.claude/hooks/*.py`, `~/.bram/codex-*.py`); Setup removes their
+registrations, and any script left on disk is unused and safe to delete.
 
 PreToolUse hooks are the generic extension point — both Claude Code and codex expose them — so the two adapters share the same shape: each runs *before* the agent invokes a tool, receives a JSON payload describing the pending call on stdin, and can exit 0 to allow, return a deny decision to block (stderr/permissionDecisionReason goes back to the agent as a tool error), or fail to launch. OpenCode has no such hook, so its adapter is a plugin (`.opencode/plugins/bram.js`) whose `execute.before` tool hook asks the same guard (`~/.bram/bram-guard guard opencode-worklist`) and throws to refuse the call; OpenCode's model reads the message as the refusal. The plugin fails closed: no guard, no answer, or an unreadable answer is a deny. Antigravity does expose `PreToolUse`, in `.agents/hooks.json`; its group runs `~/.bram/bram-guard guard antigravity-worklist`, which maps agy's tools onto Claude's before the shared policy decides. Because agy runs a call when a hook exits 0 with empty output, the registered command turns empty output into a deny.
 

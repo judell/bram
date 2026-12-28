@@ -554,10 +554,10 @@ postmortem has the rationale. The search-wins ledger is issue #233.
 
 ## Guards, retired hooks
 
-The guards moved to Rust under retire-python-hooks-rust-only. The
-reference-gated prune of retired hook scripts is the same #173/#227
-mechanism that covers the older generic names. `app/provider-hooks/` is
-gone with the Python guards it held; the history (including the
+The guards moved to Rust under retire-python-hooks-rust-only. Setup and
+startup deleted unreferenced retired scripts (#173/#227) until December
+2026. `app/provider-hooks/` is gone with the Python guards it held;
+the history (including the
 shadow-soak and authority-flip receipts) is in git and on
 judell/bram#269 and #313.
 

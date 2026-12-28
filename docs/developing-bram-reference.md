@@ -952,8 +952,8 @@ commit offer), `subfolder` (inside a repo but not its root, refused and
 named as such, #448), `pristine_git` (an unseen repo: Setup waits for
 the choice, then lands), `already_setup` (the cross-machine re-run from
 #249; a marker with no record is workflow without asking),
-`legacy_hooks` (retired generic hook names, #173), and `nested` (a
-managed parent). The refused scenarios find the port from Bram's stderr
+and `nested` (a managed parent). The refused scenarios find the port
+from Bram's stderr
 (`[bram] loopback port=`), since a refused launch writes no port file.
 A refused or held launch opens no trace file either; with `BRAM_TRACE=1`
 set explicitly the trace lines go to stderr instead, so a scenario's

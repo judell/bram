@@ -680,7 +680,7 @@ fn user_files(root: &Path, steps: &[Step]) -> (Vec<String>, usize) {
         return (Vec::new(), 0);
     };
     let gone = |rel: &str| {
-        rel.starts_with(".bram")
+        rel.starts_with(".bram/")
             || steps
                 .iter()
                 .filter(|s| s.kind == StepKind::Remove)
@@ -1174,6 +1174,21 @@ mod tests {
         assert_eq!(remove_claim_refs(&s.0, &claim_refs(&state)), 1);
         let left = git(&["for-each-ref", "--format=%(refname)"]);
         assert_eq!(left.lines().collect::<Vec<_>>(), kept);
+    }
+
+    #[test]
+    fn a_file_named_like_the_state_folder_is_listed_as_staying() {
+        let s =
+            Scratch(std::env::temp_dir().join(format!("bram-uninstall-{}", uuid::Uuid::new_v4())));
+        write(&s.0, ".bram/worklist.json", "{}");
+        write(&s.0, ".bramble/x", "mine");
+        write(&s.0, ".bram.json~", "mine");
+        assert!(crate::git_output_in_dir(&s.0, &["init", "-q"]).is_some());
+        let (stay, more) = user_files(&s.0, &[]);
+        assert_eq!(
+            (stay, more),
+            (vec![".bram.json~".into(), ".bramble/x".into()], 0)
+        );
     }
 
     #[test]

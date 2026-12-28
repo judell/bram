@@ -269,15 +269,21 @@ function cappedDiffText(text) {
 // is bundled with xmlui-standalone so we hand-classify.
 function diffLineRows(text) {
   if (!text) return [];
-  return text.split('\n').map(function (line) {
+  // As classify_diff_lines in lib.rs: inside a hunk, `--- x` is a removed `-- x`.
+  const lines = text.split('\n');
+  const rows = [];
+  let inHunk = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('diff ') || (line.startsWith('--- ') && (lines[i + 1] || '').startsWith('+++ '))) inHunk = false;
     let kind = 'context';
-    if (line.startsWith('@@')) kind = 'hunk';
-    else if (line.startsWith('+++') || line.startsWith('---')) kind = 'fileheader';
-    else if (line.startsWith('diff ') || line.startsWith('index ')) kind = 'fileheader';
+    if (line.startsWith('@@')) { kind = 'hunk'; inHunk = true; }
+    else if (!inHunk && (line.startsWith('+++') || line.startsWith('---') || line.startsWith('diff ') || line.startsWith('index '))) kind = 'fileheader';
     else if (line.startsWith('+')) kind = 'add';
     else if (line.startsWith('-')) kind = 'del';
-    return { kind: kind, text: line || ' ' };
-  });
+    rows.push({ kind: kind, text: line || ' ' });
+  }
+  return rows;
 }
 function diffLineBg(kind) {
   if (kind === 'add') return '$color-success-100';

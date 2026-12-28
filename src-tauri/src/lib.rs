@@ -36249,25 +36249,39 @@ fn handle_git_pull_rebase<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'stat
     }
 }
 
-// Classify one diff line by leading char. Mirrors the iframe-side
-// diffLineRows() in Globals.xs so the two stay aligned if the iframe
-// fallback (unannotated) and the backend path ever render the same diff.
-fn classify_diff_line(line: &str) -> &'static str {
-    if line.starts_with("@@") {
-        "hunk"
-    } else if line.starts_with("+++")
-        || line.starts_with("---")
-        || line.starts_with("diff ")
-        || line.starts_with("index ")
-    {
-        "fileheader"
-    } else if line.starts_with('+') {
-        "add"
-    } else if line.starts_with('-') {
-        "del"
-    } else {
-        "context"
+// Classify a diff's lines by leading char. Inside a hunk a removed `-- x`
+// reads `--- x` and an added `++i` reads `+++i`, so the file-header test waits
+// for the next `diff ` line, or for the `---`/`+++` pair that starts the next
+// file in the patches Bram builds. Mirrors the iframe-side diffLineRows() in
+// Globals.xs so the two stay aligned if the iframe fallback (unannotated) and
+// the backend path ever render the same diff.
+fn classify_diff_lines(lines: &[&str]) -> Vec<&'static str> {
+    let mut in_hunk = false;
+    let mut kinds = Vec::with_capacity(lines.len());
+    for (i, line) in lines.iter().enumerate() {
+        if line.starts_with("diff ")
+            || (line.starts_with("--- ") && lines.get(i + 1).is_some_and(|l| l.starts_with("+++ ")))
+        {
+            in_hunk = false;
+        }
+        kinds.push(if line.starts_with("@@") {
+            in_hunk = true;
+            "hunk"
+        } else if !in_hunk
+            && ["+++", "---", "diff ", "index "]
+                .iter()
+                .any(|h| line.starts_with(h))
+        {
+            "fileheader"
+        } else if line.starts_with('+') {
+            "add"
+        } else if line.starts_with('-') {
+            "del"
+        } else {
+            "context"
+        });
     }
+    kinds
 }
 
 // Word-diff the body of a paired (-line, +line) using `similar`, return
@@ -36320,23 +36334,24 @@ const DIFF_ANNOTATE_LINE_CAP: usize = 1500;
 
 fn annotate_unified_diff(diff: &str) -> serde_json::Value {
     let lines: Vec<&str> = diff.split('\n').collect();
+    let kinds = classify_diff_lines(&lines);
     let n = lines.len();
     let word_diff_enabled = n <= DIFF_ANNOTATE_LINE_CAP;
     let mut rows: Vec<serde_json::Value> = Vec::with_capacity(n);
     let mut i = 0usize;
     while i < n {
         let line = lines[i];
-        let kind = classify_diff_line(line);
+        let kind = kinds[i];
         if kind == "del" && word_diff_enabled {
             // Collect run of consecutive del lines.
             let del_start = i;
-            while i < n && classify_diff_line(lines[i]) == "del" {
+            while i < n && kinds[i] == "del" {
                 i += 1;
             }
             let del_end = i;
             // Then collect any immediately-following run of add lines.
             let add_start = i;
-            while i < n && classify_diff_line(lines[i]) == "add" {
+            while i < n && kinds[i] == "add" {
                 i += 1;
             }
             let add_end = i;
@@ -36373,6 +36388,35 @@ fn annotate_unified_diff(diff: &str) -> serde_json::Value {
         }
     }
     serde_json::Value::Array(rows)
+}
+
+#[cfg(test)]
+mod annotate_unified_diff_tests {
+    use super::annotate_unified_diff;
+
+    fn kinds(diff: &str) -> Vec<String> {
+        annotate_unified_diff(diff)
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["kind"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn changed_lines_that_look_like_file_headers_are_changes() {
+        // A run of removals pairs with the additions after it.
+        let diff = "diff --git a/q.sql b/q.sql\n--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- old note\n-select 1\n+-- new note\n+select 2\ndiff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -1 +1 @@\n+++i";
+        assert_eq!(
+            kinds(diff).join(" "),
+            "fileheader fileheader fileheader hunk del add del add fileheader fileheader fileheader hunk add"
+        );
+        // Bram's own multi-file patches have no `diff ` line between files.
+        assert_eq!(
+            kinds("--- a/f\n+++ b/f\n@@\n-old\n--- a/g\n+++ b/g\n@@\n+new").join(" "),
+            "fileheader fileheader hunk del fileheader fileheader hunk add"
+        );
+    }
 }
 
 fn handle_diff_annotate(body: &[u8]) -> (u16, &'static str, Vec<u8>) {

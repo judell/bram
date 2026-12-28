@@ -38902,7 +38902,16 @@ fn opencode_export_session<R: tauri::Runtime>(
         }
     };
     let _ = std::fs::create_dir_all(dir);
-    atomic_write_text(&path, &text).ok()?;
+    if let Err(e) = atomic_write_text(&path, &text) {
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "opencode-sessions",
+                &format!("op=export-failed session={} detail={}", sid, e),
+            );
+        }
+        return None;
+    }
     if let Ok(file) = std::fs::File::options().write(true).open(&path) {
         let _ = file.set_modified(updated);
     }
@@ -40082,7 +40091,16 @@ fn antigravity_export_path_for_project<R: tauri::Runtime>(
             root.to_path_buf(),
         )))
         .join(format!("{id}.jsonl"));
-    if let Some(unknown) = antigravity_refresh_export(id, &source, &export).ok()? {
+    let refreshed = antigravity_refresh_export(id, &source, &export).map_err(|e| {
+        if bram_trace_enabled() {
+            append_bram_trace_line(
+                app,
+                "antigravity-sessions",
+                &format!("op=export-failed session={} detail={}", id, e),
+            );
+        }
+    });
+    if let Some(unknown) = refreshed.ok()? {
         if !unknown.is_empty() && bram_trace_enabled() {
             append_bram_trace_line(
                 app,

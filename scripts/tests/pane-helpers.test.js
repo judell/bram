@@ -98,6 +98,18 @@ test("a suggested session keeps the cause it was posted with", () => {
   assert.strictEqual(w.__bramNewSessionCauseDefault(seen.cause), "limit");
 });
 
+test("the Files tree and its search show a rename to a name of the same length", () => {
+  const w = loadHelpers();
+  const rows = (...names) => ({ rows: names.map((n) => ({ id: n, name: n, isDir: false })) });
+  const tree = (p) => w.__bramFilesTreeData(p, null).map((r) => r.id);
+  same(tree(rows("a.txt", "m1.txt", "z.txt")), ["a.txt", "m1.txt", "z.txt"]);
+  same(tree(rows("a.txt", "m2.txt", "z.txt")), ["a.txt", "m2.txt", "z.txt"]);
+  const found = (path) =>
+    w.__bramFilesSearchTree("word", rows("a.txt"), { total: 1, hits: [{ path, line: 1, text: "word" }] }).nodes.map((n) => n.id);
+  same(found("m1.txt"), ["m1.txt", "m1.txt#L1#0"]);
+  same(found("m2.txt"), ["m2.txt", "m2.txt#L1#0"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

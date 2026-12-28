@@ -21826,8 +21826,7 @@ window.__bramInstallCodeBlockTools();
   // the rows' content and keep the last good rows through a row-less payload.
   var rowsKey = function (rows) {
     if (!rows.length) return "0";
-    return rows.length + "\u0000" + rows[0].id + "\u0000" + rows[rows.length - 1].id +
-      "\u0000" + rows.map(function (r) { return r.id; }).join("\u0001").length;
+    return rows.length + "\u0000" + rows.map(function (r) { return r.id; }).join("\u0001");
   };
   var lastRowsKey = null, lastOddLogged = false;
   // Some evaluations see the response as its unparsed JSON text (trace
@@ -22031,7 +22030,8 @@ window.__bramInstallCodeBlockTools();
     var grepHits = (grepPayload && grepPayload.hits) || [];
     var key = String(query || "") + "\u0000" +
       rowsKey((rowsPayload && Array.isArray(rowsPayload.rows)) ? rowsPayload.rows : []) + "\u0000" +
-      grepHits.length + "\u0000" + ((grepPayload && grepPayload.total) || 0);
+      grepHits.map(function (h) { return h.path + ":" + h.line + ":" + h.text; }).join("\u0001") + "\u0000" +
+      ((grepPayload && grepPayload.total) || 0);
     if (key === lastSearchKey) return lastSearchOut;
     var q = String(query || "").trim().toLowerCase();
     var rows = (rowsPayload && rowsPayload.rows) || [];

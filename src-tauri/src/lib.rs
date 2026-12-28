@@ -77337,6 +77337,21 @@ fn membership_precompute<R: tauri::Runtime>(app: &AppHandle<R>) {
     });
 }
 
+// Membership runs in the replay's wire shape: `itemId` for a single owner,
+// `itemIds` for a joint one. One encoder for the board payload and the commit
+// gate's residual check, so both read runs the same way.
+fn membership_runs_json(runs: &[(usize, usize, Vec<String>)]) -> Vec<serde_json::Value> {
+    runs.iter()
+        .map(|(start, end, members)| {
+            if members.len() == 1 {
+                serde_json::json!({ "startLine": start, "endLine": end, "itemId": members[0] })
+            } else {
+                serde_json::json!({ "startLine": start, "endLine": end, "itemIds": members })
+            }
+        })
+        .collect()
+}
+
 // membership-crosses-the-wire: serialize the partition for the board payload.
 //
 // Shape decisions, made once here rather than left to each consumer:
@@ -77358,21 +77373,6 @@ fn membership_precompute<R: tauri::Runtime>(app: &AppHandle<R>) {
 // * `membershipStale` (written beside this) scopes the WHOLE partition, not
 //   any path within it. A fallback serves one coherent snapshot; marking parts
 //   of it fresh would assert a mixture that never existed.
-// Membership runs in the replay's wire shape: `itemId` for a single owner,
-// `itemIds` for a joint one. One encoder for the board payload and the commit
-// gate's residual check, so both read runs the same way.
-fn membership_runs_json(runs: &[(usize, usize, Vec<String>)]) -> Vec<serde_json::Value> {
-    runs.iter()
-        .map(|(start, end, members)| {
-            if members.len() == 1 {
-                serde_json::json!({ "startLine": start, "endLine": end, "itemId": members[0] })
-            } else {
-                serde_json::json!({ "startLine": start, "endLine": end, "itemIds": members })
-            }
-        })
-        .collect()
-}
-
 fn membership_payload_json(
     partition: &std::collections::BTreeMap<String, MembershipPathBuckets>,
 ) -> serde_json::Value {
@@ -77487,11 +77487,6 @@ fn membership_report<R: tauri::Runtime>(
     }
 }
 
-// Real-git scaffolding shared by the tests that drive the line rule through
-// the claim-store chain (`membership_step_chain` -> `membership_line_credit`),
-// the way the engine does. Hoisted when the engine, acceptance and
-// deletion-matrix modules all needed it (each had carried its own copy of
-// the whole-patch scaffolding this replaced).
 // issue-437: the membership engine's present-state index, from declared
 // entries through the universe to the seeded tree, on the board shapes that
 // made every gate commit refuse as "no membership answer".
@@ -77613,6 +77608,9 @@ mod issue_437_seed_tests {
     }
 }
 
+// Real-git scaffolding shared by the tests that drive the line rule through
+// the claim-store chain (`membership_step_chain` -> `membership_line_credit`),
+// the way the engine does.
 #[cfg(test)]
 mod membership_port_support {
     use super::{membership_line_credit, membership_step_chain, MembershipLineCredit};
@@ -78054,12 +78052,6 @@ mod membership_engine_tests {
     }
 }
 
-// membership-acceptance-fixtures-written-first: executable fixtures for the
-// migration criteria in docs/attribution-model.md §6.  Criteria 2–4 assert
-// the values the current consumers actually produce, while recording the
-// value the membership flip must produce.  They stay green until the
-// corresponding consumer is flipped; criteria 5–6 are ordinary regression
-// guards for behavior that must remain unchanged.
 #[cfg(test)]
 mod membership_wire_contract_tests {
     use super::{membership_payload_json, MembershipPathBuckets};
@@ -78181,8 +78173,6 @@ mod membership_wire_contract_tests {
         assert_eq!(p["owners"], serde_json::json!([]));
     }
 
-    // An empty partition still produces a well-formed envelope rather than
-    // null-shaped surprises for the consumer that step 3 will add.
     // issue-425-retire-replay: runs cross the wire in the replay's shape, so
     // the pane's run readers can switch source unchanged.
     #[test]
@@ -78209,6 +78199,7 @@ mod membership_wire_contract_tests {
         assert_eq!(empty["byPath"]["g.txt"]["runs"], serde_json::json!([]));
     }
 
+    // An empty partition still produces a well-formed envelope.
     #[test]
     fn an_empty_partition_serves_an_empty_envelope() {
         let v = membership_payload_json(&std::collections::BTreeMap::new());
@@ -79460,11 +79451,6 @@ fn inflight_claim_kind<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> 
         .filter(|k| !k.is_empty())
 }
 
-// Clear the inflight sentinel (#84). Conditions: a sentinel exists,
-// AND every id currently claimed is in `mutated_ids`. Partial coverage
-// leaves the sentinel alone — partial completion is a diagnostic
-// signal worth surfacing (stuck spinner = stuck claim once item 3
-// lands).
 // Pure: is a sentinel claim (its claimed ids) fully covered by the mutated
 // ids? Empty/absent claims count as not covered. Split out so the clear/emit
 // decision is unit-testable without an AppHandle (refs #133).

@@ -91687,18 +91687,24 @@ fn record_codex_direct_edit_authorization<R: tauri::Runtime>(app: &AppHandle<R>,
     // host-side record. antigravity-signature-and-conventions: so does agy,
     // whose hook payload carries no Claude-shaped transcript_path; its guard
     // reads the record through the same fresh_bypass().
-    if !matches!(
-        current_provider(app),
-        Some(SessionProvider::Codex | SessionProvider::Opencode | SessionProvider::Antigravity)
-    ) {
+    let Some(
+        provider @ (SessionProvider::Codex
+        | SessionProvider::Opencode
+        | SessionProvider::Antigravity),
+    ) = current_provider(app)
+    else {
         return;
-    }
+    };
     if !guard_policy::has_opt_out(turn_text)
         && !guard_policy::has_opt_out(&iterate_feedback_draft_text(app, turn_text))
     {
         return;
     }
-    write_direct_edit_grant(app, "host-to-turn-opt-out", "codex");
+    write_direct_edit_grant(
+        app,
+        "host-to-turn-opt-out",
+        session_provider_label(provider),
+    );
 }
 
 fn read_active_worklist_authorization<R: tauri::Runtime>(

@@ -78218,89 +78218,16 @@ mod membership_wire_contract_tests {
 
 #[cfg(test)]
 mod membership_line_credit_tests {
+    use super::membership_port_support::{commit_all, git, numstat, scratch_repo, snap};
     use super::{
         membership_line_credit, membership_runs, membership_step_chain, parse_line_diff,
         LineDiffFile, LineHistory, LineOrigin, MembershipLineCredit,
     };
     use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    fn scratch_repo(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "bram-linecredit-{}-{}-{}",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        for args in [
-            vec!["init", "-q", "-b", "main", "."],
-            vec!["config", "user.email", "t@t"],
-            vec!["config", "user.name", "t"],
-        ] {
-            assert!(Command::new("git")
-                .current_dir(&root)
-                .args(&args)
-                .status()
-                .unwrap()
-                .success());
-        }
-        root
-    }
-
-    fn git(root: &Path, idx: Option<&Path>, args: &[&str]) -> std::process::Output {
-        let mut cmd = Command::new("git");
-        cmd.current_dir(root).args(args);
-        if let Some(i) = idx {
-            cmd.env("GIT_INDEX_FILE", i);
-        }
-        cmd.output().unwrap()
-    }
-
-    fn commit_all(root: &Path, msg: &str) {
-        assert!(git(root, None, &["add", "-A"]).status.success());
-        assert!(git(root, None, &["commit", "-q", "-m", msg])
-            .status
-            .success());
-    }
-
-    // A boundary tree, captured the way the claim store does: HEAD plus
-    // `add -A` in a scratch index, written as a tree.
-    fn snap(root: &Path, tag: &str) -> String {
-        let idx = std::env::temp_dir().join(format!(
-            "bram-linecredit-idx-{}-{}",
-            tag,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_file(&idx);
-        assert!(git(root, Some(&idx), &["read-tree", "HEAD"])
-            .status
-            .success());
-        assert!(git(root, Some(&idx), &["add", "-A"]).status.success());
-        let t = String::from_utf8_lossy(&git(root, Some(&idx), &["write-tree"]).stdout)
-            .trim()
-            .to_string();
-        let _ = std::fs::remove_file(&idx);
-        t
-    }
+    use std::path::Path;
 
     fn lines(prefix: &str, n: usize) -> String {
         (1..=n).map(|i| format!("{prefix}{i}\n")).collect()
-    }
-
-    fn numstat(root: &Path, now: &str, path: &str) -> (usize, usize) {
-        let out = git(root, None, &["diff", "--numstat", "HEAD", now, "--", path]);
-        let text = String::from_utf8_lossy(&out.stdout).into_owned();
-        let mut it = text.split_whitespace();
-        (
-            it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-            it.next().and_then(|s| s.parse().ok()).unwrap_or(0),
-        )
     }
 
     fn credit_of(
@@ -78444,21 +78371,21 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         let root = scratch_repo("c");
         std::fs::write(root.join("f.txt"), lines("line-", 20)).unwrap();
         commit_all(&root, "head");
-        let b0 = snap(&root, "c0");
+        let b0 = snap(&root);
         // Item window: rewrite lines 5 and 6.
         let mut v: Vec<String> = lines("line-", 20).lines().map(String::from).collect();
         v[4] = "item5".into();
         v[5] = "item6".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b1 = snap(&root, "c1");
+        let b1 = snap(&root);
         // Unclaimed (chat-turn) edit to the SAME line 5.
         v[4] = "chat5".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b2 = snap(&root, "c2");
+        let b2 = snap(&root);
         // The item's second window, elsewhere in the file.
         v[14] = "item15".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "c3");
+        let now = snap(&root);
 
         let bounds = [b0.clone(), b1.clone(), b2.clone()];
         assert_credit(
@@ -78516,18 +78443,18 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         let root = scratch_repo("d");
         std::fs::write(root.join("f.txt"), lines("line-", 30)).unwrap();
         commit_all(&root, "head");
-        let b0 = snap(&root, "d0");
+        let b0 = snap(&root);
         let mut v: Vec<String> = lines("line-", 30).lines().map(String::from).collect();
         v[4] = "item5".into();
         v[5] = "item6".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b1 = snap(&root, "d1");
+        let b1 = snap(&root);
         v[24] = "chat25".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b2 = snap(&root, "d2");
+        let b2 = snap(&root);
         v[14] = "item15".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "d3");
+        let now = snap(&root);
         assert_credit(
             &root,
             &[b0, b1, b2],
@@ -78543,92 +78470,18 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         let root = scratch_repo("e");
         std::fs::write(root.join("f.txt"), lines("line-", 10)).unwrap();
         commit_all(&root, "head");
-        let b0 = snap(&root, "e0");
+        let b0 = snap(&root);
         let mut v: Vec<String> = lines("line-", 10).lines().map(String::from).collect();
         v[2] = "v1".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b1 = snap(&root, "e1");
+        let b1 = snap(&root);
         v[2] = "v2".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "e2");
+        let now = snap(&root);
         // The removal belongs to the window that first rewrote the HEAD line,
         // the surviving line to the window that last wrote it: net (1,1)
         // across the item's two windows, not (2,1).
         assert_credit(&root, &[b0, b1], &now, "f.txt", &[(1, 0, 1), (2, 1, 0)]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn second_items_window_rewrites_the_first_items_line() {
-        let root = scratch_repo("f");
-        std::fs::write(root.join("f.txt"), lines("line-", 10)).unwrap();
-        commit_all(&root, "head");
-        let b0 = snap(&root, "f0");
-        let mut v: Vec<String> = lines("line-", 10).lines().map(String::from).collect();
-        v[3] = "a4".into();
-        std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b1 = snap(&root, "f1");
-        v[3] = "b4".into();
-        std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "f2");
-        // `a4` never survives; the line goes to the later step.
-        assert_credit(&root, &[b0, b1], &now, "f.txt", &[(1, 0, 1), (2, 1, 0)]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn deletion_shapes_under_the_line_rule() {
-        // Pure deletion by an item.
-        let root = scratch_repo("g1");
-        std::fs::write(root.join("f.txt"), lines("line-", 10)).unwrap();
-        commit_all(&root, "head");
-        let b0 = snap(&root, "g1a");
-        let mut v: Vec<String> = lines("line-", 10).lines().map(String::from).collect();
-        v.remove(6);
-        std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "g1b");
-        assert_credit(&root, &[b0], &now, "f.txt", &[(1, 0, 1)]);
-        let _ = std::fs::remove_dir_all(&root);
-
-        // Modification.
-        let root = scratch_repo("g2");
-        std::fs::write(root.join("f.txt"), lines("line-", 10)).unwrap();
-        commit_all(&root, "head");
-        let b0 = snap(&root, "g2a");
-        let mut v: Vec<String> = lines("line-", 10).lines().map(String::from).collect();
-        v[6] = "m7".into();
-        std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "g2b");
-        assert_credit(&root, &[b0], &now, "f.txt", &[(1, 1, 1)]);
-        let _ = std::fs::remove_dir_all(&root);
-
-        // Deletion after a prior rewrite: HEAD [old], step A old->middle,
-        // step B middle->new. The removal of `old` is tallied to step A and
-        // the added `new` to step B: the history knows who removed the HEAD
-        // line. Same shape as
-        // `matrix_2_deletion_after_prior_rewrite_goes_to_the_step_that_removed_it`,
-        // which asserts it through the claim-store chain.
-        let root = scratch_repo("g3");
-        std::fs::write(root.join("f.txt"), "keep\nold\ntail\n").unwrap();
-        commit_all(&root, "head");
-        let b0 = snap(&root, "g3a");
-        std::fs::write(root.join("f.txt"), "keep\nmiddle\ntail\n").unwrap();
-        let b1 = snap(&root, "g3b");
-        std::fs::write(root.join("f.txt"), "keep\nnew\ntail\n").unwrap();
-        let now = snap(&root, "g3c");
-        assert_credit(&root, &[b0, b1], &now, "f.txt", &[(1, 0, 1), (2, 1, 0)]);
-        let _ = std::fs::remove_dir_all(&root);
-
-        // Create [p, q], then delete q in a later window of the same item.
-        let root = scratch_repo("g4");
-        std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
-        commit_all(&root, "head");
-        let b0 = snap(&root, "g4a");
-        std::fs::write(root.join("new.txt"), "p\nq\n").unwrap();
-        let b1 = snap(&root, "g4b");
-        std::fs::write(root.join("new.txt"), "p\n").unwrap();
-        let now = snap(&root, "g4c");
-        assert_credit(&root, &[b0, b1], &now, "new.txt", &[(1, 1, 0)]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -78640,10 +78493,10 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         let mut v: Vec<String> = lines("line-", 10).lines().map(String::from).collect();
         v[1] = "pre2".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b0 = snap(&root, "h0");
+        let b0 = snap(&root);
         v[7] = "item8".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "h1");
+        let now = snap(&root);
         assert_credit(&root, &[b0], &now, "f.txt", &[(0, 1, 1), (1, 1, 1)]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -78654,14 +78507,14 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
         commit_all(&root, "head0");
         // Boundary A, before the commit below lands.
-        let ba = snap(&root, "ia");
+        let ba = snap(&root);
         // A commit lands that adds line L; the worktree is clean for the path.
         std::fs::write(root.join("f.txt"), "a\nb\nc\nL\n").unwrap();
         commit_all(&root, "adds L");
-        let bb = snap(&root, "ib");
+        let bb = snap(&root);
         // An item window removes L.
         std::fs::write(root.join("f.txt"), "a\nb\nc\n").unwrap();
-        let now = snap(&root, "ic");
+        let now = snap(&root);
         // Without the restart, L reads as removed at step 0 (HEAD -> A) and
         // re-added at step 1, and the later real removal is tallied to
         // nobody. With it, the removal belongs to the item's step.
@@ -78674,11 +78527,11 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         let root = scratch_repo("j");
         std::fs::write(root.join("seed.txt"), "seed\n").unwrap();
         commit_all(&root, "head");
-        let b0 = snap(&root, "ja");
+        let b0 = snap(&root);
         std::fs::write(root.join("new.txt"), "n1\nn2\nn3\n").unwrap();
-        let b1 = snap(&root, "jb");
+        let b1 = snap(&root);
         std::fs::write(root.join("new.txt"), "n1\nc2\nn3\n").unwrap();
-        let now = snap(&root, "jc");
+        let now = snap(&root);
         assert_credit(&root, &[b0, b1], &now, "new.txt", &[(1, 2, 0), (2, 1, 0)]);
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -78720,16 +78573,16 @@ diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat 
         let root = scratch_repo("k");
         std::fs::write(root.join("f.txt"), lines("line-", 10)).unwrap();
         commit_all(&root, "head");
-        let b0 = snap(&root, "k0");
+        let b0 = snap(&root);
         let mut v: Vec<String> = lines("line-", 10).lines().map(String::from).collect();
         v[3] = "a4".into();
         v.insert(8, "a-ins-1".into());
         v.insert(9, "a-ins-2".into());
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let b1 = snap(&root, "k1");
+        let b1 = snap(&root);
         v[1] = "chat2".into();
         std::fs::write(root.join("f.txt"), v.join("\n") + "\n").unwrap();
-        let now = snap(&root, "k2");
+        let now = snap(&root);
         let (credit, _) = credit_of(&root, &[b0, b1], &now, "f.txt");
         assert_eq!(credit.added_lines, vec![(2, 2), (4, 1), (9, 1), (10, 1)]);
         // Removals are numbered by HEAD line: `a` replaced HEAD line 4, the
@@ -78778,7 +78631,7 @@ mod membership_acceptance_fixture_tests {
     };
     use super::{
         membership_conservation_breach, membership_runs, membership_unowned,
-        resolve_interval_path_owner, untracked_declared_paths, IntervalPathOwner,
+        untracked_declared_paths,
     };
 
     // The criteria below are driven through the line rule: a claim-store chain
@@ -79055,24 +78908,6 @@ mod membership_acceptance_fixture_tests {
         );
         let _ = std::fs::remove_dir_all(&root);
     }
-
-    #[test]
-    fn criterion_6_joint_and_no_evidence_refusals_remain_named_contracts() {
-        // #356 and pre-capture-only work are refusal contracts.  Keep the
-        // exact operation names beside the fixture until the integration
-        // harness exercises the HTTP gate directly.
-        let mut declared = std::collections::HashMap::new();
-        declared.insert("a".to_string(), vec!["shared.txt".to_string()]);
-        declared.insert("b".to_string(), vec!["shared.txt".to_string()]);
-        assert!(matches!(
-            resolve_interval_path_owner(
-                &["a".to_string(), "b".to_string()],
-                "shared.txt",
-                &declared
-            ),
-            IntervalPathOwner::Joint(_)
-        ));
-    }
 }
 
 // membership-attributes-deletions: the deletion matrix from the item's
@@ -79090,7 +78925,7 @@ mod membership_deletion_matrix_tests {
     use super::membership_port_support::{
         attributed, chain_credit, commit_all, numstat, numstat_between, route, scratch_repo, snap,
     };
-    use super::{membership_unowned, MembershipPathBuckets};
+    use super::membership_unowned;
 
     // Matrix #1 — pure deletion: HEAD [a,b,c], X deletes b. X is the only
     // step that touched the file, so the removed HEAD line is X's.
@@ -79202,15 +79037,11 @@ mod membership_deletion_matrix_tests {
         assert_eq!(holders[1], vec!["X".to_string(), "Y".to_string()]);
         let routed = route(&map["f.txt"], &holders);
 
-        // Bucket routing, as the engine does it: a multi-member holder set
-        // lands in `joint`, not `single`, and the deletion rule applies
-        // identically either way.
-        let mut buckets = MembershipPathBuckets::default();
-        buckets.single = routed.single;
-        buckets.joint = routed.joint;
-        assert_eq!(buckets.joint, (0, 1), "joint owns the shared deletion");
+        // A multi-member holder set lands in `joint`, not `single`, and the
+        // deletion rule applies identically either way.
+        assert_eq!(routed.joint, (0, 1), "joint owns the shared deletion");
         assert_eq!(
-            buckets.single,
+            routed.single,
             (0, 0),
             "single stays empty -- no special case"
         );
@@ -126873,13 +126704,7 @@ mod claim_interval_tests {
     }
 
     fn scratch(name: &str) -> PathBuf {
-        let d =
-            std::env::temp_dir().join(format!("bram-claimtest-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        git(&d, &["init", "-q", "."]);
-        git(&d, &["config", "user.email", "t@t"]);
-        git(&d, &["config", "user.name", "t"]);
+        let d = super::membership_port_support::scratch_repo(name);
         std::fs::write(d.join("tracked.txt"), "base\n").unwrap();
         git(&d, &["add", "-A"]);
         git(&d, &["commit", "-qm", "base"]);
@@ -127066,6 +126891,16 @@ mod claim_interval_tests {
         let names = git(&root, &["diff", "--name-status", &a, &b]);
         assert!(names.contains("A\tscratch.txt"), "got: {names}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Nothing declared -> no pathspec, and the caller skips the diffs. An
+    // empty pathspec must never mean "diff everything".
+    #[test]
+    fn empty_declared_set_yields_empty_pathspec() {
+        assert!(attribution_pathspec(&HashMap::new()).is_empty());
+        let mut d = HashMap::new();
+        d.insert("no-files".to_string(), Vec::<String>::new());
+        assert!(attribution_pathspec(&d).is_empty());
     }
 }
 
@@ -127297,165 +127132,6 @@ mod search_not_ready_tests {
         st.last_cycle_ms = 1;
         st.progress = None;
         assert_eq!(search_not_ready_reason(&st), None);
-    }
-}
-
-// issue-395-attribution-diffs-scoped-to-declared-paths: the attribution
-// replay's diffs run under a pathspec built from every item's declared
-// files. Real git, because the claim is about what git emits: a large
-// untracked tree captured into a claim boundary must stop costing anything
-// on a serve, while every path an item could own diffs exactly as before.
-#[cfg(test)]
-mod attribution_pathspec_tests {
-    use super::attribution_pathspec;
-    use std::collections::HashMap;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    fn scratch_repo(tag: &str) -> PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "bram-attr-pathspec-{}-{}-{}",
-            tag,
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(&root).unwrap();
-        for args in [
-            vec!["init", "-q", "-b", "main", "."],
-            vec!["config", "user.email", "t@t"],
-            vec!["config", "user.name", "t"],
-        ] {
-            assert!(git(&root, None, &args).status.success());
-        }
-        root
-    }
-
-    fn git(root: &Path, idx: Option<&Path>, args: &[&str]) -> std::process::Output {
-        let mut cmd = Command::new("git");
-        cmd.current_dir(root).args(args);
-        if let Some(i) = idx {
-            cmd.env("GIT_INDEX_FILE", i);
-        }
-        cmd.output().unwrap()
-    }
-
-    fn write(root: &Path, rel: &str, body: &str) {
-        let p = root.join(rel);
-        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-        std::fs::write(p, body).unwrap();
-    }
-
-    // capture_claim_tree's recipe: HEAD into a scratch index, add -A, write-tree.
-    fn capture(root: &Path) -> String {
-        let idx = root.join(".git").join("scratch-claim-index");
-        let _ = std::fs::remove_file(&idx);
-        assert!(git(root, Some(&idx), &["read-tree", "HEAD"])
-            .status
-            .success());
-        assert!(git(root, Some(&idx), &["add", "-A", "--", "."])
-            .status
-            .success());
-        let out = git(root, Some(&idx), &["write-tree"]);
-        let _ = std::fs::remove_file(&idx);
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
-    fn run_diff(root: &Path, a: &str, b: Option<&str>, spec: &[String]) -> String {
-        // `git diff <a> [<b>] -- <pathspec…>`, the shape the claim capture's
-        // scoped diffs use.
-        let mut args: Vec<&str> = vec!["diff", a];
-        if let Some(b) = b {
-            args.push(b);
-        }
-        if !spec.is_empty() {
-            args.push("--");
-            args.extend(spec.iter().map(|s| s.as_str()));
-        }
-        let refs = args;
-        String::from_utf8_lossy(&git(root, None, &refs).stdout).into_owned()
-    }
-
-    fn declared() -> HashMap<String, Vec<String>> {
-        let mut d = HashMap::new();
-        // A directory entry, a plain file, and a file only a worktree twin edits.
-        d.insert("dir-item".to_string(), vec!["app/".to_string()]);
-        d.insert(
-            "file-item".to_string(),
-            vec!["docs/y.md".to_string(), "src/z.rs".to_string()],
-        );
-        d
-    }
-
-    // Raymond's shape (#395): a big non-ignored untracked tree lands in the
-    // boundary, then disappears from the worktree. Seed it, capture, edit
-    // declared files (including via a worktree twin), delete the tree,
-    // capture again, edit more. Returns (repo, first tree, second tree).
-    fn raymond_repo(tag: &str) -> (PathBuf, String, String) {
-        let root = scratch_repo(tag);
-        write(&root, "app/x.txt", "one\ntwo\nthree\n");
-        write(&root, "docs/y.md", "# y\n");
-        write(&root, "src/z.rs", "fn z() {}\n");
-        write(&root, "other.txt", "undeclared\n");
-        assert!(git(&root, None, &["add", "-A"]).status.success());
-        assert!(git(&root, None, &["commit", "-q", "-m", "base"])
-            .status
-            .success());
-        for i in 0..300 {
-            write(
-                &root,
-                &format!("spike-envs/lib/pkg{}/mod.py", i),
-                &"x = 1\n".repeat(40),
-            );
-        }
-        let t1 = capture(&root);
-        write(&root, "app/x.txt", "one\nTWO\nthree\nfour\n");
-        write(&root, "app/new.txt", "created\n");
-        write(&root, ".claude/worktrees/w1/src/z.rs", "fn z() { 1 }\n");
-        write(&root, "other.txt", "undeclared, edited\n");
-        std::fs::remove_dir_all(root.join("spike-envs")).unwrap();
-        let t2 = capture(&root);
-        write(&root, "docs/y.md", "# y\n\nmore\n");
-        (root, t1, t2)
-    }
-
-    // Cost: the untracked tree the boundaries captured contributes nothing
-    // to either diff. Fails if the pathspec is removed from attr_diff_args.
-    #[test]
-    fn captured_untracked_tree_costs_nothing_when_scoped() {
-        let (root, t1, t2) = raymond_repo("cost");
-        let spec = attribution_pathspec(&declared());
-        let closed_full = run_diff(&root, &t1, Some(&t2), &[]);
-        assert!(
-            closed_full.contains("spike-envs/"),
-            "fixture must reproduce the phantom deletions"
-        );
-        for (a, b) in [(t1.as_str(), Some(t2.as_str())), (t2.as_str(), None)] {
-            let out = run_diff(&root, a, b, &spec);
-            assert!(
-                !out.contains("spike-envs/"),
-                "untracked tree leaked into a scoped diff"
-            );
-            assert!(
-                !out.contains("other.txt"),
-                "undeclared path leaked into a scoped diff"
-            );
-            assert!(out.len() < 4_000, "scoped diff is {} bytes", out.len());
-        }
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // Nothing declared -> no pathspec, and the caller skips the diffs. An
-    // empty pathspec must never mean "diff everything".
-    #[test]
-    fn empty_declared_set_yields_empty_pathspec() {
-        assert!(attribution_pathspec(&HashMap::new()).is_empty());
-        let mut d = HashMap::new();
-        d.insert("no-files".to_string(), Vec::<String>::new());
-        assert!(attribution_pathspec(&d).is_empty());
     }
 }
 

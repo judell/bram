@@ -454,9 +454,9 @@ rule three of them change, and each is pinned by a test in
   differs:** with H `[old]`, A `old→middle`, B `middle→new`, the removal of
   `old` is A's `(0,1)` and the added `new` is B's `(1,0)`, where the old
   rule left the deletion unowned. If A is no longer live, its `(0,1)` is
-  unowned, which is the old answer. `deletion_shapes_under_the_line_rule`
-  asserts the new answers; `matrix_2_deletion_after_prior_rewrite_lands_unowned`
-  still passes because it tests the superseded helpers.
+  unowned, which is the old answer.
+  `matrix_2_deletion_after_prior_rewrite_goes_to_the_step_that_removed_it`
+  asserts the new answer.
 - *Supersession and drift:* per line, not per patch. When later work
   rewrites X's line, that line goes to whoever rewrote it (another item, or
   nobody for an unclaimed edit) and X keeps every other line it wrote.

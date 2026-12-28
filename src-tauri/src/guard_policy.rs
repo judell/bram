@@ -1295,28 +1295,37 @@ fn git_verb_segments(c: &[char]) -> Vec<(&'static str, Vec<String>)> {
 // #333: the enumerated read-only shapes of mutation-capable git verbs.
 // Anything outside them stays a write — `git tag v1` must keep denying.
 fn git_invocation_is_readonly(verb: &str, args: &[String]) -> bool {
+    let is = |a: &str, flags: &[&str]| flags.contains(&a.split('=').next().unwrap_or(a));
+    // These put `tag` and `branch` in list mode, where a bare word is a pattern
+    // or a commit; git refuses them beside a create or delete flag.
+    const LISTS: &[&str] = &[
+        "--list",
+        "--contains",
+        "--no-contains",
+        "--merged",
+        "--no-merged",
+        "--points-at",
+    ];
+    // These only shape a listing: they don't make one, so a bare word beside
+    // them alone still names something to create.
+    const SHAPES: &[&str] = &["--sort", "--format", "--column", "--color", "--ignore-case"];
+    let lists = args.iter().any(|a| is(a, LISTS));
     match verb {
-        // With -l/--list, tag is a listing whatever else follows (patterns
-        // are matched, never created).
-        "tag" => args.iter().any(|a| a == "-l" || a == "--list"),
+        // In list mode tag is a listing whatever else follows. With no name at
+        // all it lists too.
+        "tag" => lists || args.iter().all(|a| is(a, SHAPES)) || args.iter().any(|a| a == "-l"),
         // Bare `git branch` lists. Otherwise: only known listing flags, plus
-        // bare pattern tokens when --list is present. NOT `-l`, which
-        // historically meant create-with-reflog.
-        "branch" => {
-            let allowed = [
-                "--list",
-                "-a",
-                "-r",
-                "-v",
-                "-vv",
-                "--all",
-                "--remotes",
-                "--show-current",
-            ];
-            let has_list = args.iter().any(|a| a == "--list");
-            args.iter()
-                .all(|a| allowed.contains(&a.as_str()) || (has_list && !a.starts_with('-')))
-        }
+        // bare words in list mode. NOT `-l`, which historically meant
+        // create-with-reflog.
+        "branch" => args.iter().all(|a| {
+            is(a, LISTS)
+                || is(a, SHAPES)
+                || matches!(
+                    a.as_str(),
+                    "-a" | "-r" | "-v" | "-vv" | "--all" | "--remotes" | "--show-current"
+                )
+                || (lists && !a.starts_with('-'))
+        }),
         "stash" => matches!(
             args.first().map(String::as_str),
             Some("list") | Some("show")
@@ -6813,6 +6822,12 @@ mod guard_policy_tests {
     fn bash_classifier_git_listing_forms_and_quoting() {
         // Case A: listing forms are read-only…
         for cmd in [
+            "git tag",
+            "git tag --contains f98b620d --sort=creatordate | head -2",
+            "git tag --sort=creatordate --format='%(refname:short) %(creatordate)'",
+            "git branch -r --contains origin/HEAD --format='%(refname:short)'",
+            "git branch --merged main",
+            "git -C /repo tag --points-at HEAD",
             "git tag --list",
             "git tag -l \"v0.6.*\"",
             "git tag --list | tail -20 && git status -sb && git log --oneline",
@@ -6827,6 +6842,9 @@ mod guard_policy_tests {
         // …and every mutating neighbour still denies.
         for cmd in [
             "git tag v1.0",
+            "git tag --sort=refname v1.0",
+            "git branch --format=x new-branch",
+            "git branch --merged main -D old",
             "git tag -a v1.0 -m x",
             "git stash",
             "git stash pop",

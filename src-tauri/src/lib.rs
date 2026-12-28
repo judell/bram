@@ -25608,6 +25608,15 @@ fn drop_host_notes_of_kind<R: tauri::Runtime>(app: &AppHandle<R>, kind: &str, re
     }
 }
 
+// The queue with `note` added, written back: how many are pending, and the ids
+// it replaced. A file that can't be read is left as it is, never replaced by
+// one holding only the new note.
+fn queue_host_note_at(path: &Path, note: HostNote) -> Result<(usize, Vec<String>), String> {
+    let (notes, replaced) = host_notes_with_queued(read_json_list_to_append(path)?, note);
+    write_host_notes(path, &notes)?;
+    Ok((notes.len(), replaced))
+}
+
 fn queue_host_note<R: tauri::Runtime>(app: &AppHandle<R>, kind: &str, text: String) {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let Some(path) = host_notes_file(app) else {
@@ -25620,20 +25629,16 @@ fn queue_host_note<R: tauri::Runtime>(app: &AppHandle<R>, kind: &str, text: Stri
         now,
         SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     );
-    let (notes, replaced) = host_notes_with_queued(
-        read_json_list::<HostNote>(&path),
-        HostNote {
-            id: id.clone(),
-            kind: kind.to_string(),
-            text,
-            created_at_ms: now,
-        },
-    );
-    let pending = notes.len();
-    match write_host_notes(&path, &notes) {
+    let note = HostNote {
+        id: id.clone(),
+        kind: kind.to_string(),
+        text,
+        created_at_ms: now,
+    };
+    match queue_host_note_at(&path, note) {
         // op=queued still means "a note was added"; a replacement adds op=replaced
         // naming what it superseded, so the trace never loses the queue event.
-        Ok(()) => {
+        Ok((pending, replaced)) => {
             append_bram_trace_line(
                 app,
                 "host-note",
@@ -25674,7 +25679,10 @@ fn clear_delivered_host_notes<R: tauri::Runtime>(app: &AppHandle<R>, delivered: 
     };
     let ids: Vec<String> = delivered.iter().map(|n| n.id.clone()).collect();
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let remaining = host_notes_without(read_json_list::<HostNote>(&path), &ids);
+    let Some(notes) = read_json_list_settled::<HostNote>(&path) else {
+        return;
+    };
+    let remaining = host_notes_without(notes, &ids);
     let _ = write_host_notes(&path, &remaining);
     append_bram_trace_line(
         app,
@@ -124723,6 +124731,21 @@ mod host_note_tests {
         write_host_notes(&path, &notes).unwrap();
         assert_eq!(read_json_list::<HostNote>(&path).len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A queue that can't be read isn't an empty one: its bytes stay.
+    #[test]
+    fn a_damaged_queue_is_not_replaced_by_the_next_note() {
+        let path = super::test_scratch("host-notes-damaged").join(".host-notes.json");
+        let damaged = "[{\"id\":\"1\",\"kind\":\"issue-close-wi";
+        std::fs::write(&path, damaged).unwrap();
+        assert!(super::queue_host_note_at(&path, note("2", "b")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), damaged);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(
+            super::queue_host_note_at(&path, note("2", "b")),
+            Ok((1, vec![]))
+        );
     }
 
     // The correction names the issue and commit the agent would have cited,

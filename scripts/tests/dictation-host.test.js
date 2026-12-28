@@ -77,6 +77,26 @@ test("a dictation that can't start tells the pane so before it goes idle", async
   assert.deepStrictEqual(h.types(), ["voice-into-result", "voice-state"]);
 });
 
+test("a stop while the mic is opening leaves no mic on", async () => {
+  let open;
+  const h = shell({ mic: (newStream) => new Promise((r) => (open = () => r(newStream()))) });
+  h.send("voice-start", "v1");
+  await wait(20);
+  h.send("voice-stop", "v1"); // Enter sent the message meanwhile
+  open();
+  await wait(20);
+  assert.deepStrictEqual(h.tracks.map((t) => t.stopped), [true]);
+  // Nor does a stop while the speech server is being reached open it.
+  let answer;
+  const g = shell({ server: () => new Promise((r) => (answer = () => r({ ok: true, status: 200 }))) });
+  g.send("voice-start", "v1");
+  await wait(20);
+  g.send("voice-stop", "v1");
+  answer();
+  await wait(20);
+  assert.strictEqual(g.tracks.length, 0);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

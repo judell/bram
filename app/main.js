@@ -2966,7 +2966,14 @@ listen("pty-send-sent", (e) => {
     activeRecorderStarted = false;
     activeStopRequested = false;
     activeStopAtMs = null;
+    // A stop during either wait below ended this dictation: open nothing.
+    const stoppedMeanwhile = () => {
+      if (currentRequestId() === incomingId) return false;
+      voiceLog("startRecording-stopped-meanwhile", { requestId: incomingId });
+      return true;
+    };
     const serverResult = await ensureServerRunning();
+    if (stoppedMeanwhile()) return;
     if (!serverResult.ready) {
       console.error("whisper-server did not become ready");
       voiceLog("startRecording-not-ready", {
@@ -2983,8 +2990,14 @@ listen("pty-send-sent", (e) => {
       if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
         throw new Error("navigator.mediaDevices.getUserMedia unavailable");
       }
-      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const opened = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (stoppedMeanwhile()) {
+        opened.getTracks().forEach((t) => t.stop());
+        return;
+      }
+      stream = opened;
     } catch (e) {
+      if (stoppedMeanwhile()) return;
       console.error("getUserMedia", e);
       voiceLog("getUserMedia-error", {
         requestId: incomingId,

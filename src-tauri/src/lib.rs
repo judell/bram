@@ -45139,24 +45139,7 @@ fn handle_doorway_say<R: tauri::Runtime>(
         .and_then(|root| Ok((doorway_message_text(&root, &name)?, doorway_app_name(&root))));
     let (text, app_name) = match result {
         Ok(v) => v,
-        Err(reason) => {
-            append_bram_trace_line(
-                app,
-                "doorway",
-                &format!(
-                    "op=refused reason={} message={}",
-                    reason,
-                    bram_trace_preview(&name, 60)
-                ),
-            );
-            return (
-                404,
-                JSON,
-                serde_json::json!({ "ok": false, "reason": reason })
-                    .to_string()
-                    .into_bytes(),
-            );
-        }
+        Err(reason) => return doorway_refusal(app, 404, "message", &name, reason),
     };
     let folded = doorway_say_fold(&text);
     queue_host_note(
@@ -45220,7 +45203,7 @@ fn handle_doorway_stage<R: tauri::Runtime>(
     // repo's prompt; the page contributes no words.
     let context = match parse_doorway_body(body) {
         Ok(c) => c,
-        Err(reason) => return doorway_refusal(app, &name, reason),
+        Err(reason) => return doorway_refusal(app, 400, "prompt", &name, reason),
     };
     let mut context_bytes: Option<usize> = None;
     let result = project_root(Some(app))
@@ -45239,24 +45222,7 @@ fn handle_doorway_stage<R: tauri::Runtime>(
         });
     let text = match result {
         Ok(t) => t,
-        Err(reason) => {
-            append_bram_trace_line(
-                app,
-                "doorway",
-                &format!(
-                    "op=refused reason={} prompt={}",
-                    reason,
-                    bram_trace_preview(&name, 60)
-                ),
-            );
-            return (
-                404,
-                JSON,
-                serde_json::json!({ "ok": false, "reason": reason })
-                    .to_string()
-                    .into_bytes(),
-            );
-        }
+        Err(reason) => return doorway_refusal(app, 404, "prompt", &name, reason),
     };
     let raised = raise_main_window(app);
     // Replayable: a stage posted before the pane's composer subscribed is
@@ -45294,6 +45260,8 @@ const DOORWAY_CONTEXT_MAX_BYTES: usize = 4 * 1024;
 
 fn doorway_refusal<R: tauri::Runtime>(
     app: &AppHandle<R>,
+    status: u16,
+    label: &str,
     name: &str,
     reason: &'static str,
 ) -> (u16, &'static str, Vec<u8>) {
@@ -45301,13 +45269,14 @@ fn doorway_refusal<R: tauri::Runtime>(
         app,
         "doorway",
         &format!(
-            "op=refused reason={} prompt={}",
+            "op=refused reason={} {}={}",
             reason,
+            label,
             bram_trace_preview(name, 60)
         ),
     );
     (
-        400,
+        status,
         "application/json; charset=utf-8",
         serde_json::json!({ "ok": false, "reason": reason })
             .to_string()

@@ -121586,6 +121586,30 @@ fn spawn_self_probe<R: tauri::Runtime>(app: AppHandle<R>, port: u16, started_at_
         });
 }
 
+/// Runs a POST-only route that reads no body.
+fn post_only(
+    method: &str,
+    handler: impl FnOnce() -> (u16, &'static str, Vec<u8>),
+) -> (u16, &'static str, Vec<u8>) {
+    if method != "POST" {
+        return (405, "text/plain; charset=utf-8", b"POST only".to_vec());
+    }
+    handler()
+}
+
+/// Reads the body and runs a POST-only route.
+fn post_with_body(
+    method: &str,
+    request: &mut tiny_http::Request,
+    handler: impl FnOnce(&[u8]) -> (u16, &'static str, Vec<u8>),
+) -> (u16, &'static str, Vec<u8>) {
+    post_only(method, || {
+        let mut buf = Vec::new();
+        let _ = request.as_reader().read_to_end(&mut buf);
+        handler(&buf)
+    })
+}
+
 fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Request) {
     let url = request.url().to_string();
     let method = request.method().as_str().to_uppercase();
@@ -121720,80 +121744,38 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         // clickable-update-from-banner: start the install flow (idempotent
         // guard: 409 while one runs). Progress rides /__self-update/status +
         // the self-update-changed event.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            handle_self_update_start(app)
-        }
+        post_only(&method, || handle_self_update_start(app))
     } else if path == "__self-update/relaunch" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            handle_self_update_relaunch(app)
-        }
+        post_only(&method, || handle_self_update_relaunch(app))
     } else if path == "query" {
         // issue-355: the dataType="sql" receiving end. Unprefixed on
         // purpose — target markup calls it with a relative URL, matching
         // the xmlui test server's de-facto contract.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_query_route(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_query_route(app, body))
     } else if path == "__queue/save" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_queue_save(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_queue_save(app, body))
     } else if path == "__worklist/plan" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_plan(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_plan(app, body)
+        })
     } else if path == "__worklist/wait" {
         // item-waiting-on-background-work: see handle_worklist_wait.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_wait(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_wait(app, body)
+        })
     } else if path == "__draft/save" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_draft_save(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_draft_save(app, body))
     } else if path.starts_with("__test/") {
         // switch-matrix-harness: 404 unless BRAM_TEST_DRIVE=1 set it up.
         if !test_drive_enabled() || TEST_DRIVE_APP.get().is_none() {
             (404, "text/plain; charset=utf-8", b"not found".to_vec())
-        } else if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
         } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_test_drive(&path, &buf)
+            post_with_body(&method, &mut request, |body| handle_test_drive(&path, body))
         }
     } else if path == "__worklist/mutate" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_mutate(app, &buf, MutateCaller::External)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_mutate(app, body, MutateCaller::External)
+        })
     } else if path == "__worklist/drop" {
         // issue-340: a host-direct drop. A drop is pure host work
         // (record-auth + resolve + prune), but routing it through an agent
@@ -121802,45 +121784,25 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         // returns in milliseconds, so the destructive act has effectively no
         // in-flight window. The pane calls it for feedback-less drops instead
         // of toTurn-ing a `drop:` turn to the agent.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_drop_direct(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_drop_direct(app, body)
+        })
     } else if path == "__worklist/clear-landed" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_clear_landed(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_clear_landed(app, body)
+        })
     } else if path == "__worklist/reorder" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_reorder(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_reorder(app, body)
+        })
     } else if path == "__worklist/commit" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_worklist_commit(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_worklist_commit(app, body)
+        })
     } else if path == "__audit/direct-edit" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_audit_direct_edit(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_audit_direct_edit(app, body)
+        })
     } else if path == "__doorway/stage" {
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
@@ -121856,43 +121818,21 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
     } else if path == "__doorway/say" {
         // doorway-say-in-assistant-voice: no body; the message is named in
         // the query.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            handle_doorway_say(app, query)
-        }
+        post_only(&method, || handle_doorway_say(app, query))
     } else if path == "__trace/pane" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_trace_pane(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_trace_pane(app, body))
     } else if path == "__describe-command" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_describe_command(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_describe_command(app, body)
+        })
     } else if path == "__menu/permission" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_permission_menu(app, &buf, false)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_permission_menu(app, body, false)
+        })
     } else if path == "__agent/session" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_agent_session(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_agent_session(app, body)
+        })
     } else if path == "__agent/dispatch" {
         let mut buf = Vec::new();
         let status = if method != "POST" {
@@ -121905,22 +121845,14 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         (status, "application/json; charset=utf-8", b"{}".to_vec())
     } else if path == "__agent/subagent" {
         // delegated-work-action-gates: the guard's SubagentStart/Stop report.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_agent_subagent(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_agent_subagent(app, body)
+        })
     } else if path == "__agent/subagent/release" {
         // delegated-work-action-gates: the row's Release control.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_agent_subagent_release(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_agent_subagent_release(app, body)
+        })
     } else if path == "__mode" {
         // freestyle-mode-host (decision 2026-11-22): the first-wake chooser's
         // Workflow / Freestyle, and the Worklist tab's Switch to workflow.
@@ -121971,11 +121903,7 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
     } else if path == "__companion-app/propose" {
         // companion-app-settings: "Propose a change…" stages a request in the
         // message box.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            handle_companion_app_propose(app)
-        }
+        post_only(&method, || handle_companion_app_propose(app))
     } else if path == "__launch-run/decision" {
         // issue-498-launch-run-command: the banner's Allow / Don't allow and
         // Status's Ask again.
@@ -122045,30 +121973,16 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             )
         }
     } else if path == "__menu/permission/clear" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_permission_menu(app, &buf, true)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_permission_menu(app, body, true)
+        })
     } else if path == "__hook-trace" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_hook_trace(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_hook_trace(app, body))
     } else if path == "__opencode/event" {
         // opencode-turn-lifecycle: turn boundaries from the OpenCode plugin.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_opencode_event(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_opencode_event(app, body)
+        })
     } else if path == "__worklist/misaddressed" {
         // misaddressed-feedback-resends-as-chat: see handle_worklist_misaddressed.
         let mut buf = Vec::new();
@@ -122084,66 +121998,34 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         // (delete-phase tranche 1, #214): the host sets and clears the
         // iterate sentinel on the toTurn write path, so no agent-side
         // bracket exists to serve. Closes #91.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_iterate_end(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_iterate_end(app, body))
     } else if path == "__needs-you/dismiss" {
         // inbox-dismiss-forge-items: record a (id, activityMarker) dismissal;
         // the serve drops matching forge items until new activity moves the
         // marker.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_needs_you_dismiss(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_needs_you_dismiss(app, body)
+        })
     } else if path == "__sessions/suggest" {
         // suggest-fresh-session: the agent asks the pane to open its New
         // session dialog pre-filled. POST only; creates nothing.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_sessions_suggest(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_sessions_suggest(app, body)
+        })
     } else if path == "__issue-close-queue/withdraw" {
         // issue-382-withdraw-queued-close: pane-initiated removal of a
         // pending close. See handle_issue_close_queue_withdraw for the
         // route's constraints (not origin-gated; unlisted in the agent
         // allowlist; every removal traced with its source).
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_issue_close_queue_withdraw(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| {
+            handle_issue_close_queue_withdraw(app, body)
+        })
     } else if path == "__git/init" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            handle_git_init(app)
-        }
+        post_only(&method, || handle_git_init(app))
     } else if path == "__git/commit" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            handle_git_commit(app, &buf)
-        }
+        post_with_body(&method, &mut request, |body| handle_git_commit(app, body))
     } else if path == "__git/pull-rebase" {
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else {
-            handle_git_pull_rebase(app)
-        }
+        post_only(&method, || handle_git_pull_rebase(app))
     } else if path == "__settings" && method == "POST" {
         let mut buf = Vec::new();
         let _ = request.as_reader().read_to_end(&mut buf);

@@ -120,7 +120,7 @@
   <variable name="filteredSessions" value="{
     searchReady
       ? (searchListsLoaded &amp;&amp; sessionsSearch.value
-          ? window.__bramSessionsSearchRows(sessionsSearch.value, [sessionsFull.value, searchListClaude.value, searchListCodex.value, searchListOpencode.value, searchListAntigravity.value])
+          ? window.__bramSessionsSearchRows(sessionsSearch.value, [sessionsFull.value, searchListClaude.value, searchListCodex.value, searchListOpencode.value, searchListAntigravity.value], pendingDeletes)
           : [])
       : (searchNeedle ? [] : (sessionsSource || []))
   }" />
@@ -161,7 +161,7 @@
     subscribe="{window.__bramSubscribePaneAction('renameSession')}" />
   <ChangeListener
     listenTo="{renameSessionAct.value &amp;&amp; renameSessionAct.value.tick}"
-    onDidChange="() => { const a = renameSessionAct.value; if (a &amp;&amp; !a.busy) { if (a.ok) { sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); } else { pendingRenames = pendingRenames.filter(id => id !== lastRenameId); savePendingSessionRenames(pendingRenames); renamingSession = { id: lastRenameId, provider: lastRenameProvider, title: lastRenameOriginalTitle }; renameDraft = lastRenameTitle; } } }" />
+    onDidChange="() => { const a = renameSessionAct.value; if (a &amp;&amp; !a.busy) { if (a.ok) { sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); if (searchReady) window.__bramRefetchSearchList(lastRenameProvider, searchListClaude, searchListCodex, searchListOpencode, searchListAntigravity); } else { pendingRenames = pendingRenames.filter(id => id !== lastRenameId); savePendingSessionRenames(pendingRenames); renamingSession = { id: lastRenameId, provider: lastRenameProvider, title: lastRenameOriginalTitle }; renameDraft = lastRenameTitle; } } }" />
 
   <ModalDialog
     id="renameDialog"

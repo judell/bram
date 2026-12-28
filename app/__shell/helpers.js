@@ -1513,16 +1513,26 @@ window.__bramSessionLeaveTooltip = function (item) {
 // provider's list holds it. A hit with no row (outside this project's list,
 // deleted, source gone) is kept as a plain row built from the hit, flagged
 // `unlisted`, never dropped. Reads only its arguments.
-window.__bramSessionsSearchRows = function (hits, lists) {
+window.__bramSessionsSearchRows = function (hits, lists, deletedIds) {
   var rows = [];
   (lists || []).forEach(function (l) { (l || []).forEach(function (r) { rows.push(r); }); });
-  return (hits || []).map(function (h) {
+  // The index still has a session deleted a moment ago; don't list it.
+  return (hits || []).filter(function (h) {
+    return (deletedIds || []).indexOf(h.id) < 0;
+  }).map(function (h) {
     var row = rows.find(function (r) { return r.id === h.id && r.provider === h.provider; });
     if (row) return row;
     var src = String(h.source || "");
     var cut = src.indexOf(" · ");
     return { id: h.id, provider: h.provider, title: cut >= 0 ? src.slice(0, cut) : src, unlisted: true };
   });
+};
+// After a rename in the search results: refetch the list its row came from. The
+// current provider's own list isn't mounted (Sessions.xmlui), so it is a no-op.
+window.__bramRefetchSearchList = function (provider, claude, codex, opencode, antigravity) {
+  var lists = { claude: claude, codex: codex, opencode: opencode, antigravity: antigravity };
+  var list = lists[window.__bramProviderKey(provider)];
+  if (list && typeof list.refetch === "function") list.refetch();
 };
 
 // search-index-opencode-sessions: the Search page queries only once the

@@ -186,6 +186,14 @@ test("a ticked file that leaves the Git list loses its tick", () => {
   same(w.__bramGitListedOnly({ error: "not-a-git-repo" }, ["a.txt"]), ["a.txt"]);
 });
 
+test("a session deleted from the search results leaves them", () => {
+  const w = loadHelpers();
+  const hits = [{ id: "a", provider: "codex", source: "A · x" }, { id: "b", provider: "codex", source: "B · x" }];
+  const lists = [[{ id: "a", provider: "codex", title: "A" }, { id: "b", provider: "codex", title: "B" }]];
+  same(w.__bramSessionsSearchRows(hits, lists, ["a"]).map((r) => r.id), ["b"]);
+  same(w.__bramSessionsSearchRows(hits, [], ["a"]).map((r) => r.title), ["B"]); // the list already dropped it
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

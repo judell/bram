@@ -201,7 +201,9 @@ active hour, by session size, by pane age, by active minutes since load
 (minutes with a focused drift line or a working turn, so a pane left idle
 overnight stops looking old), and as a size × age cross-tab. A pane load is
 the first `GET __app-info` after a 10 s gap. The session file's size at each
-tick is rebuilt from its own line timestamps, since the file is append-only.
+tick is rebuilt from its own line timestamps. Every agent's sessions count:
+Claude's and Codex's own files, and Bram's exports for OpenCode and
+Antigravity.
 
 ```sh
 python3 -I scripts/pane-age-health.py                                  # archives since 2026-10-15

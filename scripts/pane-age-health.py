@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does pane age or session size explain a sluggish pane? (read-only)
 
-Reads Bram's trace and the agent's session transcripts, and reports pane
+Reads Bram's trace and the agents' session transcripts, and reports pane
 responsiveness by session size and by how long the pane has been loaded. It
 answers "should I start a new session, or just reload the pane?". The
 2026-11-03 baseline (18 sessions, 327 pane loads) said reload: focused
@@ -22,10 +22,14 @@ Inputs, all from the trace unless noted:
     on boot; the route is logged as an entry and an exit line a moment apart).
   - turn-state lines (to=working vs anything else): working minutes count as
     active when measuring active minutes since load.
-  - the session file, ~/.claude/projects/<project>/<sid>.jsonl, where
-    <project> is the repo root with every non-alphanumeric character turned
-    into "-". The file is append-only, so its size at a tick is the byte total
-    of the lines whose own timestamp is at or before the tick.
+  - the session file the pane projected: Claude's
+    ~/.claude/projects/<project>/<sid>.jsonl, where <project> is the repo root
+    with every non-alphanumeric character turned into "-"; Codex's rollout,
+    ~/.codex/sessions/<y>/<m>/<d>/<sid>.jsonl; or Bram's own export of an
+    OpenCode or Antigravity session, in its cache folder. Lines are in time
+    order, so the size at a tick is the byte total of the lines whose own
+    timestamp is at or before the tick. A session whose file is gone counts in
+    the age tables and not in the size ones.
 
 Each spike or tick is attributed to the session of the latest projection tick
 within 10 minutes before it, and to the pane load before it. Tables are by
@@ -79,6 +83,8 @@ def pct(xs, p):
 
 
 def bin_of(v, bins):
+    if v is None:
+        return None
     for k in range(len(bins) - 1):
         if bins[k] <= v < bins[k + 1]:
             return k
@@ -110,21 +116,50 @@ def default_logs(trace_dir, since):
     return out
 
 
-def session_dir(root, projects):
-    return os.path.join(projects, re.sub(r"[^A-Za-z0-9]", "-", str(root)))
+def cache_dir():
+    """The host's app_cache_dir."""
+    home = os.path.expanduser("~")
+    if sys.platform == "darwin":
+        base = os.path.join(home, "Library", "Caches")
+    elif os.name == "nt":
+        base = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    else:
+        base = os.environ.get("XDG_CACHE_HOME") or os.path.join(home, ".cache")
+    return os.path.join(base, "org.xmlui.bram")
+
+
+def session_globs(root, projects):
+    """Where each agent's session files for this project are, `{sid}` to fill in."""
+    esc = glob.escape
+    # Bram's names for its exports: encode_path_for_filename, and a folder per
+    # format version.
+    export = esc(re.sub(r"[/\\:]", "-", str(root)))
+    return [
+        os.path.join(esc(projects), re.sub(r"[^A-Za-z0-9]", "-", str(root)), "{sid}.jsonl"),
+        os.path.join(esc(os.path.expanduser("~")), ".codex", "sessions", "*", "*", "*", "{sid}.jsonl"),
+        os.path.join(esc(cache_dir()), "opencode-sessions-v*", export, "{sid}.jsonl"),
+        os.path.join(esc(cache_dir()), "antigravity-sessions-v*", export, "{sid}.jsonl"),
+    ]
 
 
 class Sizes:
     """Session file size over time, rebuilt from per-line timestamps."""
 
-    def __init__(self, directory):
-        self.dir = directory
+    def __init__(self, globs):
+        self.globs = globs
         self.idx = {}
+
+    def find(self, sid):
+        for pattern in self.globs:
+            found = glob.glob(pattern.replace("{sid}", glob.escape(sid)))
+            if found:
+                return max(found, key=os.path.getmtime)  # the newest export format
+        return None
 
     def at(self, sid, t):
         if sid not in self.idx:
-            p = os.path.join(self.dir, sid + ".jsonl")
-            if not os.path.exists(p):
+            p = self.find(sid)
+            if p is None:
                 self.idx[sid] = None
             else:
                 times, sizes, total, last = [], [], 0, 0.0
@@ -204,7 +239,8 @@ def active_minutes(beats, phases):
 
 
 def tables(title, rows, beats_ctx, nloads_note=""):
-    """rows: (t, size, age_h, active_h, ms). beats_ctx: (t, size, age_h, active_h, drift)."""
+    """rows: (t, size, age_h, active_h, ms). beats_ctx: (t, size, age_h, active_h, drift).
+    size is None where the session's file is gone."""
     print(f"\n=== {title}: {len(rows)} ticks, {len(beats_ctx)} focused drift lines {nloads_note}")
     dims = (
         ("session size", 1, SIZE_BINS, size_label),
@@ -248,7 +284,7 @@ def main():
     ap.add_argument("--since", default="2026-10-15", metavar="DAY", help="first day to read, YYYY-MM-DD (default 2026-10-15)")
     ap.add_argument("--build-since", metavar="ISO", help="split every table into before/after this moment, e.g. 2026-11-04T04:06:00Z")
     ap.add_argument("--trace-dir", default=str(traces), help="archive directory")
-    ap.add_argument("--projects-dir", default=os.path.expanduser("~/.claude/projects"), help="where the agent keeps session jsonl")
+    ap.add_argument("--projects-dir", default=os.path.expanduser("~/.claude/projects"), help="where Claude keeps session jsonl")
     args = ap.parse_args()
 
     logs = args.logs or default_logs(args.trace_dir, args.since)
@@ -264,7 +300,7 @@ def main():
         return 2
 
     ticks, beats, loads, phases = read(logs, since)
-    sizes = Sizes(session_dir(root, args.projects_dir))
+    sizes = Sizes(session_globs(root, args.projects_dir))
     amins = active_minutes(beats, phases)
 
     def pane(t):
@@ -278,7 +314,7 @@ def main():
     rows = []
     for t, sid, ms in ticks:
         sz, p = sizes.at(sid, t), pane(t)
-        if sz is not None and p is not None:
+        if p is not None:
             rows.append((t, sz, p[0], p[1], ms, sid))
     tick_t = [r[0] for r in rows]
     bc = []
@@ -288,7 +324,8 @@ def main():
         if i and t - tick_t[i - 1] <= CTX_MAX and p is not None:
             bc.append((t, rows[i - 1][1], p[0], p[1], drift))
 
-    print(f"logs: {len(logs)}; since {args.since}; ticks used {len(rows)} of {len(ticks)}; "
+    print(f"logs: {len(logs)}; since {args.since}; ticks used {len(rows)} of {len(ticks)}, "
+          f"{sum(1 for r in rows if r[1] is not None)} with a session size; "
           f"sessions {len({r[5] for r in rows})}; pane loads {len(loads)}; focused drift lines {len(beats)}")
     if build is None:
         tables("all data", rows, bc)

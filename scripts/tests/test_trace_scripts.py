@@ -1,4 +1,6 @@
 import gzip
+import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -49,6 +51,40 @@ class TruncatedArchiveTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertIn("is cut short", done.stderr)
                 self.assertTrue(done.stdout)
+
+
+class PaneAgeTests(unittest.TestCase):
+    def test_every_agents_session_is_sized(self):
+        root = str(SCRIPTS.parent)
+        export = re.sub(r"[/\\:]", "-", root)
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            env = {**os.environ, "HOME": folder, "USERPROFILE": folder}
+            env["LOCALAPPDATA"] = env["XDG_CACHE_HOME"] = str(home / "cache")
+            cache = home / ("Library/Caches" if sys.platform == "darwin" else "cache") / "org.xmlui.bram"
+            files = {
+                "claude": home / ".claude/projects" / re.sub(r"[^A-Za-z0-9]", "-", root),
+                "rollout-x": home / ".codex/sessions/2026/12/20",
+                "ses_x": cache / "opencode-sessions-v2" / export,
+                "agy": cache / "antigravity-sessions-v5" / export,
+            }
+            lines = ["[2026-12-20T00:00:00.000Z] [route] phase=entry method=GET path=__app-info"]
+            for n, sid in enumerate([*files, "deleted"], 1):
+                if sid in files:
+                    files[sid].mkdir(parents=True)
+                    (files[sid] / f"{sid}.jsonl").write_text('{"timestamp":"2026-12-20T00:00:00.000Z"}\n')
+                lines.append(
+                    f"[2026-12-20T00:0{n}:00.000Z] [iframe] subkind=projected-turns "
+                    f'{{"reason":"tick","sid":"{sid}","ms":5}}'
+                )
+            log = home / "trace.log"
+            log.write_text("\n".join(lines) + "\n")
+            done = subprocess.run(
+                [sys.executable, str(SCRIPTS / "pane-age-health.py"), str(log)],
+                capture_output=True, text=True, env=env,
+            )
+            self.assertEqual(done.returncode, 0, done.stderr)
+            self.assertIn("ticks used 5 of 5, 4 with a session size", done.stdout)
 
 
 class DiffTraceTests(unittest.TestCase):

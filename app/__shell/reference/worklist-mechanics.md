@@ -669,6 +669,11 @@ One click can't start items that share a file: Start is refused while another st
   carries the same bytes). `closesIssues` is the *offer* that makes the
   gate render the tick and stays set even when the user unticks, so
   narrating from it reports intent as outcome.
+- **`closesNotQueued`** (`[{issue, error}]`, usually absent) names an issue
+  the user ticked that Bram couldn't queue: its queue file,
+  `.worklist-issue-close.json`, is damaged. Say so, name the file so the
+  user can repair or delete it, and say the issue stays open until someone
+  closes it.
 - **Partial landings.** The commit takes whole files, so the only thing it
   can leave out is a declared path git has never tracked (see *Untracked
   residue* below). The success body then carries `residualPaths: [{path,

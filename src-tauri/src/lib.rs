@@ -93895,7 +93895,7 @@ fn enqueue_pending_worklist_push_mirror_path(
     path: &Path,
     record: PendingWorklistPushMirror,
 ) -> Result<(), String> {
-    let mut records: Vec<PendingWorklistPushMirror> = read_json_list(path);
+    let mut records: Vec<PendingWorklistPushMirror> = read_json_list_to_append(path)?;
     let exists = records.iter().any(|r| {
         r.item_id == record.item_id && r.issue == record.issue && r.commit_sha == record.commit_sha
     });
@@ -93925,6 +93925,14 @@ fn enqueue_pending_worklist_push_mirror<R: tauri::Runtime>(
     };
     if let Err(e) = enqueue_pending_worklist_push_mirror_path(&path, record) {
         eprintln!("[worklist-push-mirror] enqueue failed: {}", e);
+        append_bram_trace_line(
+            app,
+            "worklist-push-mirror",
+            &format!(
+                "op=enqueue-failed issue={} sha={} error={}",
+                issue, commit_sha, e
+            ),
+        );
     }
 }
 
@@ -94096,7 +94104,8 @@ fn find_origin_commit_by_patch_id(
     None
 }
 
-// A JSON array file as a list; a missing or unreadable one is empty.
+// A JSON array file as a list; a missing or unreadable one is empty. Only for
+// a caller that won't write the list back: see read_json_list_settled.
 fn read_json_list<T: serde::de::DeserializeOwned>(path: &Path) -> Vec<T> {
     std::fs::read_to_string(path)
         .ok()
@@ -94110,8 +94119,17 @@ fn write_json_list<T: serde::Serialize>(path: &Path, records: &[T]) -> Result<()
             .map_err(|e| format!("create {}: {}", parent.display(), e))?;
     }
     let body = serde_json::to_string_pretty(records).map_err(|e| e.to_string())?;
-    std::fs::write(path, format!("{}\n", body))
-        .map_err(|e| format!("write {}: {}", path.display(), e))
+    atomic_write_text(path, &format!("{}\n", body))
+}
+
+// The list, for a caller about to add to it and write it back.
+fn read_json_list_to_append<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Vec<T>, String> {
+    read_json_list_settled(path).ok_or_else(|| {
+        format!(
+            "{} is damaged or can't be read, so nothing was added to it",
+            path.display()
+        )
+    })
 }
 
 // issue-close-enqueue-flush-race: one lock for EVERY writer of the close
@@ -94133,9 +94151,9 @@ fn issue_close_queue_lock() -> &'static Mutex<()> {
 // flushed); a parse failure is very likely a read racing an in-flight
 // write and must NOT be read as "everything just got withdrawn". None
 // here means "skip this round, a later settled event will catch up".
-fn read_pending_issue_closes_settled(path: &Path) -> Option<Vec<PendingIssueClose>> {
+fn read_json_list_settled<T: serde::de::DeserializeOwned>(path: &Path) -> Option<Vec<T>> {
     match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str::<Vec<PendingIssueClose>>(&s).ok(),
+        Ok(s) => serde_json::from_str::<Vec<T>>(&s).ok(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Vec::new()),
         Err(_) => None,
     }
@@ -94299,7 +94317,7 @@ fn detect_issue_close_queue_withdrawals<R: tauri::Runtime>(
     path: &Path,
     last_known: &mut std::collections::HashSet<(u64, String)>,
 ) {
-    let Some(records) = read_pending_issue_closes_settled(path) else {
+    let Some(records) = read_json_list_settled::<PendingIssueClose>(path) else {
         return;
     };
     let current: std::collections::HashSet<(u64, String)> = records
@@ -94427,7 +94445,7 @@ fn handle_issue_close_queue_withdraw<R: tauri::Runtime>(
 // the same pair updates the comment (the dialog's last word wins) but never
 // duplicates.
 fn enqueue_pending_issue_close_path(path: &Path, record: PendingIssueClose) -> Result<(), String> {
-    let mut records: Vec<PendingIssueClose> = read_json_list(path);
+    let mut records: Vec<PendingIssueClose> = read_json_list_to_append(path)?;
     if let Some(existing) = records
         .iter_mut()
         .find(|r| r.issue == record.issue && r.commit_sha == record.commit_sha)
@@ -94509,15 +94527,16 @@ fn close_selections_for_ids(
 // Returns the issue numbers actually enqueued (#354): the commit response
 // reports them so the agent narrates the OUTCOME, not the item's
 // closesIssues declaration — which stays correctly set even when the user
-// unticks every close at the gate.
+// unticks every close at the gate. Second, the ticked issues that couldn't be
+// queued, each with the reason.
 fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
     app: &AppHandle<R>,
     auth: &serde_json::Value,
     committed_ids: &[String],
     commit_sha: &str,
-) -> Vec<u64> {
+) -> (Vec<u64>, Vec<serde_json::Value>) {
     let Some(path) = issue_close_queue_file(app) else {
-        return Vec::new();
+        return Default::default();
     };
     let _guard = issue_close_queue_lock()
         .lock()
@@ -94526,6 +94545,7 @@ fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
     // back to when the Push button's auto-rebase rewrites this SHA.
     let patch_id = project_root(Some(app)).and_then(|root| git_commit_patch_id(&root, commit_sha));
     let mut enqueued: Vec<u64> = Vec::new();
+    let mut failed: Vec<serde_json::Value> = Vec::new();
     for (issue, comment) in close_selections_for_ids(auth, committed_ids) {
         let branch = git_current_branch(app).unwrap_or_default();
         let record = PendingIssueClose {
@@ -94541,6 +94561,15 @@ fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
         };
         if let Err(e) = enqueue_pending_issue_close_path(&path, record) {
             eprintln!("[issue-close-queue] enqueue #{} failed: {}", issue, e);
+            append_bram_trace_line(
+                app,
+                "issue-close-queue",
+                &format!(
+                    "op=enqueue-failed issue={} sha={} error={}",
+                    issue, commit_sha, e
+                ),
+            );
+            failed.push(serde_json::json!({ "issue": issue, "error": e }));
         } else {
             enqueued.push(issue);
             // The audit ledger caught the 2026-08-24 clobber while the
@@ -94567,7 +94596,7 @@ fn enqueue_issue_closes_from_auth<R: tauri::Runtime>(
             );
         }
     }
-    enqueued
+    (enqueued, failed)
 }
 
 // issue-237: closing an issue should mean the fix reached the DEFAULT
@@ -94993,8 +95022,8 @@ mod close_on_push_tests {
         close_issue_pr_comment, enqueue_pending_issue_close_path,
         issue_close_queue_classify_vanished, issue_close_queue_mark_host_removals,
         issue_close_queue_vanished_pairs, parse_close_issue_selections, read_json_list,
-        read_pending_issue_closes_settled, withdraw_pending_issue_close,
-        withdraw_pending_issue_close_path, PendingIssueClose,
+        read_json_list_settled, withdraw_pending_issue_close, withdraw_pending_issue_close_path,
+        PendingIssueClose,
     };
     use std::collections::HashSet;
 
@@ -95052,6 +95081,19 @@ mod close_on_push_tests {
         assert_eq!(recs.len(), 2);
         let same_sha = recs.iter().find(|r| r.commit_sha == "abc123").unwrap();
         assert_eq!(same_sha.comment.as_deref(), Some("final"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A hand edit that left bad JSON: the next commit's close must not
+    // replace the queue with its own record.
+    #[test]
+    fn enqueue_refuses_a_queue_it_cannot_read() {
+        let dir = super::test_scratch("close-queue-broken");
+        let path = dir.join(".worklist-issue-close.json");
+        let broken = "[{\"issue\": 7, \"commit_sha\": \"abc123\",]";
+        std::fs::write(&path, broken).unwrap();
+        assert!(enqueue_pending_issue_close_path(&path, rec(9, "def456")).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), broken);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -95134,13 +95176,13 @@ mod close_on_push_tests {
 
         let missing = dir.join("nope.json");
         assert_eq!(
-            read_pending_issue_closes_settled(&missing),
+            read_json_list_settled::<PendingIssueClose>(&missing),
             Some(Vec::new())
         );
 
         let garbled = dir.join("garbled.json");
         std::fs::write(&garbled, b"{\"issue\": 7, not json").unwrap();
-        assert_eq!(read_pending_issue_closes_settled(&garbled), None);
+        assert_eq!(read_json_list_settled::<PendingIssueClose>(&garbled), None);
 
         let valid = dir.join("valid.json");
         std::fs::write(
@@ -95148,10 +95190,7 @@ mod close_on_push_tests {
             serde_json::to_string(&vec![rec(7, "abc123")]).unwrap(),
         )
         .unwrap();
-        assert_eq!(
-            read_pending_issue_closes_settled(&valid),
-            Some(vec![rec(7, "abc123")])
-        );
+        assert_eq!(read_json_list_settled(&valid), Some(vec![rec(7, "abc123")]));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -108219,7 +108258,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // rides the response (#354): the agent's post-commit narration must report
     // the outcome, and an empty list is the user declining every tick — a
     // fact the agent cannot see any other way.
-    let queued_closes = enqueue_issue_closes_from_auth(app, &auth, &ids, &sha);
+    let (queued_closes, closes_not_queued) = enqueue_issue_closes_from_auth(app, &auth, &ids, &sha);
 
     // worklist-commit-refresh-commits-cache: the gate just created the
     // commit, so refresh the commits:list cache now (local git, ~tens of ms)
@@ -108294,6 +108333,9 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         .cloned()
         .collect();
     let mut response = serde_json::json!({ "ok": true, "sha": sha, "queuedCloses": queued_closes });
+    if !closes_not_queued.is_empty() {
+        response["closesNotQueued"] = serde_json::Value::Array(closes_not_queued);
+    }
     if !residual_paths.is_empty() {
         response["residualPaths"] = serde_json::Value::Array(residual_paths);
     }
@@ -108347,6 +108389,9 @@ fn handle_worklist_commit<R: tauri::Runtime>(
                 "queuedCloses": queued_closes,
                 "prune": parsed,
             });
+            if let Some(c) = response.get("closesNotQueued") {
+                err["closesNotQueued"] = c.clone();
+            }
             if let Some(rp) = response.get("residualPaths") {
                 err["residualPaths"] = rp.clone();
             }
@@ -121166,7 +121211,7 @@ pub fn run() {
                 let mut close_queue_known: std::collections::HashSet<(u64, String)> =
                     close_queue_path
                         .as_ref()
-                        .and_then(|p| read_pending_issue_closes_settled(p))
+                        .and_then(|p| read_json_list_settled::<PendingIssueClose>(p))
                         .unwrap_or_default()
                         .into_iter()
                         .map(|r| (r.issue, r.commit_sha))

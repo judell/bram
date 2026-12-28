@@ -5136,7 +5136,7 @@ fn patch_text(tool_input: &Value) -> String {
     text
 }
 
-/// `^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$` plus the `^\+\+\+
+/// `^\*\*\* (?:Update File|Add File|Delete File|Move to): (.+?)\s*$` plus the `^\+\+\+
 /// b/(.+?)\s*$` unified-diff fallback, in first-seen order so the violation
 /// list (and therefore the deny message the reason is cut from) is
 /// deterministic.
@@ -5152,7 +5152,12 @@ fn patch_targets(tool_input: &Value) -> Vec<String> {
     let text = patch_text(tool_input);
     let mut out: Vec<String> = Vec::new();
     for line in py_splitlines(&text) {
-        for head in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+        for head in [
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
             if let Some(rest) = line.strip_prefix(head) {
                 push(&mut out, rest);
             }
@@ -5269,6 +5274,23 @@ fn worklist_content_after_apply_patch(cwd: &Path, patch: &str) -> Option<String>
     } else {
         None
     }
+}
+
+/// Whether the patch has a `*** Move to:` with worklist.json at either end.
+fn patch_moves_worklist(cwd: &Path, patch: &str) -> bool {
+    let is_board =
+        |path: &str| codex_normalize_target(cwd, path).is_some_and(|r| is_worklist_rel(cwd, &r));
+    let mut source_is_board = false;
+    for line in py_splitlines(patch) {
+        if let Some(from) = line.strip_prefix("*** Update File: ") {
+            source_is_board = is_board(from.trim_end());
+        } else if let Some(to) = line.strip_prefix("*** Move to: ") {
+            if source_is_board || is_board(to.trim_end()) {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 // --- codex worklist validators -----------------------------------------------
@@ -5673,15 +5695,7 @@ fn codex_subagent_verdict(
     let worklist_write = |rel: &str| subagent_worklist_write_denied(cwd, Some(rel), agent_id);
     if tool_name == "apply_patch" {
         let text = patch_text(tool_input);
-        let mut targets = patch_targets(tool_input);
-        // A move writes its destination too; patch_targets reads only the source.
-        targets.extend(
-            py_splitlines(&text)
-                .iter()
-                .filter_map(|l| l.strip_prefix("*** Move to: "))
-                .map(|t| t.trim_end().to_string()),
-        );
-        for t in &targets {
+        for t in &patch_targets(tool_input) {
             let Some(rel) = codex_normalize_target(cwd, t) else {
                 continue;
             };
@@ -5770,6 +5784,13 @@ verify coverage."
         .any(|t| codex_normalize_target(cwd, t).is_some_and(|r| is_worklist_rel(cwd, &r)));
     if touches_worklist {
         let patch_body = patch_text(tool_input);
+        if patch_moves_worklist(cwd, &patch_body) {
+            return codex_deny(
+                "apply_patch blocked: a patch can't move a file onto .bram/worklist.json, or \
+move it away. Change it in place with an `*** Update File` hunk.",
+                &trace_target,
+            );
+        }
         match worklist_content_after_apply_patch(cwd, &patch_body) {
             Some(new_content) => {
                 if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
@@ -10711,6 +10732,34 @@ mod guard_gap_tests {
             let mut repaired = broken.clone();
             repaired["id"] = json!("i2");
             assert_eq!(write(json!([good, repaired])).reason, "worklist-author");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_patch_move_destination_needs_coverage() {
+        let root = project("move");
+        let mv = |provider: &str, from: &str, to: &str| {
+            let body = format!("*** Update File: {from}\n*** Move to: {to}\n@@\n-a\n+b");
+            patch(provider, &root, &body)
+        };
+        let abs = |rel: &str| root.join(rel).to_string_lossy().into_owned();
+        for provider in ["codex-rs", "opencode-rs"] {
+            let v = mv(provider, "app/a.txt", "app/new.txt");
+            assert_eq!(v.decision, "deny");
+            assert!(v.message.contains("app/new.txt is not covered"));
+            for board in [WORKLIST_REL.to_string(), abs(WORKLIST_REL)] {
+                assert_eq!(mv(provider, "app/a.txt", &board).decision, "deny");
+                assert_eq!(mv(provider, &board, "app/a.txt").decision, "deny");
+            }
+        }
+        // Both ends declared: the rename goes through.
+        board(
+            &root,
+            json!([{"id": "i1", "status": "proposed", "files": ["app/a.txt", "app/new.txt"]}]),
+        );
+        for provider in ["codex-rs", "opencode-rs"] {
+            assert_eq!(mv(provider, "app/a.txt", "app/new.txt").decision, "allow");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -332,6 +332,12 @@ coverage can satisfy the general write check. #387 added observation to
 previously unseen surfaces; logging did not turn the observation into a
 blocking rule. The policy to wait for approval still binds.
 
+**A patch is checked at every path it writes.** For Codex and OpenCode,
+`patch_targets` returns a move's destination as well as its source, so a
+rename needs both paths covered. Every patch or edit of `worklist.json` is
+checked on the file it would leave: a delete or a replacement counts as
+removing the items, and a move onto or away from that file is refused.
+
 **The subagent lifecycle check reads only inline command text.**
 `subagent_lifecycle_denied` (`guard_policy.rs`) denies a subagent's Bash
 call when the payload carries an `agent_id` and the command string contains

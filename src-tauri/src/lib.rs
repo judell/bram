@@ -24369,7 +24369,11 @@ fn drain_pty_intents<R: tauri::Runtime>(
                     }
                     continue;
                 }
-            } else if awaiting_boot {
+            }
+            // The two refusals below hold for a send that waited for the boot
+            // too: the hold also releases onto a sign-in, update or trust
+            // prompt, whose Enter answers it.
+            if intent_generation.is_none() && awaiting_boot {
                 held += 1;
                 remaining.push(line.to_string());
                 continue;
@@ -24418,7 +24422,7 @@ fn drain_pty_intents<R: tauri::Runtime>(
                 }
                 prompt_restores.push((id, data.to_string()));
                 continue;
-            } else if launch_pending {
+            } else if intent_generation.is_none() && launch_pending {
                 held += 1;
                 launch_held += 1;
                 remaining.push(line.to_string());

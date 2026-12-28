@@ -6068,11 +6068,10 @@ struct AppInfo {
 
 static APP_INFO_CACHE: OnceLock<Mutex<Option<AppInfo>>> = OnceLock::new();
 
-// Cache of the "currently live" Claude session JSONL path and its mtime.
+// Cache of the "currently live" Claude session JSONL path.
 // Updated by latest_claude_session_path with hysteresis so the choice
 // doesn't oscillate when claude touches an old session file.
-static LIVE_CLAUDE_SESSION: OnceLock<Mutex<Option<(PathBuf, std::time::SystemTime)>>> =
-    OnceLock::new();
+static LIVE_CLAUDE_SESSION: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
 
 #[derive(Clone)]
 struct CodexReloadTarget {
@@ -30221,7 +30220,7 @@ fn resync_transcript_to_session<R: tauri::Runtime>(
             Ok(guard) => guard,
             Err(error) => error.into_inner(),
         };
-        *cached = Some((path.clone(), touched_at));
+        *cached = Some(path.clone());
         drop(cached);
         remember_last_active_session(app, provider, id);
         if bram_trace_enabled() {
@@ -41787,10 +41786,10 @@ fn mark_reserved_claude_session_current<R: tauri::Runtime>(app: &AppHandle<R>) {
         Ok(guard) => guard,
         Err(error) => error.into_inner(),
     };
-    if cached.as_ref().is_some_and(|(p, _)| *p == path) {
+    if cached.as_ref() == Some(&path) {
         return;
     }
-    *cached = Some((path, std::time::SystemTime::now()));
+    *cached = Some(path);
     drop(cached);
     if bram_trace_enabled() {
         append_bram_trace_line(
@@ -49658,10 +49657,10 @@ fn latest_claude_session_path<R: tauri::Runtime>(
     let dir = claude_sessions_dir(app)?;
     if let Some(id) = named_session(SessionProvider::Claude) {
         let path = dir.join(format!("{}.jsonl", id));
-        if let Ok(mtime) = std::fs::metadata(&path).and_then(|m| m.modified()) {
+        if path.exists() {
             let cache_cell = LIVE_CLAUDE_SESSION.get_or_init(|| Mutex::new(None));
             if let Ok(mut cached) = cache_cell.lock() {
-                *cached = Some((path.clone(), mtime));
+                *cached = Some(path.clone());
             }
             return Ok(Some(path));
         }
@@ -49700,7 +49699,7 @@ fn latest_claude_session_path<R: tauri::Runtime>(
     let cache_cell = LIVE_CLAUDE_SESSION.get_or_init(|| Mutex::new(None));
     let mut cached = cache_cell.lock().map_err(|e| e.to_string())?;
     let chosen: PathBuf = match cached.as_ref() {
-        Some((cached_path, _)) => {
+        Some(cached_path) => {
             // Look up the cached path's current mtime in our scan.
             let cached_now = all.iter().find(|(_, p)| p == cached_path).map(|(t, _)| *t);
             match cached_now {
@@ -49731,13 +49730,7 @@ fn latest_claude_session_path<R: tauri::Runtime>(
         }
         None => raw_best_path.clone(),
     };
-    // Record current mtime for the chosen path (could be raw_best or cached).
-    let chosen_mtime = all
-        .iter()
-        .find(|(_, p)| p == &chosen)
-        .map(|(t, _)| *t)
-        .unwrap_or(raw_best_mtime);
-    *cached = Some((chosen.clone(), chosen_mtime));
+    *cached = Some(chosen.clone());
     Ok(Some(chosen))
 }
 
@@ -58840,13 +58833,7 @@ fn send_ledger_tail_fragment(preview: &str) -> String {
 // two callers on purpose — the strand branch's cause discrimination and the
 // abort branch's stale-input latch ask the identical question, and a
 // predicate answered two ways invites the two answers to disagree.
-// Test seam preserving 6ca303f's boolean contract; live callers go through
-// send_ledger_payload_in_tail_detail for the basis.
-#[cfg(test)]
-fn send_ledger_payload_in_tail_of(tail: &str, preview: &str) -> bool {
-    send_ledger_payload_in_composer_of(tail, preview, "").0
-}
-
+//
 // interrupted-banner-verifies-restore: tail-contains is NOT composer-holds.
 // The tail is the last 400 collapsed chars of ALL PTY output, and an Esc
 // interrupt leaves the message's transcript ECHO inside that window — so
@@ -58981,7 +58968,9 @@ fn send_ledger_entry_to_json(e: &SendLedgerEntry) -> serde_json::Value {
 
 #[cfg(test)]
 mod send_ledger_payload_in_tail_tests {
-    use super::send_ledger_payload_in_tail_of as p;
+    fn p(tail: &str, preview: &str) -> bool {
+        super::send_ledger_payload_in_composer_of(tail, preview, "").0
+    }
 
     #[test]
     fn payload_visible_in_the_composer_is_observed() {

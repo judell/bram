@@ -100,12 +100,12 @@ fn deny_coverage_parts(
     session_bypass_detail: Option<&str>,
 ) -> (String, String) {
     let mut msg = format!(
-        "Blocked: writing to {target} requires either a proposed/applied item in {sd}/worklist.json covering this path, or an explicit opt-out phrase in your last message.\n  - Propose the change in {sd}/worklist.json first (item with file=\"{target}\", non-empty before and after, status proposed). Wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.",
+        "Blocked: writing to {target} requires a proposed or applied item in {sd}/worklist.json that covers this path, or a direct edit the user has authorized.\n  - Propose the change: write {sd}/worklist-drafts/<id>.md (`# Before`, then `# After`), then add an item to {sd}/worklist.json with an `id`, status \"proposed\" and \"{target}\" in its `files`. Ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).",
         target = target_rel,
         sd = STATE_DIR_NEW
     );
     if opt_out_attempted {
-        msg.push_str("\n  - (Detected what looked like opt-out language, but it didn't match the expected phrasing. The verbal opt-out is exactly \"just do it\"; otherwise use the Skip worklist button.)");
+        msg.push_str("\n  - (Detected what looked like opt-out language, but it didn't match the expected phrasing. The opt-out is exactly \"just do it\".)");
     }
     let mut reason = "no-coverage-no-opt-out".to_string();
     let (_, worktree) = worktree_coverage_target(target_rel);
@@ -4473,7 +4473,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     if push_cmd(&command) && post_commit_push_grace(&project_root) {
         return allow("post-commit-push-grace", "-");
     }
-    let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.".to_string();
+    let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the Worklist first, ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).".to_string();
     body.push_str(&claude_coverage_root_line(&project_root));
     if push_cmd(&command) {
         body.push_str("\n  - This looks like a push. The user can click Push in the Commits tab; an agent push is allowed only in the 10-minute window after a gate commit (see judell/bram#283).");
@@ -8430,7 +8430,7 @@ mod guard_policy_tests {
         }));
         assert_eq!(v.decision, "deny");
         let expected = format!(
-            "Blocked: writing to app/x.txt requires either a proposed/applied item in .bram/worklist.json covering this path, or an explicit opt-out phrase in your last message.\n  - Propose the change in .bram/worklist.json first (item with file=\"app/x.txt\", non-empty before and after, status proposed). Wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.\nresolved_project_root={root} (marker: .bram/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that .bram/.worklist-authorization.json)",
+            "Blocked: writing to app/x.txt requires a proposed or applied item in .bram/worklist.json that covers this path, or a direct edit the user has authorized.\n  - Propose the change: write .bram/worklist-drafts/<id>.md (`# Before`, then `# After`), then add an item to .bram/worklist.json with an `id`, status \"proposed\" and \"app/x.txt\" in its `files`. Ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).\nresolved_project_root={root} (marker: .bram/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that .bram/.worklist-authorization.json)",
             root = root.display()
         );
         assert_eq!(body_of(&v), expected);
@@ -8606,7 +8606,7 @@ mod guard_policy_tests {
     fn message_parity_bash_write_no_coverage() {
         // The push bullet (judell/bram#283) rides on push_cmd only.
         let root = managed_claude("msg-bash-coverage");
-        let base = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.";
+        let base = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the Worklist first, ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).";
         let root_line = format!(
             "\nresolved_project_root={} (marker: .bram/.worklist-authorization.json; if this is not the repo root, a stray marker file captured this subtree — remove that .bram/.worklist-authorization.json)",
             root.display()

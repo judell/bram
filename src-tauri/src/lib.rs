@@ -38265,6 +38265,22 @@ mod opencode_child_roster_tests {
     }
 }
 
+// Every row, or the database's error. A row that doesn't fit the type is
+// skipped; a read that failed part way must not look like "no more rows".
+fn rows_or_db_error<T>(
+    rows: impl Iterator<Item = rusqlite::Result<T>>,
+) -> rusqlite::Result<Vec<T>> {
+    let mut out = Vec::new();
+    for row in rows {
+        match row {
+            Ok(row) => out.push(row),
+            Err(e) if e.sqlite_error().is_some() => return Err(e),
+            Err(_) => {}
+        }
+    }
+    Ok(out)
+}
+
 fn opencode_child_rows_in(
     conn: &rusqlite::Connection,
     parent_id: &str,
@@ -38288,10 +38304,9 @@ fn opencode_child_rows_in(
             idle_ms: r.get(7)?,
         })
     })?;
-    Ok(rows
-        .flatten()
-        .filter(|row| session_id_is_safe(&row.id))
-        .collect())
+    let mut rows = rows_or_db_error(rows)?;
+    rows.retain(|row| session_id_is_safe(&row.id));
+    Ok(rows)
 }
 
 // The model id inside the session row's JSON (`{"id": …, "providerID": …}`).
@@ -38723,45 +38738,51 @@ fn antigravity_numeric_flag(value: rusqlite::types::Value) -> bool {
     }
 }
 
-fn antigravity_child_rows_from_db(path: &Path, parent_id: &str) -> Vec<AntigravityChildRow> {
-    let Some(conn) = open_antigravity_summaries_db(path) else {
-        return Vec::new();
-    };
+// None when the database couldn't be read; a missing one has no children.
+fn antigravity_child_rows_from_db(
+    path: &Path,
+    parent_id: &str,
+) -> Option<Vec<AntigravityChildRow>> {
+    if !path.exists() {
+        return Some(Vec::new());
+    }
+    let conn = open_antigravity_summaries_db(path)?;
     if !antigravity_summaries_have_parent_column(&conn) {
-        return Vec::new();
+        // An older database, unless even the id column can't be read.
+        return antigravity_summaries_has_column(&conn, "conversation_id").then(Vec::new);
     }
     let killed_column = if antigravity_summaries_has_column(&conn, "killed") {
         "killed"
     } else {
         "0"
     };
-    let Ok(mut stmt) = conn.prepare(&format!(
-        "SELECT conversation_id, agent_name, status, not_fully_idle, last_modified_time, {killed_column}
+    let mut stmt = conn
+        .prepare(&format!(
+            "SELECT conversation_id, agent_name, status, not_fully_idle, last_modified_time, {killed_column}
          FROM conversation_summaries WHERE parent_conversation_id = ?1
          ORDER BY last_modified_time ASC",
-    )) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([parent_id], |row| {
-        Ok(AntigravityChildRow {
-            id: row.get(0)?,
-            agent_name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
-            status: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
-            not_fully_idle: antigravity_numeric_flag(row.get(3)?),
-            killed: antigravity_numeric_flag(row.get(5)?),
-            updated_ms: antigravity_timestamp_ms(&row.get::<_, String>(4)?),
+        ))
+        .ok()?;
+    let rows = stmt
+        .query_map([parent_id], |row| {
+            Ok(AntigravityChildRow {
+                id: row.get(0)?,
+                agent_name: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                status: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                not_fully_idle: antigravity_numeric_flag(row.get(3)?),
+                killed: antigravity_numeric_flag(row.get(5)?),
+                updated_ms: antigravity_timestamp_ms(&row.get::<_, String>(4)?),
+            })
         })
-    }) else {
-        return Vec::new();
-    };
-    rows.filter_map(Result::ok)
-        .filter(|row| session_id_is_safe(&row.id))
-        .collect()
+        .ok()?;
+    let mut rows = rows_or_db_error(rows).ok()?;
+    rows.retain(|row| session_id_is_safe(&row.id));
+    Some(rows)
 }
 
-fn antigravity_child_rows(parent_id: &str) -> Vec<AntigravityChildRow> {
+fn antigravity_child_rows(parent_id: &str) -> Option<Vec<AntigravityChildRow>> {
     let Some(path) = antigravity_data_dir().map(|p| p.join("conversation_summaries.db")) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     antigravity_child_rows_from_db(&path, parent_id)
 }
@@ -39481,7 +39502,7 @@ mod antigravity_transcript_tests {
     #[test]
     fn a_killed_row_is_read_and_an_older_database_defaults_it() {
         let db = summaries_db_with_a_child();
-        let children = super::antigravity_child_rows_from_db(&db, PARENT_ID);
+        let children = super::antigravity_child_rows_from_db(&db, PARENT_ID).unwrap();
         assert_eq!(children.len(), 2);
         assert!(!children[0].killed);
         assert_eq!(children[1].id, "killed-child");
@@ -39507,7 +39528,7 @@ mod antigravity_transcript_tests {
                     'CASCADE_RUN_STATUS_IDLE', 'self', '{PARENT_ID}', 0);"
             ))
             .unwrap();
-        let children = super::antigravity_child_rows_from_db(&old, PARENT_ID);
+        let children = super::antigravity_child_rows_from_db(&old, PARENT_ID).unwrap();
         assert_eq!(children.len(), 1);
         assert!(!children[0].killed);
         let _ = std::fs::remove_file(old);
@@ -39584,14 +39605,16 @@ mod antigravity_transcript_tests {
     #[test]
     fn a_parent_finds_its_children_by_the_summaries_row() {
         let db = summaries_db_with_a_child();
-        let children = super::antigravity_child_rows_from_db(&db, PARENT_ID);
+        let children = super::antigravity_child_rows_from_db(&db, PARENT_ID).unwrap();
         assert_eq!(children.len(), 2, "the reported child and the killed one");
         let child = &children[0];
         assert_eq!(child.id, CHILD_ID);
         assert_eq!(child.agent_name, "self");
         assert_eq!(child.status, "CASCADE_RUN_STATUS_IDLE");
         assert!(!child.not_fully_idle);
-        assert!(super::antigravity_child_rows_from_db(&db, CHILD_ID).is_empty());
+        assert!(super::antigravity_child_rows_from_db(&db, CHILD_ID)
+            .unwrap()
+            .is_empty());
         let _ = std::fs::remove_file(db);
     }
 
@@ -39614,7 +39637,18 @@ mod antigravity_transcript_tests {
             super::antigravity_summary_rows_from_db(&path, "/p").len(),
             1
         );
-        assert!(super::antigravity_child_rows_from_db(&path, "old-session").is_empty());
+        assert!(super::antigravity_child_rows_from_db(&path, "old-session")
+            .unwrap()
+            .is_empty());
+        // A database that can't be read is not a parent without children.
+        let damaged = path.with_extension("damaged");
+        std::fs::write(
+            &damaged,
+            "not a database, and longer than a header".repeat(40),
+        )
+        .unwrap();
+        assert!(super::antigravity_child_rows_from_db(&damaged, "old-session").is_none());
+        std::fs::remove_file(&damaged).ok();
         let _ = std::fs::remove_file(path);
     }
 
@@ -55127,6 +55161,7 @@ fn read_subagent_turns<R: tauri::Runtime>(
             .unwrap_or_default()
             .to_string();
         let Some(child) = antigravity_child_rows(&parent_id)
+            .unwrap_or_default()
             .into_iter()
             .find(|c| c.id == agent_id)
         else {
@@ -55738,14 +55773,14 @@ fn st_spine_apply(
 
 // The gather step: every row of the active session, from the same inputs
 // the old per-fetch roster read, through the same pure rules. Unstamped;
-// st_spine_apply stamps.
+// st_spine_apply stamps. None when the provider's database couldn't be read.
 fn st_gather_subagent_rows<R: tauri::Runtime>(
     app: &AppHandle<R>,
     session_path: &Path,
     scan: &mut ParentScan,
     now_ms: i64,
     evidence: &mut Vec<DeferralEvidence>,
-) -> Vec<SubagentState> {
+) -> Option<Vec<SubagentState>> {
     let to_ms = |t: std::time::SystemTime| -> i64 { system_time_ms(t).unwrap_or(0) };
     let mut agents: Vec<SubagentState> = Vec::new();
     if jsonl_completion_provider_for_path(session_path) == Some(JsonlCompletionProvider::Codex) {
@@ -55769,7 +55804,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             });
         }
         agents.sort_by_key(|a| a.started_at_ms);
-        return agents;
+        return Some(agents);
     }
     // antigravity-subagents-roster-and-footer-model: a child is a conversation
     // whose summaries row names this parent. Finished when the parent's
@@ -55783,7 +55818,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             .and_then(|path| std::fs::read_to_string(path).ok())
             .unwrap_or_default();
         let restart_stopped_ms = antigravity_parent_restart_stopped_ms(&parent_text);
-        for child in antigravity_child_rows(parent_id) {
+        for child in antigravity_child_rows(parent_id)? {
             let Some(path) = antigravity_conversation_transcript(&child.id) else {
                 continue;
             };
@@ -55835,7 +55870,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             });
         }
         agents.sort_by_key(|a| a.started_at_ms);
-        return agents;
+        return Some(agents);
     }
     // opencode-subagent-roster: a child is a `session_v2` row naming this
     // parent, already in creation order.
@@ -55844,11 +55879,9 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or_default();
-        let Some(conn) = opencode_open_db() else {
-            return agents;
-        };
+        let conn = opencode_open_db()?;
         let bindings = read_delegated_bindings(app);
-        for child in opencode_child_rows_in(&conn, parent_id).unwrap_or_default() {
+        for child in opencode_child_rows_in(&conn, parent_id).ok()? {
             let own_job = opencode_child_busy(&conn, &child.id);
             let bound = bindings.bindings.contains_key(&child.id);
             let (state, wait_reason) = opencode_child_state(&child, own_job, bound, now_ms);
@@ -55867,11 +55900,11 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
                 ..Default::default()
             });
         }
-        return agents;
+        return Some(agents);
     }
     let files = st_subagent_files(session_path);
     if files.is_empty() {
-        return agents;
+        return Some(agents);
     }
     scan.sync(session_path);
     let run_dirs: HashSet<&PathBuf> = files
@@ -55977,7 +56010,7 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         });
     }
     agents.sort_by_key(|a| a.started_at_ms);
-    agents
+    Some(agents)
 }
 
 // The arbitration point. Every caller names itself: "watcher" (a subagent
@@ -56004,13 +56037,19 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
                     &format!(
                         "op=slow-refresh ms={} agents={} source={}",
                         took_ms,
-                        rows.len(),
+                        rows.as_ref().map_or(0, Vec::len),
                         source
                     ),
                 );
             }
             spine.scan = scan;
-            rows
+            match rows {
+                Some(rows) => rows,
+                // A failed read is no evidence that a child is gone: keep the
+                // rows, and the next tick reads again.
+                None if !session_changed => return false,
+                None => Vec::new(),
+            }
         }
         None => Vec::new(),
     };

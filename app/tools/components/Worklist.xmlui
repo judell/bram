@@ -960,7 +960,7 @@
                 <Text
                   fontSize="$fontSize-xs"
                   color="$textColor-secondary"
-                  value="{'Feedback · ' + new Date($item.atMs).toLocaleTimeString()}" />
+                  value="{'Feedback · ' + new Date($item.atMs).toLocaleString()}" />
                 <Markdown content="{$item.text}" interpolateBindings="false" allowHtml="false" />
               </VStack>
             </Items>

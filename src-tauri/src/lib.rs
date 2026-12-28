@@ -127575,12 +127575,17 @@ fn task_bucket(step: &str) -> Option<usize> {
             }
         }
     }
-    // Not a plausible command word (leaked fragments like `i<rs.length`).
+    // Not a plausible command word (leaked fragments like `i<rs.length`). A
+    // Windows path is one: `scripts\build.ps1`, `C:/x/build.cmd`.
+    let undrived = match first.as_bytes() {
+        [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic() => &first[2..],
+        _ => first,
+    };
     if first.is_empty()
         || first.starts_with('-')
-        || !first
+        || !undrived
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '~' | '-'))
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | '~' | '-'))
     {
         return Some(3);
     }
@@ -129630,6 +129635,14 @@ build:
         }
         assert_eq!(task_bucket("C:\\Git\\cmd\\git.exe status"), Some(2));
         assert_eq!(task_bucket("cargo test"), None);
+        for c in [
+            ".\\scripts\\build.ps1",
+            "scripts\\build.ps1 -Fast",
+            "C:/x/build.cmd",
+        ] {
+            assert_eq!(task_bucket(c), None, "{c}");
+        }
+        assert_eq!(task_bucket("key: value"), Some(3));
     }
 
     #[test]

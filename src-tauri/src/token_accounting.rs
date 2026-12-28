@@ -5831,14 +5831,29 @@ fn finish_models(
 
 // --- instruction files ------------------------------------------------------
 
-/// The seeded instruction files a session loads: CLAUDE.md, AGENTS.md and the
-/// files they `@`-import (resolved from the project root), with byte sizes.
+/// Antigravity's rule files in `root` that every session loads.
+fn agy_rules(root: &Path) -> Vec<PathBuf> {
+    std::fs::read_dir(root.join(".agents").join("rules"))
+        .map(|d| d.flatten().map(|e| e.path()).collect::<Vec<_>>())
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("md"))
+        .filter(|p| std::fs::read_to_string(p).is_ok_and(|t| t.contains("trigger: always_on")))
+        .collect()
+}
+
+/// The instruction files a session of some agent loads: CLAUDE.md, AGENTS.md,
+/// Antigravity's GEMINI.md and rules, and the files they `@`-import (resolved
+/// from the project root), with byte sizes. What Setup adds to OpenCode's
+/// `instructions` is among CLAUDE.md's imports.
 pub fn instruction_files(root: &Path) -> Vec<InstructionFile> {
     let mut out: Vec<InstructionFile> = Vec::new();
     let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut queue: Vec<(PathBuf, u8)> = ["CLAUDE.md", "AGENTS.md"]
+    let mut queue: Vec<(PathBuf, u8)> = ["CLAUDE.md", "AGENTS.md", "GEMINI.md"]
         .iter()
-        .map(|n| (root.join(n), 0))
+        .map(|n| root.join(n))
+        .chain(agy_rules(root))
+        .map(|p| (p, 0))
         .collect();
     while let Some((path, depth)) = queue.pop() {
         if !path.is_file() || !seen.insert(path.clone()) {
@@ -5991,6 +6006,8 @@ pub fn bram_marker_block(text: &str) -> Option<&str> {
 /// - Codex: the Bram block in `AGENTS.md`. Codex is only pointed at the
 ///   conventions file, and the gate prose in its `developer_instructions`
 ///   is already in every Codex session here, so it sits in the agent's part.
+/// - OpenCode: Claude's file, which Setup adds to its `instructions`.
+/// - Antigravity: the slices of it Setup writes in `.agents/rules`.
 pub fn conventions_bytes(root: &Path) -> BTreeMap<String, u64> {
     let size = |rel: &str| {
         std::fs::metadata(root.join(rel))
@@ -6009,8 +6026,20 @@ pub fn conventions_bytes(root: &Path) -> BTreeMap<String, u64> {
         .ok()
         .and_then(|t| bram_marker_block(&t).map(|b| b.len() as u64));
     let mut out = BTreeMap::new();
+    let agy = agy_rules(root)
+        .iter()
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(crate::ANTIGRAVITY_RULE_STEM))
+        })
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
     out.insert("claude".to_string(), claude.unwrap_or(0));
+    out.insert("opencode".to_string(), claude.unwrap_or(0));
     out.insert("codex".to_string(), codex.unwrap_or(0));
+    out.insert("antigravity".to_string(), agy);
     out
 }
 

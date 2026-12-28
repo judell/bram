@@ -939,6 +939,50 @@ fn the_model_row_carries_floor_parts_and_the_report_serializes_them() {
 }
 
 #[test]
+fn every_agents_conventions_and_instruction_files_are_sized() {
+    let dir = ledger_dir("conventions");
+    let rules = dir.join(".agents").join("rules");
+    std::fs::create_dir_all(&rules).unwrap();
+    std::fs::create_dir_all(dir.join(".claude")).unwrap();
+    let write = |rel: &str, text: &str| std::fs::write(dir.join(rel), text).unwrap();
+    write("CLAUDE.md", "@.claude/bram-conventions.md");
+    write(".claude/bram-conventions.md", "123456");
+    write(
+        ".agents/rules/bram-conventions-1.md",
+        "trigger: always_on\n123",
+    );
+    write(
+        ".agents/rules/bram-conventions-2.md",
+        "trigger: always_on\n12",
+    );
+    write(".agents/rules/mine.md", "trigger: always_on\n1");
+    write(".agents/rules/on-request.md", "trigger: manual\n1");
+    write("GEMINI.md", "1234");
+    let sizes = conventions_bytes(&dir);
+    let of = |p: &str| sizes.get(p).copied();
+    assert_eq!(
+        (of("claude"), of("codex"), of("opencode"), of("antigravity")),
+        (Some(6), Some(0), Some(6), Some(43))
+    );
+    let files: Vec<String> = instruction_files(&dir)
+        .into_iter()
+        .map(|f| f.path)
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ".agents/rules/bram-conventions-1.md",
+            ".agents/rules/bram-conventions-2.md",
+            ".agents/rules/mine.md",
+            ".claude/bram-conventions.md",
+            "CLAUDE.md",
+            "GEMINI.md",
+        ]
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_bram_marker_block_is_the_text_between_the_markers() {
     let t = "intro\n<!-- bram:start -->\nabc\n<!-- bram:end -->\ntail";
     assert_eq!(

@@ -3492,7 +3492,6 @@ window.__bramComposerAddresseeTooltip = function (sel, chat) {
 // rule). Ports the inline gate row's handlers verbatim; the only substitutions
 // are where the state now lives: selection from the pane-wide store, message
 // text from the single Footer composer.
-window.__bramGateSent = [];
 window.__bramW2CloseMap = {};
 
 // issue-328: close consent at the gate. The row-expansion toggles were the
@@ -3858,8 +3857,6 @@ window.__bramGateCloseContradictionMessage = function (items, sel, claim, text) 
 //   start-commit   kind=approved + oneShot + closeMap
 //   commit         kind=approved + oneShot computed from the selection + closeMap
 //   drop           kind=drop
-//   iterate        a DIFFERENT call entirely (__bramWorklist2BatchIterate),
-//                  taking the raw feedback string rather than a fanned map
 // issue-413: the agent's recommended next steps, served on the board as
 // `plan` ({ summary, steps: [{ verb, ids }] }) by POST /__worklist/plan
 // while it still applies. The line names exactly what one click will do.
@@ -4399,29 +4396,8 @@ window.__bramGateAct = function (kind, items, sel, claim, opt) {
     }
   }
   var body = window.__bramWithStagedImageMarkers(text, "feedback");
-  if (kind === "commit" || kind === "start-commit") {
-  }
   var filter = (kind === "start" || kind === "start-commit") ? "proposed" : "";
   var ids = window.__bramSelectionIds(items, ids0, filter);
-  window.__bramGateSent = window.__bramWorklist2CaptureSent(
-    window.__bramGateSent, ids, text, Date.now());
-
-  if (kind === "iterate") {
-    window.__bramWorklist2BatchIterate(ids, body);
-    // feedback-send-keeps-selection: the items the feedback went to stay
-    // ticked, as after Start (16d5540f), so a run of feedback stays addressed
-    // to them. Clearing here sent every second follow-up out as chat
-    // (2026-11-05, three times running). Untick, or a clearing gate verb,
-    // ends the run.
-    window.__bramW2SetSelection(ids);
-    window.__bramIframeTrace("click", {
-      target: "gatebar-iterate", op: "selection-after", keptSelection: ids,
-    });
-    window.__bramClearComposer();
-    window.__bramGateGoTranscript();
-    return;
-  }
-
   // issue-340: a FEEDBACK-LESS drop goes host-direct — POST /__worklist/drop
   // does record-auth + resolve + prune in ~0.1s, instead of toTurn-ing a
   // `drop:` turn to the agent (a ~90s window an accidental Drop could not
@@ -4544,10 +4520,6 @@ window.__bramSubmitMessageAgentComposer = function (box, mode) {
 window.__bramOpenSkillsLauncher = function (skillsList, skillsDialog) {
   try { if (skillsList && typeof skillsList.refetch === "function") skillsList.refetch(); } catch (e) {}
   try { if (skillsDialog && typeof skillsDialog.open === "function") skillsDialog.open(); } catch (e) {}
-};
-
-window.__bramSetWorklistSubmittedKind = function (kind) {
-  return kind || null;
 };
 
 // issue-271-storage-classification-rule: DECISION, correctly in localStorage —
@@ -4847,7 +4819,7 @@ window.__bramSubmitWorklistMessageFast = function (text, voiceTarget) {
   if (typeof window.toTurn === "function") window.toTurn(toSend);
   window.__bramIframeTrace("message-agent-submit", { stage: "after-toTurn", chars: toSend.length, sentAt: sentAt });
   __bramWriteMessageDraft("", "submit");
-  return { message: userTyped, images: __bramExtractImagePaths(toSend), sentAtText: new Date().toLocaleTimeString() };
+  return { images: __bramExtractImagePaths(toSend) };
 };
 
 window.__bramWithStagedImageMarkers = function (text, target, voiceTarget) {
@@ -9364,14 +9336,6 @@ window.__bramMapSet = function (map, key, value) {
 // fans out to every selected item's payload entry; Iterate-N composes a
 // plural iterate: turn (no authorization payload — iterate claims no
 // slot; the host's toTurn path raises the sentinel from the prefix).
-window.__bramWorklist2CaptureSent = function (map, ids, text, atMs) {
-  if (!text || !String(text).trim()) return map || {};
-  var next = Object.assign({}, map || {});
-  (ids || []).forEach(function (id) {
-    next[id] = [{ text: text, atMs: atMs }].concat(next[id] || []);
-  });
-  return next;
-};
 window.__bramFanFeedback = function (ids, text) {
   var map = {};
   (ids || []).forEach(function (id) {
@@ -9414,7 +9378,7 @@ window.__bramWorklist2BatchIterate = function (ids, text) {
       authorizationPayload: null,
       submitting: true,
       submittedItemId: items.length ? items[0].id : null,
-      submittedKind: window.__bramSetWorklistSubmittedKind("action"),
+      submittedKind: "action",
       actionProgressScope: "batch",
       actionProgressKind: "iterate",
       actionProgressTick: 0,
@@ -9503,7 +9467,7 @@ window.__bramPrepareBatchWorklistActionSubmission = function (opts) {
   var targets = __bramBatchTargets(items, sel);
   window.__bramIframeTrace("click", { target: target, count: targets.length });
   var submittedItemId = targets.length > 0 ? targets[0].id : null;
-  var submittedKind = window.__bramSetWorklistSubmittedKind("action");
+  var submittedKind = "action";
   window.__bramIframeTrace("inflight-set", { item: submittedItemId, via: "click", target: target });
   var authItems = kind === "drop"
     ? window.__bramBuildBatchDropItems(items, feedback, sel)
@@ -9757,16 +9721,15 @@ window.__bramPrepareWorklistMessageSubmission = function (opts) {
       skipWorklist: skipWorklist,
     });
   } catch (e) {}
-  if (skipWorklist && !rawText.trim()) return { submitted: false, seq: seq };
+  if (skipWorklist && !rawText.trim()) return { submitted: false };
   var text = skipWorklist ? ("skip-worklist: " + rawText.trim()) : rawText;
   if (justDoIt) text += "\n\nJust do it and commit.";
-  if (!text.trim()) return { submitted: false, seq: seq };
+  if (!text.trim()) return { submitted: false };
 
   if (window.__bramFlushWorklistDraft) window.__bramFlushWorklistDraft();
   var sent = window.__bramSubmitWorklistMessageFast(text);
-  if (!sent) return { submitted: false, seq: seq };
+  if (!sent) return { submitted: false };
 
-  var pasteState = window.__bramPasteStateSnapshot(opts.voiceTarget || "message-agent");
   var submittedImages = sent.images || [];
   window.__bramIframeTrace("submitted-images", {
     kind: skipWorklist ? "message-skip-worklist" : "message",
@@ -9774,20 +9737,7 @@ window.__bramPrepareWorklistMessageSubmission = function (opts) {
     first: submittedImages[0] || "",
   });
 
-  return {
-    submitted: true,
-    seq: seq,
-    pendingPastedImageCount: pasteState.count,
-    pendingPastedImagePaths: pasteState.paths,
-    stagingPastedImageCount: pasteState.staging,
-    submittedWorklistImages: submittedImages,
-    submittedWorklistMessage: sent.message,
-    messageSentAtText: sent.sentAtText,
-    submittedKind: window.__bramSetWorklistSubmittedKind("message"),
-    // Optimistic close; the host-derived awaitingTurn on /__send-ledger
-    // takes over on the next refetch (issue-214-tranche-3b).
-    awaitingResponse: true,
-  };
+  return { submitted: true };
 };
 
 function __bramBuildCloseIssueLines(state) {
@@ -10248,9 +10198,6 @@ function bramComputePasteState(target) {
     staging: window.bramStagingPastedImageCount(),
   };
 }
-window.__bramPasteStateSnapshot = function (target) {
-  return bramComputePasteState(target);
-};
 function bramNotifyPasteState() {
   bramPasteStateSubscribers.forEach(function (cb) {
     try { cb(); } catch (e) { console.error("[bram-paste] subscriber threw:", e); }
@@ -21698,13 +21645,6 @@ window.__bramQueueReorder = function (entries, newOrder) {
   window.__bramIframeTrace("queue", { op: "reorder", count: next.length });
   __bramQueueScheduleSave(next);
   return next;
-};
-window.__bramQueueCanSendWhenReady = function (entry, ready, worklistItems) {
-  if (!ready) return false;
-  if (!entry || !String(entry.text || "").trim()) return false;
-  if (window.__bramQueueSendMode(entry) !== "iterate") return true;
-  var targetItemId = String(entry.targetItemId || "");
-  return (worklistItems || []).some(function (item) { return item.id === targetItemId; });
 };
 window.__bramQueueSend = function (entries, idx, worklistItems) {
   var entry = (entries || [])[idx];

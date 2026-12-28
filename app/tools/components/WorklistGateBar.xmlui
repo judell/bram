@@ -1,4 +1,4 @@
-<Component name="WorklistGateBar" var.gateSent="{[]}" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}" var.gateReshapeDismissed="{''}">
+<Component name="WorklistGateBar" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}" var.gateReshapeDismissed="{''}">
   <!-- issue-278: the Worklist gate, in the Footer.
        The gate row cannot be pinned where it lived - `position: sticky` cannot
        escape its containing block, and `dock` needs a bounded parent height

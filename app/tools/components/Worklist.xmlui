@@ -8,9 +8,6 @@
   var.worklist2Feedback="{{}}"
   var.worklist2NewItemOpen="{!!$queryParams.newIssue}"
   var.worklist2NewItemIssue="{$queryParams.newIssue ? Number($queryParams.newIssue) : null}"
-  var.worklist2VoiceRecording="{false}"
-  var.worklist2VoiceItemId="{''}"
-  var.worklist2Sent="{{}}"
   var.worklist2Selected="{(window.__bramW2Selection || []).slice()}"
   var.worklist2OverlapOpen="{false}"
   var.nowTick="{Date.now()}"
@@ -1036,7 +1033,7 @@
                Entries accumulate per verb-send for the item's life on
                the board. -->
           <HStack
-            when="{(((worklist2Sent || {})[$item.id] || []).concat($item.feedbackHistory || [])).length > 0}"
+            when="{($item.feedbackHistory || []).length > 0}"
             gap="$space-1"
             verticalAlignment="center"
             cursor="pointer"
@@ -1046,10 +1043,10 @@
               value="{((expandedKeys || []).includes($item.id + '::feedback') ? '▾ ' : '▸ ') + 'Feedback'}" />
           </HStack>
           <VStack
-            when="{(expandedKeys || []).includes($item.id + '::feedback') &amp;&amp; (((worklist2Sent || {})[$item.id] || []).concat($item.feedbackHistory || [])).length > 0}"
+            when="{(expandedKeys || []).includes($item.id + '::feedback') &amp;&amp; ($item.feedbackHistory || []).length > 0}"
             gap="$space-2"
             paddingLeft="$space-6">
-            <Items data="{(((worklist2Sent || {})[$item.id] || []).concat($item.feedbackHistory || []))}">
+            <Items data="{($item.feedbackHistory || [])}">
               <VStack gap="$space-1">
                 <Text
                   fontSize="$fontSize-xs"

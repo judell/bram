@@ -117,7 +117,6 @@ _POLLING_GET_ROUTES = {
     "__app-info",
     "__commits",
     "__sessions/latest-tail",
-    "__current-turn-edits",
     "__last-assistant-text",
     "__worklist",
 }

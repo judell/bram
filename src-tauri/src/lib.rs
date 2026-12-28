@@ -5761,11 +5761,6 @@ fn emit_talk_session_changed_for_provider<R: tauri::Runtime>(
         }
     }
     emit_replayable_payload(app, "talk-session-changed", payload);
-    // Push the conversation-state payload too, so the Worklist Chat pane can
-    // consume it via an <External> push source instead of refetching
-    // /__conversation-state on every signal. Deduped (below) so byte-identical
-    // content never re-renders the chat List.
-    emit_conversation_state_changed(app);
 }
 
 fn emit_talk_session_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
@@ -5808,60 +5803,6 @@ fn merge_json_object_fields(target: &mut serde_json::Value, source: &serde_json:
             }
         }
     }
-}
-
-// Last conversation-state bytes pushed via `conversation-state-changed`, used
-// to suppress emits when the payload is unchanged.
-fn last_emitted_conversation_state_cell() -> &'static Mutex<Option<Vec<u8>>> {
-    static CELL: OnceLock<Mutex<Option<Vec<u8>>>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(None))
-}
-
-// Builds the current /__conversation-state payload (reusing the cache when
-// fresh) and emits it as `conversation-state-changed` only when the bytes
-// differ from the last emit. The push counterpart of the conversationStateDS
-// DataSource: subscribers re-render only on a real content change, not on every
-// session signal.
-fn emit_conversation_state_changed<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let bytes = match resolve_conversation_path_meta(app, None) {
-        Ok(Some((path, mtime_ms, len))) => {
-            let cached = {
-                let cache = conversation_state_cache_cell().lock().unwrap();
-                cache.as_ref().and_then(|c| {
-                    if c.path == path && c.mtime_ms == mtime_ms && c.len == len {
-                        Some(c.conversation_state_bytes.clone())
-                    } else {
-                        None
-                    }
-                })
-            };
-            match cached {
-                Some(b) => Some(b),
-                None => match build_conversation_cache_entry(app, None, path, mtime_ms, len) {
-                    Ok(entry) => {
-                        let b = entry.conversation_state_bytes.clone();
-                        *conversation_state_cache_cell().lock().unwrap() = Some(entry);
-                        Some(b)
-                    }
-                    Err(_) => None,
-                },
-            }
-        }
-        _ => None,
-    };
-    let Some(bytes) = bytes else {
-        return;
-    };
-    {
-        let mut last = last_emitted_conversation_state_cell().lock().unwrap();
-        if last.as_deref() == Some(bytes.as_slice()) {
-            return;
-        }
-        *last = Some(bytes.clone());
-    }
-    let payload: serde_json::Value =
-        serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
-    emit_replayable_payload(app, "conversation-state-changed", payload);
 }
 
 fn emit_replayable_payload<R, P>(app: &AppHandle<R>, event_name: &str, payload: P)
@@ -6208,8 +6149,6 @@ static APP_INFO_CACHE: OnceLock<Mutex<Option<AppInfo>>> = OnceLock::new();
 // Updated by latest_claude_session_path with hysteresis so the choice
 // doesn't oscillate when claude touches an old session file.
 static LIVE_CLAUDE_SESSION: OnceLock<Mutex<Option<(PathBuf, std::time::SystemTime)>>> =
-    OnceLock::new();
-static LIVE_CODEX_SESSION: OnceLock<Mutex<Option<(PathBuf, std::time::SystemTime)>>> =
     OnceLock::new();
 
 #[derive(Clone)]
@@ -41902,8 +41841,7 @@ mod antigravity_transcript_tests {
     }
 
     #[test]
-    fn translated_tools_drive_transcript_summaries_diffs_and_current_turn_edits() {
-        use super::compute_current_turn_edits_from_text;
+    fn translated_tools_drive_transcript_summaries_and_diffs() {
         let specimen =
             include_str!("../../docs/agent-specimens/antigravity/transcript-record-tools.jsonl");
         let (specimen_jsonl, _) = antigravity_transcript_jsonl("spec", specimen).unwrap();
@@ -41936,15 +41874,6 @@ mod antigravity_transcript_tests {
         assert_eq!(spec_tools[3]["name"], "Bash");
         assert_eq!(spec_tools[3]["summary"], "echo RUN-COMMAND-7731");
         assert_eq!(spec_tools[3]["description"], "Echo test command");
-
-        let turn_edits = compute_current_turn_edits_from_text(&specimen_jsonl);
-        let edited_paths: Vec<String> = turn_edits
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|v| v["filePath"].as_str().map(String::from))
-            .collect();
-        assert_eq!(edited_paths, vec!["<workspace>/tool-probe.txt".to_string()]);
 
         // Read gets Claude's fields, and an untranslated tool keeps agy's.
         let others = [
@@ -50990,7 +50919,7 @@ fn latest_codex_session_path<R: tauri::Runtime>(
         )
         .max_by_key(|(mtime, _)| *mtime);
     let reload_target = codex_reload_target(app);
-    let (chosen_mtime, chosen) = if let Some(target) = reload_target {
+    let (_, chosen) = if let Some(target) = reload_target {
         let target_now = all
             .iter()
             .find(|(_, path)| path == &target.path)
@@ -51032,9 +50961,6 @@ fn latest_codex_session_path<R: tauri::Runtime>(
     } else {
         active_best.unwrap_or(raw_best)
     };
-    let cache_cell = LIVE_CODEX_SESSION.get_or_init(|| Mutex::new(None));
-    let mut cached = cache_cell.lock().map_err(|e| e.to_string())?;
-    *cached = Some((chosen.clone(), chosen_mtime));
     Ok(Some(chosen))
 }
 
@@ -52182,259 +52108,6 @@ fn active_session_path<R: tauri::Runtime>(
     freshest_session_path(app)
 }
 
-// Shared cache for the conversation-derived routes. Worklist still reads
-// /__conversation-state for currentTurnEdits while Transcript owns the chat
-// surface; legacy last-assistant / last-exchange routes remain available for
-// diagnostics and older traces. One parse per JSONL change powers the route
-// payloads; subsequent requests at the same `(path, mtime, len)` return cached
-// bytes directly.
-struct ConversationStateCache {
-    path: std::path::PathBuf,
-    mtime_ms: i64,
-    len: u64,
-    current_turn_edits_bytes: Vec<u8>,
-    conversation_state_bytes: Vec<u8>,
-}
-
-fn conversation_state_cache_cell() -> &'static Mutex<Option<ConversationStateCache>> {
-    static CELL: OnceLock<Mutex<Option<ConversationStateCache>>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(None))
-}
-
-// Build a fresh cache entry by reading + parsing the session JSONL
-// once and computing all four pre-serialized payloads. Called only on
-// cache miss; cache hits skip this entirely.
-fn build_conversation_cache_entry<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-    path: std::path::PathBuf,
-    mtime_ms: i64,
-    len: u64,
-) -> Result<ConversationStateCache, String> {
-    let provider = preferred.or_else(|| current_provider(app));
-    let provider_str = match provider {
-        Some(SessionProvider::Claude) => "claude",
-        Some(SessionProvider::Codex) => "codex",
-        Some(SessionProvider::Opencode) => "opencode",
-        Some(SessionProvider::Antigravity) => "antigravity",
-        None => "",
-    };
-    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let turns = st_parse_lines_to_turns_in(&text, project_root(Some(app)).as_deref());
-
-    // last_assistant_text sub-payload
-    let mut last_assistant = String::new();
-    for turn in turns.iter().rev() {
-        if turn.get("role").and_then(|v| v.as_str()) == Some("assistant") {
-            if let Some(t) = turn.get("text").and_then(|v| v.as_str()) {
-                if !t.trim().is_empty() {
-                    last_assistant = t.to_string();
-                    break;
-                }
-            }
-        }
-    }
-    let last_assistant_value = serde_json::json!({
-        "text": last_assistant,
-        "source": "session-turns",
-        "path": path.to_string_lossy().to_string(),
-        "mtime": mtime_ms,
-    });
-    // last_exchange sub-payload (port of the original read_last_exchange body)
-    let mut user_text = String::new();
-    let mut assistant_text = String::new();
-    let mut user_images: Vec<String> = Vec::new();
-    let mut assistant_images: Vec<String> = Vec::new();
-    let mut tool_entries: Vec<serde_json::Value> = Vec::new();
-    // Each assistant text block of the latest turn, in emission order. Kept in
-    // the legacy lastExchange payload for diagnostics and compatibility.
-    let mut assistant_texts: Vec<String> = Vec::new();
-    let mut user_idx: Option<usize> = None;
-    for (i, turn) in turns.iter().enumerate().rev() {
-        if turn.get("role").and_then(|v| v.as_str()) == Some("user") {
-            let t = turn.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let mut images = Vec::new();
-            if let Some(imgs) = turn.get("images").and_then(|v| v.as_array()) {
-                for img in imgs {
-                    if let Some(s) = img.as_str() {
-                        images.push(s.to_string());
-                    }
-                }
-            }
-            if !t.trim().is_empty() || !images.is_empty() {
-                user_text = t.to_string();
-                user_images = images;
-                user_idx = Some(i);
-                break;
-            }
-        }
-    }
-    if let Some(start_idx) = user_idx {
-        for turn in turns.iter().skip(start_idx + 1) {
-            if turn.get("role").and_then(|v| v.as_str()) != Some("assistant") {
-                continue;
-            }
-            let t = turn.get("text").and_then(|v| v.as_str()).unwrap_or("");
-            let mut images = Vec::new();
-            if let Some(imgs) = turn.get("images").and_then(|v| v.as_array()) {
-                for img in imgs {
-                    if let Some(s) = img.as_str() {
-                        images.push(s.to_string());
-                    }
-                }
-            }
-            if !t.trim().is_empty() || !images.is_empty() {
-                if !t.trim().is_empty() {
-                    // Accumulate every assistant text block of this turn, not
-                    // just the last one. A multi-step turn (text, tool, text,
-                    // tool, text) emits several assistant messages.
-                    if !assistant_text.is_empty() {
-                        assistant_text.push_str("\n\n");
-                    }
-                    assistant_text.push_str(t);
-                    assistant_texts.push(t.to_string());
-                }
-                assistant_images = images;
-            }
-            if let Some(entries) = turn.get("entries").and_then(|v| v.as_array()) {
-                for entry in entries {
-                    if entry.get("kind").and_then(|v| v.as_str()) == Some("tool") {
-                        tool_entries.push(entry.clone());
-                    }
-                }
-            }
-        }
-    }
-    if tool_entries.len() > 10 {
-        let keep_from = tool_entries.len() - 10;
-        tool_entries.drain(0..keep_from);
-    }
-    let mut iterate_feedback = String::new();
-    if user_text.trim_start().starts_with("iterate:") {
-        let rest = user_text
-            .trim_start()
-            .strip_prefix("iterate:")
-            .unwrap_or("")
-            .trim_start();
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(rest) {
-            if let Some(items) = parsed.get("items").and_then(|v| v.as_array()) {
-                if let Some(drafts_dir) = feedback_drafts_dir(app) {
-                    for item in items {
-                        let Some(fref) = item.get("feedbackRef").and_then(|v| v.as_str()) else {
-                            continue;
-                        };
-                        let draft_path = drafts_dir.join(format!("{}.md", fref));
-                        if let Ok(content) = std::fs::read_to_string(&draft_path) {
-                            if !iterate_feedback.is_empty() {
-                                iterate_feedback.push_str("\n\n");
-                            }
-                            iterate_feedback.push_str(&content);
-                        }
-                    }
-                }
-            }
-        }
-    }
-    // Resolve the dock's "You" turn through the same projection rules as
-    // /__turns (docs/turn-transport-redesign.md): outbound-turn frames,
-    // legacy message-draft frames, worklist payload feedback refs. Runs
-    // after the raw-text iterate_feedback derivation above, which needs
-    // the unresolved payload.
-    if let Some((display, images)) = project_user_text(app, &user_text) {
-        user_text = display;
-        if let Some(imgs) = images {
-            if !imgs.is_empty() {
-                user_images = imgs;
-            }
-        }
-    }
-    let last_exchange_value = serde_json::json!({
-        "userText": user_text,
-        "assistantText": assistant_text,
-        "assistantTexts": assistant_texts,
-        "userImages": user_images,
-        "assistantImages": assistant_images,
-        "tools": tool_entries,
-        "provider": provider_str,
-        "iterateFeedback": iterate_feedback,
-    });
-    // current_turn_edits sub-payload — reuse legacy 64KB-tail derivation
-    // for byte-for-byte parity with the existing route.
-    let current_turn_edits_value = compute_current_turn_edits_from_text(&text);
-    let current_turn_edits_bytes =
-        serde_json::to_vec(&current_turn_edits_value).map_err(|e| e.to_string())?;
-
-    // Combined /__conversation-state payload.
-    let combined = serde_json::json!({
-        "lastAssistantText": last_assistant_value,
-        "lastExchange": last_exchange_value,
-        "currentTurnEdits": current_turn_edits_value,
-    });
-    let conversation_state_bytes = serde_json::to_vec(&combined).map_err(|e| e.to_string())?;
-
-    Ok(ConversationStateCache {
-        path,
-        mtime_ms,
-        len,
-        current_turn_edits_bytes,
-        conversation_state_bytes,
-    })
-}
-
-// Resolve the active session path + its (mtime, len) used as the
-// cache key. Centralised so all four conversation routes agree on
-// what counts as "the same file in the same state".
-fn resolve_conversation_path_meta<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Result<Option<(std::path::PathBuf, i64, u64)>, String> {
-    let Some(path) = latest_session_path(app, preferred)? else {
-        return Ok(None);
-    };
-    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    let mtime_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    Ok(Some((path, mtime_ms, metadata.len())))
-}
-
-fn path_meta(path: std::path::PathBuf) -> Result<(std::path::PathBuf, i64, u64), String> {
-    let metadata = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    let mtime_ms = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
-    Ok((path, mtime_ms, metadata.len()))
-}
-
-fn resolve_current_turn_edits_path_meta<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Result<Option<(std::path::PathBuf, i64, u64)>, String> {
-    let provider = preferred.or_else(|| current_provider(app));
-    if matches!(provider, Some(SessionProvider::Codex)) {
-        if let Some((path, _)) = LIVE_CODEX_SESSION
-            .get_or_init(|| Mutex::new(None))
-            .lock()
-            .map_err(|e| e.to_string())?
-            .clone()
-        {
-            return path_meta(path).map(Some);
-        }
-    }
-    resolve_conversation_path_meta(app, preferred)
-}
-
-// (delete-phase tranche 1, #214: the standalone /__last-assistant-text
-// and /__last-exchange route wrappers were deleted — zero app/ callers;
-// Workspace consumes both payloads through /__conversation-state, which
-// shares the same cache entry.)
-
 // Host-side `is the agent waiting for the assistant to speak` derivation.
 // Mirrors the iframe helper isWaitingForAssistant(jsonlText) in Globals.xs:
 // returns true when the most recent meaningful record is a user message
@@ -52539,373 +52212,9 @@ fn read_waiting_for_assistant<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<V
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
 
-// Host-side current-turn edits extraction. Mirrors the iframe helper
-// `currentTurnEdits(jsonlText)` in Globals.xs: walks backward to find
-// the most recent user-message boundary, then collects per-file
-// aggregates (kind, added/removed line counts, lastToolId) from
-// Claude tool_use blocks and Codex apply_patch payloads after that
-// boundary.
-//
-// Returns a JSON array of {filePath, kind, added, removed, lastToolId}
-// in first-touch order. Empty array when there are no edits in the
-// current turn or no session.
-fn read_current_turn_edits<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Result<Vec<u8>, String> {
-    let Some((path, mtime_ms, len)) = resolve_current_turn_edits_path_meta(app, preferred)? else {
-        return Ok(b"[]".to_vec());
-    };
-    {
-        let cache = conversation_state_cache_cell().lock().unwrap();
-        if let Some(c) = cache.as_ref() {
-            if c.path == path && c.mtime_ms == mtime_ms && c.len == len {
-                return Ok(c.current_turn_edits_bytes.clone());
-            }
-        }
-    }
-    let tail = st_read_jsonl_suffix_from(&path, len.saturating_sub(64 * 1024))
-        .map(|(text, _)| text)
-        .unwrap_or_default();
-    let value = compute_current_turn_edits_from_text(&tail);
-    serde_json::to_vec(&value).map_err(|e| e.to_string())
-}
-
-// /__conversation-state — combined endpoint. Workspace.xmlui currently uses
-// currentTurnEdits for in-flight edit hints; lastAssistantText and
-// lastExchange remain in the payload for compatibility with older tools.
-fn read_conversation_state<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Result<Vec<u8>, String> {
-    let provider = preferred.or_else(|| current_provider(app));
-    let provider_str = match provider {
-        Some(SessionProvider::Claude) => "claude",
-        Some(SessionProvider::Codex) => "codex",
-        Some(SessionProvider::Opencode) => "opencode",
-        Some(SessionProvider::Antigravity) => "antigravity",
-        None => "",
-    };
-    let Some((path, mtime_ms, len)) = resolve_conversation_path_meta(app, preferred)? else {
-        let body = serde_json::json!({
-            "lastAssistantText": { "text": "", "source": "session-turns" },
-            "lastExchange": {
-                "userText": "",
-                "assistantText": "",
-                "userImages": [],
-                "assistantImages": [],
-                "tools": [],
-                "provider": provider_str,
-                "iterateFeedback": "",
-            },
-            "currentTurnEdits": [],
-        });
-        return serde_json::to_vec(&body).map_err(|e| e.to_string());
-    };
-    {
-        let cache = conversation_state_cache_cell().lock().unwrap();
-        if let Some(c) = cache.as_ref() {
-            if c.path == path && c.mtime_ms == mtime_ms && c.len == len {
-                return Ok(c.conversation_state_bytes.clone());
-            }
-        }
-    }
-    let entry = build_conversation_cache_entry(app, preferred, path, mtime_ms, len)?;
-    let bytes = entry.conversation_state_bytes.clone();
-    *conversation_state_cache_cell().lock().unwrap() = Some(entry);
-    Ok(bytes)
-}
-
-// Extract current-turn edit aggregates from an in-memory session JSONL
-// text. Uses the last 64 KB of the text for byte-for-byte parity with
-// the original file.seek + read_to_end(64 KB) implementation that
-// read_current_turn_edits used pre-cache.
-fn compute_current_turn_edits_from_text(text: &str) -> serde_json::Value {
-    let mut tail_start = text.len().saturating_sub(64 * 1024);
-    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
-        tail_start += 1;
-    }
-    // Walk forward from the byte boundary to the nearest \n so we don't
-    // start mid-record (which would always fail to parse and shift the
-    // anchor by up to 64 KB on busy turns).
-    let aligned_start = match text[tail_start..].find('\n') {
-        Some(nl) if tail_start > 0 => tail_start + nl + 1,
-        _ => tail_start,
-    };
-    let tail = &text[aligned_start..];
-    let lines: Vec<&str> = tail.lines().collect();
-
-    // Walk backward to the most recent user-message boundary.
-    // tool_result-only Claude user records don't count as the boundary
-    // (they're tool outputs, not actual user messages).
-    let mut last_user_idx: Option<usize> = None;
-    for i in (0..lines.len()).rev() {
-        let line = lines[i].trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let typ = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if typ == "user" {
-            if let Some(arr) = r
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
-                let all_tool_result = !arr.is_empty()
-                    && arr
-                        .iter()
-                        .all(|c| c.get("type").and_then(|t| t.as_str()) == Some("tool_result"));
-                if all_tool_result {
-                    continue;
-                }
-            }
-            last_user_idx = Some(i);
-            break;
-        }
-        if typ == "event_msg" {
-            if let Some(p) = r.get("payload") {
-                if p.get("type").and_then(|v| v.as_str()) == Some("user_message") {
-                    last_user_idx = Some(i);
-                    break;
-                }
-            }
-        }
-    }
-
-    struct Bucket {
-        kind: Option<&'static str>,
-        added: u64,
-        removed: u64,
-        last_tool_id: Option<String>,
-    }
-    let mut by_file: std::collections::HashMap<String, Bucket> = std::collections::HashMap::new();
-    let mut order: Vec<String> = Vec::new();
-
-    fn merge_kind(prev: Option<&'static str>, new_kind: &'static str) -> &'static str {
-        match prev {
-            None => new_kind,
-            Some(p) if p == new_kind => p,
-            _ => "mixed",
-        }
-    }
-
-    fn ensure<'a>(
-        by_file: &'a mut std::collections::HashMap<String, Bucket>,
-        order: &mut Vec<String>,
-        path: &str,
-    ) -> &'a mut Bucket {
-        if !by_file.contains_key(path) {
-            by_file.insert(
-                path.to_string(),
-                Bucket {
-                    kind: None,
-                    added: 0,
-                    removed: 0,
-                    last_tool_id: None,
-                },
-            );
-            order.push(path.to_string());
-        }
-        by_file.get_mut(path).unwrap()
-    }
-
-    let start = last_user_idx.map(|i| i + 1).unwrap_or(0);
-    for i in start..lines.len() {
-        let line = lines[i].trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let typ = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
-
-        // Codex: response_item with function_call/custom_tool_call,
-        // name == apply_patch, arguments carrying a patch text.
-        if typ == "response_item" {
-            let Some(p) = r.get("payload") else { continue };
-            let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or("");
-            if ptype != "function_call" && ptype != "custom_tool_call" {
-                continue;
-            }
-            if p.get("name").and_then(|v| v.as_str()) != Some("apply_patch") {
-                continue;
-            }
-            // arguments is typically a JSON string {"input": "<patch text>"}.
-            // Fall back to direct field access if the shape differs.
-            let patch_text: String = match p.get("arguments") {
-                Some(serde_json::Value::String(s)) => serde_json::from_str::<serde_json::Value>(s)
-                    .ok()
-                    .and_then(|v| v.get("input").and_then(|i| i.as_str()).map(String::from))
-                    .unwrap_or_default(),
-                Some(v) => v
-                    .get("input")
-                    .and_then(|i| i.as_str())
-                    .map(String::from)
-                    .unwrap_or_default(),
-                None => String::new(),
-            };
-            if patch_text.is_empty() {
-                continue;
-            }
-            let call_id = p.get("call_id").and_then(|v| v.as_str()).map(String::from);
-            let mut current_path: Option<String> = None;
-            for pl in patch_text.lines() {
-                if let Some(rest) = pl.strip_prefix("*** ") {
-                    let mut new_kind: Option<&'static str> = None;
-                    let mut new_path: Option<String> = None;
-                    if let Some(p) = rest.strip_prefix("Add File: ") {
-                        new_kind = Some("added");
-                        new_path = Some(p.trim().to_string());
-                    } else if let Some(p) = rest.strip_prefix("Update File: ") {
-                        new_kind = Some("updated");
-                        new_path = Some(p.trim().to_string());
-                    } else if let Some(p) = rest.strip_prefix("Delete File: ") {
-                        new_kind = Some("deleted");
-                        new_path = Some(p.trim().to_string());
-                    }
-                    if let (Some(kind), Some(path)) = (new_kind, new_path) {
-                        let bucket = ensure(&mut by_file, &mut order, &path);
-                        bucket.kind = Some(merge_kind(bucket.kind, kind));
-                        if let Some(id) = &call_id {
-                            bucket.last_tool_id = Some(id.clone());
-                        }
-                        current_path = Some(path);
-                    } else {
-                        current_path = None;
-                    }
-                    continue;
-                }
-                let Some(path) = current_path.as_ref() else {
-                    continue;
-                };
-                if pl.starts_with("+++") || pl.starts_with("---") {
-                    continue;
-                }
-                if let Some(bucket) = by_file.get_mut(path) {
-                    if pl.starts_with('+') {
-                        bucket.added += 1;
-                    } else if pl.starts_with('-') {
-                        bucket.removed += 1;
-                    }
-                }
-            }
-            continue;
-        }
-
-        // Claude: assistant.message.content[*] with type=tool_use,
-        // name in {Edit, MultiEdit, Write}.
-        if typ != "assistant" {
-            continue;
-        }
-        let Some(content_arr) = r
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_array())
-        else {
-            continue;
-        };
-        for c in content_arr {
-            if c.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
-                continue;
-            }
-            let name = c.get("name").and_then(|n| n.as_str()).unwrap_or("");
-            if name != "Edit" && name != "MultiEdit" && name != "Write" {
-                continue;
-            }
-            let Some(input) = c.get("input") else {
-                continue;
-            };
-            let file_path = match input.get("file_path").and_then(|p| p.as_str()) {
-                Some(p) if !p.is_empty() => p.to_string(),
-                _ => continue,
-            };
-            let call_id = c.get("id").and_then(|v| v.as_str()).map(String::from);
-            let bucket = ensure(&mut by_file, &mut order, &file_path);
-            if let Some(id) = &call_id {
-                bucket.last_tool_id = Some(id.clone());
-            }
-            match name {
-                "Edit" => {
-                    let before = input
-                        .get("old_string")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let after = input
-                        .get("new_string")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    if !before.is_empty() {
-                        bucket.removed += before.lines().count() as u64;
-                    }
-                    if !after.is_empty() {
-                        bucket.added += after.lines().count() as u64;
-                    }
-                    bucket.kind = Some(merge_kind(bucket.kind, "edited"));
-                }
-                "MultiEdit" => {
-                    if let Some(edits) = input.get("edits").and_then(|v| v.as_array()) {
-                        for e in edits {
-                            let before = e.get("old_string").and_then(|v| v.as_str()).unwrap_or("");
-                            let after = e.get("new_string").and_then(|v| v.as_str()).unwrap_or("");
-                            if !before.is_empty() {
-                                bucket.removed += before.lines().count() as u64;
-                            }
-                            if !after.is_empty() {
-                                bucket.added += after.lines().count() as u64;
-                            }
-                        }
-                    }
-                    bucket.kind = Some(merge_kind(bucket.kind, "multi-edited"));
-                }
-                "Write" => {
-                    let after = input.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                    if !after.is_empty() {
-                        bucket.added += after.lines().count() as u64;
-                    }
-                    bucket.kind = Some(merge_kind(bucket.kind, "written"));
-                }
-                _ => {}
-            }
-        }
-    }
-
-    let result: Vec<serde_json::Value> = order
-        .iter()
-        .filter_map(|fp| {
-            by_file.remove(fp).map(|b| {
-                serde_json::json!({
-                    "filePath": fp,
-                    "kind": b.kind,
-                    "added": b.added,
-                    "removed": b.removed,
-                    "lastToolId": b.last_tool_id,
-                })
-            })
-        })
-        .collect();
-    serde_json::Value::Array(result)
-}
-
 #[cfg(test)]
 mod conversation_state_tests {
-    use super::{compute_current_turn_edits_from_text, merge_projected_turn_tail};
-
-    #[test]
-    fn current_turn_edits_tail_start_handles_decomposed_unicode_boundary() {
-        let mut text = String::new();
-        text.push_str("prefix----");
-        text.push('O');
-        text.push('\u{308}');
-        text.push_str(&"a".repeat((64 * 1024) - 1));
-
-        let edits = compute_current_turn_edits_from_text(&text);
-
-        assert!(edits.as_array().is_some());
-    }
+    use super::merge_projected_turn_tail;
 
     #[test]
     fn projected_turn_tail_merge_replaces_overlapped_suffix() {
@@ -66347,8 +65656,7 @@ fn set_projected_turn_text(turn: &mut serde_json::Value, text: &str, images: Vec
 // envelope frame → legacy message-draft frame → inline worklist payload.
 // Returns (display text, Some(images)) when resolution supplied images,
 // (display text, None) when only text changed, or None when the text needs
-// no resolution. Shared by the /__turns projection and the
-// conversation-state dock payload so every surface shows the same turn.
+// no resolution.
 fn project_user_text<R: tauri::Runtime>(
     app: &AppHandle<R>,
     text: &str,
@@ -102715,47 +102023,6 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
-    // Combined conversation-derived state for Workspace.xmlui's single
-    // conversationStateDS binding. Returns nested
-    // { lastAssistantText, lastExchange, currentTurnEdits }. Backed by
-    // the shared (path, mtime, len) cache so repeat requests against an
-    // unchanged JSONL skip the parse entirely.
-    if path == "__conversation-state" {
-        return match read_conversation_state(app, None) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => {
-                eprintln!("[http /__conversation-state] {}", e);
-                (500, "text/plain; charset=utf-8", e.into_bytes())
-            }
-        };
-    }
-
-    // Per-file edit aggregates for
-    // the current turn. Same architecture (host parses 64 KB tail once
-    // per request, iframe binds via DataSource), replaces the iframe's
-    // currentTurnEdits(lastJsonl) helper which had started exceeding
-    // XMLUI's 1000 ms sync-evaluation limit on busy turns.
-    if path == "__current-turn-edits" {
-        // Fast path (bound-turns-projection-and-gate-edit-hints): edit
-        // hints only render during an active worklist action; with no
-        // inflight claim there is nothing to hint and no reason to walk
-        // the session (measured 2026-07-07: 48 idle calls at ~643 ms
-        // each for 2-byte responses).
-        let claim_active = inflight_claim_ids_and_claimed_at(app)
-            .map(|(ids, _)| !ids.is_empty())
-            .unwrap_or(false);
-        if !claim_active {
-            return (200, "application/json; charset=utf-8", b"[]".to_vec());
-        }
-        return match read_current_turn_edits(app, None) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => {
-                eprintln!("[http /__current-turn-edits] {}", e);
-                (500, "text/plain; charset=utf-8", e.into_bytes())
-            }
-        };
-    }
-
     // Mirror of isWaitingForAssistant(jsonlText) iframe helper. Returns
     // {waiting: bool} — true when the most recent meaningful record is
     // a user message (tool_result-only records skipped). Replaces the
@@ -122219,7 +121486,6 @@ fn emit_antigravity_live_transcript_tick<R: tauri::Runtime>(
         );
     }
     emit_replayable_payload(app, "talk-session-changed", payload);
-    emit_conversation_state_changed(app);
 }
 
 fn start_antigravity_turn_watch<R: tauri::Runtime>(app: &AppHandle<R>) {

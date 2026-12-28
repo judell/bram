@@ -38189,12 +38189,15 @@ fn discover_codex_sessions<R: tauri::Runtime>(
     let mut total = 0usize;
     let mut hidden_bootstrap = 0usize;
     for path in paths {
-        let Some(id) = codex_main_session_id(&path, &project_cwd).map_err(|e| e.to_string())?
-        else {
+        // A rollout that can't be read (deleted since the walk, say) is
+        // skipped: it may not even be this project's.
+        let Some(id) = codex_main_session_id(&path, &project_cwd).ok().flatten() else {
+            continue;
+        };
+        let Ok(metadata) = path.metadata() else {
             continue;
         };
         total += 1;
-        let metadata = path.metadata().map_err(|e| e.to_string())?;
         let mtime = metadata
             .modified()
             .ok()
@@ -49459,10 +49462,7 @@ fn latest_codex_session_path<R: tauri::Runtime>(
     collect_codex_session_paths(&sessions_root, &mut paths)?;
     let mut all: Vec<(std::time::SystemTime, PathBuf)> = Vec::new();
     for path in paths {
-        if codex_main_session_id(&path, &project_cwd)
-            .map_err(|e| e.to_string())?
-            .is_none()
-        {
+        if !matches!(codex_main_session_id(&path, &project_cwd), Ok(Some(_))) {
             continue;
         }
         let Ok(metadata) = path.metadata() else {

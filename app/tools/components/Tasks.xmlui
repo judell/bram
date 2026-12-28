@@ -235,7 +235,8 @@
             </HStack>
           </HStack>
           <VStack when="{expanded.includes($item.key)}" paddingLeft="$space-5" gap="$space-1">
-            <Text fontSize="$fontSize-sm" color="$textColor-secondary"
+            <!-- The unsaved note says to click Save as task, which is off here. -->
+            <Text when="{!!($item.savedAs &amp;&amp; $item.savedAs.length > 0)}" fontSize="$fontSize-sm" color="$textColor-secondary"
               value="{window.__bramTaskRowNote($item, cands.value)}" />
             <Table when="{window.__bramTaskByNameRows($item, cands.value).length > 0}"
               data="{window.__bramTaskByNameRows($item, cands.value)}" idKey="name">

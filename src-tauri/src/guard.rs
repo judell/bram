@@ -1140,8 +1140,28 @@ fn authority_fail_closed(
     answer_deny(provider, &message)
 }
 
-// Authority dispatch with both fault paths in front of the policy: stdin
-// that never parsed fails closed before the hook runs, and a panic inside
+// A file edit that names no file, or a shell call with no command: the CLI
+// renamed a field, and the policy would find nothing to refuse and allow a real
+// write. Run on the translated payload, so OpenCode's `path` counts. A patch
+// whose files can't be read is refused by its own branch; Codex's `Write` and
+// `Edit`, in its matcher, have no captured shape and no branch.
+fn payload_fault(provider: &str, payload: &serde_json::Value) -> Option<String> {
+    let input = &payload["tool_input"];
+    let has = |key: &str| input[key].as_str().is_some_and(|s| !s.trim().is_empty());
+    match payload["tool_name"].as_str()? {
+        tool @ ("Write" | "Edit" | "NotebookEdit")
+            if provider != "codex-rs" && !has("file_path") && !has("notebook_path") =>
+        {
+            Some(format!("{tool} names no file"))
+        }
+        "Bash" if !input["command"].is_string() => Some("Bash has no command".to_string()),
+        _ => None,
+    }
+}
+
+// Authority dispatch with its fault paths in front of the policy: stdin that
+// never parsed, or a call whose target field is missing (`payload_fault`),
+// fails closed before the hook runs, and a panic inside
 // the hook is contained to the same fail-closed exit instead of escaping as
 // exit 101. The hook is a parameter so a test can drive containment with a
 // deliberately panicking hook (tripwire provenance: deliberate fire, never
@@ -1163,6 +1183,10 @@ fn authority_guarded_dispatch(
             GuardFault::UnparseableStdin(detail),
             started,
         );
+    }
+    if let Some(detail) = payload_fault(provider, payload) {
+        let fault = GuardFault::UnrecognizedPayload(detail);
+        return authority_fail_closed(&root, provider, &tool, fault, started);
     }
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         hook(provider, payload, started)
@@ -2004,6 +2028,67 @@ mod guard_mode_tests {
         assert_eq!(unmarked["tool_name"], "opencode_worktree_create");
     }
 
+    // The captured calls pass; the same calls with their field renamed don't.
+    #[test]
+    fn a_call_whose_target_field_was_renamed_is_a_fault() {
+        let renamed = |raw: &str, field: &str| {
+            let call: serde_json::Value = serde_json::from_str(raw).unwrap();
+            let fault =
+                |c: &serde_json::Value| payload_fault("opencode-rs", &opencode_policy_payload(c));
+            assert_eq!(fault(&call), None);
+            let mut call = call.clone();
+            let input = call["input"].as_object_mut().unwrap();
+            let value = input.remove(field).unwrap();
+            input.insert(format!("{field}Name"), value);
+            fault(&call)
+        };
+        let write = include_str!(
+            "../../docs/agent-specimens/opencode/hooks/tool.execute.before.write.json"
+        );
+        let shell = include_str!(
+            "../../docs/agent-specimens/opencode/hooks/tool.execute.before.shell.json"
+        );
+        assert_eq!(
+            renamed(write, "path").as_deref(),
+            Some("Write names no file")
+        );
+        assert_eq!(
+            renamed(shell, "command").as_deref(),
+            Some("Bash has no command")
+        );
+        for (provider, raw) in [
+            (
+                "claude-rs",
+                include_str!("../../docs/agent-specimens/claude/hooks/PreToolUse-Write.json"),
+            ),
+            (
+                "claude-rs",
+                include_str!("../../docs/agent-specimens/claude/hooks/PreToolUse-Edit.json"),
+            ),
+            (
+                "claude-rs",
+                include_str!("../../docs/agent-specimens/claude/hooks/PreToolUse.json"),
+            ),
+            (
+                "codex-rs",
+                include_str!("../../docs/agent-specimens/codex/hooks/PreToolUse.json"),
+            ),
+            (
+                "codex-rs",
+                include_str!("../../docs/agent-specimens/codex/hooks/PreToolUse-apply_patch.json"),
+            ),
+        ] {
+            assert_eq!(
+                payload_fault(provider, &serde_json::from_str(raw).unwrap()),
+                None
+            );
+        }
+        let no_file = serde_json::json!({"tool_name": "Edit", "tool_input": {"path": "/p/a"}});
+        assert!(payload_fault("claude-rs", &no_file).is_some());
+        // Codex's hook matches Edit, whose shape nobody has captured.
+        assert_eq!(payload_fault("codex-rs", &no_file), None);
+    }
+
     // opencode-edit-advisory: what the plugin's execute.after gets back.
     #[test]
     fn opencode_edits_outside_the_addressed_items_get_the_advisory() {
@@ -2694,6 +2779,7 @@ mod guard_mode_tests {
         crate::guard_policy::test_make_state_dir(&root).unwrap();
         let payload = serde_json::json!({
             "tool_name": "Bash",
+            "tool_input": {"command": "ls"},
             "cwd": root.to_string_lossy(),
         });
         fn boom(_: &str, _: &serde_json::Value, _: std::time::Instant) -> i32 {

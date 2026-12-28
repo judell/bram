@@ -3881,39 +3881,10 @@ fn is_bram_trace_live_rel(root: &Path, rel: &str) -> bool {
     bram_state_rel_strip(root, rel) == Some("bram-traces/bram-trace.log")
 }
 
-fn bram_trace_date_stamp_local() -> String {
-    #[cfg(unix)]
-    {
-        if let Ok(out) = std::process::Command::new("date").arg("+%Y-%m-%d").output() {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return s;
-                }
-            }
-        }
-    }
-    #[cfg(windows)]
-    {
-        if let Ok(out) = hidden_command("powershell")
-            .args([
-                "-NoProfile",
-                "-Command",
-                "(Get-Date).ToString('yyyy-MM-dd')",
-            ])
-            .output()
-        {
-            if out.status.success() {
-                let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                if !s.is_empty() {
-                    return s;
-                }
-            }
-        }
-    }
-    let secs = unix_now_ms() / 1000;
-    let days = secs.div_euclid(86400);
-    let (y, mo, d) = civil_from_days(days);
+// The date in a rotated log's name: UTC, like the times inside it. Asked every
+// minute, so it starts no process.
+fn bram_trace_date_stamp() -> String {
+    let (y, mo, d) = civil_from_days((unix_now_ms() / 1000).div_euclid(86400));
     format!("{:04}-{:02}-{:02}", y, mo, d)
 }
 
@@ -4041,7 +4012,7 @@ mod hook_events_rotation_tests {
 }
 
 fn next_bram_trace_archive_path(active_path: &Path) -> Option<PathBuf> {
-    let stamp = bram_trace_date_stamp_local();
+    let stamp = bram_trace_date_stamp();
     free_dated_log_path(active_path.parent()?, "bram-trace", &stamp)
 }
 
@@ -22715,7 +22686,7 @@ fn pty_spawn(
                             let dir = resource_relative_path(&root, "bram-traces");
                             if let Some((bytes, to, removed)) = rotate_hook_events_log(
                                 &dir,
-                                &bram_trace_date_stamp_local(),
+                                &bram_trace_date_stamp(),
                                 HOOK_EVENTS_ARCHIVES_KEPT,
                             ) {
                                 append_bram_trace_line(

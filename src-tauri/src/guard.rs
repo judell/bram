@@ -1034,9 +1034,6 @@ fn answer_deny(provider: &str, message: &str) -> i32 {
 //   a panic exits 101, which Claude Code treats as a NON-blocking hook error:
 //   the tool call proceeds. So without containment every crash path in the
 //   authority decider failed open.
-//
-// Shadow mode is deliberately untouched: its inert exit-0 contract matches
-// the Python menu hooks' fail-open stance for observe-only surfaces.
 
 enum GuardFault {
     UnparseableStdin(String),

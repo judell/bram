@@ -1,38 +1,11 @@
-// The Claude worklist guard's policy (see guard.rs). It began as a shadow port
-// (bram-guard-worklist-policy-shadow) of a Python guard, since retired, with
-// `bram guard claude-worklist` writing one breadcrumb per invocation so the two
-// could be compared. The decision pipeline here is now the implementation. The
-// shadow path still runs (guard.rs), so the discipline below, written against
-// the Python guard, still describes it until that path is removed.
+// The worklist guard's policy: `guard.rs` hands it one hook payload and prints,
+// posts and exits on the verdict it returns.
 //
-// Shadow discipline, contractual:
-//
-// - No stdout. The Python guard signals `deny` by exit code 2 plus stderr, and
-//   `allow` for lifecycle paths by a JSON permissionDecision on stdout. The
-//   shadow prints neither; `run_guard_mode` exits 0 unconditionally.
-// - No network. The Python guard POSTs `/__hook-trace` and, on a prose opt-out,
-//   `/__audit/direct-edit`. The shadow makes no HTTP call at all.
-// - No writes except the breadcrumb line guard.rs appends.
-// - Filesystem reads and `git cat-file` are ported as-is: they are what the
-//   decisions are made of.
-//
-// Deliberate divergences from the Python guard are all judell/bram#299 and are
-// each marked `#299` at their site: pure forge reads, inline `python -c` whose
-// script does not write, and comparison operators inside shell quotes.
-//
-// Fidelity notes that are NOT divergences, recorded so the grep-join is
-// readable:
-//
-// - The Python guard emits several NON-TERMINAL trace lines per invocation
-//   (crossboundary-signed/unparsed, forge-sha-ok, subagent-gate-no-agent-id,
-//   the payload-keys observe line). The shadow records only the terminal
-//   decision, because the breadcrumb contract is one line per invocation.
-// - The breadcrumb's `target` field must not contain whitespace, so where the
-//   Python trace target is a 200-char command preview or a comma-joined path
-//   list the shadow writes `-`.
-// - Python exits 0 silently (no trace at all) on four Write/Edit paths. Those
-//   surface here as `no-trace:*` reasons; a `no-trace:` prefix means "the
-//   Python guard allows here and emits nothing", so the join expects no twin.
+// - `#299` at a site marks a judell/bram#299 rule: pure forge reads, inline
+//   `python -c` whose script does not write, and comparison operators inside
+//   shell quotes are not writes.
+// - A reason starting `no-trace:` is an allow for a call the policy has nothing
+//   to say about (not a write, or outside a managed project).
 
 use serde_json::Value;
 use std::collections::HashSet;
@@ -43,16 +16,13 @@ pub struct ShadowVerdict {
     pub decision: String,
     pub reason: String,
     pub target: String,
-    // Authority mode (bram-guard-authority-flip): the user-facing deny
-    // message the Python guard would print to stderr, verbatim. Empty for
-    // allows and for deny sites whose message transcription is pending —
-    // authority mode then falls back to the no-coverage template, the
-    // dominant deny class. Shadow mode ignores this field entirely.
+    // What the agent is told on a deny; every deny site sets it. Empty for
+    // allows.
     pub message: String,
     // Set only on a prose-opt-out allow: a stable hash of the matched last
-    // user message, for the /__audit/direct-edit breadcrumb authority mode
-    // POSTs (the shadow never POSTs). Host dedup keys on the value being
-    // stable per turn, not on its algorithm.
+    // user message, for the /__audit/direct-edit breadcrumb guard.rs POSTs.
+    // Host dedup keys on the value being stable per turn, not on its
+    // algorithm.
     pub audit_turn_key: Option<String>,
 }
 
@@ -76,25 +46,18 @@ fn deny(reason: impl Into<String>, target: impl Into<String>) -> ShadowVerdict {
     }
 }
 
-// --- authority-mode deny messages -------------------------------------------
+// --- deny messages ----------------------------------------------------------
 //
-// The Python guard's stderr on a deny is TWO parts: `_trace_hook` writes the
-// `[worklist-guard] …` diagnostic line first (always, tracing on or off), then
-// the site's own `print(msg, file=sys.stderr)`. `authority_worklist_hook`
-// eprintln!s `ShadowVerdict::message` and nothing else, so the transcribed
-// message carries both halves, joined by a newline.
-//
-// Three header fields vary per site and are NOT the verdict's own fields:
+// A Claude-policy deny message is a `[worklist-guard] …` diagnostic line, then
+// the site's own text. Three header fields vary per site and are NOT the
+// verdict's own fields:
 //
 // - `tool` — "Bash" on the Bash branch, the mcp__ tool name on the MCP branch,
-//   and the Write/Edit tool name elsewhere (Python stashes it in
-//   `__BRAM_TRACE_TOOL` for the deny_* helpers).
-// - `target` — the Python trace target, which on Bash is the 200-char command
-//   preview and on `mcp-unrecognized-input` is the empty string. The verdict's
-//   own `target` stays whitespace-free for the breadcrumb, so the two differ.
+//   and the Write/Edit tool name elsewhere.
+// - `target` — on Bash, the 200-char command preview. The verdict's own
+//   `target` stays whitespace-free for the breadcrumb, so the two differ.
 // - `cwd` — the payload cwd on the Bash and MCP branches (passed explicitly),
-//   and the process cwd everywhere else, where Python lets `_trace_hook`
-//   default to `os.getcwd()`.
+//   and the process cwd everywhere else.
 fn hook_stderr_header(tool: &str, target: &str, cwd: &str, decision: &str, reason: &str) -> String {
     format!(
         "[worklist-guard] tool={} target={} cwd={} decision={} reason={}",
@@ -102,16 +65,16 @@ fn hook_stderr_header(tool: &str, target: &str, cwd: &str, decision: &str, reaso
     )
 }
 
-/// Python `os.getcwd()`, with its `except` branch's empty string.
+/// The guard process's own cwd, empty when it can't be read.
 fn process_cwd() -> String {
     std::env::current_dir()
         .map(|p| p.display().to_string())
         .unwrap_or_default()
 }
 
-/// A deny carrying the Python guard's verbatim stderr text.
-/// `verdict_target` is the breadcrumb's target; `header_*` are the trace
-/// line's fields (see above); `body` is the site's `print(...)` text.
+/// A deny carrying its full message. `verdict_target` is the breadcrumb's
+/// target; `header_*` are the trace line's fields (see above); `body` is the
+/// site's text.
 fn deny_msg(
     reason: impl Into<String>,
     verdict_target: impl Into<String>,
@@ -127,8 +90,8 @@ fn deny_msg(
     v
 }
 
-/// `deny_coverage` (python claude-worklist-guard.py:1183-1245). Returns the
-/// (reason, message-body) pair; the caller owns the trace header fields.
+/// The no-coverage denial's (reason, message-body) pair; the caller owns the
+/// trace header fields.
 fn deny_coverage_parts(
     target_rel: &str,
     opt_out_attempted: bool,
@@ -179,14 +142,13 @@ fn claude_coverage_root_line(project_root: &Path) -> String {
     )
 }
 
-/// judell/bram#287's deny text as the Bash-redirect (python:2087-2096) and MCP
-/// (python:2179-2187) surfaces print it. The Write/Edit surface's copy carries
+/// judell/bram#287's deny text as the Bash-redirect and MCP
+/// surfaces print it. The Write/Edit surface's copy carries
 /// an extra clause and is spelled out at that site instead. A template: the
 /// call sites print it as is.
 const SUBAGENT_WORKLIST_WRITE_BODY: &str = "Worklist proposals and claim edits (.bram/worklist.json, .bram/worklist-drafts/*) stay in the orchestrator's own turn. A delegated subagent cannot write them directly. See 'Delegating worklist items to subagents' in conventions.md and judell/bram#287.";
 
-/// `_BYPASS_DETAIL_LABELS` (python:1175-1180), with its `.get(detail, detail)`
-/// fallback to the raw detail token.
+/// Plain words for a bypass detail token; an unknown one is shown as is.
 fn bypass_detail_label(root: &Path, detail: &str) -> String {
     match detail {
         "absent" => format!("no {} there", state_rel(root, DIRECT_EDIT_LEAF)),
@@ -199,7 +161,7 @@ fn bypass_detail_label(root: &Path, detail: &str) -> String {
     }
 }
 
-// --- constants (mirror of the Python module's) ------------------------------
+// --- constants ---------------------------------------------------------------
 
 // Every state path below is a LEAF inside the project's state folder, joined
 // onto the folder resolved for the root in question (`state_rel` /
@@ -511,14 +473,9 @@ const MCP_WRITE_TOKENS: &[&str] = &[
     "truncate", "mkdir", "rmdir", "modify", "replace", "save", "set_",
 ];
 
-// judell/bram#384 retired the sibling `MCP_PATH_KEYS` enumeration (thirteen
-// hardcoded key names, top-level only) that used to stand in for "does this
-// call name a repo path". See `mcp_candidate_paths` below for the structural
-// replacement -- it is a property test over every string in `tool_input`,
-// not a membership test against a list, so there is no key list to keep here
-// at all. `MCP_WRITE_TOKENS` above is untouched: it still separates reads
-// from writes, which the structural test is not trying to replace (see the
-// known-limit note at `mcp_candidate_paths`).
+// The tokens above only tell writes from reads. Whether a call names a repo path
+// is `mcp_candidate_paths`' question, asked of every string in the input rather
+// than of a list of key names (judell/bram#384).
 
 const WORKLIST_LIFECYCLE_ROUTES: &[&str] = &[
     "/__agent/dispatch",
@@ -533,10 +490,9 @@ const NONREPO_REDIRECT_PREFIXES: &[&str] = &["/tmp/", "/private/tmp/"];
 
 // --- character-scanning primitives ------------------------------------------
 //
-// The Python guard's classifiers are regexes; guard mode is stdlib-only, so
-// each one is hand-ported as a scanner over `Vec<char>`. Every helper below
-// encodes one regex construct, so a reader can check the port against the
-// pattern it replaces rather than against prose.
+// Guard mode is stdlib-only, so each classifier is a scanner over `Vec<char>`
+// in place of a regex. Every helper below encodes one regex construct, named in
+// its comment.
 
 fn chars(s: &str) -> Vec<char> {
     s.chars().collect()
@@ -553,7 +509,7 @@ fn at_boundary(c: &[char], i: usize) -> bool {
     )
 }
 
-/// Python `\w`: unicode alphanumerics plus underscore.
+/// `\w`: unicode alphanumerics plus underscore.
 fn is_word(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
@@ -723,7 +679,7 @@ fn python_dash_c_positions(c: &[char]) -> Vec<usize> {
 }
 
 /// `open\s*\(\s*['"][^'"]+['"]\s*,\s*['"][wax]` — an inline file open in write,
-/// append, or exclusive-create mode. No leading boundary in the Python pattern.
+/// append, or exclusive-create mode. Needs no leading boundary.
 fn open_write_mode(c: &[char]) -> bool {
     for i in 0..c.len() {
         let Some(j) = lit(c, i, "open") else { continue };
@@ -797,12 +753,11 @@ fn push_cmd(command: &str) -> bool {
 
 /// Every `> x` / `>> x` redirect target, quotes stripped.
 ///
-/// #299 (case 3): the Python guard's `_REDIRECT_TARGET_RX` is quote-blind, so
-/// `awk '$1 >= "2026-08-28"'` reads as a shell redirect and the command is
-/// denied `bash-write-no-coverage`. This scanner tracks single- and
-/// double-quote state (and backslash escapes) and only reports redirects that
-/// are actually unquoted. A `>` inside quotes is a comparison operator, JSON,
-/// or jq syntax — never a redirect.
+/// #299 (case 3): a quote-blind scan reads `awk '$1 >= "2026-08-28"'` as a
+/// shell redirect and denies it `bash-write-no-coverage`. This scanner tracks
+/// single- and double-quote state (and backslash escapes) and only reports
+/// redirects that are actually unquoted. A `>` inside quotes is a comparison
+/// operator, JSON, or jq syntax — never a redirect.
 fn redirect_targets(command: &str) -> Vec<String> {
     let c = chars(command);
     let n = c.len();
@@ -1132,11 +1087,10 @@ fn heredoc_interpreter(prefix: &str) -> Option<&'static str> {
     }
 }
 
-/// #299 (case 2): the Python guard treats the mere presence of `python -c` as
-/// a write. Here the inline script is read: if it can be extracted and carries
-/// no write indicator, the command is not a write via this pattern. When the
-/// script cannot be extracted (unquoted, unterminated, built by expansion) the
-/// port stays conservative and matches Python.
+/// #299 (case 2): `python -c` alone is not a write. The inline script is read:
+/// if it can be extracted and carries no write indicator, the command is not a
+/// write via this pattern. When the script cannot be extracted (unterminated,
+/// built by expansion) it counts as one.
 fn python_dash_c_writes(command: &str) -> bool {
     let c = chars(command);
     inline_script_writes(&c, python_dash_c_positions(&c), PY_WRITE_HINTS)
@@ -1146,13 +1100,13 @@ fn python_dash_c_writes(command: &str) -> bool {
 
 /// `(gh|glab) (issue|pr|mr) (list|view|status|diff|checks)` — pure forge reads.
 ///
-/// #299 (case 1): `gh issue list --state all --json …` was denied while
-/// `gh issue view N --json …` passed. Both are reads. In the current Python
-/// source neither verb is in `_GH_ISSUE_WRITE_RX` or `_FORGE_WRITE_RX`, so a
-/// bare `gh issue list` is already classified read; the observed denial came
-/// from the quote-blind redirect scan firing on a `--jq '… > …'` filter (case 3
-/// above). This predicate makes the read classification explicit and testable
-/// so a future widening of the forge verb lists cannot silently recapture it.
+/// #299 (case 1): `gh issue list --state all --json …` was denied while `gh
+/// issue view N --json …` passed. Both are reads. Neither verb is in a write
+/// pattern, so a bare `gh issue list` was already classified read; the denial
+/// came from the quote-blind redirect scan firing on a `--jq '… > …'` filter
+/// (case 3 above). This predicate makes the read classification explicit and
+/// testable so a future widening of the forge verb lists cannot silently
+/// recapture it.
 fn forge_read_command(command: &str) -> bool {
     let c = chars(command);
     cmd_verb(
@@ -1210,8 +1164,9 @@ fn gh_issue_write(c: &[char]) -> bool {
 //
 // The interpreter trap is handled structurally, not here: `bash -c` / `sh -c`
 // / `node -e` classify as writes by the FLAG, which sits outside the quotes,
-// and the python/open inspectors below deliberately receive the RAW command
-// because the quoted script body is exactly what they inspect.
+// and the python/node inspectors below deliberately receive the RAW command
+// because the quoted script body is exactly what they inspect. `open_write_mode`
+// gets the masked text.
 fn mask_quoted_spans(command: &str) -> Option<String> {
     let mut out = String::with_capacity(command.len());
     let mut quote: Option<char> = None;
@@ -1334,7 +1289,7 @@ fn git_invocation_is_readonly(verb: &str, args: &[String]) -> bool {
 /// so a misclassification is a one-line diagnosis instead of a guessing game.
 fn write_patterns_token(command: &str, skip: SkipPattern) -> Option<String> {
     // Quote-blind checks first, on the RAW command: redirects have their own
-    // quote-awareness (#299 case 3), and the python/open inspectors read
+    // quote-awareness (#299 case 3), and the python/node inspectors read
     // quoted script bodies on purpose.
     if redirect_is_write(command) {
         return Some("redirect".to_string());
@@ -1416,11 +1371,11 @@ fn is_gh_body_at_antipattern(command: &str) -> bool {
     gh_body_at_match(command).is_some()
 }
 
-/// The Python deny prints `Detected: {m.group(0).strip()}`, so authority mode
-/// needs the matched span, not just the boolean. `group(0)` opens at the
+/// The deny prints `Detected: <span>`, so it needs the matched span, not just
+/// the boolean. The span opens at the
 /// boundary token the alternation consumed — `^` (zero-width), one whitespace
 /// / `;` / `|` character, or the two-character `&&` / `||` — and closes one
-/// character past the `@`. `.strip()` then removes a whitespace opener but
+/// character past the `@`. Trimming then removes a whitespace opener but
 /// leaves `;` / `|` / `&&` in place.
 fn gh_body_at_match(command: &str) -> Option<String> {
     for line in command.split('\n') {
@@ -2187,10 +2142,8 @@ pub(crate) fn expected_repo_locator(cwd: &Path) -> Option<String> {
 pub(crate) struct AgentSignature<'a> {
     // The thread slot ("main thread" | "subagent") is validated by the parser
     // but not stored: no consumer reads it yet. Re-add the field when one does.
-    // The version slot ("Bram 0.6.5", added 2026-09-07) went unread for four
-    // days; `signature_version_verdict` now compares it against the guard's own
-    // compiled version, so a slot that is present and WRONG is denied rather
-    // than published. The Awaiting You display consumer is still a follow-up.
+    // The version slot ("Bram 0.6.5"); `signature_version_verdict` compares it
+    // against the running instance's version.
     pub(crate) version: Option<&'a str>,
     pub(crate) model: &'a str,
     pub(crate) os: Option<&'a str>,
@@ -2467,45 +2420,19 @@ fn crossboundary_signature_verdict(command: &str, cwd: &Path) -> (&'static str, 
     }
 }
 
-/// guard-checks-the-signature-version: compare the version slot the signature
-/// parser has been returning since 2026-09-07 against the build this guard was
-/// compiled into. Nothing read it until now, so a signature whose version is
-/// present and WRONG passed every existing check.
-///
-/// The value goes stale in exactly the sessions where it matters most.
-/// `.claude/bram-conventions.md` carries the `<!-- bram vX.Y.Z -->` marker and is
-/// `@`-imported at session start, so an agent signing from what it can already
-/// see quotes the version that was true when it booted. The longer a session has
-/// been working the likelier its slot is a lie, and long sessions are the ones
-/// filing substantive issues — the failure selects for the reports whose triage
-/// the slot exists to serve (#343, #362).
-///
-/// Measured, on the whole population of signed artifacts since the slot shipped
-/// (49 of them, 4 days): one wrong. tau#1, signed `Bram 0.6.7` and filed
-/// **10h26m after that project's own on-disk marker had been rewritten to
-/// 0.6.8**. Both live sources were correct; the stale value was in context. It
-/// was caught by a person reading the line, which is the only mechanism there
-/// was.
+/// guard-checks-the-signature-version: deny a signature whose version slot is
+/// present and WRONG. The slot goes stale in long sessions, which quote the
+/// version they read at session start.
 ///
 /// Compared against the version the RUNNING instance recorded in its
-/// `.bram-port.json` sidecar (a plain file read), falling back to
-/// `env!("CARGO_PKG_VERSION")`, this guard's own build, when no instance has
-/// recorded one. Not a loopback call to `/__app-info`: no port lookup, nothing
-/// to fail while the route is busy.
+/// `.bram-port.json` sidecar, not this guard's own build: the guard link can
+/// pick up a new build while the app keeps running the old one, and the
+/// signature describes the instance (2026-11-10). This build's version is the
+/// fallback when no instance has recorded one. A file read, not a loopback call
+/// to `/__app-info`: nothing to fail while the route is busy.
 ///
-/// The earlier premise was that `~/.bram/bram-guard` points at the binary built
-/// beside the app, so the guard's own compiled version IS the running build's.
-/// That breaks whenever the binary is rebuilt under a running instance: the
-/// guard link picks up the new build at once while the app, and its
-/// `/__app-info`, keeps the version it launched with. On 2026-11-10 the running
-/// instance reported 0.8.5, the guard was rebuilt to 0.8.6, and the deny for
-/// `Bram 0.8.5` told the agent to read `/__app-info`, which said 0.8.5. The
-/// signature describes the instance, so the instance's version is the one to
-/// compare against.
-///
-/// The slot stays OPTIONAL — `version: None` is allowed exactly as before. This
-/// catches present-and-wrong, which is strictly narrower than requiring one, and
-/// leaves the soft rollout and older threads alone.
+/// The slot stays OPTIONAL: `version: None` is allowed, so older threads and
+/// signatures without one still pass.
 fn signature_version_verdict(command: &str, cwd: &Path) -> (&'static str, String, ExpectedVersion) {
     // A skip never reaches a message, so it does no sidecar read: this runs on
     // every Bash call the guard sees.
@@ -3061,7 +2988,7 @@ fn normalize_components(p: &Path) -> PathBuf {
 }
 
 /// Lexical `os.path.abspath`: no filesystem access, relative paths resolved
-/// against the process cwd exactly as the Python guard's does.
+/// against the process cwd.
 fn abspath(p: &str) -> PathBuf {
     let pb = Path::new(p);
     let joined = if pb.is_absolute() {
@@ -3177,8 +3104,8 @@ fn is_worklist_draft(root: &Path, rel: &str) -> bool {
 
 // --- worklist.json readers ---------------------------------------------------
 
-/// Mirrors `items_by_id`: a single malformed item collapses the whole map to
-/// empty, because the Python comprehension raises and the except swallows it.
+/// A single malformed item collapses the whole map to empty (`items_map`),
+/// unlike `codex_items_by_id`, which skips it.
 fn items_by_id(text: &str) -> Option<Vec<(String, Value)>> {
     let doc: Value = serde_json::from_str(text).ok()?;
     let obj = doc.as_object()?;
@@ -3955,22 +3882,13 @@ fn last_user_text(transcript_path: &str) -> String {
     // invalid UTF-8, and this is untrusted input read only for opt-out phrase
     // matching — so one undecodable byte anywhere in a transcript used to
     // yield empty text, silently disabling "just do it" and denying the edit.
-    // The Python guard opened it with errors="replace" for exactly this, and
-    // its test_undecodable_transcript_bytes pinned it ("even a corrupt
-    // transcript must not take the guard down"). #249 in mirror image: Python
-    // crashed loudly, this failed quiet.
     let Ok(bytes) = std::fs::read(transcript_path) else {
         return String::new();
     };
     let text = String::from_utf8_lossy(&bytes);
-    // The Python guard scans forward, parsing EVERY line to keep only the
-    // last non-empty user text; on a 30 MB session that is ~10k JSON parses
-    // per guard invocation, and at debug opt-level (the shipping profile)
-    // the authority-mode deny measured ~3x slower than the Python guard on
-    // the identical payload (1.16 s vs 0.40 s, 2026-08-29). Scanning in
-    // REVERSE parses a handful of tail lines instead: the first qualifying
-    // record from the end is the forward scan's last, by construction —
-    // semantics unchanged, shape fixed.
+    // Scan in REVERSE for the last non-empty user text. A forward scan parses
+    // every line: on a 30 MB session ~10k JSON parses per guard invocation,
+    // 1.16 s at debug opt-level, the shipping profile (2026-08-29).
     for line in text.lines().rev() {
         let Ok(m) = serde_json::from_str::<Value>(line) else {
             continue;
@@ -4084,9 +4002,8 @@ fn outbound_turn_text(project_root: &Path, last_msg: &str) -> String {
 }
 
 /// Last-chance authorization shared by every write surface (judell/bram#263).
-/// Returns the last user message on a match so authority mode can compute
-/// the audit-breadcrumb turn key; the shadow makes no network call, so for
-/// it this remains read-only (Some = would-allow).
+/// Returns the last user message on a match, for the audit-breadcrumb turn
+/// key.
 fn opt_out_clears(project_root: &Path, payload: &Value) -> Option<String> {
     let transcript = str_field(payload, "transcript_path");
     let last_msg = last_user_text(&transcript);
@@ -4108,8 +4025,7 @@ fn opt_out_clears(project_root: &Path, payload: &Value) -> Option<String> {
 }
 
 // Stable per-turn key for the direct-edit audit breadcrumb (FNV-1a over the
-// matched message; see the ShadowVerdict field for why sha256 parity with
-// the Python guard is not required).
+// matched message).
 fn opt_out_turn_key(msg: &str) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
     for b in msg.as_bytes() {
@@ -4161,18 +4077,19 @@ fn resolve_session_root(payload: &Value) -> Option<PathBuf> {
 
 // --- the pipeline -------------------------------------------------------------
 
-/// Shadow verdict for one PreToolUse payload. `None` means this provider has no
-/// ported policy. The provider is also the caller named in any `would-deny`
-/// breadcrumb; when the two differ, use `shadow_worklist_decision_for`.
+/// The verdict for one PreToolUse payload. `None` means this provider has no
+/// policy. ("Shadow" in the names here is from when it only observed.) The
+/// provider is also the caller named in any `would-deny` breadcrumb; when the
+/// two differ, use `shadow_worklist_decision_for`.
 pub fn shadow_worklist_decision(provider: &str, payload: &Value) -> Option<ShadowVerdict> {
     shadow_worklist_decision_for(provider, provider, payload)
 }
 
 /// Same dispatch, with the policy and the caller named separately.
-/// `policy_provider` picks the ported policy (`guard.rs` folds `opencode-rs`
+/// `policy_provider` picks the policy (`guard.rs` folds `opencode-rs`
 /// and `antigravity-rs` into `claude-rs`); `caller` is the real provider,
 /// which the Claude policy's observe-only `would-deny` breadcrumbs name
-/// (judell/bram#512). `None` means `policy_provider` has no ported policy.
+/// (judell/bram#512). `None` means `policy_provider` has no policy.
 pub fn shadow_worklist_decision_for(
     policy_provider: &str,
     caller: &str,
@@ -4277,13 +4194,11 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         .unwrap_or("")
         .to_string();
     let cwd = payload_cwd(payload);
-    // Python's `preview = command[:200]` — the trace target on every Bash-branch
-    // decision, and so the `target=` field of the transcribed header.
+    // The `target=` field of every Bash-branch message header.
     let preview: String = command.chars().take(200).collect();
     let cwd_s = cwd.to_string_lossy().to_string();
 
     if let Some(matched) = gh_body_at_match(&command) {
-        // python:1892-1909
         return deny_msg(
             "gh-body-at-antipattern",
             "-",
@@ -4324,8 +4239,8 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         );
     }
     if cb_verdict == "unsigned" {
-        // python:1916-1934, message built by crossboundary_unsigned_message
-        // (issue-365) so it names this checkout's expected locator.
+        // Built by crossboundary_unsigned_message (issue-365) so it names this
+        // checkout's expected locator.
         return deny_msg(
             "crossboundary-unsigned",
             "-",
@@ -4363,7 +4278,6 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     }
     let (sha_verdict, sha_detail) = forge_sha_verdict(&command, &cwd);
     if sha_verdict == "bad" {
-        // python:1947-1965
         return deny_msg(
             format!("forge-sha-unresolved:{}", sha_detail),
             "-",
@@ -4405,7 +4319,6 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     }
     let agent_id = str_field(payload, "agent_id");
     if subagent_lifecycle_denied(&command, &agent_id) {
-        // python:2007-2025
         return deny_msg(
             "subagent-lifecycle-call",
             "-",
@@ -4451,8 +4364,8 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         for raw_target in redirect_targets(&command) {
             let rel = normalize_target(&project_root, &cwd.join(&raw_target).to_string_lossy());
             if subagent_worklist_write_denied(&project_root, rel.as_deref(), &agent_id) {
-                // python:2082-2097. Note the Bash-branch trace target is the
-                // command preview, not the redirect target.
+                // The header's target is the command preview, not the redirect
+                // target.
                 return deny_msg(
                     "subagent-worklist-write",
                     rel.unwrap_or_else(|| "-".into()),
@@ -4509,8 +4422,6 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     if push_cmd(&command) && post_commit_push_grace(&project_root) {
         return allow("post-commit-push-grace", "-");
     }
-    // `deny_bash_coverage` (python:1284-1323). The root line is unconditional
-    // here because this call site always passes a project_root.
     let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.".to_string();
     body.push_str(&claude_coverage_root_line(&project_root));
     if push_cmd(&command) {
@@ -4586,7 +4497,6 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
     let mut violations: Vec<String> = Vec::new();
     for rel in candidates.iter().cloned() {
         if is_worklist_rel(&project_root, &rel) {
-            // python:2151-2165
             let body = format!(
                 "{tool} blocked: edits to {worklist} must use Write/Edit (so the guard can validate prunes, the version bump, and inline prose) or /__worklist/mutate for mechanical transitions.",
                 tool = tool_name,
@@ -4602,7 +4512,6 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
             );
         }
         if subagent_worklist_write_denied(&project_root, Some(&rel), &agent_id) {
-            // python:2174-2188
             return deny_msg(
                 "subagent-worklist-write",
                 rel.clone(),
@@ -4637,10 +4546,8 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
         if let Some(msg) = opt_out_clears(&project_root, payload) {
             return opt_out_allow("opt-out-phrase", first.clone(), &msg);
         }
-        // `deny_coverage(violations[0], opt_out_attempted=False, project_root=…)`
-        // (python:2200). No session-root leg on this surface, and
-        // `deny_coverage`'s own `_trace_hook` passes no cwd, so the header
-        // carries the process cwd rather than the payload's.
+        // No session-root leg on this surface, and the header carries the
+        // process cwd rather than the payload's.
         let (reason, body) = deny_coverage_parts(first, false, Some(&project_root), None, None);
         return deny_msg(
             reason.clone(),
@@ -4651,8 +4558,6 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
             &body,
         );
     }
-    // Python traces the comma-joined candidate list here; the breadcrumb's
-    // target field must stay whitespace-free, so the shadow writes `-`.
     allow("covered-by-worklist-item", "-")
 }
 
@@ -4687,14 +4592,13 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
         return allow("no-trace:outside-project", "-");
     };
 
-    // Every deny below is reached through Python's `deny_*` helpers or an
-    // inline `print`, none of which pass a cwd to `_trace_hook` — so the
-    // header's `cwd=` is the guard process's own, not the payload's.
+    // On this branch the header's `cwd=` is the guard process's own, not the
+    // payload's.
     let hook_cwd = process_cwd();
 
     let agent_id = str_field(payload, "agent_id");
     if subagent_worklist_write_denied(&project_root, Some(&rel), &agent_id) {
-        // python:2239-2256. This surface's wording carries an extra clause the
+        // This surface's wording carries an extra clause the
         // Bash / MCP twins do not ("-- it can widen its own item's coverage…").
         return deny_msg(
             "subagent-worklist-write",
@@ -4747,11 +4651,7 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
         let old = match std::fs::read_to_string(fp) {
             Ok(old) => old,
             Err(err) => {
-                // Python raises here; the top-level `except BaseException`
-                // (python:2350-2382) traces `decision=error reason=<summary>`
-                // and prints the guard-bug text. The summary is a Python
-                // exception repr — its Rust twin below is the closest reading,
-                // never byte-identical.
+                // The header says decision=error, as for any guard fault.
                 let summary: String = format!("OSError: {}", err).chars().take(500).collect();
                 let header = hook_stderr_header(
                     tool_name,
@@ -4792,7 +4692,6 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
         if removed.is_empty() && status_changed.is_empty() {
             let inline_bad = worklist_items_with_inline_prose(&new);
             if !inline_bad.is_empty() {
-                // `deny_inline_prose` (python:1388-1409)
                 let mut lines = vec!["Blocked: inline `before` / `after` on proposed worklist item(s) — prose must live in .bram/worklist-drafts/<id>.md.".to_string()];
                 for label in &inline_bad {
                     lines.push(format!(
@@ -4814,7 +4713,6 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
             let (old_has, old_version) = worklist_version_from_text(&old);
             let (new_has, new_version) = worklist_version_from_text(&new);
             if old_has && (!new_has || new_version != old_version + 1) {
-                // `deny_stale_worklist_version` (python:1342-1371)
                 let detail = if new_has {
                     format!(
                         "You set version={}, but on-disk version is {}. Expected version={}.",
@@ -4845,7 +4743,6 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
             }
             return allow("worklist-author", rel);
         }
-        // `deny_mechanical_worklist_change` (python:1412-1444)
         let mut lines = vec![
             format!("Blocked: mechanical worklist state changes must go through `POST /__worklist/mutate`, not a direct edit to `{}`.", worklist_rel),
             "  - Direct worklist edits are for proposing items or refining their prose during iterate.".to_string(),
@@ -4885,8 +4782,7 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
     }
 
     let covered = worklist_covered_files(&project_root);
-    // Python's `deny_coverage` recomputes the worktree from the target, so the
-    // coverage verdict's own copy is only consulted for the allow leg.
+    // `deny_coverage_parts` works out the worktree from the target itself.
     let (is_covered, _worktree) = coverage_verdict(&covered, &rel);
     if is_covered {
         trace_would_deny_unaddressed(&project_root, caller, tool_name, &rel);
@@ -4912,8 +4808,7 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
     if let Some(msg) = opt_out_clears(&project_root, payload) {
         return opt_out_allow("opt-out-phrase", rel, &msg);
     }
-    // `deny_coverage` (python:2330-2337). `opt_out_attempted` is the near-miss
-    // heuristic computed at the call site from the last user message.
+    // `opt_out_attempted` is a near-miss heuristic on the last user message.
     let last_msg = last_user_text(&str_field(payload, "transcript_path")).to_lowercase();
     let opt_out_attempted = last_msg.contains("worklist") && last_msg.contains("no");
     let (reason, body) = deny_coverage_parts(
@@ -4930,16 +4825,14 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 // Codex adapter
 // =============================================================================
 //
-// Authoritative source: app/provider-hooks/codex-worklist-guard.py. The shared
-// core above is reused wherever the two Python guards are literally the same
-// code (the write-pattern scanners, the signature / SHA gates, the MCP surface,
-// push-grace, draft-path shapes); everything below is where Codex genuinely
-// differs. The differences, verified against the Python rather than assumed:
+// The shared core above does the write-pattern scanning, the signature and SHA
+// gates, the MCP surface, push-grace and draft-path shapes. Everything below is
+// where Codex differs (OpenCode's `patch` also takes the apply_patch branch):
 //
-// - **No project-root walk.** `cwd` IS the root (`claude_coverage_root_line`'s
-//   "anchored at cwd"), so there is no `find_project_root`, no `resolve_
-//   session_root`, and no issue-262 cross-root bypass. A cwd with no
-//   `.bram/.worklist-authorization.json` allows unconditionally.
+// - **No project-root walk.** `cwd` IS the root, so there is no
+//   `find_project_root`, no `resolve_session_root`, and no issue-262 cross-root
+//   bypass. A cwd with no `.bram/.worklist-authorization.json` allows
+//   unconditionally.
 // - **No transcript, no prose opt-out at PreToolUse.** The host writes a
 //   `direct-edit` record for the opt-out phrase, and PreToolUse reads that
 //   record through `fresh_bypass()`. Codex registers no prompt hook.
@@ -4947,43 +4840,33 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 //   (`*** Update File:` / `+++ b/`), and the worklist-json validators work on
 //   a reconstructed post-patch file.
 // - **The `.worklist-intent.json` coordination channel** (#130) plus its
-//   pending/stale gate, which has no Claude counterpart.
+//   pending/stale gate. (Antigravity uses the channel too, through the Claude
+//   policy, which has no such gate.)
 // - **`.bram/worklist-citations/` is an exemption of its own** here; the
-//   Claude guard folds it into `_LIFECYCLE_PATHS_PREFIXES`.
-// - **No `gh issue <verb>` entry in `_BASH_WRITE_PATTERNS`,** hence no
+//   Claude policy has it among its lifecycle prefixes.
+// - **No `gh issue <verb>` write pattern,** hence no
 //   `forge_issue_only_write` exemption — `gh issue close 5` is simply not a
 //   write on this side.
-// - **Subagent gates ahead of the branches** (codex-patch-subagent-rules). The
-//   Python guard saw no agent identity, but codex-cli 0.179.0 sends `agent_id`
-//   for a child's `apply_patch` (specimen PreToolUse.child-edit.json), and
-//   OpenCode's `patch` arrives here with the plugin's. `codex_subagent_verdict`
-//   applies #287 and the lifecycle rule to a child before any branch allows.
-// - **Reason strings are derived, not named.** Codex's `allow()` defaults to
-//   `passed-checks` and its `deny()` traces `message.splitlines()[0][:120]`.
-//   So the shadow builds the Python message verbatim and truncates it the same
-//   way, instead of carrying the Claude guard's short named reasons.
-//
-// judell/bram#299 inheritance: the Codex guard carries byte-identical copies of
-// `_REDIRECT_TARGET_RX` / `_REDIRECT_WRITE_RX` and of the
-// `python[0-9.]*\s+-c\b` pattern, so cases 2 and 3 misclassify here exactly as
-// they do on the Claude side and the shared core's fixes apply unchanged. Case 1
-// is inherited as an assertion only: with no `gh` entry in this guard's write
-// patterns, a pure forge read was never captured here, so `forge_read_command`
-// changes no verdict on this side — it is pinned by test so a future widening
-// cannot silently recapture it.
+// - **Subagent gates ahead of the branches** (codex-patch-subagent-rules).
+//   codex-cli 0.179.0 sends `agent_id` for a child's `apply_patch` (specimen
+//   PreToolUse.child-edit.json), and OpenCode's `patch` arrives here with the
+//   plugin's. `codex_subagent_verdict` applies #287 and the lifecycle rule to a
+//   child before any branch allows.
+// - **Most reasons are cut from the message:** its first line, 120 chars, where
+//   the Claude policy names short codes.
 
 const WORKLIST_CITATIONS_LEAF: &str = "worklist-citations/";
 const WORKLIST_INTENT_LEAF: &str = ".worklist-intent.json";
 const WORKLIST_RESULT_LEAF: &str = ".worklist-result.json";
 const INTENT_STALE_SECONDS: f64 = 120.0;
 
-/// Codex `deny()`: the traced reason is the message's first line, 120 chars.
+/// The traced reason: the message's first line, 120 chars.
 fn codex_deny_reason(message: &str) -> String {
     if message.is_empty() {
         return "blocked".to_string();
     }
-    // Python `.splitlines()[0]` — our messages only ever carry `\n`, but the
-    // other Python line terminators are cheap to honour.
+    // Our messages only ever carry `\n`; the other terminators are cheap to
+    // honour.
     let first = message
         .split(|c| {
             matches!(
@@ -4998,8 +4881,6 @@ fn codex_deny_reason(message: &str) -> String {
 
 fn codex_deny(message: &str, target: &str) -> ShadowVerdict {
     let mut v = deny(codex_deny_reason(message), target);
-    // The full Python-verbatim message was always constructed here and then
-    // truncated into the reason; authority mode prints it, so keep it.
     v.message = message.to_string();
     v
 }
@@ -5008,7 +4889,7 @@ fn codex_allow(reason: &str, target: &str) -> ShadowVerdict {
     allow(reason, target)
 }
 
-/// Python `str.splitlines()` for the terminators a patch body can carry.
+/// Lines without their terminators, for the ones a patch body can carry.
 fn py_splitlines(s: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
@@ -5122,7 +5003,7 @@ fn codex_items_by_id(content: &str) -> Vec<(String, Value)> {
         if id.trim().is_empty() {
             continue;
         }
-        // Python dict semantics: a repeated id keeps the last item.
+        // A repeated id keeps the last item.
         match out.iter_mut().find(|(k, _)| k == id) {
             Some(slot) => slot.1 = it.clone(),
             None => out.push((id.to_string(), it.clone())),
@@ -5182,7 +5063,6 @@ fn intent_write_verdict(cwd: &Path) -> (&'static str, IntentDetail) {
         IntentDetail::Pending {
             nonce: field("nonce"),
             route: field("route"),
-            // Python `int(age_seconds)` truncates toward zero.
             age_seconds: age_seconds as i64,
         },
     )
@@ -5234,15 +5114,14 @@ fn patch_text(tool_input: &Value) -> String {
     text
 }
 
-/// `^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$` plus the `^\+\+\+ b/(.+?)\s*$`
-/// unified-diff fallback. Python collects these into a SET; the shadow keeps
-/// first-seen order so the violation list (and therefore the deny message the
-/// reason is cut from) is deterministic.
+/// `^\*\*\* (?:Update|Add|Delete) File: (.+?)\s*$` plus the `^\+\+\+
+/// b/(.+?)\s*$` unified-diff fallback, in first-seen order so the violation
+/// list (and therefore the deny message the reason is cut from) is
+/// deterministic.
 fn patch_targets(tool_input: &Value) -> Vec<String> {
     fn push(out: &mut Vec<String>, v: &str) {
         // `(.+?)\s*$`: trailing whitespace is not part of the path. A
-        // whitespace-only remainder yields no target here where Python's lazy
-        // `.+?` would capture one space; no real patch produces that shape.
+        // whitespace-only remainder yields no target; no real patch has one.
         let trimmed = v.trim_end();
         if !trimmed.is_empty() && !out.iter().any(|e| e == trimmed) {
             out.push(trimmed.to_string());
@@ -5439,10 +5318,9 @@ fn item_has_file(o: &serde_json::Map<String, Value>) -> bool {
 
 type DraftViolations = Vec<(String, Vec<String>)>;
 
-/// Codex `_worklist_items_violating_draft_only`. Wider than the Claude guard's
-/// `worklist_items_with_inline_prose`: missing `id` and missing `file`/`files`
-/// are violations here too. None means the content did not parse as JSON, which
-/// the Python callers treat as falsy (no deny).
+/// Wider than the Claude policy's `worklist_items_with_inline_prose`: missing
+/// `id` and missing `file`/`files` are violations here too. None means the
+/// content did not parse as JSON, which the callers read as no violation.
 fn worklist_items_violating_draft_only(content: &str) -> Option<DraftViolations> {
     let doc: Value = serde_json::from_str(content).ok()?;
     let Some(items) = doc.get("items").and_then(|v| v.as_array()) else {
@@ -5934,8 +5812,6 @@ verify coverage."
                     &trace_target,
                 );
             }
-            // `intent-stale-overwrite` traces here in Python but is
-            // non-terminal, so it is not the breadcrumb's decision.
             continue;
         }
         if let Some(w) = active_withdrawn_approval(cwd) {
@@ -5988,8 +5864,7 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
     }
 
     if is_gh_body_at_antipattern(&command) {
-        // Python appends `Detected: <regex match>` as a third line. The traced
-        // reason is line 1 only, so the match text is not reconstructed here.
+        // The matched text is not filled in here, unlike at the Claude site.
         return codex_deny(
             "gh --body takes a literal string, not stdin or a file reference.\n\
 Use --body-file - (stdin) or --body-file <path> instead.\nDetected: <match>",
@@ -6243,19 +6118,11 @@ payload, then retry.{}",
     codex_allow("passed-checks", "-")
 }
 
-// --- parity suite -------------------------------------------------------------
-//
-// A port of `self_test()` in app/provider-hooks/claude-worklist-guard.py
-// (lines 1204-1574). Every Python assertion has a twin here, in source order.
-// The judell/bram#299 cases assert the NEW classification and are labelled.
+// --- Claude policy and shared core tests --------------------------------------
 
 #[cfg(test)]
 mod guard_policy_tests {
     use super::*;
-
-    // --- ported from the retired scripts/tests/test_provider_hook_encoding.py,
-    // whose subject (the Python guards) went away with them. The behaviours it
-    // pinned are still ours to keep. ---
 
     #[test]
     fn session_urls_deny_in_publishing_commands_only() {
@@ -6301,10 +6168,8 @@ mod guard_policy_tests {
 
     #[test]
     fn opt_out_survives_an_undecodable_transcript() {
-        // The Python guard read the transcript with errors="replace" because a
-        // corrupt byte must not take the guard down. Rust's read_to_string
-        // returns Err on invalid UTF-8, which silently yielded empty text and
-        // disabled opt-out matching entirely.
+        // read_to_string returns Err on invalid UTF-8, which silently yielded
+        // empty text and disabled opt-out matching entirely.
         let dir = std::env::temp_dir().join(format!("bram-enc-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let tp = dir.join("corrupt.jsonl");
@@ -6508,7 +6373,7 @@ mod guard_policy_tests {
         dir
     }
 
-    // --- bash write / read corpus (python lines 1205-1249) ------------------
+    // --- bash write / read corpus --------------------------------------------
 
     #[test]
     fn bash_write_commands_are_writes() {
@@ -6572,8 +6437,8 @@ mod guard_policy_tests {
 
     #[test]
     fn issue_299_pure_forge_reads_are_reads() {
-        // #299 case 1. Python's own classifier already lets the bare forms
-        // through; these pin it, and forge_read_command makes it explicit.
+        // #299 case 1. No write pattern matches the bare forms; these pin
+        // that, and forge_read_command makes it explicit.
         for c in [
             "gh issue list",
             "gh issue list --state all --json number,title,state,updatedAt --limit 200",
@@ -6714,7 +6579,7 @@ mod guard_policy_tests {
         );
     }
 
-    // --- forge_issue_only_write (python lines 1251-1272) --------------------
+    // --- forge_issue_only_write ----------------------------------------------
 
     #[test]
     fn forge_issue_only_exemption() {
@@ -6736,7 +6601,7 @@ mod guard_policy_tests {
         assert!(!forge_issue_only_write("git commit -m x"));
     }
 
-    // --- MCP surface (python lines 1274-1291) -------------------------------
+    // --- MCP surface ---------------------------------------------------------
 
     #[test]
     fn mcp_mutation_recognition() {
@@ -6758,7 +6623,7 @@ mod guard_policy_tests {
         }
     }
 
-    // --- opt-out reachability (python lines 1293-1328) ----------------------
+    // --- opt-out reachability ------------------------------------------------
 
     fn transcript(dir: &Path, tag: &str, text: &str) -> String {
         let p = dir.join(format!("t-{}.jsonl", tag));
@@ -6798,7 +6663,7 @@ mod guard_policy_tests {
         let _ = std::fs::remove_dir_all(&td);
     }
 
-    // --- signature gates (python lines 1330-1381) ---------------------------
+    // --- signature gates -----------------------------------------------------
 
     // #333: read-only listing forms of mutation-capable git verbs, and write
     // tokens inside quoted argument data. The adversarial half is the point:
@@ -7814,7 +7679,7 @@ mod guard_policy_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // --- subagent lifecycle gate (python lines 1389-1440) -------------------
+    // --- subagent lifecycle gate ---------------------------------------------
 
     #[test]
     fn subagent_lifecycle_gate_keys_on_agent_id() {
@@ -7831,7 +7696,7 @@ mod guard_policy_tests {
         ));
     }
 
-    // --- subagent worklist-write gate (python lines 1442-1464) --------------
+    // --- subagent worklist-write gate ----------------------------------------
 
     #[test]
     fn subagent_worklist_write_gate() {
@@ -7905,7 +7770,7 @@ mod guard_policy_tests {
         );
     }
 
-    // --- cross-root direct-edit bypass (python lines 1466-1574) -------------
+    // --- cross-root direct-edit bypass ---------------------------------------
 
     fn write_auth(root: &Path, kind: &str, paths: &[&str], age_ms: f64) {
         let rec = serde_json::json!({
@@ -8009,8 +7874,7 @@ mod guard_policy_tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
-    // --- pipeline-level checks (not in the Python self-test, which exercises
-    // main() only through the live hook) ------------------------------------
+    // --- pipeline-level checks -----------------------------------------------
 
     #[test]
     fn wrong_provider_returns_none() {
@@ -8381,14 +8245,10 @@ mod guard_policy_tests {
         assert!(full_shas("deadbeef").is_empty());
     }
 
-    // --- authority-mode deny-message parity (bram-guard-authority-flip) -----
+    // --- deny messages -------------------------------------------------------
     //
-    // Shadow mode ignores ShadowVerdict::message; authority mode prints it as
-    // the whole of stderr, so these assert the transcribed text against the
-    // Python guard's `print(msg, file=sys.stderr)` bodies, verbatim, with the
-    // authoritative line numbers cited beside each. The `[worklist-guard] …`
-    // header `_trace_hook` writes first is line 1 of every message; `body_of`
-    // strips it so each assertion reads as the Python source does.
+    // `body_of` strips the `[worklist-guard] …` header, line 1 of every
+    // message.
 
     fn claude_decide(payload: Value) -> ShadowVerdict {
         shadow_worklist_decision("claude-rs", &payload).unwrap()
@@ -8415,8 +8275,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_no_coverage_write() {
-        // python claude-worklist-guard.py:1183-1245 (deny_coverage), reached
-        // from :2330. opt_out_attempted is false (no transcript), and the
+        // opt_out_attempted is false (no transcript), and the
         // session-root leg is skipped because cwd resolves to the same root.
         let root = managed_claude("msg-no-coverage");
         std::fs::write(root.join("app/x.txt"), "hello").unwrap();
@@ -8449,7 +8308,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_no_coverage_worktree_line() {
-        // python:1211-1217 — the worktree marker paragraph, appended before
+        // The worktree marker paragraph, appended before
         // the resolved_project_root line (#309).
         let root = managed_claude("msg-worktree");
         let target = root.join(".claude/worktrees/agent-a/app/x.txt");
@@ -8604,8 +8463,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_bash_write_no_coverage() {
-        // python:1284-1323 (deny_bash_coverage), reached from :2117. The push
-        // bullet (judell/bram#283) rides on _PUSH_CMD_RX only.
+        // The push bullet (judell/bram#283) rides on push_cmd only.
         let root = managed_claude("msg-bash-coverage");
         let base = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the worklist first, wait for the user's approved: payload, then retry.\n  - The user can authorize a direct edit by ending their message with \"just do it\", or by clicking the Skip worklist button.";
         let root_line = format!(
@@ -8647,7 +8505,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_stale_worklist_version() {
-        // python:1342-1371 (deny_stale_worklist_version), both `detail` arms.
+        // Both `detail` arms.
         let root = managed_claude("msg-stale-version");
         let wl = root.join(WORKLIST_REL);
         std::fs::write(&wl, r#"{"version":1,"items":[]}"#).unwrap();
@@ -8680,8 +8538,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_inline_prose() {
-        // python:1388-1409 (deny_inline_prose), including the `<no-id>` label
-        // for an item with no usable id.
+        // Including the `<no-id>` label for an item with no usable id.
         let root = managed_claude("msg-inline-prose");
         let wl = root.join(WORKLIST_REL);
         std::fs::write(&wl, r#"{"version":1,"items":[]}"#).unwrap();
@@ -8703,8 +8560,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_mechanical_worklist_change() {
-        // python:1412-1444 (deny_mechanical_worklist_change), with both the
-        // Removed and Status-changes detail lines present.
+        // With both the Removed and Status-changes detail lines present.
         let root = managed_claude("msg-mechanical");
         let wl = root.join(WORKLIST_REL);
         std::fs::write(
@@ -8797,9 +8653,9 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_crossboundary_unsigned() {
-        // python:1916-1934 — the signature deny, and python:1892-1909 for the
-        // #176 antipattern, whose `Detected:` tail is `m.group(0).strip()`:
-        // a whitespace opener is stripped, a `;` / `&&` / `||` opener is not.
+        // The signature deny, and the #176 antipattern, whose `Detected:` tail
+        // is trimmed: a whitespace opener is stripped, a `;` / `&&` / `||`
+        // opener is not.
         let v = claude_decide(serde_json::json!({
             "tool_name": "Bash",
             "tool_input": {"command": "gh issue comment 5 --body 'plain unsigned text'"},
@@ -8887,9 +8743,8 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_subagent_and_mcp_denials() {
-        // python:2247-2255 (Write/Edit wording, with the extra clause),
-        // python:2087-2096 + 2179-2187 (the shorter Bash / MCP wording),
-        // python:2137-2143 and python:2158-2164 (the two MCP-only denials).
+        // The Write/Edit wording, with the extra clause; the shorter Bash / MCP
+        // wording; and the MCP-only denial.
         let root = managed_claude("msg-subagent");
         let wl = root.join(WORKLIST_REL);
         std::fs::write(&wl, r#"{"version":1,"items":[]}"#).unwrap();
@@ -9156,7 +9011,6 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_subagent_lifecycle_call() {
-        // python:2016-2024
         let root = managed_claude("msg-lifecycle");
         let v = claude_decide(serde_json::json!({
             "tool_name": "Bash",
@@ -9174,7 +9028,7 @@ mod guard_policy_tests {
 
     #[test]
     fn message_parity_forge_sha_unresolved() {
-        // python:1956-1964. cwd is a non-repo scratch dir, so `git cat-file`
+        // cwd is a non-repo scratch dir, so `git cat-file`
         // exits nonzero and the verdict is `bad` with the SHA as its detail.
         let root = managed_claude("msg-forge-sha");
         let sha = "0123456789abcdef0123456789abcdef01234567";
@@ -9371,13 +9225,7 @@ mod guard_policy_tests {
     }
 }
 
-// --- codex parity suite -------------------------------------------------------
-//
-// A port of `self_test()` in app/provider-hooks/codex-worklist-guard.py
-// (lines 973-1198). Every Python assertion has a twin here, in source order,
-// except the four covering `write_direct_edit_record` (lines 1098-1103): this
-// policy never writes. The judell/bram#299 cases assert the NEW classification
-// and are labelled.
+// --- Codex policy tests -------------------------------------------------------
 
 #[cfg(test)]
 mod codex_guard_policy_tests {
@@ -9391,7 +9239,7 @@ mod codex_guard_policy_tests {
         dir
     }
 
-    /// Python `_self_test_replacement_patch` (lines 962-970).
+    /// A patch replacing the whole worklist file.
     fn replacement_patch(old_content: &str, new_content: &str) -> String {
         let mut out = format!("*** Begin Patch\n*** Update File: {}\n@@\n", WORKLIST_REL);
         for line in old_content.split_inclusive('\n') {
@@ -9410,11 +9258,7 @@ mod codex_guard_policy_tests {
         serde_json::to_string_pretty(v).unwrap() + "\n"
     }
 
-    // --- deny-reason derivation (python lines 974-981 + deny(), lines 172-190) --
-    //
-    // The Python `pre_tool_use_deny_response` shape is a stdout contract the
-    // shadow deliberately does not emit; what carries over is `deny()`'s traced
-    // reason, which is `message.splitlines()[0][:120]`.
+    // --- deny-reason derivation ----------------------------------------------
 
     #[test]
     fn deny_reason_is_first_line_truncated_to_120() {
@@ -9423,7 +9267,7 @@ mod codex_guard_policy_tests {
         let long = "x".repeat(200);
         assert_eq!(codex_deny_reason(&long).chars().count(), 120);
         assert_eq!(codex_deny_reason(""), "blocked");
-        // The four canonical first lines, pinned against the Python messages.
+        // The four canonical first lines, pinned.
         assert_eq!(
             codex_deny_reason(&worklist_validation_error(
                 &vec![("i1".to_string(), vec!["id".to_string()])],
@@ -9447,7 +9291,7 @@ mod codex_guard_policy_tests {
         assert!(coverage_root_line(Path::new("/tmp")).starts_with('\n'));
     }
 
-    // --- bash write / read corpus (python lines 983-1013) ----------------------
+    // --- bash write / read corpus --------------------------------------------
 
     #[test]
     fn codex_bash_write_commands_are_writes() {
@@ -9480,10 +9324,10 @@ mod codex_guard_policy_tests {
         }
     }
 
-    /// Not in the Python self-test, but the load-bearing difference between the
-    /// two guards' `_BASH_WRITE_PATTERNS`: Codex carries no `gh issue <verb>`
-    /// entry, so forge issue writes are simply not writes on this side (and
-    /// there is no `forge_issue_only_write` exemption to compensate).
+    /// The load-bearing difference between the two policies' write patterns:
+    /// Codex carries no `gh issue <verb>` entry, so forge issue writes are
+    /// simply not writes on this side (and there is no `forge_issue_only_write`
+    /// exemption to compensate).
     #[test]
     fn codex_has_no_gh_issue_write_pattern() {
         for c in [
@@ -9497,7 +9341,7 @@ mod codex_guard_policy_tests {
         }
     }
 
-    // --- apply_patch reconstruction + validators (python lines 1015-1085) ------
+    // --- apply_patch reconstruction + validators -----------------------------
 
     #[test]
     fn apply_patch_worklist_reconstruction_and_validators() {
@@ -9587,8 +9431,7 @@ mod codex_guard_policy_tests {
         );
 
         // `_patch_removes_worklist_items` is the fallback when the post-patch
-        // file cannot be rebuilt (not asserted in the Python self-test, but it
-        // is the other half of the touches-worklist branch).
+        // file cannot be rebuilt.
         let prune_patch = format!(
             "*** Begin Patch\n*** Update File: {}\n@@\n-    \"id\": \"existing\",\n*** End Patch\n",
             WORKLIST_REL
@@ -9619,7 +9462,7 @@ mod codex_guard_policy_tests {
         assert!(patch_targets(&serde_json::json!({})).is_empty());
     }
 
-    // --- opt-out parity (python lines 1087-1097) -------------------------------
+    // --- opt-out parity ------------------------------------------------------
 
     #[test]
     fn codex_opt_out_phrase_parity() {
@@ -9650,7 +9493,7 @@ mod codex_guard_policy_tests {
         let _ = std::fs::remove_dir_all(&td);
     }
 
-    // --- pending-intent gate (python lines 1160-1198) --------------------------
+    // --- pending-intent gate -------------------------------------------------
 
     #[test]
     fn intent_write_verdict_gate() {
@@ -9780,7 +9623,6 @@ request (route=None, nonce=None, age=0s)"
             Some("")
         );
         assert_eq!(codex_normalize_target(root, ""), None);
-        // Python `.splitlines()` parity for the patch reader.
         assert_eq!(py_splitlines("a\nb\r\nc\rd"), vec!["a", "b", "c", "d"]);
         assert_eq!(py_splitlines("a\n"), vec!["a"]);
         assert!(py_splitlines("").is_empty());
@@ -9993,8 +9835,8 @@ request (route=None, nonce=None, age=0s)"
         );
 
         // Covered by a proposed item. The worklist file is newline-terminated
-        // because `replacement_patch` is a faithful port of the Python helper,
-        // which builds one patch line per `splitlines(True)` chunk.
+        // because `replacement_patch` builds one patch line per line with its
+        // terminator.
         std::fs::write(
             root.join(WORKLIST_REL),
             serde_json::json!({

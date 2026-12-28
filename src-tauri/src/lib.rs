@@ -34527,42 +34527,23 @@ fn whisper_start(
     }
 }
 
+// `running` means the process is alive. Whether it answers is main.js's
+// question (ensureServerRunning), which waits for it.
 #[tauri::command]
 fn whisper_status(app: AppHandle, state: State<'_, WhisperState>) -> WhisperStatusReport {
     let mut guard = state.0.lock().unwrap();
     if let Some(child) = guard.as_mut() {
         match child.try_wait() {
             Ok(None) => {
-                let http_live = if cfg!(target_os = "windows") {
-                    matches!(probe_port_http(18080, "/"), PortStatus::Live)
-                } else {
-                    true
-                };
-                whisper_trace(
-                    &app,
-                    &format!(
-                        "status running={} pid={} http_probe={}",
-                        http_live,
-                        child.id(),
-                        if cfg!(target_os = "windows") {
-                            if http_live {
-                                "ok"
-                            } else {
-                                "fail"
-                            }
-                        } else {
-                            "skipped"
-                        }
-                    ),
-                );
+                whisper_trace(&app, &format!("status running=true pid={}", child.id()));
                 WhisperStatusReport {
-                    running: http_live,
+                    running: true,
                     pid: Some(child.id()),
                 }
             }
             _ => {
                 *guard = None;
-                whisper_trace(&app, "status running=false pid=null http_probe=skipped");
+                whisper_trace(&app, "status running=false pid=null");
                 WhisperStatusReport {
                     running: false,
                     pid: None,
@@ -34570,7 +34551,7 @@ fn whisper_status(app: AppHandle, state: State<'_, WhisperState>) -> WhisperStat
             }
         }
     } else {
-        whisper_trace(&app, "status running=false pid=null http_probe=skipped");
+        whisper_trace(&app, "status running=false pid=null");
         WhisperStatusReport {
             running: false,
             pid: None,

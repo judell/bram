@@ -2641,40 +2641,37 @@ listen("pty-send-sent", (e) => {
       running: !!(status && status.running),
       pid: status && status.pid ? status.pid : null,
     });
-    if (status && status.running) {
-      voiceLog("ensure-server-ready", {
-        elapsedMs: Date.now() - startedAt,
-        source: "status",
-      });
-      return { ready: true, reason: "status" };
-    }
-    // voice-setup-check-and-log: check whisper-server, the model and ffmpeg
-    // before starting (the host traces what it found and where it looked).
-    // Engine or model missing: don't start; the pane opens its setup dialog.
-    // Only ffmpeg missing: the host starts without --convert, so dictation
-    // works, and the pane says the safety pass is off.
-    let setup = null;
-    try {
-      setup = await invoke("whisper_preflight", { modelPath: MODEL_PATH });
-    } catch (e) {
-      voiceLog("setup-check-error", { error: String(e) });
-    }
-    if (setup && setup.checked) {
-      const missing = voiceSetupMissing(setup);
-      voiceLog("setup-check", { missing });
-      if (missing.length) notifyVoiceSetup(setup, missing);
-      if (missing.includes("whisper-server") || missing.includes("model")) {
-        return { ready: false, reason: "setup-missing" };
+    // Alive but not answering (the preflight failed): still loading, or stuck.
+    // Starting a second one is refused, so go straight to the wait below.
+    if (!(status && status.running)) {
+      // voice-setup-check-and-log: check whisper-server, the model and ffmpeg
+      // before starting (the host traces what it found and where it looked).
+      // Engine or model missing: don't start; the pane opens its setup dialog.
+      // Only ffmpeg missing: the host starts without --convert, so dictation
+      // works, and the pane says the safety pass is off.
+      let setup = null;
+      try {
+        setup = await invoke("whisper_preflight", { modelPath: MODEL_PATH });
+      } catch (e) {
+        voiceLog("setup-check-error", { error: String(e) });
       }
-    }
-    try {
-      voiceLog("ensure-server-start-invoked", { modelPath: MODEL_PATH });
-      const pid = await invoke("whisper_start", { modelPath: MODEL_PATH });
-      voiceLog("whisper-started", { pid });
-    } catch (e) {
-      console.error("whisper_start", e);
-      voiceLog("ensure-server-start-error", { error: String(e) });
-      return { ready: false, reason: "start-failed" };
+      if (setup && setup.checked) {
+        const missing = voiceSetupMissing(setup);
+        voiceLog("setup-check", { missing });
+        if (missing.length) notifyVoiceSetup(setup, missing);
+        if (missing.includes("whisper-server") || missing.includes("model")) {
+          return { ready: false, reason: "setup-missing" };
+        }
+      }
+      try {
+        voiceLog("ensure-server-start-invoked", { modelPath: MODEL_PATH });
+        const pid = await invoke("whisper_start", { modelPath: MODEL_PATH });
+        voiceLog("whisper-started", { pid });
+      } catch (e) {
+        console.error("whisper_start", e);
+        voiceLog("ensure-server-start-error", { error: String(e) });
+        return { ready: false, reason: "start-failed" };
+      }
     }
     const deadline = Date.now() + READY_TIMEOUT_MS;
     while (Date.now() < deadline) {

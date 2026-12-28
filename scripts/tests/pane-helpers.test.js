@@ -498,6 +498,15 @@ test("the Git dialog's commands commit only the ticked paths", () => {
     "$ git add -- a.txt 'my notes.md'\n$ git commit -m 'it'\\''s in' -- a.txt 'my notes.md'");
 });
 
+test("an issue or commit link names the project's forge, not the address's guess", () => {
+  const w = loadHelpers();
+  const url = "https://git.example.org/g/p/-/issues/5";
+  const names = (origin, u) => [w.__bramIssueBlockRows({ url: u }, 0, origin)[0].forgeName, w.__bramCommitBlockRows({}, u, origin)[0].forgeName];
+  same(names({ forge: "gitlab" }, url), ["GitLab", "GitLab"]);
+  same(names({ forge: "github" }, "https://github.com/me/gitlab-tools/issues/5"), ["GitHub", "GitHub"]);
+  same(names(undefined, "https://gitlab.com/g/p/-/issues/5"), ["GitLab", "GitLab"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

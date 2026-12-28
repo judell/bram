@@ -10,6 +10,7 @@
        The invariant FindableList can't enforce: the surface markedText counts
        (message / patch) must be the one the template highlights — see
        xmlui-org/xmlui#3713. -->
+  <DataSource id="repoOrigin" url="/__repo/origin" />
   <DataSource id="commit" url="/__commit" queryParams="{{ sha: $props.sha }}" when="{!!$props.sha}" />
   <VStack gap="$space-2" padding="$space-2">
 
@@ -46,7 +47,7 @@
          is decorated onto each $item by FindableList's __bramFindPlan and read
          back through the rowTemplate slot. -->
     <FindableList when="{commit.value}"
-      data="{window.__bramCommitBlockRows(commit.value, $props.url)}"
+      data="{window.__bramCommitBlockRows(commit.value, $props.url, repoOrigin.value)}"
       markedText="__bramCommitMarkedText"
       query="{$props.query || ''}"
       placeholder="Find in commit…"
@@ -55,7 +56,7 @@
         <VStack when="{$item.kind === 'head'}" gap="$space-3" paddingBottom="$space-2">
           <Link when="{$item.url}" noIndicator onClick="openExternal($item.url)">
             <Text fontWeight="$fontWeight-bold"
-              value="{'Open commit on ' + (window.__bramForgeLabel($item.url)) + ' ↗'}" />
+              value="{'Open commit on ' + $item.forgeName + ' ↗'}" />
           </Link>
           <Markdown when="{$item.message}" interpolateBindings="false" allowHtml="false" content="{$item.message}"
             highlightText="{window.__bramSearchTerms($item.__needle)}"

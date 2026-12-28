@@ -15758,10 +15758,10 @@ window.__bramForgeLabel = function (url) {
 // commit-detail-forge-link-opens: the forge URL rides on the head row, as
 // IssueDetail's does, because the row template's click handler can't reach
 // CommitDetail's $props.
-window.__bramCommitBlockRows = function (commit, url) {
+window.__bramCommitBlockRows = function (commit, url, origin) {
   var rows = [{
     id: "head", kind: "head",
-    url: url || "",
+    url: url || "", forgeName: __bramForgeName(origin, url),
     message: (commit && commit.message) || "",
     stats: (commit && commit.stats) || null,
     filesCount: ((commit && commit.files) || []).length,
@@ -15783,13 +15783,20 @@ window.__bramCommitMarkedText = function (row) {
   if (!row) return "";
   return row.kind === "file" ? (row.patch || "") : (row.message || "");
 };
+// "GitHub" or "GitLab", from /__repo/origin's `forge`: a self-hosted
+// GitLab's address needn't say so. The address decides until it answers.
+var __bramForgeName = function (origin, url) {
+  var forge = (origin && origin.forge) || (/gitlab/.test(url || "") ? "gitlab" : "github");
+  return forge === "gitlab" ? "GitLab" : "GitHub";
+};
 // findable-list-udc IssueDetail: flat typed rows for FindableList. Body row
-// (block 0) bakes the header fields so the row template never reads issue.value
+// (block 0) bakes the header fields, the forge's name among them, so the row
+// template never reads issue.value
 // from a frozen List-row scope (first-click-stuck-Loading trap); one comment
 // row per comment (blocks 1+N).
-window.__bramIssueBlockRows = function (issue, _pendingTick) {
+window.__bramIssueBlockRows = function (issue, _pendingTick, origin) {
   var rows = [{
-    id: "body", kind: "body",
+    id: "body", kind: "body", forgeName: __bramForgeName(origin, issue && issue.url),
     body: (issue && issue.body) || "",
     number: issue && issue.number,
     url: (issue && issue.url) || "",

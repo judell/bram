@@ -10,6 +10,7 @@
        xmlui-org/xmlui#3713. -->
   <DataSource id="issue" url="/__issue"
     queryParams="{{ number: $props.number, _r: $props.refreshTick }}" when="{!!$props.number}" />
+  <DataSource id="repoOrigin" url="/__repo/origin" />
   <!-- issue-comment-optimistic-and-reindexed: pending comments (helpers.js
        __bramCommentIssue) render after the real ones; this feed's tick makes
        the rows binding re-evaluate when one is added, posted or dropped. -->
@@ -32,7 +33,7 @@
          frozen row template. Search state is decorated onto each $item by
          FindableList and read back through the rowTemplate slot. -->
     <FindableList when="{issue.value}"
-      data="{window.__bramIssueBlockRows(issue.value, pendingComments.value)}"
+      data="{window.__bramIssueBlockRows(issue.value, pendingComments.value, repoOrigin.value)}"
       markedText="__bramIssueMarkedText"
       query="{$props.query || ''}"
       placeholder="Find in issue…"
@@ -41,7 +42,7 @@
         <VStack when="{$item.kind === 'body'}" gap="$space-3">
           <Link when="{$item.url}" noIndicator onClick="openExternal($item.url)">
             <Text fontWeight="$fontWeight-bold"
-              value="{'Open issue #' + $item.number + ' on ' + (window.__bramForgeLabel($item.url)) + ' ↗'}" />
+              value="{'Open issue #' + $item.number + ' on ' + $item.forgeName + ' ↗'}" />
           </Link>
           <Text fontSize="$fontSize-sm"
             color="{$item.state === 'OPEN' ? '$color-success-700' : '$textColor-secondary'}"

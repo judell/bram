@@ -5941,9 +5941,11 @@ fn codex_head(path: &Path) -> Option<RawCall> {
     parser.calls.into_iter().next()
 }
 
-/// The first call of every main-thread session on this machine whose folder
-/// still exists and has no instruction files: the agent's own floor, with
-/// no project or Bram text in it. Reads only each transcript's head.
+/// The first call of every Claude and Codex main-thread session on this
+/// machine whose folder still exists and has no instruction files: the
+/// agent's own floor, with no project or Bram text in it. OpenCode's and
+/// Antigravity's sessions aren't sampled, so their floor reads "not
+/// measured". Reads only each transcript's head.
 pub fn native_samples(home: &Path) -> Vec<NativeSample> {
     let mut out = Vec::new();
     if let Ok(dirs) = std::fs::read_dir(home.join(".claude").join("projects")) {
@@ -8003,10 +8005,10 @@ pub struct LiveProvider {
     pub label: &'static str,
     pub locate: LiveLocate,
     read: fn(&LiveAt) -> Option<LiveCalls>,
-    /// The subagent calls recorded since the turn began, for a provider
-    /// whose subagents have their own transcripts beside the main one
-    /// (`(main file, session id, turn start)`); `None` where there are none
-    /// to read.
+    /// The subagent calls recorded since the turn began, from
+    /// `(main file, session id, turn start)`. Claude's only: the others'
+    /// subagents can be read (`session_sources`), but nothing reads this
+    /// sample beyond the trace line it writes.
     subagents: Option<fn(&Path, &str, i64) -> Option<Sample>>,
 }
 

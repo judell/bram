@@ -3104,8 +3104,7 @@ fn is_worklist_draft(root: &Path, rel: &str) -> bool {
 
 // --- worklist.json readers ---------------------------------------------------
 
-/// A single malformed item collapses the whole map to empty (`items_map`),
-/// unlike `codex_items_by_id`, which skips it.
+/// Skips an item with no `id`; `worklist_items_without_id` counts those.
 fn items_by_id(text: &str) -> Option<Vec<(String, Value)>> {
     let doc: Value = serde_json::from_str(text).ok()?;
     let obj = doc.as_object()?;
@@ -3116,8 +3115,7 @@ fn items_by_id(text: &str) -> Option<Vec<(String, Value)>> {
     };
     let mut out = Vec::new();
     for it in items {
-        let o = it.as_object()?;
-        let id = o.get("id")?;
+        let Some(id) = it.get("id") else { continue };
         let key = match id {
             Value::String(s) => s.clone(),
             other => other.to_string(),
@@ -3129,6 +3127,16 @@ fn items_by_id(text: &str) -> Option<Vec<(String, Value)>> {
 
 fn items_map(text: &str) -> Vec<(String, Value)> {
     items_by_id(text).unwrap_or_default()
+}
+
+/// How many entries of `items` carry no `id`, so nothing can track them.
+fn worklist_items_without_id(text: &str) -> usize {
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .and_then(|doc| Some(doc.get("items")?.as_array()?.clone()))
+        .map_or(0, |items| {
+            items.iter().filter(|it| it.get("id").is_none()).count()
+        })
 }
 
 fn item_status(item: &Value) -> String {
@@ -4708,6 +4716,20 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
                     &worklist_rel,
                     &hook_cwd,
                     &lines.join("\n"),
+                );
+            }
+            let without_id = worklist_items_without_id(&new);
+            if without_id > 0 {
+                return deny_msg(
+                    "worklist-item-no-id",
+                    rel,
+                    tool_name,
+                    &worklist_rel,
+                    &hook_cwd,
+                    &format!(
+                        "Blocked: {} item(s) in {} have no `id`, so Bram can't track them. Give each one an `id` (kebab-case, unique on the board) in the same edit, then retry.",
+                        without_id, worklist_rel
+                    ),
                 );
             }
             let (old_has, old_version) = worklist_version_from_text(&old);
@@ -9652,7 +9674,9 @@ request (route=None, nonce=None, age=0s)"
             m.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
             vec!["a", "b"]
         );
-        assert!(items_by_id(text).is_none(), "claude side collapses");
+        let ids: Vec<String> = items_map(text).into_iter().map(|(k, _)| k).collect();
+        assert_eq!(ids, vec!["a", "", "b"], "the Claude policy keeps the rest");
+        assert_eq!(worklist_items_without_id(text), 1);
     }
 
     // --- pipeline-level checks -------------------------------------------------
@@ -10659,6 +10683,34 @@ mod guard_gap_tests {
                 let v = decide(provider, &root, "mcp__fs__write_file", input);
                 assert_eq!(v.decision, "deny", "{provider} {content:?}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn one_malformed_item_does_not_hide_the_others() {
+        let root = project("board-malformed");
+        let good = json!({"id": "i1", "status": "proposed", "files": ["app/a.txt"]});
+        let broken = json!({"status": "proposed", "files": ["app/b.txt"]});
+        let path = root.join(WORKLIST_REL).to_string_lossy().into_owned();
+        for provider in ["claude-rs", "opencode-rs", "antigravity-rs"] {
+            let write = |items: Value| {
+                let content = json!({"version": 2, "items": items}).to_string();
+                let input = json!({"file_path": path, "content": content});
+                decide(provider, &root, "Write", input)
+            };
+            board(&root, json!([good, broken]));
+            assert_eq!(write(json!([])).reason, "mechanical-worklist-change");
+            let mut applied = good.clone();
+            applied["status"] = json!("applied");
+            let v = write(json!([applied]));
+            assert_eq!(v.reason, "mechanical-worklist-change");
+            // An item nobody can name is refused; repairing it is allowed.
+            let v = write(json!([good, broken]));
+            assert_eq!(v.reason, "worklist-item-no-id");
+            let mut repaired = broken.clone();
+            repaired["id"] = json!("i2");
+            assert_eq!(write(json!([good, repaired])).reason, "worklist-author");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

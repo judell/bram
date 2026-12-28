@@ -141,7 +141,7 @@
     subscribe="{window.__bramSubscribePaneAction('deleteSession')}" />
   <ChangeListener
     listenTo="{deleteSessionAct.value &amp;&amp; deleteSessionAct.value.tick}"
-    onDidChange="() => { const a = deleteSessionAct.value; if (a &amp;&amp; !a.busy) { if (a.ok) { toast('Session deleted.'); pendingDeletes = pendingDeletes.concat([lastDeleteId]); savePendingSessionDeletes(pendingDeletes); if (expandedId === lastDeleteId) { expandedId = null; } sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); } else { toast.error('Could not delete: ' + a.error); } } }" />
+    onDidChange="() => { const a = deleteSessionAct.value; if (a &amp;&amp; !a.busy &amp;&amp; lastDeleteId) { if (a.ok) { toast('Session deleted.'); pendingDeletes = pendingDeletes.concat([lastDeleteId]); savePendingSessionDeletes(pendingDeletes); if (expandedId === lastDeleteId) { expandedId = null; } sessionsFirstPage.refetch(); if (sessionsExpanded || searchNeedle) sessionsFull.refetch(); } else { toast.error('Could not delete: ' + a.error); } } }" />
 
   <PushSource
     id="renameSessionAct"

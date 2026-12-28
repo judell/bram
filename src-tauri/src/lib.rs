@@ -25098,16 +25098,6 @@ fn drain_pty_intents<R: tauri::Runtime>(
     }
 }
 
-/// Auto-detect iterate payloads on the toTurn write path so the agent
-/// doesn't have to bracket every iterate response with explicit
-/// `/__iterate/begin` and `/__iterate/end` calls. Sets the inflight
-/// sentinel; the existing turn-finished clearer handles the unwind for
-/// free. Returns silently on any parse failure — non-iterate or
-/// malformed payloads are left alone.
-fn record_iterate_inflight_sentinel<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
-    record_prefixed_inflight_sentinel(app, turn_text, "iterate:", "iterate");
-}
-
 // item-last-session-switch-there: record, in the state-mirror ledger, which
 // session received an item's Start / Commit / Drop / feedback turn. This is
 // the write path (the turn is going to the PTY now), so the live session is
@@ -25254,33 +25244,16 @@ fn worklist_attach_last_sessions<R: tauri::Runtime>(
     }
 }
 
-/// Shared body for the prefix-triggered sentinel writers: strip `prefix`,
-/// parse `items[].id`, and write the inflight sentinel with `sentinel_kind`.
-/// Returns silently on any parse failure — non-matching or malformed
-/// payloads are left alone.
-fn record_prefixed_inflight_sentinel<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    turn_text: &str,
-    prefix: &str,
-    sentinel_kind: &str,
-) {
-    let trimmed = turn_text.trim_start();
-    let Some(rest) = trimmed.strip_prefix(prefix) else {
+/// Auto-detect iterate payloads on the toTurn write path and set the inflight
+/// sentinel; the existing turn-finished clearer handles the unwind for free.
+/// Returns silently on any parse failure — non-iterate or malformed payloads
+/// are left alone. The prefix check is needed: item_turn_ids also reads
+/// approved: and drop: turns.
+fn record_iterate_inflight_sentinel<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
+    if !turn_text.trim_start().starts_with("iterate:") {
         return;
-    };
-    let parsed: serde_json::Value = match serde_json::from_str(rest.trim_start()) {
-        Ok(v) => v,
-        Err(_) => return,
-    };
-    let ids: Vec<String> = parsed
-        .get("items")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|it| it.get("id").and_then(|v| v.as_str()).map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    }
+    let ids = item_turn_ids(turn_text);
     if ids.is_empty() {
         return;
     }
@@ -25292,14 +25265,12 @@ fn record_prefixed_inflight_sentinel<R: tauri::Runtime>(
     // one, and each Refine click writes a zero-length duplicate boundary
     // (live receipt: two kind=iterate refs 246 ms apart, same tree,
     // 2026-09-04 21:49Z).
-    write_inflight_claim_sentinel(app, &ids, sentinel_kind);
+    write_inflight_claim_sentinel(app, &ids, "iterate");
     // iterate-writes-feedback-history: record the iterate as a worklist-history
     // feedback event so it surfaces in the History tab and lights the live
     // "Indexing history" indicator (approve/drop are separate lifecycle states
     // that already snapshot via maybe_snapshot_worklist).
-    if sentinel_kind == "iterate" {
-        snapshot_worklist_feedback(app, &ids);
-    }
+    snapshot_worklist_feedback(app, &ids);
 }
 
 // --- issue-368-addressed-turn-context ---------------------------------------
@@ -25498,7 +25469,7 @@ fn end_turn_context_unless_fresh<R: tauri::Runtime>(app: &AppHandle<R>, source: 
 }
 
 /// Stamp the submitted turn's addressing. Prefix parse mirrors
-/// record_prefixed_inflight_sentinel's tolerance: a malformed payload is a
+/// record_iterate_inflight_sentinel's tolerance: a malformed payload is a
 /// general turn, never an error.
 fn record_turn_context<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
     let trimmed = turn_text.trim_start();

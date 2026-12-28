@@ -419,6 +419,9 @@
             size="sm"
             onClick="window.__bramPaneAction('restartServer', '/__restart-server')" />
         </HStack>
+        <Text when="{restartServerAct.value &amp;&amp; restartServerAct.value.error}" fontSize="$fontSize-sm">
+          Not restarted: {restartServerAct.value.error}
+        </Text>
         <Text when="{rpInfo.value.serverOwned === false}" fontSize="$fontSize-sm" marginTop="$space-1">
           Bram found this server already running and is using it. Restart it where it runs.
         </Text>

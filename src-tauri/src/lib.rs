@@ -38402,19 +38402,24 @@ fn discover_claude_sessions<R: tauri::Runtime>(
 
 fn claude_discovery_notes(lookup: &SessionsDirLookup) -> Vec<String> {
     let mut notes = vec![format!(
-        "Discovery: {} (found={})",
+        "No Claude sessions for this project yet. Bram looked in {}{}.",
         lookup.chosen.display(),
-        lookup.found
+        if lookup.found {
+            ""
+        } else {
+            ", which doesn't exist"
+        }
     )];
     if lookup.tried.len() > 1 {
         notes.push(format!(
-            "Also tried: {}",
+            "It also looked in {}",
             lookup
                 .tried
                 .iter()
+                .filter(|p| **p != lookup.chosen)
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
-                .join(" | ")
+                .join(", ")
         ));
     }
     notes
@@ -42039,6 +42044,8 @@ fn session_meta<R: tauri::Runtime>(
         )
     };
     let count = listed + usize::from(pending.is_some() && !pending_listed);
+    // Only Claude's folder is a guess, from an encoding of the project's path;
+    // the other three record the project in the session itself.
     let discovery_notes = if provider == SessionProvider::Claude && count == 0 {
         claude_sessions_dir_lookup(app)
             .map(|lookup| claude_discovery_notes(&lookup))

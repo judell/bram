@@ -168,10 +168,6 @@
         spellCheck="{false}"
         autoCapitalize="off"
         onDidChange="(v) => renameDraft = v" />
-      <Text
-        color="$textColor-secondary"
-        fontSize="$fontSize-sm"
-        value="Note: codex /resume can create additional bootstrap-only session files. Bram hides those from this list and keeps [current] on the live session file when it can identify it." />
       <HStack horizontalAlignment="end" gap="$space-2">
         <Button label="Cancel" variant="outlined" onClick="renamingSession = null; renameDraft = ''" />
         <Button
@@ -468,7 +464,7 @@
             verticalAlignment="start"
             opacity="{(pendingDeletes.includes($item.id) || pendingRenames.includes($item.id)) ? 0.5 : 1}">
             <!-- sessions-switch-icon-and-land-on-transcript: icon-only switch/reload button -->
-            <Tooltip maxWidth="44ch" markdown="{$item.pending ? 'Available after the first message creates the Codex session' : (pendingDeletes.includes($item.id) ? 'delete pending' : (pendingRenames.includes($item.id) ? 'rename pending' : ($item.current ? 'Reload this session (restarts the agent)' : 'Switch to this session (restarts the agent on it)')))}">
+            <Tooltip maxWidth="44ch" markdown="{$item.pending ? 'Available after the first message creates the session' : (pendingDeletes.includes($item.id) ? 'delete pending' : (pendingRenames.includes($item.id) ? 'rename pending' : ($item.current ? 'Reload this session (restarts the agent)' : 'Switch to this session (restarts the agent on it)')))}">
               <Button
                 when="{!$item.unlisted}"
                 icon="{$item.current ? 'restart' : 'swap'}"

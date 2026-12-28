@@ -1496,11 +1496,7 @@ window.__bramSessionEditEnabled = function (item, action, pendingDeletes, pendin
 window.__bramSessionEditTooltip = function (item, action, pendingDeletes, pendingRenames) {
   var del = action === "delete";
   if (!item) return "";
-  if (item.pending) {
-    return del
-      ? "Available after the first message creates the Codex session"
-      : "Available after the next message creates the session";
-  }
+  if (item.pending) return "Available after the first message creates the session";
   if (del && item.running) return "This session is running. Switch away from it before deleting it.";
   if (!del && item.group) return "This session takes its group's name. Leave the group to rename it.";
   if ((pendingDeletes || []).includes(item.id)) return "delete pending";

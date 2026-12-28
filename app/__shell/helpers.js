@@ -22660,6 +22660,9 @@ window.__bramStoryTell = (function () {
     function onClick(t, rest) {
       var j = jsonTail(rest), tg = j.target || "";
       if (j.op !== "act" || tg.indexOf("gatebar-") !== 0) return;
+      // A click taken while the agent works is told when it is delivered, by
+      // that delivery's own line; a cancelled one did nothing.
+      if (j.queue === "queue" || j.queue === "cancel") return;
       var g = Ep("gate", t);
       g.d.target = tg.slice(8); g.d.count = j.count || 0;
       // A Commit lands within a minute; a Start & commit first does the

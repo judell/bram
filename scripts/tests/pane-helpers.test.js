@@ -435,6 +435,27 @@ test("the Files caption follows reads outside the repo and compactions", () => {
   same(says({ paths, compactions: 1 }), "1 file read in this session · 1 compaction.");
 });
 
+// Trace lines as the host returns them, `at` seconds in.
+const story = (w, lines) => {
+  const t0 = Date.parse("2026-12-01T10:00:00");
+  const out = w.__bramStoryTell({ lines: lines.map(([at, cat, text]) => ({ ts: new Date(t0 + at * 1000).toISOString(), cat, text })) });
+  return out.filter((r) => r.kind === "gate").map((r) => r.text).reverse();
+};
+const click = (at, fields) => [at, "iframe", "subkind=click " + JSON.stringify(fields)];
+
+test("a queued Commit is told once, when it is delivered", () => {
+  const w = loadHelpers();
+  const commit = (at, queue) => click(at, { target: "gatebar-commit", count: 1, op: "act", queue });
+  const told = story(w, [
+    commit(0, "queue"), commit(5, "cancel"), commit(10, "queue"), commit(100, "delivered"),
+    [101, "auth-record", "op=write kind=approved ids=[a]"],
+    [110, "worklist-commit", "op=committed sha=abcdef1234"],
+    [300, "iframe", "subkind=other {}"],
+  ]);
+  same(told.length, 1);
+  assert.match(told[0], /^You clicked Commit on .*committed/);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

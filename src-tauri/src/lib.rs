@@ -55245,6 +55245,16 @@ fn read_subagent_turns<R: tauri::Runtime>(
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
     let meta = st_read_subagent_meta(&dir, agent_id).unwrap_or(serde_json::Value::Null);
+    // The chip's own verdict. The transcript's tail can't tell a finished
+    // agent from one that ended a turn to wait on its background work.
+    refresh_subagent_spine(app, "fetch");
+    let finished = app.try_state::<SubagentSpineState>().is_some_and(|state| {
+        let spine = state.0.lock().unwrap_or_else(|e| e.into_inner());
+        spine
+            .agents
+            .iter()
+            .any(|a| a.agent_id == agent_id && a.finished)
+    });
     let body = serde_json::json!({
         "sid": sid,
         "agentId": agent_id,
@@ -55253,7 +55263,7 @@ fn read_subagent_turns<R: tauri::Runtime>(
         "toolUseId": meta.get("toolUseId").and_then(|v| v.as_str()).unwrap_or(""),
         "model": st_subagent_model(&jsonl_path),
         "turns": turns,
-        "finished": st_subagent_finished(&jsonl_path),
+        "finished": finished,
     });
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
@@ -56008,19 +56018,22 @@ fn refresh_subagent_spine<R: tauri::Runtime>(app: &AppHandle<R>, source: &str) -
     // An open child transcript reloads on `subagents-changed`. Claude's comes
     // from the watcher and Codex's from its poll; OpenCode's children are
     // database rows and Antigravity's write while no watcher runs, so for
-    // those two a moved row is the signal.
+    // those two a moved row is the signal. A finish is one for every provider:
+    // the open transcript's header says it, and Claude's arrives in the
+    // parent's file, after the child's last write.
+    let moved_rows_signal = session_path.as_deref().is_some_and(|p| {
+        matches!(
+            projected_turns_provider_label(p),
+            "opencode" | "antigravity"
+        )
+    });
     let content_moved = !session_changed
-        && session_path.as_deref().is_some_and(|p| {
-            matches!(
-                projected_turns_provider_label(p),
-                "opencode" | "antigravity"
-            )
-        })
         && rows.iter().any(|r| {
-            spine
-                .agents
-                .iter()
-                .any(|o| o.agent_id == r.agent_id && o.updated_at_ms != r.updated_at_ms)
+            spine.agents.iter().any(|o| {
+                o.agent_id == r.agent_id
+                    && (o.finished != r.finished
+                        || moved_rows_signal && o.updated_at_ms != r.updated_at_ms)
+            })
         });
     spine.session_path = session_path;
     spine.agents = rows;

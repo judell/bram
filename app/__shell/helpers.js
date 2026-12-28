@@ -20418,6 +20418,9 @@ window.clearContextMemorySelector = function () {
   __contextMemorySelector = null;
 };
 document.addEventListener("click", function (e) {
+  // The agent pane only: a target app that loads helpers.js follows its own
+  // links, and none of the routes below answer it.
+  if (window.location.pathname.indexOf("/tools/") === -1) return;
   var a = e.target && e.target.closest && e.target.closest("a");
   if (!a) return;
   var href = a.getAttribute("href");

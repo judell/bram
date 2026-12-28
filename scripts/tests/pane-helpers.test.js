@@ -577,6 +577,30 @@ test("an issue's folded sections read open while a find is active, with no tags"
   assert.ok(!/<|note/.test(row.bodyFolded));
 });
 
+// helpers.js as loaded by a page at `pathname`, with what a click on a link to
+// `href` did to the page's own handling of it.
+const pageAt = (pathname) => {
+  const onClick = [];
+  const style = {};
+  const w = loadHelpers({
+    document: { addEventListener: (type, fn) => type === "click" && onClick.push(fn), documentElement: { style } },
+    globals: { location: { pathname, hash: "", href: "" }, localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} } },
+  });
+  const click = (href) => {
+    let prevented = false;
+    const a = { getAttribute: (k) => (k === "href" ? href : null), textContent: "x", closest: (s) => (s === "a" ? a : null), tagName: "A" };
+    onClick.forEach((fn) => fn({ target: a, preventDefault: () => (prevented = true), stopPropagation: () => {} }));
+    return prevented;
+  };
+  return { w, click, style };
+};
+
+test("a target app that loads helpers.js keeps its own links", () => {
+  const hrefs = ["/about", "#/users/list.html", "https://example.org/"];
+  same(hrefs.map(pageAt("/index.html").click), [false, false, false]);
+  same(hrefs.map(pageAt("/tools/index.html").click), [true, true, true]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

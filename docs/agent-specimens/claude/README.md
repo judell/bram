@@ -50,7 +50,7 @@ come from captures like these, never from guesses
 | `turn-with-deny-exit2` | same, hook exits 2 with the marker on stderr | `⎿  Error: PreToolUse:Bash hook error: [$CLAUDE_PROJECT_DIR/.claude/log-hook.sh PreToolUse]: MARKER-REASON-7731 (exit2 stderr)`. The exit-2 form prefixes the hook command in brackets; the JSON form does not. |
 | `turn-with-image-popup` | bracketed paste of `What colour is this image? @<workspace-sibling>/red.png`, snapshot before Enter | The composer wraps the text onto two lines and a file-suggestion row (`❯ <path>`) appears under the footer rule. `@path` is **not** drawn as an attachment chip; it stays literal text. |
 | `turn-with-image-enter-swallowed` | same, one Enter, snapshot 20 s later | **The first Enter did not submit.** The text sits unsent in the composer: the Enter was consumed by the `@` suggestion. A second Enter submits (`turn-with-image-after-enter` is the screen between the two Enters). |
-| `turn-with-image-working` / `turn-with-image` | second Enter | `⎿  Read ../../open-claude/red.png (168 bytes)` (a transcript attachment, not a tool call), then `⏺ The image is solid red, which looks like pure red (#FF0000).` / `✻ Baked for 1s`. |
+| `turn-with-image` | second Enter | `⎿  Read ../../open-claude/red.png (168 bytes)` (a transcript attachment, not a tool call), then `⏺ The image is solid red, which looks like pure red (#FF0000).` / `✻ Baked for 1s`. |
 | `turn-with-loopback-approval` | prompt `Run this exact shell command and nothing else: curl -sS http://127.0.0.1:<port>/` | The ordinary Bash dialog, `This command requires approval`, option 2 `Yes, and don’t ask again for: curl *`. A loopback `curl` is **not** auto-allowed, and nothing mentions a sandbox. |
 | `turn-with-loopback` | Enter at the dialog | `⎿  loopback-ok-7731` (the body of the scratch `python3 -m http.server`), `✻ Brewed for 9s`. The listener logged the request. |
 | `help.txt` | `claude --help` | Every flag in this version (`--session-id`, `--name`, `--resume`, `--continue`, `--permission-mode`, `--settings`, …). |
@@ -273,7 +273,7 @@ Captured with `claude` 2.1.312 for the open items in #462, in the same scratch
 repo, through the same driver. Added:
 
 - Screens: `turn-with-deny`, `-deny-working`, `-deny-exit2`;
-  `turn-with-image-popup`, `-enter-swallowed`, `-after-enter`, `-working`,
+  `turn-with-image-popup`, `-enter-swallowed`, `-after-enter`,
   `turn-with-image`; `turn-with-loopback-approval`, `turn-with-loopback`
   (`.txt` rendered through `capture/render.py`, `.raw` redacted).
 - Hooks: `PreToolUse-denied`, `UserPromptSubmit-image`,

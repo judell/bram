@@ -9031,8 +9031,8 @@ mod antigravity_prompt_specimen_tests {
         include_str!("../../docs/agent-specimens/antigravity/mcp-approval-reason.txt");
     const WORKING_PROMPT: &str =
         include_str!("../../docs/agent-specimens/antigravity/permission-prompt.txt");
-    const WORKING_LIFECYCLE: &str =
-        include_str!("../../docs/agent-specimens/antigravity/lifecycle-working.txt");
+    const COMPLETED_LIFECYCLE: &str =
+        include_str!("../../docs/agent-specimens/antigravity/lifecycle-complete.txt");
 
     #[test]
     fn captured_dialogs_classify_and_hold_only_antigravity() {
@@ -9076,7 +9076,7 @@ mod antigravity_prompt_specimen_tests {
 
     #[test]
     fn ordinary_working_screens_do_not_classify_as_permission_prompts() {
-        for screen in [WORKING_PROMPT, WORKING_LIFECYCLE] {
+        for screen in [WORKING_PROMPT, COMPLETED_LIFECYCLE] {
             assert_ne!(
                 terminal_attention_prompt_shape(screen),
                 Some("antigravity-permission")
@@ -9149,7 +9149,7 @@ mod antigravity_prompt_specimen_tests {
         }
         for raw in [
             &include_bytes!("../../docs/agent-specimens/antigravity/idle-composer.raw")[..],
-            &include_bytes!("../../docs/agent-specimens/antigravity/lifecycle-working.raw")[..],
+            &include_bytes!("../../docs/agent-specimens/antigravity/lifecycle-complete.raw")[..],
         ] {
             assert_eq!(terminal_attention_prompt_shape(&collapsed_tail(raw)), None);
         }
@@ -28818,7 +28818,6 @@ mod antigravity_composer_ready_tests {
         for raw in [
             include_bytes!("../../docs/agent-specimens/antigravity/idle-composer.raw").as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/tool-idle.raw").as_slice(),
-            include_bytes!("../../docs/agent-specimens/antigravity/lifecycle-idle.raw").as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/resume-by-id.raw").as_slice(),
         ] {
             assert!(antigravity_composer_ready(&collapse_tail(raw, 1200)));
@@ -28828,11 +28827,9 @@ mod antigravity_composer_ready_tests {
     #[test]
     fn raw_working_and_dialog_captures_are_not_ready() {
         for raw in [
-            include_bytes!("../../docs/agent-specimens/antigravity/lifecycle-working.raw")
-                .as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/lifecycle-complete.raw")
                 .as_slice(),
-            include_bytes!("../../docs/agent-specimens/antigravity/completed.raw").as_slice(),
+            include_bytes!("../../docs/agent-specimens/antigravity/approval.raw").as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/first-run-trust.raw").as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/command-approval.raw")
                 .as_slice(),
@@ -28843,7 +28840,7 @@ mod antigravity_composer_ready_tests {
 
     #[test]
     fn startup_prefix_before_composer_is_not_ready() {
-        let raw = include_bytes!("../../docs/agent-specimens/antigravity/startup.raw");
+        let raw = include_bytes!("../../docs/agent-specimens/antigravity/idle-composer.raw");
         let composer_start = raw
             .windows(b"\r\n>\r\n".len())
             .position(|window| window == b"\r\n>\r\n")

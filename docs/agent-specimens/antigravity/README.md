@@ -22,14 +22,12 @@ files are rendered from those redacted streams.
 | `version.txt`, `help.txt` | `agy --version` and `agy --help` (captured 2026-10-30) |
 | `first-run-trust.raw`, `first-run-trust.txt` | First launch in a new scratch workspace; workspace trust prompt |
 | `idle-composer.raw`, `idle-composer.txt` | Idle composer after accepting workspace trust |
-| `working.raw`, `working.txt` | A short plain-text turn while generating |
-| `completed.raw`, `completed.txt` | Hook experiment; first file tool followed by hook failure reported in the UI |
 | `resume-by-id.raw`, `resume-by-id.txt` | Resumed the captured conversation with `--conversation <id>` |
 | `exit-first-ctrl-c.raw`, `exit-first-ctrl-c.txt` | First idle Ctrl-C shows `press ctrl+c again to exit` |
 | `exit-ctrl-c.raw`, `exit-ctrl-c.txt` | Second Ctrl-C did not exit in the captured attempt; screen returned to the composer |
 | `logged-out.raw`, `logged-out.txt` | Login-method chooser from a throwaway `HOME` with no account state |
 | `hooks-view.raw`, `hooks-view.txt` | `/hooks` lists five hook types and one handler for each |
-| `startup.raw`, `startup.txt`, `first-tool.raw`, `first-tool.txt`, `second-tool.raw`, `second-tool.txt`, `approval.raw`, `approval.txt` | Intermediate snapshots from the hook experiment; the requested tool sequence did not complete |
+| `first-tool.raw`, `first-tool.txt`, `second-tool.raw`, `second-tool.txt`, `approval.raw`, `approval.txt` | Intermediate snapshots from the hook experiment; the requested tool sequence did not complete |
 | `permission-prompt.raw`, `permission-prompt.txt` | Snapshot of an ordinary working screen (`⢿ Working...`); the approval dialog had not appeared before capture ended |
 | `approval.raw`, `approval.txt`, `tool-write-approval.raw`, `tool-write-approval.txt`, `tool-edit-approval.raw`, `tool-edit-approval.txt`, `tool-shell-approval.raw`, `tool-shell-approval.txt` | File creation/edit approval dialogs with numbered choices |
 | `command-approval.raw`, `command-approval.txt` | `force_ask` shell-command approval with four numbered choices (captured 2026-10-31) |
@@ -51,7 +49,6 @@ files are rendered from those redacted streams.
 | `question-arrow-44x67.raw`, `question-arrow-44x67.txt` | Long options wrapped at 44×67, then `↓`, which redraws two rows with no title or footer |
 | `permission-declined.raw`, `permission-declined.txt` | Choosing option 4 reports `User declined the tool call` |
 | `hook-deny.raw`, `hook-deny.txt` | `PreToolUse` deny reason displayed to the model |
-| `hook-deny-result.raw`, `hook-deny-result.txt` | Replay of the denied-write response |
 | `tool-write-approval.txt`, `tool-edit-approval.txt`, `tool-shell-approval.txt`, `tool-complete.txt`, `shell-command-result.txt` | File creation and edit approval prompts, then the harmless shell command |
 | `transcript-record.jsonl`, `transcript-full-record.jsonl` | The plain-text prompt and response from the completed simple turn; ids are throwaway |
 | `transcript-record-denied.jsonl` | Transcript record for the denied file write and the model's response |
@@ -130,6 +127,10 @@ captures, the command path was absolute; replace `<pack>` in
 Replay check: `capture/schedules/logged-out.json` was rerun with an empty,
 throwaway `HOME` on 2026-10-30. Rendering its terminal stream reproduced
 `logged-out.txt` exactly.
+
+Some schedules name snapshots that aren't in this folder (`lifecycle-working`,
+`tool-edit-result`, `rename-idle` and others): the capture was byte-identical
+to, or a prefix of, a file kept here under another name.
 
 ## Findings and limits
 
@@ -329,8 +330,6 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `capture/schedules/turn-background.json` | agy 1.4.12 (2026-10-31) |
 | `capture/schedules/turn-completed.json` | agy 1.4.12 (2026-10-31) |
 | `capture/schedules/turn-interrupt.json` | agy 1.4.12 (2026-10-31) |
-| `completed.raw` | agy 1.4.12 |
-| `completed.txt` | agy 1.4.12 |
 | `exit-ctrl-c.raw` | agy 1.4.12 |
 | `exit-ctrl-c.txt` | agy 1.4.12 |
 | `exit-first-ctrl-c.raw` | agy 1.4.12 |
@@ -340,8 +339,6 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `first-tool.raw` | agy 1.4.12 |
 | `first-tool.txt` | agy 1.4.12 |
 | `help.txt` | agy 1.4.12 |
-| `hook-deny-result.raw` | agy 1.4.12 |
-| `hook-deny-result.txt` | agy 1.4.12 |
 | `hook-deny.raw` | agy 1.4.12 |
 | `hook-deny.txt` | agy 1.4.12 |
 | `hooks-view.raw` | agy 1.4.12 |
@@ -369,10 +366,6 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `lifecycle-complete.txt` | agy 1.4.12 |
 | `lifecycle-idle-exit.raw` | agy 1.4.12 |
 | `lifecycle-idle-exit.txt` | agy 1.4.12 |
-| `lifecycle-idle.raw` | agy 1.4.12 |
-| `lifecycle-idle.txt` | agy 1.4.12 |
-| `lifecycle-working.raw` | agy 1.4.12 |
-| `lifecycle-working.txt` | agy 1.4.12 |
 | `logged-out.raw` | agy 1.4.12 |
 | `logged-out.txt` | agy 1.4.12 |
 | `osc7501-turns.md` | agy 1.4.12 (2026-10-31) |
@@ -382,8 +375,6 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `permission-escape.txt` | agy 1.4.12 (2026-11-01) |
 | `permission-prompt.raw` | agy 1.4.12 (working-screen snapshot; approval dialog not captured) |
 | `permission-prompt.txt` | agy 1.4.12 (working-screen snapshot; approval dialog not captured) |
-| `rename-idle.raw` | agy 1.4.12 |
-| `rename-idle.txt` | agy 1.4.12 |
 | `rename-result.raw` | agy 1.4.12 |
 | `rename-result.txt` | agy 1.4.12 |
 | `renamed-session-list.raw` | agy 1.4.12 |
@@ -395,22 +386,14 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `rules-and-transport.md` | agy 1.4.12 (2026-10-31) |
 | `second-tool.raw` | agy 1.4.12 |
 | `second-tool.txt` | agy 1.4.12 |
-| `shell-approval-resume.raw` | agy 1.4.12 |
-| `shell-approval-resume.txt` | agy 1.4.12 |
 | `shell-command-result.raw` | agy 1.4.12 |
 | `shell-command-result.txt` | agy 1.4.12 |
-| `startup.raw` | agy 1.4.12 |
-| `startup.txt` | agy 1.4.12 |
 | `tool-approval.raw` | agy 1.4.12 |
 | `tool-approval.txt` | agy 1.4.12 |
 | `tool-complete.raw` | agy 1.4.12 |
 | `tool-complete.txt` | agy 1.4.12 |
 | `tool-edit-approval.raw` | agy 1.4.12 |
 | `tool-edit-approval.txt` | agy 1.4.12 |
-| `tool-edit-result.raw` | agy 1.4.12 |
-| `tool-edit-result.txt` | agy 1.4.12 |
-| `tool-first-result.raw` | agy 1.4.12 |
-| `tool-first-result.txt` | agy 1.4.12 |
 | `tool-idle.raw` | agy 1.4.12 |
 | `tool-idle.txt` | agy 1.4.12 |
 | `tool-shell-approval.raw` | agy 1.4.12 |
@@ -423,5 +406,3 @@ All terminal screens, transcripts, hook payloads, and schedules below are from `
 | `transcript-record-tools.jsonl` | agy 1.4.12 |
 | `transcript-record.jsonl` | agy 1.4.12 |
 | `version.txt` | agy 1.4.12 |
-| `working.raw` | agy 1.4.12 |
-| `working.txt` | agy 1.4.12 |

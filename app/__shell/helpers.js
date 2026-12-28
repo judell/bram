@@ -17822,11 +17822,11 @@ window.__bramStorySessionLine = function (contextBlock, rates, turnsPayload, top
   var s = "Session so far: " + prompts + (prompts === 1 ? " prompt, " : " prompts, ") + ctx.calls + (ctx.calls === 1 ? " call, " : " calls, ") +
     nWrote + (nWrote === 1 ? " file written" : " files written");
   if (typeof ctx.floor === "number") s += ", context from " + K(ctx.floor) + " to " + K(ctx.tokens);
-  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs);
+  // The context grew from the floor to now over the session, so price each
+  // call at the midpoint rather than at today's size; it is an estimate.
+  var mid = typeof ctx.floor === "number" ? (ctx.floor + ctx.tokens) / 2 : ctx.tokens;
+  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs, mid);
   if (row && typeof ctx.calls === "number" && typeof ctx.tokens === "number") {
-    // The context grew from the floor to now over the session, so price each
-    // call at the midpoint rather than at today's size; it is an estimate.
-    var mid = typeof ctx.floor === "number" ? (ctx.floor + ctx.tokens) / 2 : ctx.tokens;
     var cost = ctx.calls * mid * row.cacheRead / 1e6;
     // cost-headline-cents-and-boundary-column: this is the cached reading
     // only (the context block carries no write or output totals), so say so
@@ -21241,8 +21241,10 @@ window.__bramSessionContextInfoTitle = function (key) {
 // The rates row for a model id, through `aliases` (Antigravity reports
 // display labels such as "Gemini 4 Neon (High)"), or null. A row's
 // `from<YYYY-MM-DD>` block replaces its prices for calls made on or after that
-// day (UTC); `atMs` is when the call was made, not now.
-window.__bramModelRatesRow = function (rates, model, atMs) {
+// day (UTC); `atMs` is when the call was made, not now. An `over<N>k` block
+// replaces them for a prompt longer than that; pass `promptTokens` when one
+// call's size is known.
+window.__bramModelRatesRow = function (rates, model, atMs, promptTokens) {
   if (!rates || !rates.models || !model) return null;
   var id = (rates.aliases && rates.aliases[model]) || model;
   var row = rates.models[id];
@@ -21250,6 +21252,10 @@ window.__bramModelRatesRow = function (rates, model, atMs) {
   var day = window.__bramTokenDate(atMs);
   Object.keys(row).filter(function (k) { return /^from\d{4}-\d\d-\d\d$/.test(k) && !!day && k.slice(4) <= day; })
     .sort().forEach(function (k) { row = Object.assign({}, row, row[k]); });
+  Object.keys(row).forEach(function (k) {
+    var over = /^over(\d+)k$/.exec(k);
+    if (over && promptTokens > over[1] * 1000) row = Object.assign({}, row, row[k]);
+  });
   return row;
 };
 // The modal's opening line, grounded in calls and the ratio to a fresh
@@ -21266,17 +21272,19 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
   var K = window.__bramTokenK;
   var floor = typeof ctx.floor === "number" ? ctx.floor : 0;
   var gap = Math.max(0, ctx.tokens - floor);
-  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs);
+  // A fresh call is priced at its own size: it can fall in a cheaper tier.
+  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs, ctx.tokens);
+  var fresh = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs, floor);
   var dollars = "";
   var cold = "";
   if (row && row.cacheRead > 0) {
-    var d = (gap / 1e6) * row.cacheRead;
+    var d = (ctx.tokens * row.cacheRead - Math.min(floor, ctx.tokens) * fresh.cacheRead) / 1e6;
     dollars = d < 0.01 ? " (under a cent)" : " ($" + d.toFixed(2) + " at list prices)";
     // table-headers-explained: the re-read is cheap per call because it is
     // cached; the cold start after an idle hour re-writes it all at the
     // premium, and that is the figure a person coming back should know.
-    var w = row.cacheWrite1h || row.cacheWrite5m || 0;
-    var c = (gap / 1e6) * w;
+    var writeRate = function (r) { return r.cacheWrite1h || r.cacheWrite5m || 0; };
+    var c = (ctx.tokens * writeRate(row) - Math.min(floor, ctx.tokens) * writeRate(fresh)) / 1e6;
     if (c >= 0.01) cold = ", and about **$" + c.toFixed(2) + "** the first time you come back after an hour away, when the cache has gone cold";
   }
   if (key === "floor") {
@@ -21315,29 +21323,29 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
 // Every row carries the ratio to a fresh call; dollars are list prices.
 window.__bramContextSavingRows = function (ctx, rates) {
   if (!ctx || typeof ctx.tokens !== "number" || typeof ctx.floor !== "number" || ctx.floor <= 0 || ctx.tokens <= ctx.floor) return [];
-  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs);
+  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs, ctx.tokens);
+  var fresh = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs, ctx.floor);
   if (!row) return [];
   var per = ctx.tokens - ctx.floor;
   var ratio = Math.round((ctx.tokens / ctx.floor) * 10) / 10;
-  var usd = function (tokens, rate) {
-    if (!rate) return "nothing";
-    var d = (tokens / 1e6) * rate;
+  var perCall = (ctx.tokens * row.cacheRead - ctx.floor * fresh.cacheRead) / 1e6;
+  var usd = function (d) {
+    if (!d) return "nothing";
     return d < 0.01 ? "under a cent" : "$" + (d < 10 ? d.toFixed(2) : Math.round(d));
   };
   var mk = function (unit, calls, note) {
-    return { unit: unit, calls: calls, tokens: per * calls, usd: usd(per * calls, row.cacheRead), ratio: ratio, note: note || "" };
+    return { unit: unit, calls: calls, tokens: per * calls, usd: usd(perCall * calls), ratio: ratio, note: note || "" };
   };
   var out = [mk("one call", 1)];
   var pace = ctx.pace;
   if (pace && pace.callsPerTurn > 0) out.push(mk("one turn at this session's pace", pace.callsPerTurn));
   if (pace && pace.callsPerActiveHour > 0) out.push(mk("one active hour at this session's pace", pace.callsPerActiveHour));
-  if (typeof row.cacheWrite5m === "number" && row.cacheWrite5m > 0) {
-    var cost = (ctx.floor / 1e6) * row.cacheWrite5m;
-    var perCall = (per / 1e6) * row.cacheRead;
+  if (typeof fresh.cacheWrite5m === "number" && fresh.cacheWrite5m > 0) {
+    var cost = (ctx.floor / 1e6) * fresh.cacheWrite5m;
     var n = perCall > 0 ? Math.ceil(cost / perCall) : 0;
     out.push({
       unit: "the switch itself (one cache write of the floor)", calls: 0, tokens: ctx.floor,
-      usd: usd(ctx.floor, row.cacheWrite5m), ratio: ratio,
+      usd: usd(cost), ratio: ratio,
       note: n > 0 ? "repaid in " + n + (n === 1 ? " call" : " calls") : ""
     });
   }
@@ -23192,7 +23200,7 @@ window.__bramTokenRatesFor = function (row, rates) {
   return models.length ? window.__bramModelRatesRow(rates, models[models.length - 1], row.lastMs) : null;
 };
 window.__bramTokenListPricesText = function (rates) {
-  var base = "Dollars are list prices from Bram's rates file (`app/tools/resources/model-rates.json`), for the session's last model on the day of its last call. " +
+  var base = "Dollars are list prices from Bram's rates file (`app/tools/resources/model-rates.json`), for the session's last model on the day of its last call. Where a model charges more for long prompts, the lower price is used. " +
     "Cache reads are priced at the cached-input rate, uncached input at the input rate, cache writes at the 5-minute rate, and output at the output rate. " +
     "An item's dollars are approximate: its context is priced at the cached-input rate and its output at the output rate of the session it ran in. " +
     "On a subscription this is quota, not dollars: it shows relative weight, not a bill.";

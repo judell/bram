@@ -208,6 +208,21 @@ test("a dated price applies to calls made on or after its day, and only those", 
   same(/\$2\.00 at list prices/.test(w.__bramSessionContextLead("context", ctx, rates)), true);
 });
 
+test("a long prompt is priced at its tier, and a fresh call at its own", () => {
+  const w = loadHelpers();
+  const m = "claude-haiku-5-5";
+  same(w.__bramModelRatesRow(rates, m, 0, 100000).cacheRead, 0.01);
+  same(w.__bramModelRatesRow(rates, m, 0, 100001).cacheRead, 0.05);
+  // 600k at 0.05 less 50k at 0.01 = 0.0295; cold write 600k at 1 less 50k at 0.2 = 0.59
+  const lead = w.__bramSessionContextLead("context", { tokens: 600000, floor: 50000, calls: 3, model: m }, rates);
+  same([/\$0\.03 at list/.test(lead), /\$0\.59\*\*/.test(lead)], [true, true]);
+  const saving = w.__bramContextSavingRows({ tokens: 600000, floor: 50000, model: m, pace: { callsPerTurn: 100 } }, rates);
+  same(saving.map((r) => r.usd), ["$0.03", "$2.95", "under a cent"]);
+  // A model with one price reads as it did.
+  same(w.__bramContextSavingRows({ tokens: 300000, floor: 50000, model: "claude-opus-5" }, rates).map((r) => [r.usd, r.note]),
+    [["$0.13", ""], ["$0.31", "repaid in 3 calls"]]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

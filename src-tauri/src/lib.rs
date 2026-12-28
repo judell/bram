@@ -70706,10 +70706,8 @@ fn seed_antigravity_rules(
     }
     for stale in antigravity_stale_rule_files(proj, slices.len()) {
         std::fs::remove_file(&stale).map_err(|e| format!("remove {}: {}", stale.display(), e))?;
-        wrote.push(format!(
-            "deleted stale Antigravity rule {}",
-            stale.display()
-        ));
+        // Path first: the pane shows these relative to the project.
+        wrote.push(format!("{} (removed: no longer needed)", stale.display()));
     }
     Ok(())
 }
@@ -70877,6 +70875,8 @@ mod antigravity_rules_tests {
         assert!(!rules.join("bram-conventions-3.md").exists());
         assert!(rules.join("bram-conventions-4.md").exists());
         assert_eq!(wrote.len(), 2, "-1 written, -3 removed");
+        // The pane finds the project root as the prefix these share.
+        assert!(wrote.iter().all(|w| w.starts_with(dir.to_str().unwrap())));
         assert!(
             antigravity_rules_current(&dir, &seeded),
             "a kept user rule raises no banner"

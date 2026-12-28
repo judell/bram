@@ -519,6 +519,14 @@ test("a file's language comes from its last extension", () => {
     ["json", "javascript", "rust", "python", "markdown", "css", ""]);
 });
 
+test("a command isn't split at an escaped semicolon or pipe", () => {
+  const w = loadHelpers();
+  const split = w.__bramSplitCommandSegments;
+  same(split("find . -name x -exec rm {} \\; | wc"), ["find . -name x -exec rm {} \\;", "  | wc"]);
+  same(split("grep a\\|b f; echo it\\'s; ls"), ["grep a\\|b f", "  ; echo it\\'s", "  ; ls"]);
+  same(split("echo 'a;b' && ls"), ["echo 'a;b'", "  && ls"]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

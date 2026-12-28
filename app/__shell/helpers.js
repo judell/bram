@@ -8800,6 +8800,12 @@ window.__bramSplitCommandSegments = function (body, widthCap) {
   var i = 0;
   while (i < body.length) {
     var ch = body.charAt(i);
+    // Outside quotes a backslash makes the next character ordinary: `\\;`.
+    if (!q && ch === "\\") {
+      cur += body.substr(i, 2);
+      i += 2;
+      continue;
+    }
     if (q) {
       cur += ch;
       if (ch === q && body.charAt(i - 1) !== "\\") q = null;

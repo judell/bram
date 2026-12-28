@@ -635,8 +635,9 @@ def load_search_signals(
 ) -> dict[str, SearchSignal]:
     """Latest schema-v2 `search_query` record per query text.
 
-    Schema-v2 records carry `top_score`; older records don't, so that key gates
-    membership. `dict` preserves insertion order and the last write wins, so a
+    Older records carry no outcome, so they are skipped, as is a search that
+    failed to run. A v2 record without `top_score` is a search that found
+    nothing: the strongest gap. `dict` preserves insertion order and the last write wins, so a
     re-run of the same query keeps its most recent (post-fix) outcome.
     """
     out: dict[str, SearchSignal] = {}
@@ -646,7 +647,12 @@ def load_search_signals(
                 record = json.loads(line)
             except (json.JSONDecodeError, TypeError):
                 continue
-            if record.get("type") != "search_query" or record.get("top_score") is None:
+            if record.get("type") != "search_query":
+                continue
+            if record.get("top_score") is None and (
+                record.get("schema_version") != 2
+                or record.get("execution_success") is False
+            ):
                 continue
             query = str(record.get("query") or "").strip()
             if not query:

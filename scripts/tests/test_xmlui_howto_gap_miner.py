@@ -41,6 +41,32 @@ def episode(**overrides):
     return miner.Episode(**values)
 
 
+class SearchSignalTests(unittest.TestCase):
+    def test_a_search_that_found_nothing_is_a_gap(self):
+        base = {
+            "type": "search_query",
+            "timestamp": "2026-12-17T10:00:00Z",
+            "schema_version": 2,
+            "yielded_results": False,
+            "confidence": "low",
+            "execution_success": True,
+        }
+        records = [
+            {**base, "query": "nothing found"},
+            {**base, "query": "did not run", "execution_success": False},
+            {"type": "search_query", "timestamp": base["timestamp"], "query": "old record"},
+        ]
+        with tempfile.TemporaryDirectory() as folder:
+            tape = Path(folder) / "tape.json"
+            tape.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+            signals = miner.load_search_signals(tape)
+        self.assertEqual(list(signals), ["nothing found"])
+        self.assertEqual(
+            miner.signal_verdict(signals["nothing found"])[1:],
+            ("content", "search yielded no results"),
+        )
+
+
 class EpisodeTests(unittest.TestCase):
     def test_groups_shared_topics_but_splits_unrelated_nearby_queries(self):
         events = [

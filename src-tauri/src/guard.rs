@@ -1328,8 +1328,11 @@ fn authority_menu_hook(
         // esc-strand-missed-arrow-in-message: an `approved:` prompt whose
         // approval is no longer live (re-sent from the terminal after an Esc
         // or a drop) gets a note, and the guard refuses edits for the turn.
+        // From the pinned root: the payload cwd follows the shell's `cd`, and
+        // from outside the project the prompt would go unrecorded.
         if event == "UserPromptSubmit" {
-            if let Some(root) = crate::guard_policy::find_project_root(&cwd.to_string_lossy()) {
+            let pinned = resolve_project_root(provider, payload);
+            if let Some(root) = crate::guard_policy::find_project_root(&pinned.to_string_lossy()) {
                 let prompt = str_field(payload, "prompt");
                 if let Some(w) = crate::guard_policy::note_submitted_prompt(
                     &root,

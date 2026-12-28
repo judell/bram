@@ -15920,7 +15920,6 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
             }
         }
     }
-    note_agent_state_marker(chunk);
     note_osc7501_state_markers(app, chunk);
     let tail_cell = pty_tail_cell();
     let mut tail = match tail_cell.lock() {
@@ -26311,17 +26310,8 @@ fn agent_state_marker_cell() -> &'static Mutex<(String, i64)> {
     CELL.get_or_init(|| Mutex::new((String::new(), 0)))
 }
 
-fn note_agent_state_marker(chunk: &[u8]) {
-    const OSC: &[u8] = b"\x1b]7501;state=";
-    let Some(at) = chunk.windows(OSC.len()).rposition(|w| w == OSC) else {
-        return;
-    };
-    let rest = &chunk[at + OSC.len()..];
-    let end = rest
-        .iter()
-        .position(|b| *b == 0x1b || *b == 0x07)
-        .unwrap_or(rest.len());
-    let body = String::from_utf8_lossy(&rest[..end]);
+// `body` is one whole marker's text after `state=` (osc7501_take_bodies).
+fn note_agent_state_marker(body: &str) {
     let Some(app) = body
         .split(':')
         .find_map(|kv| kv.strip_prefix("app="))
@@ -26330,7 +26320,7 @@ fn note_agent_state_marker(chunk: &[u8]) {
         return;
     };
     CODEX_PERMISSION_BLOCKED_AT_MS.store(
-        if codex_permission_marker(&body) {
+        if codex_permission_marker(body) {
             unix_now_ms()
         } else {
             0
@@ -28997,7 +28987,16 @@ mod session_group_catch_up_tests {
     #[test]
     fn an_agent_state_marker_is_noted_with_its_app() {
         AGENT_LAUNCH_BEGAN_MS.store(unix_now_ms() - 1, std::sync::atomic::Ordering::SeqCst);
-        note_agent_state_marker(b"draw\x1b]7501;state=idle:app=opencode\x1b\\more");
+        // The PTY may cut the marker anywhere, so it arrives in two reads.
+        let mut carry = Vec::new();
+        for chunk in [
+            &b"draw\x1b]7501;state=id"[..],
+            &b"le:app=opencode\x1b\\more"[..],
+        ] {
+            for body in osc7501_take_bodies(&mut carry, chunk) {
+                note_agent_state_marker(&body);
+            }
+        }
         assert!(agent_state_marker_since_launch(SessionProvider::Opencode));
         assert!(!agent_state_marker_since_launch(SessionProvider::Codex));
         // A launch after the marker: not seen since.
@@ -115411,6 +115410,27 @@ fn osc7501_state_bodies(buf: &[u8]) -> (Vec<String>, usize) {
     (bodies, partial.unwrap_or(buf.len()))
 }
 
+// The markers `chunk` completes; an unfinished one waits in `carry`.
+fn osc7501_take_bodies(carry: &mut Vec<u8>, chunk: &[u8]) -> Vec<String> {
+    let joined;
+    let buf: &[u8] = if carry.is_empty() {
+        chunk
+    } else {
+        joined = [carry.as_slice(), chunk].concat();
+        &joined
+    };
+    let (bodies, leftover) = osc7501_state_bodies(buf);
+    let rest = &buf[leftover..];
+    // A real marker is well under 1 KB (`done` carries a base64 summary);
+    // anything longer is not one, and is dropped rather than carried.
+    *carry = if rest.len() <= 4096 {
+        rest.to_vec()
+    } else {
+        Vec::new()
+    };
+    bodies
+}
+
 fn antigravity_mark(body: &str) -> Option<AntigravityMark> {
     let mut fields = body.split(':');
     let state = fields.next()?;
@@ -116363,26 +116383,14 @@ fn note_osc7501_state_markers<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8
         let Ok(mut carry) = osc7501_carry_cell().lock() else {
             return;
         };
-        let joined;
-        let buf: &[u8] = if carry.is_empty() {
-            chunk
-        } else {
-            joined = [carry.as_slice(), chunk].concat();
-            &joined
-        };
-        let (bodies, leftover) = osc7501_state_bodies(buf);
-        let rest = &buf[leftover..];
-        // A real marker is well under 1 KB (`done` carries a base64 summary);
-        // anything longer is not one, and is dropped rather than carried.
-        *carry = if rest.len() <= 4096 {
-            rest.to_vec()
-        } else {
-            Vec::new()
-        };
-        bodies
+        osc7501_take_bodies(&mut carry, chunk)
     };
     if bodies.is_empty() {
         return;
+    }
+    // Which agent reported, whoever Bram thinks is current.
+    for body in &bodies {
+        note_agent_state_marker(body);
     }
     note_antigravity_state_bodies(app, &bodies);
     note_codex_state_bodies(app, &bodies);

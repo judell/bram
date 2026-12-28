@@ -343,10 +343,7 @@ fn attribution_splits_a_window_across_its_items_and_leaves_the_rest_to_chat() {
             root: "/r",
             files: vec![main],
             windows: Some(windows),
-            since_ms: None,
-            session_filter: None,
             include_calls: true,
-            instruction_bytes: vec![],
             ..Default::default()
         },
         &mut NoSpans,
@@ -386,10 +383,6 @@ fn window_fit_floor_and_uncached_math_on_fixed_calls() {
         ReportInput {
             root: "/r",
             files: vec![s1, s2, sub],
-            windows: None,
-            since_ms: None,
-            session_filter: None,
-            include_calls: false,
             instruction_bytes: vec![InstructionFile {
                 path: "CLAUDE.md".into(),
                 bytes: 9,
@@ -443,11 +436,8 @@ fn since_and_session_filters_limit_the_report() {
             ReportInput {
                 root: "/r",
                 files: vec![a.clone(), b.clone()],
-                windows: None,
                 since_ms: since,
                 session_filter: filter,
-                include_calls: false,
-                instruction_bytes: vec![],
                 ..Default::default()
             },
             &mut NoSpans,
@@ -487,7 +477,6 @@ fn lib_rs_reads_report_test_lines_and_bytes_and_shell_reads_stay_apart() {
                 key: String::new(),
                 path: "/r/src-tauri/src/lib.rs".into(),
                 bytes: 300,
-                via_shell: false,
                 at_ms: 1,
                 lines: vec![(5, 100), (8, 100), (20, 100)],
                 ..Default::default()
@@ -498,7 +487,6 @@ fn lib_rs_reads_report_test_lines_and_bytes_and_shell_reads_stay_apart() {
                 bytes: 50,
                 via_shell: true,
                 at_ms: 1,
-                lines: vec![],
                 ..Default::default()
             },
         ],
@@ -508,11 +496,6 @@ fn lib_rs_reads_report_test_lines_and_bytes_and_shell_reads_stay_apart() {
         ReportInput {
             root: "/r",
             files: vec![pf],
-            windows: None,
-            since_ms: None,
-            session_filter: None,
-            include_calls: false,
-            instruction_bytes: vec![],
             ..Default::default()
         },
         &mut FixedSpans(vec![(6, 10)]),
@@ -721,9 +704,7 @@ fn report_for(root: &str, path: &str) -> Report {
             key: String::new(),
             path: path.into(),
             bytes: 5,
-            via_shell: false,
             at_ms: 1,
-            lines: vec![],
             ..Default::default()
         }],
         ..Default::default()
@@ -732,11 +713,6 @@ fn report_for(root: &str, path: &str) -> Report {
         ReportInput {
             root,
             files: vec![pf],
-            windows: None,
-            since_ms: None,
-            session_filter: None,
-            include_calls: false,
-            instruction_bytes: vec![],
             ..Default::default()
         },
         &mut NoSpansHere,
@@ -766,9 +742,7 @@ fn read_event(path: &str, bytes: u64) -> ReadEvent {
         key: String::new(),
         path: path.into(),
         bytes,
-        via_shell: false,
         at_ms: 5,
-        lines: vec![],
         ..Default::default()
     }
 }
@@ -2335,11 +2309,6 @@ fn pace_counts_turns_by_the_gap_rule_and_pins_its_wire_shape() {
         ReportInput {
             root: "/r",
             files: vec![session("p", Thread::Main, pace_fixture())],
-            windows: None,
-            since_ms: None,
-            session_filter: None,
-            include_calls: false,
-            instruction_bytes: vec![],
             ..Default::default()
         },
         &mut NoSpans,
@@ -2378,10 +2347,6 @@ fn item_calls_count_main_thread_calls_credited_to_each_item_per_model() {
             root: "/r",
             files: vec![session("p", Thread::Main, pace_fixture())],
             windows: Some(windows),
-            since_ms: None,
-            session_filter: None,
-            include_calls: false,
-            instruction_bytes: vec![],
             ..Default::default()
         },
         &mut NoSpans,

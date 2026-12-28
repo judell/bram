@@ -162,7 +162,8 @@ returns `POST only`, and an empty body returns
 `{"error":"ids[] required"}`. It returns
 `{"ok":true,"cleared":<bool>,"remaining":[...]}`; `cleared:false` with a
 non-empty `remaining` means the call resolved only part of a multi-id
-claim, not that it failed.
+claim, not that it failed. A call that did fail answers `"ok":false` with
+an `error`, and `remaining` names the ids still claimed.
 
 ## Declaring a wait on background work
 

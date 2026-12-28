@@ -77287,7 +77287,16 @@ fn write_claim_locked(
         kind: kind.to_string(),
         turn_ids,
     };
-    if !write_inflight_claim_at(&files.claim, &claim) {
+    if let Err(e) = write_inflight_claim_at(&files.claim, &claim) {
+        fx.trace(
+            "inflight-sentinel",
+            &format!(
+                "op=write-failed kind={} ids={} error={}",
+                kind,
+                ids_json_str(&claim.ids),
+                e
+            ),
+        );
         return claim.ids;
     }
     // state-mirror-store-and-ledger: mirror the write we just made. Trace-
@@ -77338,11 +77347,9 @@ fn read_inflight_claim<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Inflight
     read_inflight_claim_at(&inflight_claim_file(app)?)
 }
 
-fn write_inflight_claim_at(path: &Path, claim: &InflightClaim) -> bool {
-    let Ok(body) = serde_json::to_string_pretty(claim) else {
-        return false;
-    };
-    atomic_write_text(path, &format!("{}\n", body)).is_ok()
+fn write_inflight_claim_at(path: &Path, claim: &InflightClaim) -> Result<(), String> {
+    let body = serde_json::to_string_pretty(claim).map_err(|e| e.to_string())?;
+    atomic_write_text(path, &format!("{}\n", body))
 }
 
 fn inflight_claim_ids_and_claimed_at<R: tauri::Runtime>(
@@ -77477,7 +77484,12 @@ fn retire_claim_locked(
         // file is removed so the read inside record_claim_interval still sees
         // the PRIOR (this) claim as the boundary's left edge.
         fx.boundary(&[], "cleared");
-        let _ = std::fs::remove_file(&files.claim);
+        match std::fs::remove_file(&files.claim) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return claim_retire_failed(fx, claim.ids, &e.to_string());
+            }
+            _ => {}
+        }
         fx.mirror_clear(&claim.ids, mirror_source);
         fx.trace(
             "inflight-sentinel",
@@ -77496,7 +77508,9 @@ fn retire_claim_locked(
         // claimed). Persist cleared turn_ids so a retained claim does not
         // look explicitly owned by the next turn.
         if claim.turn_ids != prev_turn_ids {
-            let _ = write_inflight_claim_at(&files.claim, &claim);
+            if let Err(e) = write_inflight_claim_at(&files.claim, &claim) {
+                return claim_retire_failed(fx, keep, &e);
+            }
         }
         fx.signal("inflight-claim-changed");
         return ClaimShrink::Shrunk { remaining: keep };
@@ -77511,9 +77525,9 @@ fn retire_claim_locked(
         .filter(|c| !keep.contains(c))
         .cloned()
         .collect();
-    claim.ids = keep.clone();
-    if !write_inflight_claim_at(&files.claim, &claim) {
-        return ClaimShrink::NoClaim;
+    let claimed = std::mem::replace(&mut claim.ids, keep.clone());
+    if let Err(e) = write_inflight_claim_at(&files.claim, &claim) {
+        return claim_retire_failed(fx, claimed, &e);
     }
     fx.mirror_shrink(&resolved, &keep, mirror_source);
     fx.trace(
@@ -77526,6 +77540,22 @@ fn retire_claim_locked(
     );
     fx.signal("inflight-claim-changed");
     ClaimShrink::Shrunk { remaining: keep }
+}
+
+// The claim file couldn't be rewritten or deleted (a full disk, a Windows
+// sharing violation), so every id in it is still claimed. The signal makes
+// the pane read what is really there. The turn-end clear tries again.
+fn claim_retire_failed(fx: &dyn ClaimEffects, claimed: Vec<String>, error: &str) -> ClaimShrink {
+    fx.trace(
+        "inflight-sentinel",
+        &format!(
+            "op=clear-failed ids={} error={}",
+            ids_json_str(&claimed),
+            error
+        ),
+    );
+    fx.signal("inflight-claim-changed");
+    ClaimShrink::Failed { remaining: claimed }
 }
 
 // Flush a deferred tools-pane-reload if one was queued during the cycle
@@ -77561,6 +77591,8 @@ enum ClaimShrink {
     Shrunk { remaining: Vec<String> },
     /// Nothing left in flight; the claim file was removed.
     Cleared,
+    /// The claim file couldn't be changed; these ids are still claimed.
+    Failed { remaining: Vec<String> },
 }
 
 // Retire NAMED ids from the inflight claim, clearing it only when nothing is
@@ -82612,7 +82644,7 @@ mod delegated_binding_tests {
             kind: "approved".into(),
             ..InflightClaim::default()
         };
-        assert!(write_inflight_claim_at(&files.claim, &claim));
+        write_inflight_claim_at(&files.claim, &claim).unwrap();
         let mut b = DelegatedBindings::default();
         for (agent, ids) in bindings {
             b.bind(agent, &s(ids), 2, "sess", "general-purpose");
@@ -83026,6 +83058,36 @@ mod delegated_binding_tests {
             }
         );
         assert_eq!(claim_ids(&files), Some(s(&["b"])));
+    }
+
+    // A write or delete that fails leaves the claim on disk, and says so
+    // instead of "no claim" or "cleared".
+    #[test]
+    fn a_retire_that_cannot_change_the_file_reports_the_claim_still_held() {
+        let files = temp_files("retire-failed");
+        seed(&files, &["a", "b"], &[]);
+        let failed = |ids: &[&str]| ClaimShrink::Failed { remaining: s(ids) };
+        // A folder where the temp file goes makes the write fail anywhere.
+        let tmp = files.claim.with_extension("tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        assert_eq!(retire(&files, &["a"], Retire::Shrink), failed(&["a", "b"]));
+        assert_eq!(claim_ids(&files), Some(s(&["a", "b"])));
+        std::fs::remove_dir(&tmp).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = files.claim.parent().unwrap();
+            let mode = |m| std::fs::set_permissions(dir, std::fs::Permissions::from_mode(m));
+            mode(0o555).unwrap();
+            let got = retire(&files, &["a", "b"], Retire::Clear);
+            mode(0o755).unwrap();
+            assert_eq!(got, failed(&["a", "b"]));
+            assert_eq!(claim_ids(&files), Some(s(&["a", "b"])));
+        }
+        assert_eq!(
+            retire(&files, &["a", "b"], Retire::Clear),
+            ClaimShrink::Cleared
+        );
     }
 
     // OpenCode §8: an explicit end naming only bound ids leaves the claim
@@ -103958,6 +104020,12 @@ fn handle_iterate_end<R: tauri::Runtime>(
         ClaimShrink::Cleared => serde_json::json!({ "ok": true, "cleared": true }),
         ClaimShrink::Shrunk { remaining } => serde_json::json!({
             "ok": true,
+            "cleared": false,
+            "remaining": remaining,
+        }),
+        ClaimShrink::Failed { remaining } => serde_json::json!({
+            "ok": false,
+            "error": "the claim file couldn't be written, so the claim still stands; try again, or let it end with the turn",
             "cleared": false,
             "remaining": remaining,
         }),

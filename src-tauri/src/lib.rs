@@ -13230,6 +13230,135 @@ mod pty_turn_provider_label_tests {
     }
 }
 
+// Does the running agent's own record say its turn is over? Asked before the
+// terminal's silence may announce an end. An unreadable session file reads as
+// done unless the agent reports its turns itself.
+fn agent_turn_reads_done<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
+    let provider = current_provider(app);
+    if provider == Some(SessionProvider::Antigravity) {
+        return antigravity_turn_is_done(
+            antigravity_turn_cell().lock().ok().and_then(|g| *g),
+            antigravity_latest_state_cell()
+                .lock()
+                .is_ok_and(|s| s.as_deref().is_some_and(antigravity_dialog_state)),
+            ANTIGRAVITY_LAST_SPINNER_MS.load(std::sync::atomic::Ordering::SeqCst),
+            unix_now_ms(),
+        );
+    }
+    let content = latest_session_path(app, None)
+        .ok()
+        .flatten()
+        .and_then(|path| std::fs::read_to_string(path).ok());
+    if provider == Some(SessionProvider::Opencode) {
+        let open_input = opencode_turn_cell()
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(_, _, input)| *input));
+        return opencode_turn_is_done(open_input, content.as_deref());
+    }
+    let Some(content) = content else {
+        return true;
+    };
+    if provider == Some(SessionProvider::Codex) {
+        return codex_jsonl_completion_decision(&content).detected;
+    }
+    let cached = claude_turn_stats_cell()
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.user_ts_ms));
+    !claude_end_is_stale_in(&content, cached)
+}
+
+// OpenCode's events open and close the turn. While one is open, only a reply
+// finished after its latest input says it ended (the end event was missed).
+fn opencode_turn_is_done(open_input: Option<i64>, content: Option<&str>) -> bool {
+    content.map_or(open_input.is_none(), |c| claude_turn_is_done(c, open_input))
+}
+
+// When agy last drew its spinner, whose frames are U+2880-U+28FF. It repaints
+// several times a second for as long as a turn works.
+static ANTIGRAVITY_LAST_SPINNER_MS: std::sync::atomic::AtomicI64 =
+    std::sync::atomic::AtomicI64::new(0);
+
+fn chunk_has_antigravity_spinner(chunk: &[u8]) -> bool {
+    chunk
+        .windows(2)
+        .any(|w| w[0] == 0xE2 && matches!(w[1], 0xA2 | 0xA3))
+}
+
+fn note_antigravity_spinner(chunk: &[u8]) {
+    if chunk_has_antigravity_spinner(chunk) {
+        ANTIGRAVITY_LAST_SPINNER_MS.store(unix_now_ms(), std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+// agy's markers open and close the turn; its transcript can't say, since the
+// export gives every step an `end_turn`. agy sometimes misses the closing
+// marker, so an open turn counts as over once its spinner has stopped, unless
+// a dialog is what stopped it.
+fn antigravity_turn_is_done(
+    open_turn: Option<(i64, i64)>,
+    dialog_up: bool,
+    last_spinner_ms: i64,
+    now: i64,
+) -> bool {
+    const SPINNER_QUIET_MS: i64 = 10_000;
+    match open_turn {
+        None => true,
+        Some((_, last_working)) => {
+            !dialog_up && now - last_working.max(last_spinner_ms) >= SPINNER_QUIET_MS
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_turn_done_tests {
+    use super::*;
+
+    const TURN: &str = concat!(
+        r#"{"type":"user","timestamp":"2026-12-20T16:50:00.000Z","message":{"role":"user","content":"first"}}"#,
+        "\n",
+        r#"{"type":"assistant","timestamp":"2026-12-20T16:51:00.000Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"done"}]}}"#,
+        "\n"
+    );
+
+    // 2026-12-20: started 16:59:55.566, announced finished 418 ms later.
+    #[test]
+    fn an_open_opencode_turn_is_not_ended_by_the_previous_reply() {
+        let at = |s: &str| parse_iso_to_epoch_ms(s).unwrap();
+        let input = at("2026-12-20T16:59:55.566Z");
+        assert!(!opencode_turn_is_done(Some(input), Some(TURN)));
+        assert!(!opencode_turn_is_done(Some(input), None));
+        // Its own reply is in the transcript: the end event was missed.
+        let own = at("2026-12-20T16:50:00.000Z");
+        assert!(opencode_turn_is_done(Some(own), Some(TURN)));
+        assert!(opencode_turn_is_done(None, Some(TURN)));
+        assert!(opencode_turn_is_done(None, None));
+    }
+
+    // 2026-12-15: announced finished 83 s into a turn agy ended after 437 s.
+    #[test]
+    fn an_open_antigravity_turn_lasts_while_its_spinner_moves() {
+        let open = Some((1_000, 1_000));
+        assert!(!antigravity_turn_is_done(open, false, 83_000, 83_200));
+        assert!(!antigravity_turn_is_done(open, false, 0, 1_500));
+        assert!(!antigravity_turn_is_done(open, true, 20_000, 500_000));
+        // The closing marker was missed: the spinner has stopped.
+        assert!(antigravity_turn_is_done(open, false, 83_000, 93_000));
+        assert!(antigravity_turn_is_done(None, false, 83_000, 83_200));
+    }
+
+    #[test]
+    fn agys_working_screen_shows_the_spinner() {
+        let working =
+            include_bytes!("../../docs/agent-specimens/antigravity/lifecycle-complete.raw");
+        assert!(chunk_has_antigravity_spinner(working));
+        assert!(!chunk_has_antigravity_spinner(
+            "\u{2714} ok \u{280b}".as_bytes()
+        ));
+    }
+}
+
 fn schedule_pty_turn_finished<R: tauri::Runtime>(
     app: &AppHandle<R>,
     provider: String,
@@ -13272,25 +13401,7 @@ fn schedule_pty_turn_finished<R: tauri::Runtime>(
         // Claude end record now predates the current turn), the agent is still
         // working -- skip the finish. Mirrors the pty-activity-stop guard.
         // Fail open (finish) when the JSONL is unreadable/missing.
-        let jsonl_done = match latest_session_path(&app_handle, None).ok().flatten() {
-            Some(path) => match std::fs::read_to_string(&path) {
-                Ok(content) => match current_provider(&app_handle) {
-                    Some(SessionProvider::Codex) => {
-                        codex_jsonl_completion_decision(&content).detected
-                    }
-                    _ => claude_turn_is_done(
-                        &content,
-                        claude_turn_stats_cell()
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.as_ref().map(|s| s.user_ts_ms)),
-                    ),
-                },
-                Err(_) => true,
-            },
-            None => true,
-        };
-        if !jsonl_done {
+        if !agent_turn_reads_done(&app_handle) {
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     &app_handle,
@@ -14848,6 +14959,7 @@ fn agent_status_set_claude_jsonl_working<R: tauri::Runtime>(
 
 fn pty_agent_turn_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     turn_state_note_pty_activity();
+    note_antigravity_spinner(chunk);
     let now = std::time::Instant::now();
     let has_activity_glyph = pty_chunk_has_turn_activity_glyph(chunk);
     let has_codex_working_status = matches!(current_provider(app), Some(SessionProvider::Codex))
@@ -14935,19 +15047,7 @@ fn pty_agent_turn_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
         // AGENT_TURN_IDLE_THRESHOLD_MS while JSONL still shows
         // non-final-assistant. Fallback (unreadable / missing JSONL)
         // keeps the pre-change behavior.
-        let jsonl_says_done = match latest_session_path(app, None).ok().flatten() {
-            Some(path) => match std::fs::read_to_string(&path) {
-                Ok(content) => match current_provider(app) {
-                    Some(SessionProvider::Codex) => {
-                        codex_jsonl_completion_decision(&content).detected
-                    }
-                    _ => claude_jsonl_completion_decision(&content).detected,
-                },
-                Err(_) => true,
-            },
-            None => true,
-        };
-        if !jsonl_says_done {
+        if !agent_turn_reads_done(app) {
             if bram_trace_enabled() {
                 append_bram_trace_line(
                     app,

@@ -43663,8 +43663,9 @@ static HISTORY_LAST_MAXMTIME: std::sync::atomic::AtomicI64 = std::sync::atomic::
 ///
 /// **Bump this whenever `WorklistHistoryGroup`'s serialized shape changes**, or
 /// what fills it does (3: `commitSha` for GitLab and for projects with no
-/// remote; 4: credentials masked in the stored group).
-const HISTORY_GROUP_SCHEMA: i64 = 4;
+/// remote; 4: credentials masked in the stored group; 5: no phase for a board
+/// description change).
+const HISTORY_GROUP_SCHEMA: i64 = 5;
 
 fn run_history_index_pass<R: tauri::Runtime>(
     app: &AppHandle<R>,

@@ -21637,10 +21637,44 @@ fn remote_to_html(remote: &str) -> String {
         }
         return String::new();
     }
-    if r.starts_with("https://") || r.starts_with("http://") {
-        return r.to_string();
+    // The result is shown, linked and posted in issue comments, so a login in
+    // the address (`https://user:TOKEN@host/…`) never travels with it.
+    for scheme in ["https://", "http://"] {
+        if let Some(rest) = r.strip_prefix(scheme) {
+            let (authority, path) = match rest.find('/') {
+                Some(at) => rest.split_at(at),
+                None => (rest, ""),
+            };
+            let host = authority.rsplit('@').next().unwrap_or("");
+            return format!("{scheme}{host}{path}");
+        }
     }
     String::new()
+}
+
+#[cfg(test)]
+mod remote_to_html_login_tests {
+    use super::remote_to_html;
+
+    #[test]
+    fn a_login_in_the_remote_is_dropped() {
+        for (remote, html) in [
+            (
+                "https://user:TOKEN@github.com/o/r.git",
+                "https://github.com/o/r",
+            ),
+            ("https://TOKEN@github.com/o/r", "https://github.com/o/r"),
+            (
+                "https://oauth2:p@ss@gitlab.example.com:8443/g/r.git",
+                "https://gitlab.example.com:8443/g/r",
+            ),
+            ("http://u:T@host/o/r", "http://host/o/r"),
+            ("https://github.com/o/r@v2", "https://github.com/o/r@v2"),
+            ("git@github.com:o/r.git", "https://github.com/o/r"),
+        ] {
+            assert_eq!(remote_to_html(remote), html);
+        }
+    }
 }
 
 fn current_head_commit_url<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {

@@ -4613,95 +4613,6 @@ window.__bramOpenSkillsLauncher = function (skillsList, skillsDialog) {
   try { if (skillsDialog && typeof skillsDialog.open === "function") skillsDialog.open(); } catch (e) {}
 };
 
-// Worklist UI state model is now multi-expand: any number of items can be
-// "open" simultaneously, each with its own feedback-draft text. State shape:
-//   { expandedItemIds: string[], feedbackDraftsById: Record<string, string> }
-// Legacy fields (selected, expandedItemId, feedbackExpanded, selectedFeedback)
-// are honored on read for migration from pre-sticky-expansion sessions; they
-// are never written back. After the first save in the new shape, the legacy
-// keys disappear.
-//
-// issue-271-storage-classification-rule: SESSION storage, not localStorage.
-// This is FOCUS -- which rows are expanded and what's half-typed in their
-// feedback boxes describes where the user was, not a decision they made.
-// Persisting it across restarts reopened the pane at whatever density and
-// draft state was left behind, the same failure worklist2 row-expansion
-// already had (6fa9fd8) before this key was audited too. No migration: the
-// old value under localStorage's "bram" bucket is simply never read again.
-window.__bramReadWorklistUiStateObject = function () {
-  var raw;
-  try { raw = sessionStorage.getItem("bram.worklistUiState"); } catch (e) { raw = null; }
-  if (!raw) return {};
-  var saved;
-  try { saved = JSON.parse(raw); } catch (e) { saved = null; }
-  return (saved && typeof saved === "object") ? saved : {};
-};
-
-window.__bramRestoreWorklistUiState = function (field) {
-  var saved = window.__bramReadWorklistUiStateObject();
-  if (field === "expandedItemIds") {
-    // New canonical field. Fall back to legacy single-id on first migration.
-    var arr = Array.isArray(saved.expandedItemIds) ? saved.expandedItemIds.slice() : null;
-    if (!arr) {
-      var legacy = saved.expandedItemId || saved.selected || null;
-      arr = legacy ? [legacy] : [];
-    }
-    window.__bramIframeTrace("worklist-ui-state-restore", { field: field, count: arr.length });
-    return arr;
-  }
-  if (field === "feedbackDraftsById") {
-    // New canonical field. Migrate legacy { selected, selectedFeedback }.
-    var map = (saved.feedbackDraftsById && typeof saved.feedbackDraftsById === "object")
-      ? Object.assign({}, saved.feedbackDraftsById)
-      : null;
-    if (!map) {
-      map = {};
-      if (saved.selected && saved.selectedFeedback) {
-        map[saved.selected] = String(saved.selectedFeedback);
-      }
-    }
-    window.__bramIframeTrace("worklist-ui-state-restore", { field: field, count: Object.keys(map).length });
-    return map;
-  }
-  // Legacy single-value fields retained for any stragglers; new code shouldn't read these.
-  if (field === "feedbackExpanded") return !!saved.feedbackExpanded;
-  if (field === "selectedFeedback") return String(saved.selectedFeedback || "");
-  if (field === "selected") return saved.selected || null;
-  if (field === "expandedItemId") return saved.expandedItemId || null;
-  return null;
-};
-
-window.__bramPersistWorklistUiState = function (state) {
-  // state: { expandedItemIds: string[], feedbackDraftsById: Record<string, string> }
-  var ids = (state && Array.isArray(state.expandedItemIds)) ? state.expandedItemIds.slice() : [];
-  var drafts = (state && state.feedbackDraftsById && typeof state.feedbackDraftsById === "object") ? state.feedbackDraftsById : {};
-  // Garbage-collect drafts whose item is no longer expanded — keeps storage bounded.
-  var prunedDrafts = {};
-  for (var i = 0; i < ids.length; i++) {
-    var id = ids[i];
-    if (drafts[id]) prunedDrafts[id] = String(drafts[id]);
-  }
-  window.__bramIframeTrace("worklist-ui-state-save", {
-    expandedCount: ids.length,
-    draftCount: Object.keys(prunedDrafts).length,
-  });
-  try {
-    sessionStorage.setItem("bram.worklistUiState", JSON.stringify({
-      expandedItemIds: ids,
-      feedbackDraftsById: prunedDrafts,
-    }));
-  } catch (e) {}
-};
-
-window.__bramClearWorklistUiState = function () {
-  window.__bramIframeTrace("worklist-ui-state-clear", {});
-  try { sessionStorage.removeItem("bram.worklistUiState"); } catch (e) {}
-};
-
-window.__bramRestoreWorklistSessionSubmittedMessage = function () {
-  return __bramReadSS("bram.worklistSessionSubmittedMessage", "");
-};
-
 window.__bramShouldDimAgentDockOnMount = function () {
   var key = "bram.agentDockLaunchDimConsumed";
   var consumed = __bramReadSS(key, "");
@@ -5023,10 +4934,8 @@ window.__bramSubmitWorklistMessageFast = function (text, voiceTarget) {
   window.__bramIframeTrace("message-agent-submit", { stage: "before-toTurn", chars: toSend.length, sentAt: sentAt });
   if (typeof window.toTurn === "function") window.toTurn(toSend);
   window.__bramIframeTrace("message-agent-submit", { stage: "after-toTurn", chars: toSend.length, sentAt: sentAt });
-  var baseline = 0;
   __bramWriteMessageDraft("", "submit");
-  __bramWriteSS("bram.worklistSessionSubmittedMessage", userTyped);
-  return { message: userTyped, images: __bramExtractImagePaths(toSend), baseline: baseline, sentAtText: new Date().toLocaleTimeString() };
+  return { message: userTyped, images: __bramExtractImagePaths(toSend), sentAtText: new Date().toLocaleTimeString() };
 };
 
 window.__bramWithStagedImageMarkers = function (text, target, voiceTarget) {
@@ -9570,110 +9479,12 @@ function __bramAppMark(label) {
   } catch (e) {}
 }
 
-window.__bramWorklistActionStatusLabel = function (item) {
-  var status = (item && item.status) || "proposed";
-  if (status === "applied") return "To Commit";
-  if (status === "proposed") return "To Apply";
-  return status ? status.charAt(0).toUpperCase() + status.slice(1) : "Worklist";
-};
-
-window.__bramWorklistActionDisplay = function (kind, items) {
-  var action =
-    kind === "approved" ? "Started" :
-    // retire-refine-wording: the Refine button is gone; an iterate: turn is
-    // item feedback (a message sent with items selected).
-    kind === "iterate" ? "Feedback on" :
-    kind === "drop" ? "Dropped" :
-    "Submitted";
-  var ids = (items || []).map(function (i) {
-    if (typeof i === "string") return i;
-    return (i && i.id) || "";
-  }).filter(Boolean);
-  if (ids.length === 0) return action;
-  if (ids.length === 1) return action + " " + ids[0];
-  return action + " " + ids.length + " items: " + ids.join(", ");
-};
-
-window.__bramWorklistActionStatusSuffix = function (item) {
-  var status = (item && item.status) || "proposed";
-  if (status === "applied") return " to commit";
-  if (status === "proposed") return " to apply";
-  return "";
-};
-
-window.__bramWorklistActionConversationDisplay = function (kind, items, selectedId, feedback) {
-  var selected = (items || []).filter(function (i) { return i.id === selectedId; });
-  var suffix = selected.length === 1 ? window.__bramWorklistActionStatusSuffix(selected[0]) : "";
-  return window.__bramWorklistActionDisplay(kind, selected) + suffix;
-};
-
-window.__bramTraceIterateEnabled = function (submitting, selected, selectedFeedback) {
-  __bramAppMark("iterate-enabled");
-  return !submitting && !!selected && (selectedFeedback || "").trim().length > 0;
-};
-
-window.__bramTraceApproveDropEnabled = function (submitting, selected) {
-  __bramAppMark("approve-drop-enabled");
-  return !submitting && !!selected;
-};
-
 // Gate label baked into approve/drop/iterate payloads so the display can show
 // TO APPLY vs TO COMMIT even after the item transitions or is pruned
 // (approval-turn-specify-gate). The projection can't recover the pre-action
 // status, so it must ride in the payload.
 window.__bramItemGate = function (i) {
   return (((i && i.status) || "proposed") === "applied") ? "to commit" : "to apply";
-};
-
-window.__bramBuildApprovePayload = function (items, selectedId, feedback, oneShot) {
-  __bramAppMark("build-approve-payload");
-  return JSON.stringify({
-    items: (items || []).filter(function (i) { return i.id === selectedId; })
-      .map(function (i) { return { id: i.id, feedback: feedback, gate: oneShot ? "apply-and-commit" : window.__bramItemGate(i) }; }),
-  });
-};
-
-window.__bramBuildIteratePayload = function (items, selectedId, feedback) {
-  __bramAppMark("build-iterate-payload");
-  // feedback may be either an inline string (backward-compat) or a
-  // `{ feedbackRef: "<id>" }` object (new, from queueFeedbackDraft).
-  return JSON.stringify({
-    items: (items || []).filter(function (i) { return i.id === selectedId; })
-      .map(function (i) {
-        return feedback && typeof feedback === "object" && feedback.feedbackRef
-          ? { id: i.id, feedbackRef: feedback.feedbackRef, gate: window.__bramItemGate(i) }
-          : { id: i.id, feedback: feedback, gate: window.__bramItemGate(i) };
-      }),
-  });
-};
-
-window.__bramBuildDropPayload = function (items, selectedId, feedback) {
-  __bramAppMark("build-drop-payload");
-  return JSON.stringify({
-    items: (items || []).filter(function (i) { return i.id === selectedId; })
-      .map(function (i) { return { id: i.id, feedback: feedback, gate: window.__bramItemGate(i) }; }),
-  });
-};
-
-window.__bramBuildApproveItems = function (items, selectedId, feedback, oneShot) {
-  return (items || []).filter(function (i) { return i.id === selectedId; })
-    .map(function (i) { return { id: i.id, feedback: feedback, gate: oneShot ? "apply-and-commit" : window.__bramItemGate(i) }; });
-};
-
-window.__bramBuildDropItems = function (items, selectedId, feedback) {
-  return (items || []).filter(function (i) { return i.id === selectedId; })
-    .map(function (i) { return { id: i.id, feedback: feedback }; });
-};
-
-window.__bramBuildSingleItemApprovePayload = function (itemRef, feedback, oneShot) {
-  __bramAppMark("build-single-item-approve-payload");
-  return JSON.stringify({
-    items: [{ id: itemRef.id, feedback: feedback, gate: oneShot ? "apply-and-commit" : window.__bramItemGate(itemRef) }],
-  });
-};
-
-window.__bramCountByStatus = function (items, status) {
-  return (items || []).filter(function (i) { return (i.status || "proposed") === status; }).length;
 };
 
 // rung8-batch-as-selection: batching is selection, not a mode. Targets
@@ -9927,69 +9738,11 @@ window.__bramPruneWorklist2Expansion = function (validIds) {
   return window.__bramPersistWorklist2Expansion(kept);
 };
 
-// worklist2-first-action: Worklist2's first gate. Thin adapter so the
-// row's onClick stays near-single-call: compose the standard single-item
-// approved payload through the shared prep and submit through the state
-// store — same wire, same authorization, same claim as the old tab.
 window.__bramMapSet = function (map, key, value) {
   var next = Object.assign({}, map || {});
   next[key] = value;
   return next;
 };
-window.__bramWorklist2Approve = function (items, itemId, feedback) {
-  var r = window.__bramPrepareWorklistActionSubmission({
-    kind: "approved",
-    items: items || [],
-    selectedId: itemId,
-    rawFeedback: feedback || "",
-    feedbackDraftsById: {},
-    expandedItemIds: [],
-    voiceTarget: "message-agent",
-    inflightTarget: "approve",
-  });
-  return window.__bramWorklistActApply(r);
-};
-
-// (worklist2-batch-close-lines: the per-row __bramWorklist2Commit that
-// once ran the close composer was orphaned by the single-gate cutover
-// and is deleted; the batch builders now compose close-issue: lines
-// via __bramBatchFeedbackWithCloses. The legacy tab still uses
-// __bramPrepareCloseIssueWorklistActionSubmission directly.)
-
-// worklist2-iterate-and-drop: the last two verbs. Drop composes the
-// standard drop: payload through the shared prep/store. Iterate's prep
-// publishes the result into the action store; the send itself rides the
-// old tab's sendIterateWithFeedbackDraft (a Globals.xs function, called
-// BARE from the XMLUI handler — xs names are reachable in attribute
-// positions, though not as window.* from real JS; today's lesson).
-window.__bramWorklist2Drop = function (items, itemId, feedback) {
-  var r = window.__bramPrepareWorklistActionSubmission({
-    kind: "drop",
-    items: items || [],
-    selectedId: itemId,
-    rawFeedback: feedback || "",
-    feedbackDraftsById: {},
-    expandedItemIds: [],
-    voiceTarget: "message-agent",
-    inflightTarget: "drop",
-  });
-  return window.__bramWorklistActApply(r);
-};
-window.__bramWorklist2IteratePrep = function (items, itemId, feedback) {
-  var r = window.__bramPrepareWorklistActionSubmission({
-    kind: "iterate",
-    items: items || [],
-    selectedId: itemId,
-    rawFeedback: feedback || "",
-    feedbackDraftsById: {},
-    expandedItemIds: [],
-    voiceTarget: "message-agent",
-    inflightTarget: "iterate",
-  });
-  window.__bramSetWorklistActionState({ worklistActionResult: r });
-  return r;
-};
-
 // worklist2-batch-selection (as clarified): one gate row serves one or
 // several — the selection is part of the sentence. The message box's text
 // fans out to every selected item's payload entry; Iterate-N composes a
@@ -10163,7 +9916,6 @@ window.__bramPrepareBatchWorklistActionSubmission = function (opts) {
     (kind === "drop" ? "drop" : "approve") + (sel ? "-selection" : "-all");
   var targets = __bramBatchTargets(items, sel);
   window.__bramIframeTrace("click", { target: target, count: targets.length });
-  window.__bramClearWorklistUiState();
   var submittedItemId = targets.length > 0 ? targets[0].id : null;
   var submittedKind = window.__bramSetWorklistSubmittedKind("action");
   window.__bramIframeTrace("inflight-set", { item: submittedItemId, via: "click", target: target });
@@ -10580,14 +10332,6 @@ window.__bramInflightSentinelDecide = function (data, prevSubmitting, prevSubmit
   return { kind: "none" };
 };
 
-window.__bramRecordWorklistFeedbackConversation = function (text) {
-  if (!text || !text.trim()) return false;
-  var message = text.trim();
-  var baseline = 0;
-  __bramWriteSS("bram.worklistSessionSubmittedMessage", message);
-  return { message: message, images: __bramExtractImagePaths(message), baseline: baseline, sentAtText: new Date().toLocaleTimeString() };
-};
-
 window.__bramPrepareWorklistMessageSubmission = function (opts) {
   opts = opts || {};
   var rawText = opts.text || "";
@@ -10639,91 +10383,6 @@ window.__bramPrepareWorklistMessageSubmission = function (opts) {
   };
 };
 
-window.__bramPrepareWorklistActionSubmission = function (opts) {
-  opts = opts || {};
-  window.__bramIframeTrace("gate-click", { stage: "prep-begin", scope: "single", kind: opts.kind || opts.payloadKind || "" });
-  window.__bramWorklistActionSubmissionSeq = (window.__bramWorklistActionSubmissionSeq || 0) + 1;
-  var seq = window.__bramWorklistActionSubmissionSeq;
-  var kind = opts.kind || "";
-  var items = opts.items || [];
-  var selectedId = opts.selectedId || "";
-  var pasteTarget = opts.pasteTarget || ("feedback:" + selectedId);
-  var rawFeedback = opts.rawFeedback || "";
-  var feedback = window.__bramWithStagedImageMarkers(rawFeedback, pasteTarget);
-  var displayItems = opts.displayItems || items;
-  var displayText = window.__bramWorklistActionConversationDisplay(kind, displayItems, selectedId, feedback);
-  var sent = window.__bramRecordWorklistFeedbackConversation(feedback ? (displayText + "\n\n" + feedback) : displayText);
-  var submittedImages = [];
-  var awaitingResponse = false;
-
-  if (sent) {
-    submittedImages = ((sent.images && sent.images.length > 0) ? sent.images : window.__bramExtractImagePaths(feedback));
-    window.__bramIframeTrace("submitted-images", {
-      kind: "action",
-      action: opts.imageAction || kind,
-      count: submittedImages.length,
-      first: submittedImages[0] || "",
-    });
-    // Optimistic close; host-derived awaitingTurn takes over on the
-    // next /__send-ledger refetch (issue-214-tranche-3b).
-    awaitingResponse = true;
-  }
-
-  if (opts.inflightTarget) {
-    window.__bramIframeTrace("inflight-set", {
-      item: selectedId,
-      via: "click",
-      target: opts.inflightTarget,
-    });
-  }
-
-  var feedbackDraftsById = opts.feedbackDraftsById || {};
-  var nextFeedbackDrafts = Object.assign({}, feedbackDraftsById);
-  delete nextFeedbackDrafts[selectedId];
-  window.__bramPersistWorklistUiState({
-    expandedItemIds: opts.expandedItemIds || [],
-    feedbackDraftsById: nextFeedbackDrafts,
-  });
-
-  var payloadFeedback = Object.prototype.hasOwnProperty.call(opts, "payloadFeedback")
-    ? opts.payloadFeedback
-    : feedback;
-  var turnText = "";
-  var authorizationPayload = null;
-  if (opts.payloadKind === "single-approve") {
-    turnText = "approved: " + window.__bramBuildSingleItemApprovePayload(opts.itemRef, payloadFeedback, opts.oneShot);
-    authorizationPayload = { kind: "approved", items: [{ id: opts.itemRef.id, feedback: payloadFeedback, gate: opts.oneShot ? "apply-and-commit" : window.__bramItemGate(opts.itemRef) }] };
-  } else if (kind === "approved") {
-    turnText = "approved: " + window.__bramBuildApprovePayload(items, selectedId, payloadFeedback, opts.oneShot);
-    authorizationPayload = { kind: "approved", items: window.__bramBuildApproveItems(items, selectedId, payloadFeedback, opts.oneShot) };
-  } else if (kind === "drop") {
-    turnText = "drop: " + window.__bramBuildDropPayload(items, selectedId, payloadFeedback);
-    authorizationPayload = { kind: "drop", items: window.__bramBuildDropItems(items, selectedId, payloadFeedback) };
-  }
-
-  var pasteState = window.__bramPasteStateSnapshot(opts.voiceTarget || "message-agent");
-  window.__bramIframeTrace("gate-click", { stage: "prep-end", scope: "single", kind: kind });
-  return {
-    seq: seq,
-    feedback: feedback,
-    turnText: turnText,
-    authorizationPayload: authorizationPayload,
-    pendingPastedImageCount: pasteState.count,
-    pendingPastedImagePaths: pasteState.paths,
-    stagingPastedImageCount: pasteState.staging,
-    submittedWorklistImages: submittedImages,
-    submittedWorklistMessage: sent ? sent.message : "",
-    messageSentAtText: sent ? sent.sentAtText : "",
-    awaitingResponse: awaitingResponse,
-    submittedItemId: selectedId,
-    submittedKind: window.__bramSetWorklistSubmittedKind("action"),
-    submitting: true,
-    actionProgressKind: kind,
-    actionProgressTick: 0,
-    feedbackDraftsById: nextFeedbackDrafts,
-  };
-};
-
 function __bramBuildCloseIssueLines(state) {
   var lines = [];
   Object.keys(state || {}).forEach(function (key) {
@@ -10735,49 +10394,6 @@ function __bramBuildCloseIssueLines(state) {
   });
   return lines;
 }
-
-function __bramCombineFeedbackWithCloseLines(base, lines) {
-  var baseTrim = (base || "").trim();
-  var generated = [];
-  if (lines && lines.length > 0) generated.push.apply(generated, lines);
-  if (generated.length === 0) return baseTrim;
-  if (!baseTrim) return generated.join("\n");
-  return baseTrim + "\n\n" + generated.join("\n");
-}
-
-window.__bramPrepareCloseIssueWorklistActionSubmission = function (opts) {
-  opts = opts || {};
-  var item = opts.item || {};
-  var feedbackDraftsById = opts.feedbackDraftsById || {};
-  var rawFeedback = feedbackDraftsById[item.id] || "";
-  var pasteTarget = "feedback:" + item.id;
-  var payloadFeedback = rawFeedback;
-  var imageAction = "approved-no-close";
-
-  if (opts.closeIssues) {
-    payloadFeedback = __bramCombineFeedbackWithCloseLines(
-      window.__bramWithStagedImageMarkers(rawFeedback, pasteTarget),
-      __bramBuildCloseIssueLines(opts.closeIssuesState),
-    );
-    imageAction = "approved-close";
-  }
-
-  return window.__bramPrepareWorklistActionSubmission({
-    kind: "approved",
-    items: [item],
-    displayItems: [item],
-    selectedId: item.id,
-    itemRef: item,
-    payloadKind: "single-approve",
-    rawFeedback: rawFeedback,
-    payloadFeedback: payloadFeedback,
-    feedbackDraftsById: feedbackDraftsById,
-    expandedItemIds: opts.expandedItemIds || [],
-    voiceTarget: opts.voiceTarget || "message-agent",
-    imageAction: imageAction,
-    oneShot: opts.oneShot,
-  });
-};
 
 // Self-init: read `traces.enabled` from `/__settings` once at iframe
 // load and cache the result on `window.__bramTracesEnabled`. The

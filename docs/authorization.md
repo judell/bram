@@ -333,7 +333,7 @@ previously unseen surfaces; logging did not turn the observation into a
 blocking rule. The policy to wait for approval still binds.
 
 **The subagent lifecycle check reads only inline command text.**
-`subagent_lifecycle_verdict` (`guard_policy.rs`) denies a subagent's Bash
+`subagent_lifecycle_denied` (`guard_policy.rs`) denies a subagent's Bash
 call when the payload carries an `agent_id` and the command string contains
 a worklist lifecycle route. It is a substring test. A route called from a
 script file, a shell function or an alias is not seen; a command whose text
@@ -357,7 +357,7 @@ stale or foreign ID receives 409. The manual Release route remains a
 separate user control subject to the same-user limits above.
 
 **Who counts as a subagent.** The lifecycle rule and the Worklist-edit rule
-(`subagent_worklist_write_verdict`) both key on `agent_id`. Each
+(`subagent_worklist_write_denied`) both key on `agent_id`. Each
 provider says who the child is differently: Claude's hooks carry `agent_id`;
 for OpenCode the plugin looks up the session's `parentID`
 (`api.session.get`, cached per session, one second at most) and sends the

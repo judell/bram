@@ -2976,39 +2976,19 @@ pub(crate) fn assignment_intent(command: &str) -> Option<AssignmentIntent> {
     (intent.route == "worklist-assignments" && !intent.nonce.is_empty()).then_some(intent)
 }
 
-fn subagent_lifecycle_verdict(
-    command: &str,
-    agent_id: &str,
-) -> (&'static str, Option<&'static str>) {
-    if !WORKLIST_LIFECYCLE_ROUTES
-        .iter()
-        .any(|r| command.contains(r))
-    {
-        return ("skip", None);
-    }
-    if !agent_id.trim().is_empty() {
-        return ("deny", None);
-    }
-    ("allow", Some("no-agent-id"))
+fn subagent_lifecycle_denied(command: &str, agent_id: &str) -> bool {
+    !agent_id.trim().is_empty()
+        && WORKLIST_LIFECYCLE_ROUTES
+            .iter()
+            .any(|r| command.contains(r))
 }
 
 /// judell/bram#287. `rel` is None when the target is outside the project tree.
-fn subagent_worklist_write_verdict(
-    root: &Path,
-    rel: Option<&str>,
-    agent_id: &str,
-) -> (&'static str, Option<&'static str>) {
-    let is_worklist_surface = match rel.and_then(|r| state_leaf(root, r)) {
-        Some(leaf) => leaf == WORKLIST_LEAF || leaf.starts_with(WORKLIST_DRAFTS_LEAF),
-        None => false,
-    };
-    if is_worklist_surface {
-        if !agent_id.trim().is_empty() {
-            return ("deny", None);
-        }
-        return ("skip", Some("no-agent-id"));
-    }
-    ("skip", None)
+fn subagent_worklist_write_denied(root: &Path, rel: Option<&str>, agent_id: &str) -> bool {
+    !agent_id.trim().is_empty()
+        && rel
+            .and_then(|r| state_leaf(root, r))
+            .is_some_and(|leaf| leaf == WORKLIST_LEAF || leaf.starts_with(WORKLIST_DRAFTS_LEAF))
 }
 
 /// codex-patch-subagent-rules: the `Bash` / MCP deny text for a subagent's
@@ -4556,8 +4536,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         );
     }
     let agent_id = str_field(payload, "agent_id");
-    let (sl_verdict, _) = subagent_lifecycle_verdict(&command, &agent_id);
-    if sl_verdict == "deny" {
+    if subagent_lifecycle_denied(&command, &agent_id) {
         // python:2007-2025
         return deny_msg(
             "subagent-lifecycle-call",
@@ -4608,8 +4587,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
                 cwd.join(&raw_target)
             };
             let rel = normalize_target(&project_root, &candidate.to_string_lossy());
-            let (sw, _) = subagent_worklist_write_verdict(&project_root, rel.as_deref(), &agent_id);
-            if sw == "deny" {
+            if subagent_worklist_write_denied(&project_root, rel.as_deref(), &agent_id) {
                 // python:2082-2097. Note the Bash-branch trace target is the
                 // command preview, not the redirect target.
                 return deny_msg(
@@ -4768,8 +4746,7 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
                 &body,
             );
         }
-        let (sw, _) = subagent_worklist_write_verdict(&project_root, Some(&rel), &agent_id);
-        if sw == "deny" {
+        if subagent_worklist_write_denied(&project_root, Some(&rel), &agent_id) {
             // python:2174-2188
             return deny_msg(
                 "subagent-worklist-write",
@@ -4861,8 +4838,7 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
     let hook_cwd = process_cwd();
 
     let agent_id = str_field(payload, "agent_id");
-    let (sw, _) = subagent_worklist_write_verdict(&project_root, Some(&rel), &agent_id);
-    if sw == "deny" {
+    if subagent_worklist_write_denied(&project_root, Some(&rel), &agent_id) {
         // python:2239-2256. This surface's wording carries an extra clause the
         // Bash / MCP twins do not ("-- it can widen its own item's coverage…").
         return deny_msg(
@@ -5926,8 +5902,7 @@ fn codex_subagent_verdict(
         v.message = body.to_string();
         Some(v)
     };
-    let worklist_write =
-        |rel: &str| subagent_worklist_write_verdict(cwd, Some(rel), agent_id).0 == "deny";
+    let worklist_write = |rel: &str| subagent_worklist_write_denied(cwd, Some(rel), agent_id);
     if tool_name == "apply_patch" {
         let text = patch_text(tool_input);
         let mut targets = patch_targets(tool_input);
@@ -5955,7 +5930,7 @@ fn codex_subagent_verdict(
         }
     } else if tool_name == "Bash" {
         let command = str_field(tool_input, "command");
-        if subagent_lifecycle_verdict(&command, agent_id).0 == "deny" {
+        if subagent_lifecycle_denied(&command, agent_id) {
             return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, "-");
         }
         let writes =
@@ -8011,77 +7986,51 @@ mod guard_policy_tests {
     fn subagent_lifecycle_gate_keys_on_agent_id() {
         let lifecycle_cmd = "curl -4 -sS -X POST -H \"Content-Type: application/json\" \
              --data @/tmp/body.json http://127.0.0.1:61455/__worklist/mutate";
-        assert_eq!(
-            subagent_lifecycle_verdict(lifecycle_cmd, "b1iz1vf6f"),
-            ("deny", None)
-        );
-        assert_eq!(
-            subagent_lifecycle_verdict(lifecycle_cmd, ""),
-            ("allow", Some("no-agent-id"))
-        );
-        assert_eq!(
-            subagent_lifecycle_verdict(lifecycle_cmd, "   "),
-            ("allow", Some("no-agent-id"))
-        );
-        assert_eq!(
-            subagent_lifecycle_verdict("git status", "b1iz1vf6f"),
-            ("skip", None)
-        );
+        assert!(subagent_lifecycle_denied(lifecycle_cmd, "b1iz1vf6f"));
+        assert!(!subagent_lifecycle_denied(lifecycle_cmd, ""));
+        assert!(!subagent_lifecycle_denied(lifecycle_cmd, "   "));
+        assert!(!subagent_lifecycle_denied("git status", "b1iz1vf6f"));
         // A subagent transcript path in the agent_id slot must not deny.
-        assert_eq!(
-            subagent_lifecycle_verdict("git status", "/tmp/subagents/agent-1.jsonl"),
-            ("skip", None)
-        );
+        assert!(!subagent_lifecycle_denied(
+            "git status",
+            "/tmp/subagents/agent-1.jsonl"
+        ));
     }
 
     // --- subagent worklist-write gate (python lines 1442-1464) --------------
 
     #[test]
     fn subagent_worklist_write_gate() {
-        assert_eq!(
-            subagent_worklist_write_verdict(
-                Path::new("/nonexistent-issue-469"),
-                Some(WORKLIST_REL),
-                "b1iz1vf6f"
-            ),
-            ("deny", None)
-        );
-        assert_eq!(
-            subagent_worklist_write_verdict(
-                Path::new("/nonexistent-issue-469"),
-                Some(".bram/worklist-drafts/some-item.md"),
-                "b1iz1vf6f"
-            ),
-            ("deny", None)
-        );
-        assert_eq!(
-            subagent_worklist_write_verdict(
-                Path::new("/nonexistent-issue-469"),
-                Some(WORKLIST_REL),
-                ""
-            ),
-            ("skip", Some("no-agent-id"))
-        );
-        assert_eq!(
-            subagent_worklist_write_verdict(Path::new("/nonexistent-issue-469"), None, ""),
-            ("skip", None)
-        );
-        assert_eq!(
-            subagent_worklist_write_verdict(
-                Path::new("/nonexistent-issue-469"),
-                Some(WORKLIST_REL),
-                "   "
-            ),
-            ("skip", Some("no-agent-id"))
-        );
-        assert_eq!(
-            subagent_worklist_write_verdict(
-                Path::new("/nonexistent-issue-469"),
-                Some("app/tools/Main.xmlui"),
-                "b1iz1vf6f"
-            ),
-            ("skip", None)
-        );
+        assert!(subagent_worklist_write_denied(
+            Path::new("/nonexistent-issue-469"),
+            Some(WORKLIST_REL),
+            "b1iz1vf6f"
+        ));
+        assert!(subagent_worklist_write_denied(
+            Path::new("/nonexistent-issue-469"),
+            Some(".bram/worklist-drafts/some-item.md"),
+            "b1iz1vf6f"
+        ));
+        assert!(!subagent_worklist_write_denied(
+            Path::new("/nonexistent-issue-469"),
+            Some(WORKLIST_REL),
+            ""
+        ));
+        assert!(!subagent_worklist_write_denied(
+            Path::new("/nonexistent-issue-469"),
+            None,
+            ""
+        ));
+        assert!(!subagent_worklist_write_denied(
+            Path::new("/nonexistent-issue-469"),
+            Some(WORKLIST_REL),
+            "   "
+        ));
+        assert!(!subagent_worklist_write_denied(
+            Path::new("/nonexistent-issue-469"),
+            Some("app/tools/Main.xmlui"),
+            "b1iz1vf6f"
+        ));
     }
 
     #[test]
@@ -11043,14 +10992,16 @@ mod state_dir_tests {
         assert!(!is_coordination_file(&root, old_intent));
         assert!(is_worklist_rel(&root, ".bram/worklist.json"));
         assert!(!is_worklist_rel(&root, "resources/worklist.json")); // state-dir: literal ok (the retired name, under test)
-        assert_eq!(
-            subagent_worklist_write_verdict(&root, Some(".bram/worklist.json"), "a1"),
-            ("deny", None)
-        );
-        assert_eq!(
-            subagent_worklist_write_verdict(&root, Some("resources/worklist.json"), "a1"), // state-dir: literal ok (the retired name, under test)
-            ("skip", None)
-        );
+        assert!(subagent_worklist_write_denied(
+            &root,
+            Some(".bram/worklist.json"),
+            "a1"
+        ));
+        assert!(!subagent_worklist_write_denied(
+            &root,
+            Some("resources/worklist.json"), // state-dir: literal ok (the retired name, under test)
+            "a1"
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

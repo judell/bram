@@ -236,20 +236,16 @@ assert_session_postdates_setup() {
   return 1
 }
 
+# Ready once this launch answers and has published its own port: after a
+# relaunch in one folder, the port file still holds the last run's.
 launch() {
-  local dir="$1"
-  spawn_bram "$dir"
-  local i
-  for i in $(seq 1 80); do
-    local sdir="$(bram_state_dir "$dir")"
-    if [ -f "$sdir/.bram-port" ]; then
-      BRAM_PORT="$(cat "$sdir/.bram-port" 2>/dev/null)"
-      [ -n "$BRAM_PORT" ] && sleep 1 && return 0
-    fi
-    kill -0 "$BRAM_PID" 2>/dev/null || { bad "launch" "process exited; see $WORK_ROOT/$SCENARIO.log"; return 1; }
+  local dir="$1" i
+  launch_refused "$dir" || return 1
+  for i in $(seq 1 20); do
+    [ "$(cat "$(bram_state_dir "$dir")/.bram-port" 2>/dev/null)" = "$BRAM_PORT" ] && return 0
     sleep 0.5
   done
-  bad "launch" "no port file after 40s; see $WORK_ROOT/$SCENARIO.log"
+  bad "launch" "the port file doesn't name port $BRAM_PORT after 10s; see $WORK_ROOT/$SCENARIO.log"
   return 1
 }
 

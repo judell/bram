@@ -12888,6 +12888,12 @@ fn handle_permission_menu<R: tauri::Runtime>(
     // call.
     let (tool_use_id, resolution) = match (tool_use_id, claim_signature.as_deref()) {
         (Some(id), _) => (Some(id), "from-event"),
+        // Only Claude's: it reads Claude's transcripts. Codex's hook ids
+        // aren't in its rollout, and its clears match by signature; the
+        // other agents' claims carry an id.
+        (None, Some(_)) if current_provider(app).is_some_and(|p| p != SessionProvider::Claude) => {
+            (None, "not-claude")
+        }
         (None, Some(sig)) => resolve_claim_tool_use_id(app, sig),
         (None, None) => (None, "no-signature"),
     };
@@ -17864,9 +17870,10 @@ fn claude_jsonl_last_genuine_user_ts_ms(content: &str) -> Option<i64> {
 // new turn, no normal finish). No finished verb -- same no-fallback-verb policy
 // as `schedule_pty_turn_finished` -- and the kill stamp keeps the row down
 // until the next user turn, exactly the double-Esc cancel behavior. Only Claude
-// needs this: a cancelled Codex turn is closed by its own `turn_aborted` record
-// (see the structured interrupt edge above), which an aborted turn emits
-// instead of `task_complete`.
+// needs this. A cancelled Codex turn is closed by its own `turn_aborted` record
+// (see the structured interrupt edge above), Antigravity's by its OSC 7501
+// `idle` (antigravity_turn_step), and OpenCode's by its plugin's execution
+// event; without a current plugin, nothing reports an OpenCode interrupt.
 fn schedule_single_esc_soft_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, escape_ts_ms: i64) {
     let app_handle = app.clone();
     std::thread::spawn(move || {
@@ -62173,6 +62180,10 @@ fn prompt_shape_for_provider(
             provider == Some(SessionProvider::Antigravity)
         } else if *shape == "slash-panel" {
             provider == Some(SessionProvider::Claude)
+        } else if *shape == "claude-login" {
+            // Another agent's reply can end in a quote of it. Before any
+            // agent is recorded, it still counts.
+            provider.is_none_or(|p| p == SessionProvider::Claude)
         } else {
             true
         }
@@ -62180,10 +62191,6 @@ fn prompt_shape_for_provider(
 }
 
 fn pane_input_blocking_prompt(
-        } else if *shape == "claude-login" {
-            // Another agent's reply can end in a quote of it. Before any
-            // agent is recorded, it still counts.
-            provider.is_none_or(|p| p == SessionProvider::Claude)
     stripped_tail: &str,
     provider: Option<SessionProvider>,
 ) -> Option<&'static str> {

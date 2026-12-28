@@ -4166,7 +4166,7 @@ pub(crate) fn has_opt_out(msg: &str) -> bool {
 }
 
 /// issue-171: an Iterate turn's real text lives in the feedback drafts.
-fn iterate_feedback_text(project_root: &Path, last_msg: &str) -> String {
+pub(crate) fn iterate_feedback_text(project_root: &Path, last_msg: &str) -> String {
     let stripped = last_msg.trim();
     let Some(rest) = stripped.strip_prefix("iterate:") else {
         return String::new();

@@ -592,9 +592,6 @@
                consumers at once. The four-state logic it carried is not lost:
                the committable-before-needsStart precedence it established
                lives on in `__bramSelectionAllNeedStart`. -->
-          <!-- The badge carries the item's colour, and the Shared files
-               table's claimant names carry the same one, so a claimant can be
-               matched to its row without reading either id. -->
 
             <!-- The id, not a derived short label. Rung 3 shortened these to
                  `#278 · SEMANTIC` and it did fix the measured problem - badge

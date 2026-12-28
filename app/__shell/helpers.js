@@ -6100,64 +6100,6 @@ window.__bramSelectionNeedsProposedCommit = function (items, sel) {
   });
 };
 
-// A stable colour per item id, so the same item reads the same wherever it
-// appears -- its row badge, and its name in the Shared files table's "claimed
-// by" column. Entanglement is a relation BETWEEN rows, and the table names
-// claimants in text: matching a long kebab-case id back to the row it belongs
-// to meant reading both. Colour makes that join pre-attentive.
-//
-// Hashed from the id rather than assigned by position, because position moves
-// as items are approved, dropped and pruned, and a colour that changes under
-// you is worse than no colour.
-//
-// The six families are the ones xmlui actually defines. `$color-warning` is
-// NOT one of them (the token is `$color-warn`) -- a name that looks right,
-// resolves to nothing, and renders unstyled.
-window.__bramItemColorFamily = function (id) {
-  var families = window.__bramItemColorFamilies;
-  var key = String(id || "");
-  var h = 5381;
-  for (var i = 0; i < key.length; i++) {
-    h = ((h << 5) + h + key.charCodeAt(i)) | 0;
-  }
-  return Math.abs(h) % families.length;
-};
-
-window.__bramItemColorFamilies = ["primary", "success", "info", "danger", "warn", "secondary"];
-
-// Hash alone is not enough: with six families and a handful of items,
-// collisions are likely, and two entangled items sharing a colour defeats the
-// whole point. So hash for a starting bucket, then probe forward for a free
-// one, walking ids in sorted order so the result depends only on WHICH items
-// are on the board, never on their order in the file. Distinct up to six
-// items; beyond that reuse is unavoidable and the probe wraps.
-window.__bramItemColorMap = function (items) {
-  var ids = (items || [])
-    .map(function (i) { return i && i.id; })
-    .filter(Boolean)
-    .sort();
-  var families = window.__bramItemColorFamilies;
-  var taken = {};
-  var out = {};
-  for (var i = 0; i < ids.length; i++) {
-    var start = window.__bramItemColorFamily(ids[i]);
-    var pick = start;
-    for (var step = 0; step < families.length; step++) {
-      var cand = (start + step) % families.length;
-      if (!taken[cand]) { pick = cand; break; }
-    }
-    taken[pick] = true;
-    out[ids[i]] = families[pick];
-  }
-  return out;
-};
-
-window.__bramItemColor = function (id, items, shade) {
-  var fam = window.__bramItemColorMap(items)[id];
-  if (!fam) fam = window.__bramItemColorFamilies[window.__bramItemColorFamily(id)];
-  return "$color-" + fam + "-" + (shade || 600);
-};
-
 
 // Coarse age of the green light, for the Stalled strip. Deliberately coarse:
 // the age is what makes Stalled a diagnosis rather than a restatement, but a
@@ -6263,62 +6205,6 @@ window.__bramDiffViewScrollToHunk = function (listRef, plan, n) {
   }
   return false;
 };
-window.__bramOwnershipRows = function (patch, runs) {
-  var spans = runs || [];
-  var ownerAt = function (n) {
-    for (var i = 0; i < spans.length; i++) {
-      if (n >= spans[i].startLine && n <= spans[i].endLine) return spans[i].itemId;
-    }
-    return null;
-  };
-  var lines = String(patch == null ? "" : patch).split("\n");
-  var hits = [];
-  var n = 0;
-  for (var i = 0; i < lines.length; i++) {
-    var l = lines[i];
-    var m = /^@@ -\d+(?:,\d+)? \+(\d+)/.exec(l);
-    if (m) {
-      n = parseInt(m[1], 10);
-      continue;
-    }
-    if (l.charAt(0) === "+") {
-      if (l.indexOf("+++ ") === 0) continue;
-      hits.push({ n: n, text: l.slice(1), owner: ownerAt(n) });
-      n += 1;
-    } else if (l.charAt(0) === "-") {
-      // deletions leave no line in the file, so nothing to own or show
-    } else if (l.charAt(0) === " ") {
-      n += 1;
-    }
-  }
-  // Elide the unowned stretches between changed regions, so the tab stays
-  // proportional to the CHANGE rather than the file: helpers.js is 11,000 lines
-  // and would show 55.
-  var out = [];
-  var prevLine = 0;
-  var prevOwner = "\u0000";
-  for (var k = 0; k < hits.length; k++) {
-    var h = hits[k];
-    var gap = h.n - prevLine - 1;
-    if (gap > 0) {
-      out.push({ kind: "elide", count: gap });
-      prevOwner = "\u0000";
-    }
-    out.push({
-      kind: "line",
-      n: h.n,
-      text: h.text,
-      owner: h.owner,
-      // One label per run, the rule that survived review. In a file view this
-      // is uncontroversial: it is what blame output has always looked like.
-      runStart: h.owner !== prevOwner,
-    });
-    prevOwner = h.owner;
-    prevLine = h.n;
-  }
-  return out;
-};
-
 // issue-327 scoped diff: the scopes a file's Diff tab offers. "All changes" is
 // the combined patch (commit truth: whole-file staging takes all of it); each
 // claimant with attributed lines is its own scope, rendered as that item's
@@ -7438,12 +7324,9 @@ window.__bramWorklist2Begun = function (item, claim) {
 // ---------------------------------------------------------------------------
 // #278 rungs 1+2: overlap is a property of FILES, stated once.
 //
-// Colour cannot carry this job. `__bramItemColorMap` has six families and its
-// own comment says the probe wraps past six. Computed exactly (djb2 mod 6,
-// forward probe over sorted ids): seven items is the FIRST collision and ten
-// produces a triple, so past six the surface asserts an identity that is
-// false -- two claimants of one file wearing one hue. These predicates replace
-// that job with counts and navigable ids, neither of which wraps.
+// Colour cannot carry this job: with six colour families, seven items already
+// collide, and two claimants of one file wear one hue. These predicates use
+// counts and navigable ids, neither of which wraps.
 //
 // Begun-ness reuses `__bramWorklist2Begun`, so the index, the row backlink and
 // the stage icon agree by construction rather than by coincidence.
@@ -15062,7 +14945,7 @@ window.bramSubscribeProjectedLastExchange = (function () {
 // So the gate row moves to the one surface that already works, which needs the
 // selection to be readable outside Worklist.xmlui.
 //
-// Same factory shape as bramSubscribeProjectedLastExchange: `emit` is called
+// Same factory shape as the other bramSubscribe* helpers: `emit` is called
 // once on subscribe and on every change; the return value unsubscribes.
 // keep-selection-reload (#479): a tools-pane reload started the selection
 // empty, so the next message went out as chat instead of feedback (after

@@ -328,19 +328,27 @@ pub(crate) fn strip_blocks(text: &str, pairs: &[(&str, &str)]) -> Result<Option<
             .map_err(|_| format!("its {start} has no {end} after it"))?
         {
             let (s, mut cut) = (block.start, block.end);
-            if out.as_bytes().get(cut) == Some(&b'\n') {
-                cut += 1;
+            // A Windows checkout may have turned the file's `\n` into `\r\n`.
+            let crlf =
+                out[cut..].starts_with("\r\n") || (cut == out.len() && out[..s].ends_with("\r\n"));
+            let (nl, blank) = if crlf {
+                ("\r\n", "\r\n\r\n")
+            } else {
+                ("\n", "\n\n")
+            };
+            if out[cut..].starts_with(nl) {
+                cut += nl.len();
             }
             out.replace_range(s..cut, "");
             // Setup set the block off with a blank line: don't leave two.
-            while out[s..].starts_with('\n') && (s == 0 || out[..s].ends_with("\n\n")) {
-                out.remove(s);
+            while out[s..].starts_with(nl) && (s == 0 || out[..s].ends_with(blank)) {
+                out.replace_range(s..s + nl.len(), "");
             }
             // ...nor a blank line at the end, when the block closed the file.
-            if s == out.len() && out.ends_with("\n\n") {
-                let kept = out.trim_end_matches('\n').len();
+            if s == out.len() && out.ends_with(blank) {
+                let kept = out.trim_end_matches(nl).len();
                 out.truncate(kept);
-                out.push('\n');
+                out.push_str(nl);
             }
             changed = true;
         }
@@ -996,6 +1004,25 @@ mod tests {
         let t = format!("{mine}\n<!-- bram:start -->\n@x\n<!-- bram:end -->\n");
         assert_eq!(strip_blocks(&t, &pairs).unwrap().unwrap(), mine);
         assert_eq!(strip_blocks(mine, &pairs).unwrap(), None);
+    }
+
+    #[test]
+    fn a_block_with_windows_line_endings_leaves_no_blank_lines() {
+        let pairs = [("<!-- bram:start -->", "<!-- bram:end -->")];
+        let block = "<!-- bram:start -->\n@x\n<!-- bram:end -->\n";
+        for (text, left) in [
+            (format!("# Mine\n\n{block}"), "# Mine\n"),
+            (format!("# Mine\n\n{block}\nkeep\n"), "# Mine\n\nkeep\n"),
+            (format!("{block}\n# Mine\n"), "# Mine\n"),
+        ] {
+            assert_eq!(strip_blocks(&text, &pairs).unwrap().unwrap(), left);
+            assert_eq!(
+                strip_blocks(&text.replace('\n', "\r\n"), &pairs)
+                    .unwrap()
+                    .unwrap(),
+                left.replace('\n', "\r\n")
+            );
+        }
     }
 
     #[test]

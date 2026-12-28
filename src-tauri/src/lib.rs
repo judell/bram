@@ -69623,453 +69623,36 @@ mod guard_shadow_registration_tests {
     }
 }
 
-// Provider-aware Context tab. Claude shows the project-local import chain
-// plus Claude-managed memory/hooks/settings. Codex shows the durable local
-// Codex-side sources that shape behavior on this machine: config, project
-// files, memories, and rules.
-
-struct ContextFile {
-    category: &'static str,
-    path: PathBuf,
-    display: String,
-    kind: Option<&'static str>,
-}
-
-fn context_provider<R: tauri::Runtime>(
+// The agent's memory files, which the Context tab opens when a memory link is
+// clicked: this project's for Claude, the machine's for Codex. Bram knows no
+// memory folder for OpenCode or Antigravity.
+fn context_memory_files<R: tauri::Runtime>(
     app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> SessionProvider {
-    preferred
-        .or_else(|| current_provider(app))
-        .unwrap_or(SessionProvider::Claude)
-}
-
-fn collect_claude_context_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<ContextFile> {
-    let mut out: Vec<ContextFile> = Vec::new();
-    let Some(proj_root) = project_root(Some(app)) else {
-        return out;
+    provider: SessionProvider,
+) -> Vec<PathBuf> {
+    let (Some(root), Some(home)) = (project_root(Some(app)), home_dir()) else {
+        return Vec::new();
     };
-
-    let claude_md = proj_root.join("CLAUDE.md");
-    if claude_md.exists() {
-        out.push(ContextFile {
-            category: "project",
-            path: claude_md.clone(),
-            display: "CLAUDE.md".to_string(),
-            kind: Some("claude-md"),
-        });
-        if let Ok(content) = std::fs::read_to_string(&claude_md) {
-            for line in content.lines() {
-                let trimmed = line.trim();
-                let import_path = match trimmed.strip_prefix('@') {
-                    Some(p) if !p.is_empty() && !p.starts_with(char::is_whitespace) => p,
-                    _ => continue,
-                };
-                let abs = proj_root.join(import_path);
-                if abs.exists() {
-                    out.push(ContextFile {
-                        category: "project",
-                        path: abs,
-                        display: import_path.to_string(),
-                        kind: Some("import"),
-                    });
-                }
-            }
-        }
-    }
-
-    if let Some(home) = home_dir() {
-        let memory_dir = home
+    let dir = match provider {
+        SessionProvider::Claude => home
             .join(".claude")
             .join("projects")
-            .join(encode_path_for_filename(&proj_root))
-            .join("memory");
-        if memory_dir.is_dir() {
-            let mut paths: Vec<PathBuf> = std::fs::read_dir(&memory_dir)
-                .into_iter()
-                .flatten()
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .filter(|p| p.is_file())
-                .collect();
-            paths.sort();
-            for path in paths {
-                let display = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("")
-                    .to_string();
-                out.push(ContextFile {
-                    category: "memory",
-                    path,
-                    display,
-                    kind: None,
-                });
-            }
-        }
-    }
-
-    let hooks_dir = proj_root.join(".claude").join("hooks");
-    if hooks_dir.is_dir() {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&hooks_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for path in paths {
-            let display = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            out.push(ContextFile {
-                category: "hooks",
-                path,
-                display,
-                kind: None,
-            });
-        }
-    }
-
-    let claude_dir = proj_root.join(".claude");
-    for name in ["settings.json", "settings.local.json"] {
-        let path = claude_dir.join(name);
-        if path.exists() {
-            out.push(ContextFile {
-                category: "settings",
-                path,
-                display: name.to_string(),
-                kind: None,
-            });
-        }
-    }
-
-    out
-}
-
-fn collect_codex_context_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<ContextFile> {
-    let mut out: Vec<ContextFile> = Vec::new();
-    let Some(proj_root) = project_root(Some(app)) else {
-        return out;
+            .join(encode_path_for_filename(&root))
+            .join("memory"),
+        SessionProvider::Codex => home.join(".codex").join("memories"),
+        SessionProvider::Opencode | SessionProvider::Antigravity => return Vec::new(),
     };
-    let Some(home) = home_dir() else {
-        return out;
-    };
-
-    let codex_dir = home.join(".codex");
-    let config_toml = codex_dir.join("config.toml");
-    let agents_md = proj_root.join("AGENTS.md");
-    if agents_md.exists() {
-        out.push(ContextFile {
-            category: "project",
-            path: agents_md,
-            display: "AGENTS.md".to_string(),
-            kind: Some("codex-agents"),
-        });
-    }
-    if config_toml.exists() {
-        out.push(ContextFile {
-            category: "project",
-            path: config_toml,
-            display: "config.toml".to_string(),
-            kind: Some("codex-config"),
-        });
-    }
-
-    let project_dot_codex = proj_root.join(".codex");
-    if project_dot_codex.is_dir() {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&project_dot_codex)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for path in paths {
-            let display = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            out.push(ContextFile {
-                category: "project",
-                path,
-                display,
-                kind: Some("project-codex"),
-            });
-        }
-    }
-
-    let memories_dir = codex_dir.join("memories");
-    if memories_dir.is_dir() {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&memories_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for path in paths {
-            let display = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            out.push(ContextFile {
-                category: "memory",
-                path,
-                display,
-                kind: None,
-            });
-        }
-    }
-
-    let rules_dir = codex_dir.join("rules");
-    if rules_dir.is_dir() {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir(&rules_dir)
-            .into_iter()
-            .flatten()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        paths.sort();
-        for path in paths {
-            let display = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("")
-                .to_string();
-            out.push(ContextFile {
-                category: "rules",
-                path,
-                display,
-                kind: None,
-            });
-        }
-    }
-
-    out
-}
-
-// opencode-provider-switch: the files OpenCode loads as instructions and
-// config. It reads AGENTS.md from the project and from its config dir
-// (`$XDG_CONFIG_HOME/opencode`, default `~/.config/opencode`).
-fn collect_opencode_context_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<ContextFile> {
-    let mut out: Vec<ContextFile> = Vec::new();
-    let Some(proj_root) = project_root(Some(app)) else {
-        return out;
-    };
-    let mut push = |category: &'static str, path: PathBuf, display: String| {
-        if path.is_file() {
-            out.push(ContextFile {
-                category,
-                path,
-                display,
-                kind: Some("opencode"),
-            });
-        }
-    };
-    for name in ["AGENTS.md", "opencode.json", "opencode.jsonc"] {
-        push("project", proj_root.join(name), name.to_string());
-    }
-    let mut dot_opencode: Vec<PathBuf> = std::fs::read_dir(proj_root.join(".opencode"))
+    let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .map(|e| e.path())
+        .filter(|p| p.is_file())
         .collect();
-    dot_opencode.sort();
-    for path in dot_opencode {
-        let display = format!(
-            ".opencode/{}",
-            path.file_name().and_then(|n| n.to_str()).unwrap_or("")
-        );
-        push("project", path, display);
-    }
-    let config_dir = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| home_dir().map(|h| h.join(".config")))
-        .map(|base| base.join("opencode"));
-    if let Some(dir) = config_dir {
-        for name in ["AGENTS.md", "opencode.json", "opencode.jsonc"] {
-            push(
-                "settings",
-                dir.join(name),
-                format!("~/.config/opencode/{}", name),
-            );
-        }
-    }
-    out
+    paths.sort();
+    paths
 }
 
-// antigravity-context-files: what agy 1.4.12 loads from a project, per the
-// rules spike (docs/agent-specimens/antigravity/rules-and-transport.md §1):
-// AGENTS.md and GEMINI.md at the root, .agents/AGENTS.md, and
-// .agents/rules/*.md, but a rule only with `trigger: always_on` frontmatter.
-// agy skips any other rule (it logs "Invalid rule trigger" and nothing else),
-// so those are listed with a note. Plus the hook config Bram seeds. Nothing
-// global: no per-user file under ~/.gemini was captured, so none is claimed.
-fn collect_antigravity_context_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<ContextFile> {
-    match project_root(Some(app)) {
-        Some(root) => antigravity_context_files_in(&root),
-        None => Vec::new(),
-    }
-}
-
-fn antigravity_context_files_in(proj_root: &Path) -> Vec<ContextFile> {
-    let mut out: Vec<ContextFile> = Vec::new();
-    let mut push = |category: &'static str, path: PathBuf, display: String| {
-        if path.is_file() {
-            out.push(ContextFile {
-                category,
-                path,
-                display,
-                kind: Some("antigravity"),
-            });
-        }
-    };
-    for rel in ["AGENTS.md", "GEMINI.md", ".agents/AGENTS.md"] {
-        push("project", proj_root.join(rel), rel.to_string());
-    }
-    let mut rules: Vec<PathBuf> = std::fs::read_dir(proj_root.join(".agents").join("rules"))
-        .into_iter()
-        .flatten()
-        .filter_map(Result::ok)
-        .map(|e| e.path())
-        .filter(|p| p.extension().is_some_and(|x| x == "md"))
-        .collect();
-    rules.sort();
-    for path in rules {
-        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        let loaded = std::fs::read_to_string(&path)
-            .map(|text| antigravity_rule_is_always_on(&text))
-            .unwrap_or(false);
-        let display = if loaded {
-            format!(".agents/rules/{name}")
-        } else {
-            format!(".agents/rules/{name} (not loaded: no always_on trigger)")
-        };
-        push("rules", path, display);
-    }
-    push(
-        "hooks",
-        proj_root.join(ENHANCE_ANTIGRAVITY_HOOKS_REL),
-        ENHANCE_ANTIGRAVITY_HOOKS_REL.to_string(),
-    );
-    out
-}
-
-// Whether agy loads a rule: a leading `---` frontmatter block holding
-// `trigger: always_on` (quoted or not).
-fn antigravity_rule_is_always_on(text: &str) -> bool {
-    let mut lines = text.trim_start_matches('\u{feff}').lines();
-    if lines.next().map(str::trim) != Some("---") {
-        return false;
-    }
-    for line in lines {
-        let line = line.trim();
-        if line == "---" {
-            return false;
-        }
-        if let Some(value) = line.strip_prefix("trigger:") {
-            return value.trim().trim_matches(['"', '\'']) == "always_on";
-        }
-    }
-    false
-}
-
-#[cfg(test)]
-mod antigravity_context_files_tests {
-    use super::{antigravity_context_files_in, antigravity_rule_is_always_on};
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bram-agy-context-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    #[test]
-    fn lists_what_agy_loads_and_notes_skipped_rules() {
-        let dir = scratch("lists");
-        let root = dir.as_path();
-        std::fs::create_dir_all(root.join(".agents/rules")).unwrap();
-        std::fs::write(root.join("AGENTS.md"), "a").unwrap();
-        std::fs::write(root.join("GEMINI.md"), "g").unwrap();
-        std::fs::write(root.join(".agents/AGENTS.md"), "inner").unwrap();
-        std::fs::write(root.join(".agents/hooks.json"), "{}").unwrap();
-        let rules = root.join(".agents/rules");
-        std::fs::write(rules.join("b-on.md"), "---\ntrigger: always_on\n---\nbody").unwrap();
-        std::fs::write(rules.join("a-bare.md"), "no frontmatter").unwrap();
-        std::fs::write(rules.join("c-manual.md"), "---\ntrigger: manual\n---\n").unwrap();
-        std::fs::write(rules.join("notes.txt"), "not a rule").unwrap();
-        let got: Vec<(&str, String)> = antigravity_context_files_in(root)
-            .into_iter()
-            .map(|f| (f.category, f.display))
-            .collect();
-        let want = vec![
-            ("project", "AGENTS.md".to_string()),
-            ("project", "GEMINI.md".to_string()),
-            ("project", ".agents/AGENTS.md".to_string()),
-            (
-                "rules",
-                ".agents/rules/a-bare.md (not loaded: no always_on trigger)".to_string(),
-            ),
-            ("rules", ".agents/rules/b-on.md".to_string()),
-            (
-                "rules",
-                ".agents/rules/c-manual.md (not loaded: no always_on trigger)".to_string(),
-            ),
-            ("hooks", ".agents/hooks.json".to_string()),
-        ];
-        assert_eq!(got, want);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn an_empty_project_lists_nothing() {
-        let dir = scratch("empty");
-        assert!(antigravity_context_files_in(&dir).is_empty());
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn brams_own_rule_header_reads_as_always_on() {
-        assert!(antigravity_rule_is_always_on(
-            &super::antigravity_rule_header(1, 2)
-        ));
-        assert!(antigravity_rule_is_always_on(
-            "---\ndescription: x\ntrigger: \"always_on\"\n---\n"
-        ));
-        assert!(!antigravity_rule_is_always_on("trigger: always_on\n"));
-        assert!(!antigravity_rule_is_always_on(
-            "---\n---\ntrigger: always_on\n"
-        ));
-    }
-}
-
-fn collect_context_files<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Vec<ContextFile> {
-    match context_provider(app, preferred) {
-        SessionProvider::Claude => collect_claude_context_files(app),
-        SessionProvider::Codex => collect_codex_context_files(app),
-        SessionProvider::Opencode => collect_opencode_context_files(app),
-        SessionProvider::Antigravity => collect_antigravity_context_files(app),
-    }
-}
-
-// Group the flat ContextFile list into category buckets for the Context tab's
-// left-pane list.
 // issue-221-skill-launcher: one project skill (`.claude/skills/<name>/SKILL.md`).
 #[derive(serde::Serialize)]
 struct SkillInfo {
@@ -70304,128 +69887,19 @@ fn context_list<R: tauri::Runtime>(
     app: &AppHandle<R>,
     preferred: Option<SessionProvider>,
 ) -> serde_json::Value {
-    use serde_json::json;
-    let provider = context_provider(app, preferred);
-    let mut project: Vec<serde_json::Value> = Vec::new();
-    let mut memory: Vec<serde_json::Value> = Vec::new();
-    let mut hooks: Vec<serde_json::Value> = Vec::new();
-    let mut settings: Vec<serde_json::Value> = Vec::new();
-    let mut rules: Vec<serde_json::Value> = Vec::new();
-    for f in collect_context_files(app, Some(provider)) {
-        let mut item = json!({
-            "path": f.path.to_string_lossy(),
-            "display": f.display,
-        });
-        if let Some(k) = f.kind {
-            item["kind"] = json!(k);
-        }
-        match f.category {
-            "project" => project.push(item),
-            "memory" => memory.push(item),
-            "hooks" => hooks.push(item),
-            "settings" => settings.push(item),
-            "rules" => rules.push(item),
-            _ => {}
-        }
-    }
-
-    let (provider_name, summary, sections) = match provider {
-        SessionProvider::Claude => (
-            "claude",
-            "Claude Context shows the repo-local `CLAUDE.md` import chain plus Claude-managed memory, hooks, and settings for this project.",
-            vec![
-                json!({ "key": "project", "label": "Project", "items": project }),
-                json!({ "key": "memory", "label": "Memory", "items": memory }),
-                json!({ "key": "hooks", "label": "Hooks", "items": hooks }),
-                json!({ "key": "settings", "label": "Settings", "items": settings }),
-            ],
-        ),
-        SessionProvider::Codex => (
-            "codex",
-            "Codex Context shows the repo-local `AGENTS.md` instructions when present plus durable Codex-side sources on this machine, such as `~/.codex/config.toml`, project-local `.codex/` files, memories, and rules.",
-            vec![
-                json!({ "key": "project", "label": "Project", "items": project }),
-                json!({ "key": "memory", "label": "Memories", "items": memory }),
-                json!({ "key": "rules", "label": "Rules", "items": rules }),
-            ],
-        ),
-        SessionProvider::Opencode => (
-            "opencode",
-            "OpenCode Context shows the `AGENTS.md` instructions and `opencode.json` config OpenCode loads for this project, plus its global config under `~/.config/opencode/`.",
-            vec![
-                json!({ "key": "project", "label": "Project", "items": project }),
-                json!({ "key": "settings", "label": "Settings", "items": settings }),
-            ],
-        ),
-        SessionProvider::Antigravity => (
-            "antigravity",
-            "Antigravity Context shows what `agy` loads from this project: `AGENTS.md`, `GEMINI.md` and `.agents/AGENTS.md`, the rules in `.agents/rules/` (only those with `trigger: always_on` load), and the `.agents/hooks.json` configuration. Per-user files under `~/.gemini` aren't listed.",
-            vec![
-                json!({ "key": "project", "label": "Project", "items": project }),
-                json!({ "key": "rules", "label": "Rules", "items": rules }),
-                json!({ "key": "hooks", "label": "Hooks", "items": hooks }),
-            ],
-        ),
-    };
-    json!({ "provider": provider_name, "summary": summary, "sections": sections })
-}
-
-// Case-insensitive substring search across the same file set as
-// context_list. Returns groups of { path, display, category, hits: [{ line,
-// snippet }] }. Capped at 50 total hits to keep payloads bounded.
-fn context_search<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-    q: &str,
-) -> serde_json::Value {
-    use serde_json::json;
-    let provider = context_provider(app, preferred);
-    let needle = q.trim().to_lowercase();
-    if needle.is_empty() {
-        return json!({
-            "provider": session_provider_label(provider),
-            "results": []
-        });
-    }
-    const MAX_HITS: usize = 50;
-    let mut total_hits = 0usize;
-    let mut results: Vec<serde_json::Value> = Vec::new();
-    for file in collect_context_files(app, Some(provider)) {
-        if total_hits >= MAX_HITS {
-            break;
-        }
-        let content = match std::fs::read_to_string(&file.path) {
-            Ok(c) => c,
-            Err(_) => continue,
-        };
-        let mut hits: Vec<serde_json::Value> = Vec::new();
-        for (i, line) in content.lines().enumerate() {
-            if total_hits >= MAX_HITS {
-                break;
-            }
-            if line.to_lowercase().contains(&needle) {
-                let snippet: String = line.trim().chars().take(200).collect();
-                hits.push(json!({
-                    "line": i + 1,
-                    "snippet": snippet,
-                }));
-                total_hits += 1;
-            }
-        }
-        if !hits.is_empty() {
-            results.push(json!({
-                "category": file.category,
-                "path": file.path.to_string_lossy(),
-                "display": file.display,
-                "hits": hits,
-            }));
-        }
-    }
-    json!({
-        "provider": session_provider_label(provider),
-        "results": results,
-        "truncated": total_hits >= MAX_HITS
-    })
+    let provider = preferred
+        .or_else(|| current_provider(app))
+        .unwrap_or(SessionProvider::Claude);
+    let memory: Vec<serde_json::Value> = context_memory_files(app, provider)
+        .iter()
+        .map(|path| {
+            serde_json::json!({
+                "path": path.to_string_lossy(),
+                "display": path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            })
+        })
+        .collect();
+    serde_json::json!({ "sections": [{ "key": "memory", "items": memory }] })
 }
 
 // Compare the on-disk copy of a hook script against the bundled copy
@@ -102198,20 +101672,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body);
     }
 
-    if path == "__context/search" {
-        let mut q = String::new();
-        let mut provider: Option<SessionProvider> = None;
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("q=") {
-                q = percent_decode(enc);
-            } else if let Some(enc) = pair.strip_prefix("provider=") {
-                provider = SessionProvider::from_str(&percent_decode(enc));
-            }
-        }
-        let body = serde_json::to_vec(&context_search(app, provider, &q)).unwrap_or_default();
-        return (200, "application/json; charset=utf-8", body);
-    }
-
     if path == "__context/file" {
         let mut file_path = String::new();
         for pair in query.split('&') {
@@ -102220,33 +101680,22 @@ fn route_request<R: tauri::Runtime>(
                 break;
             }
         }
-        // Allowlist (security C3): /__context/file backs the Context tab, whose
-        // legitimate file set is exactly what the Context enumeration returns
-        // (project CLAUDE.md + @-imports, ~/.claude memory/settings, project
-        // .claude/hooks, ~/.codex files). Those live outside the project root,
-        // so root containment doesn't fit — instead require the requested path
-        // to be a MEMBER of the enumerated set (union of every provider's). This
-        // preserves the read-home-config feature while blocking arbitrary reads
-        // (~/.aws/credentials, /etc/passwd). Canonicalize both sides so symlinks
-        // and `..` can't dodge the membership check.
-        // antigravity-context-files: the union was Claude's and Codex's only,
-        // written when they were the two providers, so a file only OpenCode's
-        // or Antigravity's list names (opencode.json, .agents/hooks.json, agy's
-        // rules) was listed in the tab but refused here.
+        // Allowlist (security C3): /__context/file serves the files
+        // /__context/list names, which live outside the project root, so root
+        // containment doesn't fit. Require the requested path to be one of
+        // them (Claude's or Codex's), which blocks arbitrary reads
+        // (~/.aws/credentials, /etc/passwd). Canonicalize both sides so
+        // symlinks and `..` can't dodge the membership check.
         let requested = std::path::Path::new(&file_path)
             .canonicalize()
             .ok()
             .map(strip_unc_prefix);
-        let allowed: std::collections::HashSet<PathBuf> = [
-            SessionProvider::Claude,
-            SessionProvider::Codex,
-            SessionProvider::Opencode,
-            SessionProvider::Antigravity,
-        ]
-        .into_iter()
-        .flat_map(|prov| collect_context_files(app, Some(prov)))
-        .filter_map(|cf| cf.path.canonicalize().ok().map(strip_unc_prefix))
-        .collect();
+        let allowed: std::collections::HashSet<PathBuf> =
+            [SessionProvider::Claude, SessionProvider::Codex]
+                .into_iter()
+                .flat_map(|prov| context_memory_files(app, prov))
+                .filter_map(|p| p.canonicalize().ok().map(strip_unc_prefix))
+                .collect();
         let allowed_hit = requested
             .as_ref()
             .map(|r| allowed.contains(r))

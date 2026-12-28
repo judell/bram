@@ -1,12 +1,12 @@
 <Component name="Transcript"
-  var.orientSent="{window.__bramOrientSent()}"
-  var.appSetupSent="{window.__bramAppSetupSent()}"
-  var.appShowSent="{window.__bramAppShowSent()}"
+  var.orientSent="{window.__bramProjectMark('bram.orientSent')}"
+  var.appSetupSent="{window.__bramProjectMark('bram.appSetupSent')}"
+  var.appShowSent="{window.__bramProjectMark('bram.appShowSent')}"
   var.firstCommitSent="{false}"
   var.orientClicked="{false}"
   var.appSetupClicked="{false}"
   var.firstCommitClicked="{false}"
-  var.freestyleNoteSeen="{window.__bramFreestyleNoteSeen()}"
+  var.freestyleNoteSeen="{window.__bramProjectMark('bram.freestyleNoteSeen')}"
   var.fullscreenImage="{null}">
   <!-- (#427: the List now sits at height="100%" inside the measured
        Stack below, which bounds it; the history that follows still
@@ -312,12 +312,12 @@
       <Text fontSize="$fontSize-sm" width="*"
         value="{window.__bramOrientOfferText(orientStatus.value)}" />
       <Button label="Orient me" size="sm" enabled="{!orientClicked}"
-        onClick="orientClicked = true; window.__bramMarkOrientSent(); emitEvent('openWorklist'); toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md')" />
+        onClick="orientClicked = true; window.__bramSetProjectMark('bram.orientSent'); emitEvent('openWorklist'); toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md')" />
       <!-- orient-me-dismiss-x: hide without orienting; remembered per project
            like the click above. -->
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
-        onClick="orientSent = true; window.__bramMarkOrientSent()" />
+        onClick="orientSent = true; window.__bramSetProjectMark('bram.orientSent')" />
     </HStack>
     <!-- first-launch-offers-app-setup: while the project has no app (no
          `server` block, no root index.html), offer to set one up. Same shape
@@ -337,10 +337,10 @@
       <Button label="Set up my app" size="sm" enabled="{!appSetupClicked}"
         when="{window.__bramAppSetupOfferHasButton(appSetupRp.value)}"
         tooltip="{window.__bramAppSetupPendingTooltip(appSetupClicked, orientStatus.value)}"
-        onClick="appSetupClicked = true; window.__bramMarkAppSetupSent(); emitEvent('openWorklist'); toTurn(window.__bramAppSetupTurn(appSetupRp.value))" />
+        onClick="appSetupClicked = true; window.__bramSetProjectMark('bram.appSetupSent'); emitEvent('openWorklist'); toTurn(window.__bramAppSetupTurn(appSetupRp.value))" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
-        onClick="appSetupSent = true; window.__bramMarkAppSetupSent()" />
+        onClick="appSetupSent = true; window.__bramSetProjectMark('bram.appSetupSent')" />
     </HStack>
     <!-- fresh-clone-asks-again: the repo already has an app (a root
          index.html counts; Jon, 2026-12-08), so offer to show it, inside
@@ -355,7 +355,7 @@
         onClick="appShowSent = true; window.__bramShowMyApp()" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing changes"
-        onClick="appShowSent = true; window.__bramMarkAppShowSent()" />
+        onClick="appShowSent = true; window.__bramSetProjectMark('bram.appShowSent')" />
     </HStack>
     <!-- freestyle-mode-pane: the repo the workflow choice just created has
          no commits. Offer the first one through the Worklist, as Orient me
@@ -393,7 +393,7 @@
         value="You're freestyling! Talk to the agent in the message box below or in the terminal; this Transcript shows the conversation, Sessions keeps every session, and Search finds anything said before. If you decide you want changes proposed and committed through a Worklist, switch to workflow from the Worklist tab." />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Got it"
-        onClick="freestyleNoteSeen = true; window.__bramMarkFreestyleNoteSeen()" />
+        onClick="freestyleNoteSeen = true; window.__bramSetProjectMark('bram.freestyleNoteSeen')" />
     </HStack>
     <!-- #427: the List's bounded height. This tab's page scrolls
          (load-bearing; app-wide scrollWholePage=false was rejected on

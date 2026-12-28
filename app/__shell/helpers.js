@@ -2589,43 +2589,18 @@ window.__bramProjectScopedKey = function (base) {
   return projectKey ? base + ":" + projectKey : null;
 };
 
-// orient-me-stays-gone-once-used: Orient me hides once clicked in this
-// project, across pane reloads, tab switches and relaunches. A decision
-// ("I've oriented in this repo"), scoped to the project, so localStorage.
-window.__bramOrientSent = function () {
-  var key = window.__bramProjectScopedKey("bram.orientSent");
+// A one-way mark on this project, kept across pane reloads, tab switches and
+// relaunches: a decision ("I've oriented in this repo"), so localStorage. The
+// Transcript's rows hide once clicked or dismissed on "bram.orientSent"
+// (Orient me), "bram.appSetupSent" (Set up my app) and "bram.appShowSent"
+// (Show my app), and its freestyle note once read on "bram.freestyleNoteSeen".
+window.__bramProjectMark = function (base) {
+  var key = window.__bramProjectScopedKey(base);
   if (!key) return false;
   try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
 };
-window.__bramMarkOrientSent = function () {
-  var key = window.__bramProjectScopedKey("bram.orientSent");
-  if (!key) return;
-  try { window.localStorage.setItem(key, "1"); } catch (e) {}
-};
-
-// first-launch-offers-app-setup: Set up my app hides once clicked or
-// dismissed in this project, like Orient me (a decision, so localStorage).
-window.__bramAppSetupSent = function () {
-  var key = window.__bramProjectScopedKey("bram.appSetupSent");
-  if (!key) return false;
-  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
-};
-window.__bramMarkAppSetupSent = function () {
-  var key = window.__bramProjectScopedKey("bram.appSetupSent");
-  if (!key) return;
-  try { window.localStorage.setItem(key, "1"); } catch (e) {}
-};
-
-// fresh-clone-asks-again: Show my app, the offer for a repo that already
-// has an app (Jon, 2026-12-08: "what about index.html as offered app?").
-// Hides once clicked or dismissed in this project, like the rows above.
-window.__bramAppShowSent = function () {
-  var key = window.__bramProjectScopedKey("bram.appShowSent");
-  if (!key) return false;
-  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
-};
-window.__bramMarkAppShowSent = function () {
-  var key = window.__bramProjectScopedKey("bram.appShowSent");
+window.__bramSetProjectMark = function (base) {
+  var key = window.__bramProjectScopedKey(base);
   if (!key) return;
   try { window.localStorage.setItem(key, "1"); } catch (e) {}
 };
@@ -2633,7 +2608,7 @@ window.__bramMarkAppShowSent = function () {
 // Settings switch writes; the parent window shows the app on the
 // settings-changed event (decision 2026-12-05-app-setup-defaults-inside-bram).
 window.__bramShowMyApp = function () {
-  window.__bramMarkAppShowSent();
+  window.__bramSetProjectMark("bram.appShowSent");
   try { window.__bramIframeTrace("offer-row", { op: "click", key: "appShow" }); } catch (e) {}
   return window
     .fetch("/__settings", {
@@ -3395,13 +3370,19 @@ window.__bramMisaddressedResend = function (ds) {
 // as after any feedback send.
 window.__bramMisaddressedResendAsFeedback = function (ds, pending) {
   if (!pending || !pending.turnRef) return;
+  __bramMisaddressedResendTo(ds, pending, "resend-as-feedback", { turnRef: pending.turnRef });
+};
+// Both directions that end as feedback on one item: ask the host for the
+// message (`op` is also the trace target), then tick the item and send.
+function __bramMisaddressedResendTo(ds, pending, op, ref, trace) {
   var words = window.__bramBoxWords();
-  window.__bramIframeTrace("click", { target: "resend-as-feedback", op: "act", item: String(pending.itemId || ""), text: words.length });
-  __bramMisaddressedPost({ op: "resend-as-feedback", turnRef: pending.turnRef }).then(function (res) {
+  window.__bramIframeTrace("click", Object.assign(
+    { target: op, op: "act", item: String(pending.itemId || "") }, trace, { text: words.length }));
+  __bramMisaddressedPost(Object.assign({ op: op }, ref)).then(function (res) {
     window.__bramMisaddressedPending = null;
     if (ds && typeof ds.refetch === "function") ds.refetch();
     if (!res || !res.ok || !res.itemId || (!res.text && !(res.images || []).length)) {
-      window.__bramIframeTrace("click", { target: "resend-as-feedback", op: "refused", reason: String((res && res.error) || "no-response") });
+      window.__bramIframeTrace("click", { target: op, op: "refused", reason: String((res && res.error) || "no-response") });
       return;
     }
     var markers = (res.images || []).map(function (p) { return "Read this screenshot: @" + p + "\n[Image: source: " + p + "]"; }).join("\n");
@@ -3412,28 +3393,15 @@ window.__bramMisaddressedResendAsFeedback = function (ds, pending) {
     if (words) window.__bramClearComposer();
     if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript();
   });
-};
+}
 // footer-selection-label-follows-selection: the item direction. Feedback
 // that went to X but is about Y: the host returns the draft's text and a note
 // naming X; the pane ticks Y alone (which unticks X) and sends the text to Y
 // as feedback through the same path as the chat direction.
 window.__bramMisaddressedResendToItem = function (ds, pending) {
   if (!pending || !pending.feedbackRef) return;
-  var words = window.__bramBoxWords();
-  window.__bramIframeTrace("click", { target: "resend-to-item", op: "act", item: String(pending.itemId || ""), from: String(pending.fromId || ""), text: words.length });
-  __bramMisaddressedPost({ op: "resend-to-item", feedbackRef: pending.feedbackRef }).then(function (res) {
-    window.__bramMisaddressedPending = null;
-    if (ds && typeof ds.refetch === "function") ds.refetch();
-    if (!res || !res.ok || !res.itemId || !res.text) {
-      window.__bramIframeTrace("click", { target: "resend-to-item", op: "refused", reason: String((res && res.error) || "no-response") });
-      return;
-    }
-    var body = window.__bramWithBoxWords(res.text + (res.note || ""), words ? window.__bramWithStagedImageMarkers(words, "feedback") : "");
-    if (typeof window.__bramW2SetSelection === "function") window.__bramW2SetSelection([res.itemId]);
-    window.__bramWorklist2BatchIterate([res.itemId], body);
-    if (words) window.__bramClearComposer();
-    if (typeof window.__bramGateGoTranscript === "function") window.__bramGateGoTranscript();
-  });
+  __bramMisaddressedResendTo(ds, pending, "resend-to-item", { feedbackRef: pending.feedbackRef },
+    { from: String(pending.fromId || "") });
 };
 window.__bramMisaddressedDismiss = function () {
   if (!window.__bramMisaddressedPending) return;
@@ -7033,40 +7001,8 @@ window.__bramHasUnclaimedChanges = function (worklistValue) {
 // and selection-blind, which is right for the Shared files table and wrong for
 // this question -- the user is about to act on the ticked rows, not the board.
 //
-// Answers the pre-Start question, so it deliberately does NOT require begun or
-// committable: the consequential click is Start, which is what forecloses
-// committing either item alone. By the time exclusivity can be evaluated the
-// work is already done.
-//
-// For the same reason it stays on the DECLARED index while the Review-overlaps
-// panel moved to __bramOverlapChangedIndex: before Start there is nothing on
-// disk to intersect with, so predictions are the only signal there is. Do not
-// "fix" the divergence -- the two surfaces answer different questions.
-window.__bramSelectionSharedFileCount = function (items, sel, claim) {
-  var chosen = sel || [];
-  if (chosen.length < 2) return 0;
-  var index = window.__bramOverlapIndex(items, claim) || [];
-  var n = 0;
-  for (var i = 0; i < index.length; i++) {
-    var ids = index[i].claimants || [];
-    var hits = 0;
-    for (var c = 0; c < ids.length; c++) {
-      if (chosen.indexOf(ids[c]) !== -1) hits++;
-    }
-    if (hits >= 2) n++;
-  }
-  return n;
-};
-
-window.__bramSelectionSharesFiles = function (items, sel, claim) {
-  return window.__bramSelectionSharedFileCount(items, sel, claim) > 0;
-};
-
-// avoid-futile-joint-commit: the actual path names behind
-// __bramSelectionSharedFileCount's number, for the pre-Start explainer,
-// which names the file(s) the permanent-consequence sentence is about
-// rather than only counting them. Same declared-index, same >=2-selected-
-// claimants test; sorted for a stable reading.
+// Stays on the DECLARED index; the gate's Commit note then keeps only the
+// paths with uncommitted changes. Sorted for a stable reading.
 window.__bramSelectionSharedFilePaths = function (items, sel, claim) {
   var chosen = sel || [];
   if (chosen.length < 2) return [];
@@ -7383,7 +7319,6 @@ window.__bramStartConsequence = function (items, sel, claim) {
     if (!it) continue;
     (window.__bramWorklist2Begun(it, claim) ? begun : unbegun).push(it.id);
   }
-  var n = window.__bramSelectionSharedFileCount(items, sel, claim);
 
   // Mixed begun + unbegun: no joint Start or Commit exists for this
   // selection, and nothing is said here. This branch used to spell out which
@@ -7454,9 +7389,7 @@ window.__bramStartConsequence = function (items, sel, claim) {
   var oneCommit = chosen.length >= 2
     ? "Commit makes one commit for these " + chosen.length + " items. To commit them separately, commit one at a time."
     : "";
-  if (!n) return oneCommit;
-  var sharedPaths2 = window.__bramSelectionSharedFilePaths(items, sel, claim);
-  var changedShared = sharedPaths2.filter(function (p) {
+  var changedShared = window.__bramSelectionSharedFilePaths(items, sel, claim).filter(function (p) {
     for (var c = 0; c < chosen.length; c++) {
       var files = (byId[chosen[c]] && byId[chosen[c]].changedFiles) || [];
       for (var f = 0; f < files.length; f++) {
@@ -7700,10 +7633,9 @@ window.__bramOverlapHeaderLine = function (items, claim) {
 };
 
 // The overlap that MATTERS AT THE GATE: declared overlap intersected with
-// paths that have actually changed. __bramOverlapIndex above answers the
-// pre-Start question and must stay on declared `files` -- see its consumer
-// __bramSelectionSharedFileCount, whose whole point is that predictions are
-// all that exist before work begins. This one answers the commit-gate
+// paths that have actually changed. __bramOverlapIndex above stays on
+// declared `files`: predictions are all that exist before work begins. This
+// one answers the commit-gate
 // question, and every peer surface (__bramItemChangedSplit and everything
 // built on it) already reasons this way; the index was the outlier.
 //
@@ -8394,19 +8326,6 @@ window.__bramTabHold = function (status, tab) {
 // either mode. Reads only its argument.
 window.__bramModeChoiceLanded = function (act) {
   return !!(act && !act.busy && act.ok && act.data && typeof act.data === "object" && act.data.mode);
-};
-// freestyle-note-once: the Transcript's "you're in freestyle, here's how to
-// proceed" note hides once read in this project, across reloads and
-// relaunches (a decision, like Orient me's, so localStorage).
-window.__bramFreestyleNoteSeen = function () {
-  var key = window.__bramProjectScopedKey("bram.freestyleNoteSeen");
-  if (!key) return false;
-  try { return window.localStorage.getItem(key) === "1"; } catch (e) { return false; }
-};
-window.__bramMarkFreestyleNoteSeen = function () {
-  var key = window.__bramProjectScopedKey("bram.freestyleNoteSeen");
-  if (!key) return;
-  try { window.localStorage.setItem(key, "1"); } catch (e) {}
 };
 // The chooser's ⓘ explainers (Jon, 2026-11-22: the card details were
 // "inside baseball"; each term gets the pane's little-ⓘ modal instead).

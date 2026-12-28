@@ -1265,7 +1265,7 @@ function __bramNoticeBridge(spec) {
             (p.tail ? ". The terminal said:" : "."),
         tail: p.notFound ? "" : p.tail || "",
         actionLabel: "Start " + name + " fresh",
-        actionTooltip: "Starts " + p.provider + " as a new session, without resuming and without extra arguments.",
+        actionTooltip: "Starts " + name + " as a new session, without resuming and without extra arguments.",
       };
     }
     return {

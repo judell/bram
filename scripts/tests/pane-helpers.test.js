@@ -705,6 +705,16 @@ test("a .md link the Context tab's memory list doesn't hold opens in the preview
   same([memory, opened], [["known.md"], ["docs/authorization.md"]]);
 });
 
+test("a question row shows the answer from any provider's result", () => {
+  const w = loadHelpers();
+  const answer = (result, more) => w.__bramQuestionAnswer({ name: "AskUserQuestion", result, ...more });
+  // OpenCode's wording, then the pairs Antigravity's export writes.
+  assert.equal(answer('User has answered your questions: "Pick a color"="Red". You can now continue with the user\'s answers in mind.'), "Red");
+  assert.equal(answer('"Pick a color:"="Red", "Pick sizes:"="Small"'), "Red, Small");
+  assert.equal(answer("", { menuAnswer: "Blue" }), "Blue");
+  assert.equal(w.__bramQuestionAnswer({ name: "Bash", menuAnswer: "Yes" }), "");
+});
+
 test("a History link finds an item past the tab's rows", () => {
   const w = loadHelpers();
   const id = (...a) => (w.__bramHistoryEntry(...a) || {}).id;

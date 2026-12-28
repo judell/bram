@@ -38769,6 +38769,8 @@ fn opencode_tool_as_claude(name: &str, input: &serde_json::Value) -> (String, se
         ),
         // Codex's apply_patch envelope, as the text Codex's own call carries.
         "patch" => ("apply_patch".into(), field("patchText")),
+        // Same questions, and the same `"question"="answer"` result.
+        "question" => ("AskUserQuestion".into(), input.clone()),
         other => (other.to_string(), input.clone()),
     }
 }
@@ -39981,8 +39983,21 @@ fn antigravity_translate_tool_call(
             ),
             args.get("Arguments").cloned().unwrap_or_default(),
         ),
+        "ask_question" => ("AskUserQuestion".to_string(), args.clone()),
         _ => (name.to_string(), args.clone()),
     }
+}
+
+// agy answers `ask_question` with one "A1: Red" line per question. Claude's
+// result, which the Transcript reads, is `"question"="answer"` pairs.
+fn antigravity_question_answers(questions: &serde_json::Value, result: &str) -> Option<String> {
+    let mut pairs = Vec::new();
+    for (i, q) in questions.as_array()?.iter().enumerate() {
+        let label = format!("A{}: ", i + 1);
+        let answer = result.lines().find_map(|l| l.strip_prefix(&label))?;
+        pairs.push(format!("\"{}\"=\"{}\"", q["question"].as_str()?, answer));
+    }
+    (!pairs.is_empty()).then(|| pairs.join(", "))
 }
 
 fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<String>), String> {
@@ -40058,7 +40073,12 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
                                 + i as u64
                         );
                         content.push(serde_json::json!({"type":"tool_use","id":tool_id,"name":tool_name,"input":tool_input}));
-                        pending_tool_results.push_back((tool_id, name == "invoke_subagent"));
+                        let questions = (name == "ask_question").then(|| args["questions"].clone());
+                        pending_tool_results.push_back((
+                            tool_id,
+                            name == "invoke_subagent",
+                            questions,
+                        ));
                     }
                 }
                 if content.is_empty() {
@@ -40079,13 +40099,14 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
             }
             "GENERIC" => {
                 let text = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some((tool_id, spawned)) = pending_tool_results.pop_front() {
+                if let Some((tool_id, spawned, questions)) = pending_tool_results.pop_front() {
+                    let answers = questions.and_then(|q| antigravity_question_answers(&q, text));
                     // "Created the following subagent: { "conversationId": "…"".
                     let child = text
                         .split_once("\"conversationId\":")
                         .and_then(|(_, rest)| rest.split('"').nth(1))
                         .filter(|_| spawned);
-                    let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":text,"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR"),"agentId":child});
+                    let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":answers.as_deref().unwrap_or(text),"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR"),"agentId":child});
                     emit(
                         serde_json::json!({"type":"user","message":{"role":"user","content":[result]},"timestamp":stamp}),
                     )?;
@@ -41068,6 +41089,28 @@ mod antigravity_transcript_tests {
             "file:///C:/Users/jon",
             r"\\?\C:\Users\jon\bram"
         ));
+    }
+
+    #[test]
+    fn a_question_and_its_answers_read_as_claudes() {
+        // The record shapes agy 1.6.1 writes for `ask_question`.
+        let source = concat!(
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","tool_calls":[{"name":"ask_question","args":{"questions":[{"is_multi_select":false,"options":["Red","Blue"],"question":"Pick a color:"},{"is_multi_select":true,"options":["Small","Large"],"question":"Pick sizes:"}]}}]}"#,
+            "\n",
+            r#"{"step_index":4,"type":"GENERIC","content":"Created At: 2026-12-19T08:36:07-08:00\nCompleted At: 2026-12-19T08:36:17-08:00\nA1: Red\nA2: Small"}"#,
+        );
+        let (jsonl, _) = antigravity_transcript_jsonl("q", source).unwrap();
+        let turns = st_parse_lines_to_turns(&jsonl);
+        let tool = &turns[0]["entries"][0];
+        assert_eq!(tool["name"], "AskUserQuestion");
+        assert_eq!(
+            tool["result"],
+            r#""Pick a color:"="Red", "Pick sizes:"="Small""#
+        );
+        assert_eq!(
+            super::opencode_tool_as_claude("question", &serde_json::json!({})).0,
+            "AskUserQuestion"
+        );
     }
 
     #[test]

@@ -14990,13 +14990,29 @@ window.__bramToolResultIsStructuredJson = function (result) {
 // answer at `", "` (the next pair) or the closing `".` / final `"`. The
 // result string has no escaping, so an answer containing the literal `", "`
 // stays ambiguous.
-window.__bramAskUserQuestionQA = function (text) {
+window.__bramQuestionPairs = function (text) {
   var re = /"((?:[^"]|"(?!="))+)"="((?:[^"]|"(?!, "|\.(?:\s|$)|$))*)"/g;
   var s = String(text || "");
   var out = [];
   var mm;
-  while ((mm = re.exec(s))) out.push("**" + mm[1] + "**\n\n✔ " + mm[2]);
-  return out.length ? out.join("\n\n") : null;
+  while ((mm = re.exec(s))) out.push([mm[1], mm[2]]);
+  return out;
+};
+
+window.__bramAskUserQuestionQA = function (text) {
+  var pairs = window.__bramQuestionPairs(text);
+  return pairs.length
+    ? pairs.map(function (p) { return "**" + p[0] + "**\n\n✔ " + p[1]; }).join("\n\n")
+    : null;
+};
+
+// The answer under a collapsed question row. The host's menuAnswer is only
+// for a card it could match to the call (Claude's), and is lost on restart;
+// every provider's result carries the answers.
+window.__bramQuestionAnswer = function (item) {
+  if (!item || item.name !== "AskUserQuestion") return "";
+  return window.__bramQuestionPairs(item.result)
+    .map(function (p) { return p[1]; }).join(", ") || item.menuAnswer || "";
 };
 
 // Overflow mode for a transcript tool-result Markdown: feedback-draft prose

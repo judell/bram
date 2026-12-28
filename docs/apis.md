@@ -283,7 +283,6 @@ worklist state at that moment; Markdown is the changelog narrative
 | `/__worklist-history/at` | HTTP GET | `ts=<ms>` | `{ ts, live, items: [{ id, status, begun }] }`: the board as it stood at `ts`. Each snapshot holds the board as it was just before the change stamped in its name, so this is the earliest snapshot stamped at or after `ts` (`live:false`, its stamp in `ts`), or the live board when nothing has changed since (`live:true`, `ts:null`). One directory listing, no file reads but the one. log-shows-start-commit-push-search: a Log entry's expanded detail | agent pane iframe (the Log tab) |
 | `/__history-index` | HTTP GET | `limit=<n>` (default 200, clamped 1–2000) | `[{ id, title, date, extra }, …]` newest first, read from the search index rather than by scanning files; `extra` is the full history group, so an expander needs no refetch. Lags the live files by up to one indexer pass. | agent pane iframe (History tab) |
 
-
 ### 4a. Feedback history
 
 Reverse-chronological archive of per-iterate user feedback. Each
@@ -294,23 +293,12 @@ when the cycle's `advance` / `prune` mutation lands,
 directory stays small and the history dir accumulates a permanent
 record. The standalone Feedback tab and its `/__feedback-history/{list,content,search}`
 routes were retired when feedback was folded into the History page
-(`444bcd5e`); `/__feedback/content` and `/__feedback/map` remain because the
-iterate flow and the Transcript resolve a `feedbackRef` through them.
-
-| Surface | Kind | Query / params | Response | Consumer |
-| --- | --- | --- | --- | --- |
-| `/__feedback/content` | HTTP GET | `ref=<feedbackRef>` | raw `.md` body, `text/markdown`, from `feedback-drafts/` (live) then `feedback-history/` (promoted); 404 if neither has it | agent pane iframe (iterate flow, Transcript) |
-| `/__feedback/map` | HTTP GET | `limit=<n>` (default 200) | `{ "<feedbackRef>": "<text>", … }` across drafts and history, most recent first; the Transcript fetches it once to resolve each iterate turn's `feedbackRef` | agent pane iframe (Transcript) |
-| `feedback-history-changed` | Tauri event | — | empty payload | agent pane iframe DataSource refetch |
+(`444bcd5e`). No route serves these files: the host resolves a `feedbackRef`
+itself when it formats an iterate turn.
 
 - Filename schema is `<unix_ms>-<itemId>.md`. Uniqueness collisions
   (rare) get a `-<n>` suffix before `.md` via
   `unique_feedback_history_path`.
-- `/__feedback/content` reconstructs the filename from the `ref` rather
-  than trusting a client-supplied path — no traversal.
-- `feedback-history-changed` is emitted by the filesystem watcher
-  whenever anything under `resources/feedback-history/` changes. No
-  debounce — promotion fires at most once per iterate cycle.
 
 ## 5. Sessions
 

@@ -14,6 +14,8 @@ const shell = ({ invoke = async () => undefined, server = async () => ({ ok: tru
   const notices = [];
   const tracks = [];
   const long = new Map();
+  const capture = {}; // the live loop's audio node; hear() feeds it
+  const audioNode = () => ({ connect: () => {}, disconnect: () => {}, gain: {}, port: capture });
   const newStream = () => {
     const track = { stopped: false, stop: () => (track.stopped = true) };
     tracks.push(track);
@@ -51,6 +53,21 @@ const shell = ({ invoke = async () => undefined, server = async () => ({ ok: tru
       fetch: async (url) => (String(url).includes(":18080") ? server() : { ok: false, status: 0, json: async () => ({}) }),
       MediaRecorder,
       Blob,
+      FormData,
+      Float32Array,
+      ArrayBuffer,
+      DataView,
+      AbortController,
+      AudioWorkletNode: function () {
+        return audioNode();
+      },
+      AudioContext: class {
+        sampleRate = 16000;
+        audioWorklet = { addModule: async () => {} };
+        createMediaStreamSource = audioNode;
+        createGain = audioNode;
+        close() {}
+      },
     },
   });
   w.document.getElementById = (id) =>
@@ -58,12 +75,14 @@ const shell = ({ invoke = async () => undefined, server = async () => ({ ok: tru
   const pane = { closed: false, postMessage: (m) => posted.push(m) };
   const send = (kind, requestId, source = pane) =>
     onMessage.forEach((fn) => fn({ data: { type: "right-pane", kind, requestId, target: "message-agent" }, source }));
+  const hear = (seconds, level = 0.1) =>
+    capture.onmessage({ data: new Float32Array(16000 * seconds).fill(level) });
   const runTimers = () => {
     const due = [...long.values()];
     long.clear();
     due.forEach((fn) => fn());
   };
-  return { w, send, posted, notices, tracks, pane, runTimers, types: () => posted.map((m) => m.type) };
+  return { w, send, posted, notices, tracks, pane, runTimers, hear, types: () => posted.map((m) => m.type) };
 };
 
 const tests = [];
@@ -120,6 +139,36 @@ for (const [os, status] of [["macOS", { running: true, pid: 7 }], ["Windows", { 
     assert.deepStrictEqual(h.notices.filter((n) => n.type === "bram-whisper-unavailable"), []);
   });
 }
+
+test("a long dictation is not cut off, and a quiet one is asked to stop", async () => {
+  const h = shell({ server: async () => ({ ok: true, status: 200, json: async () => ({ text: "Still here." }) }) });
+  h.send("voice-start", "v1");
+  await wait(50);
+  h.hear(2);
+  await wait(700); // a live window
+  assert.ok(h.types().includes("voice-into-partial"));
+  h.runTimers(); // five minutes in
+  assert.deepStrictEqual(h.tracks.map((t) => t.stopped), [false]);
+  assert.ok(!h.types().includes("voice-stop-request"));
+  h.runTimers(); // five more, with nothing said
+  assert.strictEqual(h.posted.at(-1).type, "voice-stop-request");
+  h.send("voice-stop", "v1"); // the pane's answer
+  await wait(50);
+  assert.strictEqual(h.posted.find((m) => m.type === "voice-into-result").transcript, "Still here.");
+  assert.deepStrictEqual(h.tracks.map((t) => t.stopped), [true]);
+});
+
+test("a recording whose page is gone is dropped at the first check", async () => {
+  const h = shell();
+  h.send("voice-start", "v1");
+  await wait(50);
+  h.pane.closed = true;
+  h.runTimers();
+  assert.deepStrictEqual(h.tracks.map((t) => t.stopped), [true]);
+  h.send("voice-start", "v2", { closed: false, postMessage: () => {} });
+  await wait(50);
+  assert.strictEqual(h.tracks.length, 2);
+});
 
 (async () => {
   let failed = 0;

@@ -2470,6 +2470,7 @@ listen("pty-send-sent", (e) => {
   let activeRecorderStarted = false;
   let activeStopRequested = false;
   let activeWatchdogTimer = null;
+  let activeSpokeSinceCheck = false;
   const currentRequestId = () =>
     active && typeof active === "object" ? active.requestId : null;
   const activeKind = () => (active === null ? null : "iframe");
@@ -2553,11 +2554,23 @@ listen("pty-send-sent", (e) => {
     resetActiveState();
   };
 
+  // A recording nobody has spoken into since the last check may be forgotten,
+  // or its page may be gone. Ask the page to stop it, which delivers the text
+  // and resets the button; only a page that doesn't answer is an orphan.
   const armIframeRecordingWatchdog = () => {
     clearActiveWatchdog();
+    activeSpokeSinceCheck = false;
     activeWatchdogTimer = setTimeout(() => {
-      if (active && !activeStopRequested) {
-        recoverStaleActiveRecording("iframe-watchdog-timeout");
+      if (!active || activeStopRequested) return;
+      const orphaned = () => recoverStaleActiveRecording("iframe-watchdog-timeout");
+      if (active.source.closed) {
+        orphaned();
+      } else if (activeSpokeSinceCheck) {
+        armIframeRecordingWatchdog();
+      } else {
+        voiceLog("quiet-recording-stop-asked", { requestId: active.requestId, ageMs: activeAgeMs() });
+        activeWatchdogTimer = setTimeout(orphaned, IFRAME_ORPHAN_GRACE_MS);
+        active.source.postMessage({ type: "voice-stop-request", requestId: active.requestId }, "*");
       }
     }, IFRAME_RECORDING_WATCHDOG_MS);
   };
@@ -2840,6 +2853,7 @@ listen("pty-send-sent", (e) => {
       },
       onHearing: () => onReady("hearing"),
       onPartial: (p) => {
+        activeSpokeSinceCheck = true;
         if (!target || !target.source) return;
         try {
           target.source.postMessage(

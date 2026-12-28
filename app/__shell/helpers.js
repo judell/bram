@@ -10822,6 +10822,14 @@ window.__bramSetLatestVoiceState = function (t, meta) {
 
 window.addEventListener("message", function (ev) {
   var data = ev && ev.data;
+  // The shell heard no speech for minutes: stop as a click on the 🎤 would.
+  if (data && data.type === "voice-stop-request" && data.requestId === window._voiceSession) {
+    var target = window._voiceSessionTarget || "";
+    window.voiceStop(function (t, meta) {
+      window.__bramSetLatestVoiceState(t, Object.assign({}, meta || {}, { target: target }));
+    });
+    return;
+  }
   if (!data || data.type !== "voice-state") return;
   var state = data.state || "idle";
   var requestId = data.requestId || null;

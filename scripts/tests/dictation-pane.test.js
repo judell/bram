@@ -143,6 +143,21 @@ test("a send while recording: nothing is written afterwards", () => {
   assert.ok(traces.some((x) => x.stage === "finalize-into-stopped" && x.target === t));
 });
 
+test("the shell's request to stop a quiet recording stops it as the mic would", () => {
+  real._voiceSession = "req-quiet";
+  real._voiceSessionTarget = "message-agent";
+  const arrivals = [];
+  real.addEventListener("bram:voice-arrival", (e) => arrivals.push(e.detail));
+  const say = (data) => (listeners.message || []).slice().forEach((fn) => fn({ data }));
+  say({ type: "voice-stop-request", requestId: "another" });
+  assert.strictEqual(real._voiceSession, "req-quiet");
+  say({ type: "voice-stop-request", requestId: "req-quiet" });
+  assert.strictEqual(posted.at(-1).kind, "voice-stop");
+  say({ type: "voice-into-result", requestId: "req-quiet", target: "message-agent", transcript: "What I said." });
+  // The arrival puts the text in the box and resets its mic button.
+  assert.deepStrictEqual(arrivals.map((a) => [a.transcript, a.meta.target]), [["What I said.", "message-agent"]]);
+});
+
 test("a stale partial after delivery writes nothing", () => {
   const t = "feedback:item-3";
   const r = "req-E";

@@ -34,6 +34,21 @@ assert.strictEqual(Arch.citeExcerpt("a\nb", spec), "*Line 10 is past the end of 
 // In another repo: left on the forge.
 assert.ok(!Arch.pageLinks(link("someone/else", other)).includes("?cite="));
 
+// A # line inside a code fence doesn't end a section.
+const doc = "# Top\n## A\none\n```text\n# Before\n```\ntwo\n## B\nthree\n";
+assert.strictEqual(Arch.section(doc, "A", "d.md"), "## A\n\none\n```text\n# Before\n```\ntwo");
+
+// "Open on GitHub" lands on the heading: each space is a hyphen.
+assert.strictEqual(Arch.anchorOf("Lifecycle: propose → triage → mechanical transitions"),
+  "lifecycle-propose--triage--mechanical-transitions");
+assert.strictEqual(Arch.anchorOf("`snake_case` über"), "snake_case-über");
+
+// The dialogs fetch text: XMLUI would hand over a cited .json file parsed.
+for (const dir of ["orientation", "app/__shell/reference/orientation-template"]) {
+  const markup = fs.readFileSync(path.join(root, dir, "Main.xmlui"), "utf8");
+  for (const id of ["citeDoc", "readerDoc"]) assert.ok(markup.includes(`<DataSource id="${id}" dataType="text"`), id);
+}
+
 // The site is a copy of the template: same engine below the SITE block.
 const engine = (f) => fs.readFileSync(path.join(root, f), "utf8").split("// ---- Reading the real doc")[1];
 assert.strictEqual(engine("orientation/arch.js"), engine("app/__shell/reference/orientation-template/arch.js"));

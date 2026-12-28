@@ -103,15 +103,22 @@
   const blobUrl = (path, commit) => (SITE.forgeHost || "github.com") === "github.com"
     ? forgeBase() + "/blob/" + (commit || SITE.commitFull) + "/" + path
     : forgeBase() + "/-/blob/" + (commit || SITE.commitFull) + "/" + path;
-  const anchorOf = (heading) => heading.toLowerCase().replace(/[`*_]/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
+  // GitHub's and GitLab's rule: letters, digits, _ and - stay, and every
+  // space becomes a hyphen ("a → b" is a--b):
+  // https://docs.gitlab.com/user/markdown/#heading-anchors
+  const anchorOf = (heading) => heading.trim().toLowerCase().replace(/[^\p{L}\p{N}_\s-]/gu, "").replace(/\s/g, "-");
   // The lines under `heading` (any level) up to the next heading of the same
-  // or a higher level; the whole file when no heading is given.
+  // or a higher level; the whole file when no heading is given. A # line
+  // inside a code fence is code, not a heading.
   function sectionOf(text, heading) {
     const lines = text.split("\n");
     if (!heading) return lines;
     const want = norm(heading);
-    let level = 0, start = -1;
+    let level = 0, start = -1, fence = "";
     for (let i = 0; i < lines.length; i++) {
+      const f = /^ {0,3}(`{3,}(?=[^`]*$)|~{3,})(.*)$/.exec(lines[i]);
+      if (fence) { if (f && f[1].startsWith(fence) && !f[2].trim()) fence = ""; continue; }
+      if (f) { fence = f[1]; continue; }
       const m = /^(#{1,6})\s+(.*?)\s*#*\s*$/.exec(lines[i]);
       if (!m) continue;
       if (start < 0) { if (norm(m[2]) === want) { level = m[1].length; start = i + 1; } continue; }
@@ -134,8 +141,7 @@
   // text. A missing heading says so rather than showing nothing.
   function section(text, heading, path) {
     if (text == null) return "";
-    const raw = typeof text === "string" ? text : String(text);
-    const lines = sectionOf(raw, heading);
+    const lines = sectionOf(text, heading);
     if (lines == null) return "*No heading \"" + heading + "\" in " + path + " at this site's pin.*";
     const head = heading ? "## " + heading + "\n\n" : "";
     return head + rewriteLinks(lines.join("\n").trim(), path);
@@ -236,7 +242,7 @@
   function citeExcerpt(text, spec) {
     const c = cite(spec);
     if (!c || text == null) return "";
-    const lines = (typeof text === "string" ? text : String(text)).split("\n");
+    const lines = text.split("\n");
     if (c.from > lines.length) return "*Line " + c.from + " is past the end of " + c.path + " (" + lines.length + " lines) at the cited commit.*";
     const last = Math.min(c.to, lines.length);
     const width = String(last).length;
@@ -433,5 +439,5 @@
     }));
   }
 
-  root.Arch = {site: SITE, caption, sections: VISIBLE, diagrams, detail, page, rawUrl, section, forgeLabel, shotMark: SHOT_MARK, cite, citeExcerpt, pageLinks, scrollToHash};
+  root.Arch = {site: SITE, caption, sections: VISIBLE, diagrams, detail, page, rawUrl, section, forgeLabel, shotMark: SHOT_MARK, cite, citeExcerpt, anchorOf, pageLinks, scrollToHash};
 })(globalThis);

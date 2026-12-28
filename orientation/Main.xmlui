@@ -54,7 +54,8 @@
       width="70vw" maxWidth="70vw"
       title="{Arch.cite($queryParams.cite)?.label}">
       <VStack gap="$space-3" padding="$space-2" paddingTop="0">
-        <DataSource id="citeDoc" when="{Arch.cite($queryParams.cite)}" url="{Arch.cite($queryParams.cite).raw}" />
+        <!-- dataType="text": without it a cited .json file arrives parsed. -->
+        <DataSource id="citeDoc" dataType="text" when="{Arch.cite($queryParams.cite)}" url="{Arch.cite($queryParams.cite).raw}" />
         <Text when="{!citeDoc.loaded}" variant="caption">Fetching from the repo at the cited commit…</Text>
         <Markdown when="{citeDoc.loaded}" content="{Arch.citeExcerpt(citeDoc.value, $queryParams.cite)}" />
         <HStack><Button label="Close" onClick="navigate($pathname)" /></HStack>
@@ -119,7 +120,7 @@
              DataSource -> Markdown: https://www.xmlui.org/docs/howto/render-markdown-content-as-a-page -->
         <ModalDialog id="readerDialog" width="70vw" maxWidth="70vw" title="{$param?.label}">
           <VStack gap="$space-3" padding="$space-2" paddingTop="0">
-            <DataSource id="readerDoc" when="{$param}" url="{$param ? Arch.rawUrl($param.path) : ''}" />
+            <DataSource id="readerDoc" dataType="text" when="{$param}" url="{$param ? Arch.rawUrl($param.path) : ''}" />
             <Text when="{$param &amp;&amp; !readerDoc.loaded}" variant="caption">Fetching from the repo at this site's pin…</Text>
             <Markdown when="{readerDoc.loaded}" content="{Arch.section(readerDoc.value, $param.heading, $param.path)}" openLinkInNewTab="{true}" />
             <HStack gap="$space-3">

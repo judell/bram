@@ -16,7 +16,7 @@ PORT = int(os.environ.get("REPRO_PORT", "8791"))
 # Serve the REAL vendored bundle rather than a copy: the whole point is to
 # verify the artifact we actually ship, and a copy here would go stale.
 VENDOR = os.path.normpath(
-    os.path.join(ROOT, "..", "..", "app", "vendor", "xmlui-standalone.umd.js")
+    os.path.join(ROOT, "..", "..", "..", "app", "vendor", "xmlui-standalone.umd.js")
 )
 
 

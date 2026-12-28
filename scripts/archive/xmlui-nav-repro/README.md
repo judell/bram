@@ -17,7 +17,7 @@ rather than a copy, so what you test is what we ship.
 ## Run
 
 ```sh
-python3 scripts/xmlui-nav-repro/serve.py     # http://127.0.0.1:8791/one
+python3 scripts/archive/xmlui-nav-repro/serve.py     # http://127.0.0.1:8791/one
 ```
 
 Open `http://127.0.0.1:8791/one`, then: click **Two**, click **One**.

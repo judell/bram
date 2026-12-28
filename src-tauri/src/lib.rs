@@ -35977,18 +35977,14 @@ fn parse_glab_open_mrs(bytes: &[u8]) -> Result<Vec<PushWithheldPr>, String> {
 // issue-533-fast-forward-push-count-and-withheld: ref-graph containment alone
 // misreads any previously-pushed branch (`declare`) that main fast-forwarded
 // onto — even when no open PR targets the default branch. Filter candidate
-// branches to those with a live open PR/MR targeting `default`, failing open
-// (None) if forge state is unavailable or empty.
+// branches to those with a live open PR/MR targeting `default`; None when
+// there are none.
 fn filter_push_withheld_by_open_prs(
     candidate_branches: &[String],
     head_containing: &[String],
     default: &str,
-    open_prs: Option<&[PushWithheldPr]>,
+    open_prs: &[PushWithheldPr],
 ) -> Option<PushWithheld> {
-    let open_prs = open_prs?;
-    if open_prs.is_empty() {
-        return None;
-    }
     let open_branches: HashSet<&str> = open_prs.iter().map(|pr| pr.branch.as_str()).collect();
     let mut branches: Vec<String> = candidate_branches
         .iter()
@@ -36103,19 +36099,13 @@ fn query_open_prs_targeting_default<R: tauri::Runtime>(
 // local `issue-483-save-as-task` that `main` had fast-forwarded to dimmed
 // Push). Names not in `locals` are remote-tracking and count as before.
 fn push_withheld_branches(
-    current: &str,
     default: &str,
     containing: &[Vec<String>],
     locals: &std::collections::HashMap<String, bool>,
 ) -> Vec<String> {
-    if current != default {
-        return Vec::new();
-    }
     let excluded = [
-        current.to_string(),
         default.to_string(),
         format!("origin/{}", default),
-        format!("origin/{}", current),
         "origin/HEAD".to_string(),
         "origin".to_string(),
     ];
@@ -36199,7 +36189,7 @@ fn push_withheld_for_status<R: tauri::Runtime>(
             .collect()
     })
     .unwrap_or_default();
-    let candidates = push_withheld_branches(branch, &default, &containing, &locals);
+    let candidates = push_withheld_branches(&default, &containing, &locals);
     if candidates.is_empty() {
         return None;
     }
@@ -36213,14 +36203,14 @@ fn push_withheld_for_status<R: tauri::Runtime>(
     }
     let head_candidates = containing
         .first()
-        .map(|first| push_withheld_branches(branch, &default, std::slice::from_ref(first), &locals))
+        .map(|first| push_withheld_branches(&default, std::slice::from_ref(first), &locals))
         .unwrap_or_default();
     match query_open_prs_targeting_default(app, &root, &default) {
         Ok(open_prs) => match filter_push_withheld_by_open_prs(
             &candidates,
             &head_candidates,
             &default,
-            Some(&open_prs),
+            &open_prs,
         ) {
             Some(pw) => {
                 let prs_str = pw
@@ -128624,7 +128614,7 @@ mod push_withheld_tests {
         ];
         let l = locals(&[("main", true), ("pr-fix", true)]);
         assert_eq!(
-            push_withheld_branches("main", "main", &c, &l),
+            push_withheld_branches("main", &c, &l),
             v(&["origin/pr-fix", "pr-fix"])
         );
     }
@@ -128633,17 +128623,7 @@ mod push_withheld_tests {
     fn withheld_when_only_some_ride_a_branch() {
         let c = vec![v(&["main"]), v(&["main", "pr-fix"])];
         let l = locals(&[("main", true), ("pr-fix", true)]);
-        assert_eq!(
-            push_withheld_branches("main", "main", &c, &l),
-            v(&["pr-fix"])
-        );
-    }
-
-    #[test]
-    fn not_withheld_off_the_default_branch() {
-        let c = vec![v(&["pr-fix", "other"])];
-        let l = locals(&[("pr-fix", true), ("other", true)]);
-        assert!(push_withheld_branches("pr-fix", "main", &c, &l).is_empty());
+        assert_eq!(push_withheld_branches("main", &c, &l), v(&["pr-fix"]));
     }
 
     // #329's shape: plain work on main, no other branch. Push stays live.
@@ -128651,14 +128631,14 @@ mod push_withheld_tests {
     fn not_withheld_for_plain_work_on_main() {
         let c = vec![v(&["main"]), v(&["main"])];
         let l = locals(&[("main", true)]);
-        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+        assert!(push_withheld_branches("main", &c, &l).is_empty());
     }
 
     #[test]
     fn default_and_origin_head_are_not_another_branch() {
         let c = vec![v(&["main", "origin/main", "origin/HEAD", "origin"])];
         let l = locals(&[("main", true)]);
-        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+        assert!(push_withheld_branches("main", &c, &l).is_empty());
     }
 
     // push-withheld-ignores-local-only-branches, the 2026-11-12 case: main
@@ -128668,7 +128648,7 @@ mod push_withheld_tests {
     fn local_only_branch_does_not_withhold() {
         let c = vec![v(&["main", "issue-483-save-as-task"])];
         let l = locals(&[("main", true), ("issue-483-save-as-task", false)]);
-        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+        assert!(push_withheld_branches("main", &c, &l).is_empty());
     }
 
     // A local branch pushed without tracking still counts, because
@@ -128678,7 +128658,7 @@ mod push_withheld_tests {
         let c = vec![v(&["main", "pr-fix", "origin/pr-fix"])];
         let l = locals(&[("main", true), ("pr-fix", false)]);
         assert_eq!(
-            push_withheld_branches("main", "main", &c, &l),
+            push_withheld_branches("main", &c, &l),
             v(&["origin/pr-fix", "pr-fix"])
         );
     }
@@ -128688,7 +128668,7 @@ mod push_withheld_tests {
     fn local_branch_with_a_slash_is_still_local() {
         let c = vec![v(&["main", "feature/x"])];
         let l = locals(&[("main", true), ("feature/x", false)]);
-        assert!(push_withheld_branches("main", "main", &c, &l).is_empty());
+        assert!(push_withheld_branches("main", &c, &l).is_empty());
     }
 
     #[test]
@@ -128697,7 +128677,7 @@ mod push_withheld_tests {
         let head = v(&["main", "pr-fix", "origin/pr-fix"]);
         let prs = vec![pr("pr-fix", 42)];
         assert_eq!(
-            filter_push_withheld_by_open_prs(&candidates, &head, "main", Some(&prs)),
+            filter_push_withheld_by_open_prs(&candidates, &head, "main", &prs),
             Some(PushWithheld {
                 branches: v(&["origin/pr-fix", "pr-fix"]),
                 default_branch: "main".to_string(),
@@ -128713,7 +128693,7 @@ mod push_withheld_tests {
         let head = v(&["main"]);
         let prs = vec![pr("pr-fix", 42)];
         assert_eq!(
-            filter_push_withheld_by_open_prs(&candidates, &head, "main", Some(&prs)),
+            filter_push_withheld_by_open_prs(&candidates, &head, "main", &prs),
             Some(PushWithheld {
                 branches: v(&["origin/pr-fix", "pr-fix"]),
                 default_branch: "main".to_string(),
@@ -128732,22 +128712,12 @@ mod push_withheld_tests {
                 &candidates,
                 &v(&["main", "declare", "origin/declare"]),
                 "main",
-                Some(&prs),
+                &prs,
             ),
             None
         );
         assert_eq!(
-            filter_push_withheld_by_open_prs(&candidates, &v(&["main"]), "main", Some(&[])),
-            None
-        );
-    }
-
-    #[test]
-    fn open_pr_filter_fails_open_when_forge_unavailable() {
-        let candidates = v(&["origin/pr-fix", "pr-fix"]);
-        let head = v(&["main", "pr-fix", "origin/pr-fix"]);
-        assert_eq!(
-            filter_push_withheld_by_open_prs(&candidates, &head, "main", None),
+            filter_push_withheld_by_open_prs(&candidates, &v(&["main"]), "main", &[]),
             None
         );
     }

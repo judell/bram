@@ -46399,28 +46399,6 @@ mod merge_path_lists_tests {
 // certainly a mis-launch — the existing nested banner is the surface for it).
 // On failure the needs-setup banner remains as the fallback surface; this
 // function never blocks the launch path.
-// warn-when-git-toplevel-above-root: one startup line when the project root
-// sits inside a larger git repository (git resolves upward from a .git-less
-// root). Everything git-backed then operates on the ENCLOSING repo — the
-// legibility half of the fix; the operational half is capture_claim_tree's
-// pathspec scoping.
-fn trace_git_toplevel_above_root<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let Some(root) = project_root(Some(app)) else {
-        return;
-    };
-    if let Some(t) = git_toplevel_of(&root).filter(|t| *t != root) {
-        append_bram_trace_line(
-            app,
-            "startup",
-            &format!(
-                "op=git-toplevel-above-root toplevel={} root={}",
-                t.display(),
-                root.display()
-            ),
-        );
-    }
-}
-
 fn auto_setup_before_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
     let status: serde_json::Value = match enhance_status(app)
         .ok()
@@ -121904,12 +121882,6 @@ pub fn run() {
             // (clickable-update-from-banner); delete them best-effort.
             cleanup_self_update_leftovers();
             cleanup_self_update_path_entries(app.handle());
-            // warn-when-git-toplevel-above-root: name the enclosing-repo
-            // condition once at startup, at the cause (the same family as
-            // nestedUnder / strayHomeScaffold). The pane banner keys off
-            // /__enhance/status's gitToplevel; this line is the greppable
-            // record that the launch began in that state.
-            trace_git_toplevel_above_root(app.handle());
             // issue-350-stranded-approval-reconciliation: a stranded approval
             // survives relaunch (its turn's pty-intent does not, by #86's
             // design), so name it at startup too — the trace dedupe keeps

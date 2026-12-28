@@ -89,6 +89,15 @@ test("a refused gate click tells the pane why, and sends no turn", async () => {
   same(writes, []);
 });
 
+test("a suggested session keeps the cause it was posted with", () => {
+  const w = loadHelpers();
+  let seen = null;
+  w.__bramSessionSuggestLastAt = 0;
+  w.__bramSessionSuggestSubscribers = new Set([(s) => (seen = s)]);
+  w.__bramSessionSuggestIngest({ atMs: Date.now(), name: "n", whatsNext: "w", cause: "limit" });
+  assert.strictEqual(w.__bramNewSessionCauseDefault(seen.cause), "limit");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

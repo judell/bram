@@ -49957,12 +49957,7 @@ fn st_tool_summary(name: &str, input: &serde_json::Value) -> String {
     match name {
         "Edit" | "MultiEdit" => format!("{} edited", get_str("file_path")),
         "Write" => {
-            let content = get_str("content");
-            let lines = if content.is_empty() {
-                1
-            } else {
-                content.split('\n').count()
-            };
+            let lines = get_str("content").lines().count();
             format!(
                 "{} — wrote {} line{}",
                 get_str("file_path"),
@@ -50593,8 +50588,8 @@ fn st_codex_tool_summary(payload: &serde_json::Value) -> String {
     if raw_name == "write_stdin" {
         let session = input
             .get("session_id")
-            .and_then(|v| v.as_str())
-            .map(|s| format!("session {}", s))
+            .filter(|v| v.is_number() || v.is_string())
+            .map(|v| format!("session {}", v.to_string().trim_matches('"')))
             .unwrap_or_else(|| "stdin".to_string());
         let chars = input.get("chars").and_then(|v| v.as_str()).unwrap_or("");
         if chars.is_empty() {
@@ -51360,6 +51355,26 @@ mod codex_unified_exec_tests {
         let display = entry["commandDisplay"].as_str().unwrap_or("");
         assert!(display.contains("monitoring background task 19 for up to 35 seconds"));
         assert!(display.contains("Original command unavailable"));
+    }
+
+    #[test]
+    fn write_rows_count_lines_and_stdin_rows_name_their_session() {
+        use crate::st_tool_summary;
+        let write = |content: &str| {
+            st_tool_summary(
+                "Write",
+                &serde_json::json!({"file_path": "a.txt", "content": content}),
+            )
+        };
+        assert_eq!(write("a\n"), "a.txt — wrote 1 line");
+        assert_eq!(write("a\nb"), "a.txt — wrote 2 lines");
+        // Codex sends the id as a number.
+        let stdin = serde_json::json!({
+            "type": "function_call",
+            "name": "write_stdin",
+            "arguments": r#"{"session_id":4021,"chars":""}"#
+        });
+        assert_eq!(st_codex_tool_summary(&stdin), "session 4021");
     }
 
     #[test]

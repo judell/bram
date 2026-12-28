@@ -51996,6 +51996,11 @@ impl IntentSearches {
     }
 }
 
+// A command that requests the route, not one that greps for its name.
+fn st_calls_search(cmd: &str) -> bool {
+    cmd.contains("/__search") && (cmd.contains("://") || cmd.contains("curl"))
+}
+
 // Codex unified exec wraps one or more nested tool calls in a JS script, so
 // there is no top-level input.cmd to inspect. Return Some whenever the call is
 // semantically a Bram search, even when a dynamic script prevents us from
@@ -52010,15 +52015,21 @@ fn st_codex_search_queries(payload: &serde_json::Value) -> Option<Vec<String>> {
                 &input,
             )
             .unwrap_or("");
-            cmd.contains("/__search")
-                .then(|| st_extract_search_queries(cmd))
+            st_calls_search(cmd).then(|| st_extract_search_queries(cmd))
         }
         "exec" => {
             let script = input.as_str().unwrap_or("");
-            if !script.contains("/__search") {
+            if !script.contains("/__search")
+                || exec_wrapped_apply_patch(script).is_some()
+                || st_codex_exec_nested_mcp_name(script).is_some()
+            {
                 return None;
             }
-            let queries = st_codex_exec_cmds(script)
+            let cmds = st_codex_exec_cmds(script);
+            if !cmds.is_empty() && !cmds.iter().any(|cmd| st_calls_search(cmd)) {
+                return None;
+            }
+            let queries = cmds
                 .iter()
                 .flat_map(|cmd| st_extract_search_queries(cmd))
                 .collect();
@@ -52293,6 +52304,36 @@ mod codex_search_projection_tests {
         let queries = st_codex_search_queries(&call).expect("recognized search");
         assert!(queries.is_empty());
         assert!(st_search_name_detail(&queries).is_empty());
+    }
+
+    #[test]
+    fn a_call_that_only_mentions_the_route_is_not_a_search() {
+        let exec = |script: &str| {
+            st_codex_search_queries(&serde_json::json!({
+                "type": "custom_tool_call", "name": "exec", "input": script
+            }))
+        };
+        assert_eq!(
+            exec(
+                r##"await tools.apply_patch("*** Begin Patch\n*** Update File: docs/a.md\n@@\n+GET /__search\n*** End Patch");"##
+            ),
+            None
+        );
+        assert_eq!(
+            exec(r#"await tools.exec_command({cmd:"rg '/__search' docs"});"#),
+            None
+        );
+        // A real request whose query the shell fills in keeps the name.
+        assert!(
+            exec(r#"await tools.exec_command({cmd:"curl -sS \"$BASE/__search\" -G -d @q"});"#)
+                .is_some()
+        );
+        let legacy = serde_json::json!({
+            "type": "function_call",
+            "name": "exec_command",
+            "arguments": r#"{"cmd":"rg '/__search' docs"}"#
+        });
+        assert_eq!(st_codex_search_queries(&legacy), None);
     }
 
     #[test]

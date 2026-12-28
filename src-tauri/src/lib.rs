@@ -101303,9 +101303,10 @@ fn app_port_in_script(script: &str) -> Option<u16> {
     None
 }
 
-/// `port: 5173` in a config file (Vite's `server.port`), or a
-/// `localhost:3000` in one (a Playwright `baseURL`).
-fn app_port_in_config(text: &str) -> Option<u16> {
+/// `port: 5173` in a config file (Vite's `server.port`), or, with
+/// `base_url`, a `localhost:3000` in one (a Playwright `baseURL`; in a Vite
+/// config that is a proxy's target).
+fn app_port_in_config(text: &str, base_url: bool) -> Option<u16> {
     let digits = |s: &str| -> Option<u16> {
         let d: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
         d.parse().ok().filter(|n| *n > 0)
@@ -101317,7 +101318,7 @@ fn app_port_in_config(text: &str) -> Option<u16> {
                 return Some(n);
             }
         }
-        if let Some(i) = l.find("localhost:") {
+        if let Some(i) = l.find("localhost:").filter(|_| base_url) {
             if let Some(n) = digits(&l[i + "localhost:".len()..]) {
                 return Some(n);
             }
@@ -101423,7 +101424,8 @@ fn app_candidate_node(root: &Path) -> Option<AppCandidate> {
         "playwright.config.ts",
         "playwright.config.js",
     ] {
-        if let Some(p) = app_read(root, f).and_then(|t| app_port_in_config(&t)) {
+        let base_url = f.starts_with("playwright");
+        if let Some(p) = app_read(root, f).and_then(|t| app_port_in_config(&t, base_url)) {
             c.port = Some(p);
             c.port_evidence = Some(f.to_string());
             break;
@@ -101576,6 +101578,30 @@ mod app_candidate_tests {
             std::fs::write(d.join(n), c).unwrap();
         }
         d
+    }
+
+    // A dev proxy names the API's port, not the app's; a Playwright baseURL
+    // names the app's, and is read when the Vite config gives none.
+    #[test]
+    fn a_vite_proxy_target_is_not_the_apps_port() {
+        let root = test_scratch("app-vite-proxy");
+        let w = |f: &str, t: &str| std::fs::write(root.join(f), t).unwrap();
+        w(
+            "package.json",
+            r#"{"scripts":{"dev":"vite"},"devDependencies":{"vite":"5"}}"#,
+        );
+        w(
+            "vite.config.ts",
+            "export default {\n  server: { proxy: { '/api': 'http://localhost:8080' } },\n}\n",
+        );
+        assert_eq!(app_candidate_node(&root).unwrap().port, None);
+        w(
+            "playwright.config.ts",
+            "use: { baseURL: 'http://localhost:5199' }\n",
+        );
+        let c = app_candidate_node(&root).unwrap();
+        assert_eq!(c.port, Some(5199));
+        assert_eq!(c.port_evidence.as_deref(), Some("playwright.config.ts"));
     }
 
     #[test]

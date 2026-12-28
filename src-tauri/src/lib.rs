@@ -93238,6 +93238,18 @@ fn changelog_removal_bucket(
     None
 }
 
+// "- `id` (state, `file`, `file`)": an item's own line in the changelog. The
+// history readers take the first backticked token, the id.
+fn changelog_item_line(item: &serde_json::Value, state: &str) -> String {
+    let mut parts = vec![state.to_string()];
+    parts.extend(worklist_item_files(item).iter().map(|f| format!("`{}`", f)));
+    format!(
+        "- `{}` ({})\n",
+        worklist_item_id(item).unwrap_or_default(),
+        parts.join(", ")
+    )
+}
+
 // The diff between two worklist snapshots as a markdown changelog. None when
 // nothing meaningful changed, so the caller can suppress trivial snapshots.
 fn generate_worklist_changelog<R: tauri::Runtime>(
@@ -93409,13 +93421,7 @@ fn generate_worklist_changelog<R: tauri::Runtime>(
     if !proposed.is_empty() {
         out.push_str("## Items proposed\n\n");
         for item in &proposed {
-            let id = worklist_item_id(item).unwrap_or_default();
-            out.push_str(&format!(
-                "- `{}` ({}, `{}`)\n",
-                id,
-                worklist_item_status(item),
-                worklist_item_str_field(item, "file")
-            ));
+            out.push_str(&changelog_item_line(item, worklist_item_status(item)));
             let before = worklist_item_str_field(item, "before");
             if !before.is_empty() {
                 out.push_str(&format!("  - **Before:** {}\n", before.replace('\n', " ")));
@@ -93458,11 +93464,9 @@ fn generate_worklist_changelog<R: tauri::Runtime>(
             out.push_str(&format!("## {}\n\n", header));
             for item in items {
                 let id = worklist_item_id(item).unwrap_or_default();
-                out.push_str(&format!(
-                    "- `{}` (was {}, `{}`)\n",
-                    id,
-                    worklist_item_status(item),
-                    worklist_item_str_field(item, "file")
+                out.push_str(&changelog_item_line(
+                    item,
+                    &format!("was {}", worklist_item_status(item)),
                 ));
                 let before = worklist_item_str_field(item, "before");
                 if !before.is_empty() {
@@ -96002,6 +96006,26 @@ mod worklist_history_tests {
         worklist_history_commit_url, worklist_history_item_diff, worklist_history_restored_label,
     };
     use serde_json::json;
+
+    #[test]
+    fn changelog_names_an_items_files() {
+        use super::{changelog_item_line, history_committed_item_ids};
+        let two = json!({"id": "x", "files": ["src/a.rs", "docs/"]});
+        let line = changelog_item_line(&two, "was applied");
+        assert_eq!(line, "- `x` (was applied, `src/a.rs`, `docs/`)\n");
+        assert_eq!(
+            history_committed_item_ids(&format!("## Items committed\n\n{line}")),
+            vec!["x".to_string()]
+        );
+        assert_eq!(
+            changelog_item_line(&json!({"id": "y", "file": "old.rs"}), "proposed"),
+            "- `y` (proposed, `old.rs`)\n"
+        );
+        assert_eq!(
+            changelog_item_line(&json!({"id": "z"}), "proposed"),
+            "- `z` (proposed)\n"
+        );
+    }
 
     #[test]
     fn history_timestamp_is_a_number_and_nothing_else() {

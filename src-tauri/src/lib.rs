@@ -80257,8 +80257,8 @@ fn membership_precompute<R: tauri::Runtime>(app: &AppHandle<R>) {
 //
 // Shape decisions, made once here rather than left to each consumer:
 //
-// * Every bucket is `{added, removed}` — single, joint, ambiguous, unowned and
-//   universe alike. Uniform rather than a bare number for some and a pair for
+// * Every bucket is `{added, removed}` — single, joint, ambiguous and unowned
+//   alike. Uniform rather than a bare number for some and a pair for
 //   others, so no reader has to remember which is which.
 // * `perItem` is an ARRAY of `{members, counts}`, members being an id array.
 //   A first pass kept an object whose KEY was the internal `"a+b"` join and
@@ -80271,11 +80271,6 @@ fn membership_precompute<R: tauri::Runtime>(app: &AppHandle<R>) {
 //   changes is ABSENT rather than present-and-zero. Absence means "nothing
 //   changed here", never "not computed"; the partition is whole-board or it is
 //   not served at all (`membership` is null when there is no partition).
-// * Item totals cover only paths the item OWNS lines on — a declared path with
-//   no owned lines contributes nothing, not a zero entry. The distinction is
-//   load-bearing: "declared but owns nothing" is judell/bram#273's opening
-//   report, and a zero entry would render it identically to "owns nothing
-//   because nothing changed".
 // * `membershipStale` (written beside this) scopes the WHOLE partition, not
 //   any path within it. A fallback serves one coherent snapshot; marking parts
 //   of it fresh would assert a mixture that never existed.
@@ -80299,7 +80294,6 @@ fn membership_payload_json(
 ) -> serde_json::Value {
     let pair = |(a, r): (usize, usize)| serde_json::json!({ "added": a, "removed": r });
     let mut by_path = serde_json::Map::new();
-    let mut totals: std::collections::BTreeMap<String, (usize, usize)> = Default::default();
     for (path, m) in partition {
         let attributed = (
             m.single.0 + m.joint.0 + m.ambiguous.0,
@@ -80315,11 +80309,6 @@ fn membership_payload_json(
                 "members": members,
                 "counts": pair(*counts),
             }));
-            if members.len() == 1 {
-                let e = totals.entry(members[0].clone()).or_insert((0, 0));
-                e.0 += counts.0;
-                e.1 += counts.1;
-            }
         }
         // The replay's run shape, so a pane consumer can switch source without
         // changing how it reads one: `itemId` for a single owner, `itemIds`
@@ -80335,14 +80324,11 @@ fn membership_payload_json(
                 "joint": pair(m.joint),
                 "ambiguous": pair(m.ambiguous),
                 "unowned": pair(unowned),
-                "universe": pair(m.universe),
                 "perItem": per_item,
             }),
         );
     }
-    let totals_json: serde_json::Map<String, serde_json::Value> =
-        totals.into_iter().map(|(id, c)| (id, pair(c))).collect();
-    serde_json::json!({ "byPath": by_path, "itemTotals": totals_json })
+    serde_json::json!({ "byPath": by_path })
 }
 
 // The conservation check, split out of the old membership_engine_observe
@@ -81038,7 +81024,7 @@ mod membership_wire_contract_tests {
             ),
         );
         let p = &v["byPath"]["f.txt"];
-        for k in ["single", "joint", "ambiguous", "unowned", "universe"] {
+        for k in ["single", "joint", "ambiguous", "unowned"] {
             assert!(p[k]["added"].is_number(), "{k} carries added");
             assert!(p[k]["removed"].is_number(), "{k} carries removed");
         }
@@ -81097,37 +81083,6 @@ mod membership_wire_contract_tests {
         );
         let entries = v["byPath"]["f.txt"]["perItem"].as_array().unwrap();
         assert_eq!(entries[0]["members"], serde_json::json!(["solo"]));
-        assert_eq!(v["itemTotals"]["solo"]["added"], serde_json::json!(2));
-    }
-
-    // Item totals sum SINGLE-owner takes only; a joint take belongs to no one
-    // item's total, and an item with no owned lines is absent -- not zeroed.
-    #[test]
-    fn item_totals_omit_joint_takes_and_unowned_declarers() {
-        let v = one(
-            "f.txt",
-            buckets(
-                (2, 1),
-                (4, 0),
-                (0, 0),
-                (9, 3),
-                &["a", "b"],
-                &[(&["a"], (2, 1)), (&["a", "b"], (4, 0))],
-            ),
-        );
-        assert_eq!(
-            v["itemTotals"]["a"],
-            serde_json::json!({"added": 2, "removed": 1})
-        );
-        assert!(
-            v["itemTotals"].get("b").is_none(),
-            "b's only take is joint, so it carries no single-owner total"
-        );
-        assert!(
-            v["itemTotals"].get("declared-but-idle").is_none(),
-            "an item that owns nothing is ABSENT, never a zero entry -- a zero \
-             would render 'declared but owns nothing' identically to 'nothing changed'"
-        );
     }
 
     // An unowned-only path still serves: the buckets are empty and unowned
@@ -81140,7 +81095,6 @@ mod membership_wire_contract_tests {
         assert_eq!(p["unowned"], serde_json::json!({"added": 7, "removed": 2}));
         assert_eq!(p["perItem"].as_array().unwrap().len(), 0);
         assert_eq!(p["owners"], serde_json::json!([]));
-        assert_eq!(v["itemTotals"].as_object().unwrap().len(), 0);
     }
 
     // An empty partition still produces a well-formed envelope rather than
@@ -81175,7 +81129,6 @@ mod membership_wire_contract_tests {
     fn an_empty_partition_serves_an_empty_envelope() {
         let v = membership_payload_json(&std::collections::BTreeMap::new());
         assert_eq!(v["byPath"].as_object().unwrap().len(), 0);
-        assert_eq!(v["itemTotals"].as_object().unwrap().len(), 0);
     }
 }
 

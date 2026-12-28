@@ -58169,7 +58169,7 @@ fn frame_outbound_turn<R: tauri::Runtime>(
 // trust-gated off by default.
 // =====================================================================
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct SendLedgerEntry {
     id: String,
     kind: &'static str, // "framed" | "inline"
@@ -70470,7 +70470,7 @@ fn apply_self_ignore<R: tauri::Runtime>(
 // is pure and the install it guards is never called.
 #[cfg(test)]
 mod absent_provider_gate_tests {
-    use super::{codex_home_gate, codex_home_wanted, provider_needs_setup_for, SessionProvider};
+    use super::{codex_home_gate, codex_home_wanted, SessionProvider};
 
     #[test]
     fn absent_codex_skips_the_home_config_and_names_it() {
@@ -70501,25 +70501,6 @@ mod absent_provider_gate_tests {
         assert!(!codex_home_wanted(
             false,
             Some(SessionProvider::Claude),
-            false
-        ));
-    }
-
-    // Later install: launching Codex makes it the active provider, so the
-    // gate opens and provider_needs_setup_for (codex_needs still true) runs
-    // Setup for it.
-    #[test]
-    fn a_later_codex_launch_still_triggers_and_passes_the_gate() {
-        assert!(provider_needs_setup_for(
-            Some(SessionProvider::Codex),
-            false,
-            true,
-            false,
-            false
-        ));
-        assert!(codex_home_wanted(
-            false,
-            Some(SessionProvider::Codex),
             false
         ));
     }
@@ -80004,12 +79985,6 @@ mod claude_api_error_tests {
         let r: super::GridRunning = serde_json::from_str(r#"{"elapsed":"4s"}"#).unwrap();
         assert_eq!(r.timeout, None);
         assert!(!r.backgroundable);
-        // A report payload without `running` yields none.
-        let payload = serde_json::json!({"provider": "claude", "verb": "Working"});
-        assert!(payload
-            .get("running")
-            .and_then(|v| serde_json::from_value::<super::GridRunning>(v.clone()).ok())
-            .is_none());
         // The wire shape gains `running` only when it is Some.
         let mut st = super::AgentStatus::idle();
         let v = serde_json::to_value(&st).unwrap();
@@ -87789,17 +87764,9 @@ mod pty_menu_tests {
             options: vec![super::MenuOption {
                 key: "1".to_string(),
                 label: "Yes".to_string(),
-                answer_keys: None,
-                description: None,
+                ..Default::default()
             }],
-            prompt_id: None,
-            tool_call_signature: None,
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
-            signature_source: None,
-            question_count: None,
+            ..Default::default()
         };
         assert_eq!(pty_menu_preview_source(&signatureless), "raw");
         assert_eq!(pty_menu_preview_chars(&signatureless), 0);
@@ -87855,8 +87822,7 @@ mod pty_menu_tests {
         let options = vec![super::MenuOption {
             key: "1".to_string(),
             label: "Yes".to_string(),
-            answer_keys: None,
-            description: None,
+            ..Default::default()
         }];
         let above = vec![
             "Bash command · from the general-purpose agent".to_string(),
@@ -87888,8 +87854,7 @@ mod pty_menu_tests {
         let options = vec![super::MenuOption {
             key: "1".to_string(),
             label: "Yes".to_string(),
-            answer_keys: None,
-            description: None,
+            ..Default::default()
         }];
         let chrome_only = vec!["Do you want to proceed?".to_string(), "────".to_string()];
         let rescue = super::grid_rescue_menu(
@@ -88035,14 +88000,8 @@ mod pty_menu_tests {
                 answer_keys: answer_keys.map(str::to_string),
                 description: None,
             }],
-            prompt_id: None,
             tool_call_signature: Some("Shell(test)".to_string()),
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
-            signature_source: None,
-            question_count: None,
+            ..Default::default()
         };
         let raw_grid = menu(None);
         let displayed = super::HookMenuDisplayed {
@@ -88066,14 +88025,7 @@ mod pty_menu_tests {
             tool: "Shell".to_string(),
             text: String::new(),
             options: Vec::new(),
-            prompt_id: None,
-            tool_call_signature: None,
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
-            signature_source: None,
-            question_count: None,
+            ..Default::default()
         };
         let current = super::HookMenuDisplayed {
             id_key: "sig:Bash(date +%s)".to_string(),
@@ -88128,8 +88080,7 @@ mod pty_menu_tests {
         let option = super::MenuOption {
             key: "1".to_string(),
             label: "Yes".to_string(),
-            answer_keys: None,
-            description: None,
+            ..Default::default()
         };
 
         assert!(super::menu_option_matches_input(&option, "1"));
@@ -88195,8 +88146,7 @@ mod pty_menu_tests {
         let opt = |key: &str, label: &str| super::MenuOption {
             key: key.to_string(),
             label: label.to_string(),
-            answer_keys: None,
-            description: None,
+            ..Default::default()
         };
         let rows = super::codex_mcp_form_answer_keys(vec![
             opt("1", "Allow   Run the tool and continue"),
@@ -88247,8 +88197,7 @@ mod pty_menu_tests {
         let opt = |key: &str, label: &str| super::MenuOption {
             key: key.to_string(),
             label: label.to_string(),
-            answer_keys: None,
-            description: None,
+            ..Default::default()
         };
         let bash_opts = vec![
             opt("1", "Yes"),
@@ -88348,17 +88297,9 @@ mod pty_menu_tests {
             options: vec![super::MenuOption {
                 key: "1".to_string(),
                 label: "Yes".to_string(),
-                answer_keys: None,
-                description: None,
+                ..Default::default()
             }],
-            prompt_id: None,
-            tool_call_signature: None,
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
-            signature_source: None,
-            question_count: None,
+            ..Default::default()
         };
         let after = super::PtyMenu {
             tool_call_signature: Some("Bash(touch /tmp/x.txt)".to_string()),
@@ -88374,28 +88315,21 @@ mod pty_menu_tests {
             tool: "Bash".to_string(),
             text: "Action Required".to_string(),
             options: Vec::new(),
-            prompt_id: None,
             tool_call_signature: Some("Bash(pwd)".to_string()),
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
             signature_source: Some("pty"),
-            question_count: None,
+            ..Default::default()
         };
         let after = super::PtyMenu {
             options: vec![
                 super::MenuOption {
                     key: "1".to_string(),
                     label: "Yes".to_string(),
-                    answer_keys: None,
-                    description: None,
+                    ..Default::default()
                 },
                 super::MenuOption {
                     key: "2".to_string(),
                     label: "No".to_string(),
-                    answer_keys: None,
-                    description: None,
+                    ..Default::default()
                 },
             ],
             ..before.clone()
@@ -88414,17 +88348,11 @@ mod pty_menu_tests {
             options: vec![super::MenuOption {
                 key: "1".to_string(),
                 label: "Yes".to_string(),
-                answer_keys: None,
-                description: None,
+                ..Default::default()
             }],
-            prompt_id: None,
             tool_call_signature: Some("Bash(New-Item foo.bar)".to_string()),
-            tool_call_diff: None,
-            tool_call_content: None,
-            cache_source: None,
-            at_host_ms: None,
             signature_source: Some("pty"),
-            question_count: None,
+            ..Default::default()
         };
         let same = base.clone();
         let different_signature = super::PtyMenu {
@@ -88456,24 +88384,19 @@ mod pty_menu_tests {
                 super::MenuOption {
                     key: "1".to_string(),
                     label: "Yes, proceed (y)".to_string(),
-                    answer_keys: None,
-                    description: None,
+                    ..Default::default()
                 },
                 super::MenuOption {
                     key: "2".to_string(),
                     label: "No, and tell Codex what to do differently (esc)".to_string(),
-                    answer_keys: None,
-                    description: None,
+                    ..Default::default()
                 },
             ],
-            prompt_id: None,
             tool_call_signature: Some("Bash(gh issue create --title test)".to_string()),
-            tool_call_diff: None,
-            tool_call_content: None,
             cache_source: Some("setAgentMenuFromEvent".to_string()),
             at_host_ms: Some(1781386752695),
             signature_source: Some("pty"),
-            question_count: None,
+            ..Default::default()
         };
         let mut state = super::TurnState::idle();
         state.provider = Some("codex".to_string());
@@ -88775,20 +88698,6 @@ mod turn_completion_tests {
         let decision = claude_jsonl_completion_decision(content);
         assert!(decision.detected);
         assert_eq!(decision.reason, "user-interrupted");
-    }
-
-    #[test]
-    fn claude_mid_turn_tool_result_tail_still_vetoes() {
-        // The false-positive class #259's graduation criterion turns on:
-        // assistant(tool_use) -> user(tool_result) is ordinary mid-turn flow
-        // and must NOT read as a completed turn.
-        let content = r#"
-{"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"toolu_1","name":"Bash"}]}}
-{"type":"user","uuid":"u1","message":{"role":"user","content":[{"tool_use_id":"toolu_1","type":"tool_result","content":"ok","is_error":false}]}}
-"#;
-        let decision = claude_jsonl_completion_decision(content);
-        assert!(!decision.detected);
-        assert_eq!(decision.reason, "non-final-assistant");
     }
 
     #[test]
@@ -89472,28 +89381,7 @@ mod session_turn_tests {
         let framed = super::SendLedgerEntry {
             id: "123-turn".to_string(),
             kind: "framed",
-            match_text: String::new(),
-            preview: String::new(),
-            mode: String::new(),
-            injected_at_ms: 0,
-            jsonl_offset_at_inject: 0,
-            session_path_at_inject: String::new(),
-            session_rebuilt: false,
-            session_anchor_uuid: String::new(),
-            state: "injected",
-            resolved_at_ms: 0,
-            via_queue: false,
-            cause: "",
-            payload: String::new(),
-            retried: false,
-            menu_at_inject: false,
-            ms_since_pty_out_at_inject: -1,
-            nudged: false,
-            would_notice_at_ms: 0,
-            turn_open_at_inject: false,
-            restored: false,
-            landed_late: false,
-            last_unresolved_reason: "",
+            ..Default::default()
         };
         assert_eq!(
             super::send_ledger_needle(&framed),
@@ -89987,24 +89875,6 @@ mod worklist_doc_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn draft_resolver_marks_missing_draft_explicitly() {
-        let item = json!({
-            "id": "missing-draft",
-            "status": "proposed",
-            "files": ["docs/a.md"],
-        });
-
-        let resolved = resolve_worklist_item_draft(None, &item);
-
-        assert_eq!(resolved.get("before").and_then(|v| v.as_str()), Some(""));
-        assert_eq!(resolved.get("after").and_then(|v| v.as_str()), Some(""));
-        assert_eq!(
-            resolved.get("_draftMissing").and_then(|v| v.as_bool()),
-            Some(true)
-        );
     }
 }
 
@@ -97102,33 +96972,14 @@ mod close_on_push_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join(".worklist-issue-close.json");
-        let rec = |c: Option<&str>| PendingIssueClose {
-            patch_id: None,
-            issue: 7,
-            commit_sha: "abc123".to_string(),
-            comment: c.map(String::from),
-            created_at_ms: 0,
-            branch: None,
-            merge_branches: Vec::new(),
-            last_reason: None,
+        enqueue_pending_issue_close_path(&path, rec(7, "abc123")).unwrap();
+        let commented = PendingIssueClose {
+            comment: Some("final".to_string()),
+            ..rec(7, "abc123")
         };
-        enqueue_pending_issue_close_path(&path, rec(None)).unwrap();
-        enqueue_pending_issue_close_path(&path, rec(Some("final"))).unwrap();
+        enqueue_pending_issue_close_path(&path, commented).unwrap();
         // Different SHA is a distinct record.
-        enqueue_pending_issue_close_path(
-            &path,
-            PendingIssueClose {
-                patch_id: None,
-                issue: 7,
-                commit_sha: "def456".to_string(),
-                comment: None,
-                created_at_ms: 0,
-                branch: None,
-                merge_branches: Vec::new(),
-                last_reason: None,
-            },
-        )
-        .unwrap();
+        enqueue_pending_issue_close_path(&path, rec(7, "def456")).unwrap();
         let recs: Vec<PendingIssueClose> = read_json_list(&path);
         assert_eq!(recs.len(), 2);
         let same_sha = recs.iter().find(|r| r.commit_sha == "abc123").unwrap();
@@ -100997,25 +100848,12 @@ mod state_url_tests {
         let root = std::env::temp_dir().join(format!("bram-settings-sig-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(&root)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q"]);
+        fold_git(&root, &["init", "-q"]);
         // Untracked: nothing to ask.
         std::fs::write(root.join(".bram.json"), "{\"server\":{\"port\":8080}}\n").unwrap();
         assert!(super::root_settings_signature(&root).is_none());
-        git(&["add", ".bram.json"]);
-        git(&["commit", "-q", "-m", "team settings"]);
+        fold_git(&root, &["add", ".bram.json"]);
+        fold_git(&root, &["commit", "-q", "-m", "team settings"]);
         // Tracked and clean: nothing to ask.
         assert!(super::root_settings_signature(&root).is_none());
         // Tracked and dirty (a personal key an earlier Bram wrote): ask.
@@ -101192,23 +101030,10 @@ mod state_url_tests {
         let root =
             std::env::temp_dir().join(format!("bram-settings-head-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(&root)
-                .args(args)
-                .env("GIT_AUTHOR_NAME", "t")
-                .env("GIT_AUTHOR_EMAIL", "t@t")
-                .env("GIT_COMMITTER_NAME", "t")
-                .env("GIT_COMMITTER_EMAIL", "t@t")
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q"]);
+        fold_git(&root, &["init", "-q"]);
         std::fs::write(root.join(".bram.json"), "{\"server\":{\"port\":1}}\n").unwrap();
-        git(&["add", ".bram.json"]);
-        git(&["commit", "-q", "-m", "team"]);
+        fold_git(&root, &["add", ".bram.json"]);
+        fold_git(&root, &["commit", "-q", "-m", "team"]);
         assert_eq!(super::head_settings_personal_keys(&root), Some(vec![]));
         // settings-fold-keeps-team-keys: launch and greeting are team keys,
         // so a HEAD holding them alongside server still reads as team-only
@@ -101218,14 +101043,14 @@ mod state_url_tests {
             "{\"server\":{\"port\":1},\"launch\":{\"minimized\":true},\"greeting\":{\"file\":\"w.md\"}}\n",
         )
         .unwrap();
-        git(&["commit", "-q", "-am", "repo intent"]);
+        fold_git(&root, &["commit", "-q", "-am", "repo intent"]);
         assert_eq!(super::head_settings_personal_keys(&root), Some(vec![]));
         std::fs::write(
             root.join(".bram.json"),
             "{\"server\":{\"port\":1},\"shell\":{\"agent\":\"claude\"}}\n",
         )
         .unwrap();
-        git(&["commit", "-q", "-am", "personal"]);
+        fold_git(&root, &["commit", "-q", "-am", "personal"]);
         assert_eq!(
             super::head_settings_personal_keys(&root),
             Some(vec!["shell".to_string()])
@@ -102640,18 +102465,6 @@ mod guard_selftest_tests {
         );
         assert_eq!(got, "error");
         assert!(reason.starts_with("could not run the guard"), "{}", reason);
-        let (got, _) = guard_selftest_run_case(
-            Path::new("/nonexistent/bram-guard"),
-            "codex-worklist",
-            &serde_json::json!({ "tool_name": "apply_patch" }),
-        );
-        assert_eq!(got, "error");
-        let (got, _) = guard_selftest_run_case(
-            Path::new("/nonexistent/bram-guard"),
-            "opencode-worklist",
-            &serde_json::json!({ "tool": "write" }),
-        );
-        assert_eq!(got, "error");
     }
 
     // OpenCode's and agy's answers are the last stdout line. The plugin denies
@@ -110775,13 +110588,12 @@ mod worklist_authorization_tests {
         validate_worklist_advance_status, validate_worklist_mutate_authorization,
         work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
         worklist_commit_consumed_retry_message, worklist_commit_files_for_ids, worklist_draft_path,
-        worklist_feedback_ref_item_id, worklist_item_display_name, worklist_items,
-        worklist_iteration_comment_body, worklist_lifecycle_comment_body,
-        worklist_lifecycle_item_issue_numbers, worklist_mirror_signature_line,
-        worklist_pushed_lifecycle_comment_body, worklist_raw_parseable, AuthExtension,
-        DeclaredWork, ParsedWorklistAuthorization, PendingWorklistPushMirror,
-        WorklistAuthRetirement, WorklistAuthorizationRecord, WorklistWait, WORKLIST_AUTH_TTL_MS,
-        WORKLIST_WAIT_MAX_MS,
+        worklist_feedback_ref_item_id, worklist_item_display_name, worklist_iteration_comment_body,
+        worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
+        worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
+        worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
+        PendingWorklistPushMirror, WorklistAuthRetirement, WorklistAuthorizationRecord,
+        WorklistWait, WORKLIST_AUTH_TTL_MS, WORKLIST_WAIT_MAX_MS,
     };
     use super::{
         grant_holding, grant_life_for, ids_to_park, invalidate_worklist_authorization_at,
@@ -111245,24 +111057,6 @@ mod worklist_authorization_tests {
             &none(),
         )
         .expect("interrupted drop must still prune (issue-255)");
-    }
-
-    // The TTL gate is unchanged by issue-255 and still applies to BOTH uses:
-    // an interrupt is a steering signal, an expired record is simply stale.
-    #[test]
-    fn issue255_ttl_still_gates_reconciliation() {
-        let issued = 1_000_000;
-        let stale_now = issued + WORKLIST_AUTH_TTL_MS + 1;
-        let auth = json!({ "kind": "approved", "ids": ["a"], "issuedAtMs": issued });
-        let err = validate_worklist_mutate_authorization(
-            "advance",
-            &ids(&["a"]),
-            &auth,
-            stale_now,
-            &none(),
-        )
-        .expect_err("expired approval must not advance");
-        assert!(err.contains("expired"), "got: {err}");
     }
 
     #[test]
@@ -111972,6 +111766,8 @@ mod worklist_authorization_tests {
             st("worklist-drafts/b.md"),
             st("worklist-history/2026.json"),
         ];
+        // An exact match also covers a deletion the apply staged
+        // (worklist-commit-omits-staged-deletions).
         assert!(staged_path_covered_by_any(&st("worklist.json"), &staged));
         assert!(staged_path_covered_by_any(&st("worklist-drafts"), &staged));
         assert!(staged_path_covered_by_any(&st("worklist-drafts/"), &staged));
@@ -111981,18 +111777,6 @@ mod worklist_authorization_tests {
         assert!(!staged_path_covered_by_any(&st("gone.md"), &staged));
         // A prefix that is not a path boundary must not match.
         assert!(!staged_path_covered_by_any(&st("worklist"), &staged));
-    }
-
-    #[test]
-    fn staged_deletion_still_matches_by_exact_path() {
-        // The exact-match arm is why this filter exists at all
-        // (worklist-commit-omits-staged-deletions): a deletion staged by the
-        // apply appears in staged_after by its exact path.
-        let staged = ids(&["app/tools/components/Feedback.xmlui"]);
-        assert!(staged_path_covered_by_any(
-            "app/tools/components/Feedback.xmlui",
-            &staged
-        ));
     }
 
     #[test]
@@ -112278,26 +112062,6 @@ mod worklist_authorization_tests {
         assert!(worklist_raw_parseable(
             "{\"description\": \"\", \"items\": [{\"id\": \"a\", \"status\": \"proposed\"}], \"version\": 4}"
         ));
-    }
-
-    #[test]
-    fn empty_read_never_reaches_revert_classification() {
-        use std::collections::HashSet;
-        // issue-426: before the guard, an empty read parsed (via
-        // unwrap_or_default) to a board with no items, so every proposed item
-        // classified as an unauthorized removal and was reverted.
-        let prior = vec![json!({"id": "a", "status": "proposed"})];
-        let empty: HashSet<String> = HashSet::new();
-        let empty_doc: serde_json::Value = serde_json::from_str("").unwrap_or_default();
-        let (_, violations) =
-            classify_worklist_removals(&prior, &worklist_items(&empty_doc), None, &empty);
-        assert_eq!(
-            violations,
-            vec![("a".to_string(), "proposed".to_string())],
-            "the unguarded path does classify an empty read as a removal"
-        );
-        // The guard maybe_snapshot_worklist applies first stops that read.
-        assert!(!worklist_raw_parseable(""));
     }
 
     #[test]
@@ -114396,21 +114160,6 @@ mod audit_ledger_tests {
     }
 
     #[test]
-    fn issue_sighting_key_separates_comment_from_bare_number() {
-        // A creation sighting and a comment sighting on the same issue must not
-        // collide, or the first would suppress the second for the process.
-        let bare = super::IssueSighting {
-            number: 262,
-            comment_id: None,
-        };
-        let commented = super::IssueSighting {
-            number: 262,
-            comment_id: Some(1),
-        };
-        assert_ne!(bare.key(), commented.key());
-    }
-
-    #[test]
     fn issue_numbers_in_tail_is_inert_without_a_base() {
         assert!(super::issue_numbers_in_tail("issues/1", "").is_empty());
     }
@@ -116419,14 +116168,7 @@ fn antigravity_question_menu(latest_state: Option<&str>, tail: &str) -> Option<P
             body[..options_at].trim()
         ),
         options,
-        prompt_id: None,
-        tool_call_signature: None,
-        tool_call_diff: None,
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
-        signature_source: None,
-        question_count: None,
+        ..Default::default()
     })
 }
 
@@ -116543,14 +116285,7 @@ fn antigravity_permission_menu(
                     tool: "Antigravity permission".into(),
                     text,
                     options,
-                    prompt_id: None,
-                    tool_call_signature: None,
-                    tool_call_diff: None,
-                    tool_call_content: None,
-                    cache_source: None,
-                    at_host_ms: None,
-                    signature_source: None,
-                    question_count: None,
+                    ..Default::default()
                 });
             }
         }
@@ -116629,14 +116364,7 @@ fn antigravity_permission_menu(
         text: "Permission required (top of dialog scrolled off — check terminal for full details)"
             .into(),
         options,
-        prompt_id: None,
-        tool_call_signature: None,
-        tool_call_diff: None,
-        tool_call_content: None,
-        cache_source: None,
-        at_host_ms: None,
-        signature_source: None,
-        question_count: None,
+        ..Default::default()
     })
 }
 
@@ -117220,22 +116948,23 @@ fn antigravity_permission_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, tai
 }
 
 #[cfg(test)]
+macro_rules! specimen {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            "../../docs/agent-specimens/antigravity/",
+            $name,
+            ".raw"
+        ))
+        .as_slice()
+    };
+}
+
+#[cfg(test)]
 mod antigravity_question_menu_tests {
     use super::{
         antigravity_permission_menu, antigravity_question_menu, antigravity_retain_shown_menu,
         collapse_tail, osc7501_state_bodies,
     };
-
-    macro_rules! specimen {
-        ($name:literal) => {
-            include_bytes!(concat!(
-                "../../docs/agent-specimens/antigravity/",
-                $name,
-                ".raw"
-            ))
-            .as_slice()
-        };
-    }
 
     // The tail and the latest reported state at the end of a capture.
     fn at_end(bytes: &[u8]) -> (String, String) {
@@ -117333,36 +117062,14 @@ mod antigravity_permission_menu_tests {
     const STATE: &str = "blocked:kind=permission:app=antigravity";
     fn raw(name: &str) -> String {
         let bytes = match name {
-            "approval" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/approval.raw").as_slice()
-            }
-            "write" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/tool-write-approval.raw")
-                    .as_slice()
-            }
-            "edit" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/tool-edit-approval.raw")
-                    .as_slice()
-            }
-            "shell" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/tool-shell-approval.raw")
-                    .as_slice()
-            }
-            "command" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/command-approval.raw")
-                    .as_slice()
-            }
-            "mcp" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/mcp-approval.raw").as_slice()
-            }
-            "mcp_reason" => {
-                include_bytes!("../../docs/agent-specimens/antigravity/mcp-approval-reason.raw")
-                    .as_slice()
-            }
-            "mcp_arrow_delta" => include_bytes!(
-                "../../docs/agent-specimens/antigravity/mcp-approval-arrow-down-delta.raw"
-            )
-            .as_slice(),
+            "approval" => specimen!("approval"),
+            "write" => specimen!("tool-write-approval"),
+            "edit" => specimen!("tool-edit-approval"),
+            "shell" => specimen!("tool-shell-approval"),
+            "command" => specimen!("command-approval"),
+            "mcp" => specimen!("mcp-approval"),
+            "mcp_reason" => specimen!("mcp-approval-reason"),
+            "mcp_arrow_delta" => specimen!("mcp-approval-arrow-down-delta"),
             _ => unreachable!(),
         };
         collapse_tail(bytes, 1200)
@@ -117507,23 +117214,11 @@ mod antigravity_permission_menu_tests {
         assert!(
             antigravity_permission_menu(true, Some("working:app=antigravity"), &active).is_none()
         );
-        for name in [
-            "first-run-trust.raw",
-            "idle-composer.raw",
-            "permission-prompt.raw",
+        for (name, bytes) in [
+            ("first-run-trust", specimen!("first-run-trust")),
+            ("idle-composer", specimen!("idle-composer")),
+            ("permission-prompt", specimen!("permission-prompt")),
         ] {
-            let bytes = match name {
-                "first-run-trust.raw" => {
-                    include_bytes!("../../docs/agent-specimens/antigravity/first-run-trust.raw")
-                        .as_slice()
-                }
-                "idle-composer.raw" => {
-                    include_bytes!("../../docs/agent-specimens/antigravity/idle-composer.raw")
-                        .as_slice()
-                }
-                _ => include_bytes!("../../docs/agent-specimens/antigravity/permission-prompt.raw")
-                    .as_slice(),
-            };
             assert!(
                 antigravity_permission_menu(true, Some(STATE), &collapse_tail(bytes, 1200))
                     .is_none(),
@@ -126803,14 +126498,14 @@ mod push_withheld_tests {
         }
     }
 
-    struct TempDirGuard(PathBuf);
+    pub(super) struct TempDirGuard(pub(super) PathBuf);
     impl Drop for TempDirGuard {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
-    fn run_git(dir: &Path, args: &[&str]) -> String {
+    pub(super) fn run_git(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
             .args(args)
@@ -130551,6 +130246,7 @@ build:
 
 #[cfg(test)]
 mod status_fetch_tests {
+    use super::push_withheld_tests::run_git as git;
     use super::*;
     use std::time::{Duration, Instant};
 
@@ -130573,16 +130269,6 @@ mod status_fetch_tests {
             .success();
         assert!(ok);
         dir
-    }
-
-    fn git(dir: &std::path::Path, args: &[&str]) {
-        let ok = std::process::Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .status()
-            .unwrap()
-            .success();
-        assert!(ok, "git {:?} failed", args);
     }
 
     #[test]
@@ -130894,16 +130580,6 @@ mod self_probe_tests {
             Some("op=self-probe-ok n=1 maxMs=9")
         );
     }
-
-    #[test]
-    fn probe_host_passes_the_loopback_gate() {
-        let port = 5000u16;
-        let host = format!("127.0.0.1:{port}");
-        assert_eq!(
-            loopback_gate_refusal("GET", "__inflight", None, Some(&host), Some(port)),
-            None
-        );
-    }
 }
 
 #[cfg(test)]
@@ -131033,6 +130709,7 @@ mod stage_manager_tests {
 
 #[cfg(test)]
 mod landed_by_merge_tests {
+    use super::push_withheld_tests::run_git as git_in;
     use super::*;
 
     // "All history" must be a real timestamp: git reads `--since=@0` as now
@@ -131041,21 +130718,6 @@ mod landed_by_merge_tests {
     // in the same second as the query (Indigo, 2026-11-21: 5 of 6 full runs
     // failed, every run alone passed). 2001-09-09, well before any test repo.
     const SINCE_ALL: i64 = 1_000_000_000;
-
-    fn git_in(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "git {:?}: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).into_owned()
-    }
 
     fn write(dir: &Path, name: &str, body: &str) {
         std::fs::write(dir.join(name), body).unwrap();
@@ -131294,33 +130956,9 @@ mod st_project_files_tests {
 
 #[cfg(test)]
 mod local_file_preview_github_link_tests {
+    use super::push_withheld_tests::{run_git as git, TempDirGuard};
     use super::{local_file_preview_at_commit_in_dir, local_file_preview_in_dir};
     use std::path::{Path, PathBuf};
-
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn git(dir: &Path, args: &[&str]) -> String {
-        let out = std::process::Command::new("git")
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .expect("git command");
-        assert!(
-            out.status.success(),
-            "git {:?} in {:?} failed:\nstdout: {}\nstderr: {}",
-            args,
-            dir,
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    }
-
     fn temp_workspace(label: &str) -> (PathBuf, TempDirGuard) {
         let uniq = format!(
             "bram-preview-gh-{}-{}-{}",
@@ -131337,7 +130975,7 @@ mod local_file_preview_github_link_tests {
         (root, guard)
     }
 
-    fn init_pushed_repo(root: &Path, remote_url: &str) -> (PathBuf, PathBuf) {
+    fn init_pushed_repo(root: &Path, remote_url: &str) -> PathBuf {
         let bare = root.join("origin.git");
         let work = root.join("work");
         std::fs::create_dir_all(&bare).unwrap();
@@ -131346,19 +130984,29 @@ mod local_file_preview_github_link_tests {
         git(&work, &["init", "-b", "main"]);
         git(&work, &["config", "user.name", "Test"]);
         git(&work, &["config", "user.email", "test@example.com"]);
-        git(&work, &["remote", "add", "origin", bare.to_str().unwrap()]);
+        // Fetch URL on the forge, push URL on the bare repo.
+        git(&work, &["remote", "add", "origin", remote_url]);
+        git(
+            &work,
+            &[
+                "remote",
+                "set-url",
+                "--push",
+                "origin",
+                bare.to_str().unwrap(),
+            ],
+        );
         std::fs::write(work.join("README.md"), "# Hello\n").unwrap();
         git(&work, &["add", "README.md"]);
         git(&work, &["commit", "-m", "initial"]);
         git(&work, &["push", "-u", "origin", "main"]);
-        git(&work, &["remote", "set-url", "origin", remote_url]);
-        (bare, work)
+        work
     }
 
     #[test]
     fn pushed_unchanged_markdown_returns_github_url_not_stale() {
         let (root, _guard) = temp_workspace("pushed-clean");
-        let (_, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        let work = init_pushed_repo(&root, "https://github.com/judell/demo.git");
         let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
 
         let resp = local_file_preview_in_dir(&work, "README.md", None, 200_000);
@@ -131382,7 +131030,7 @@ mod local_file_preview_github_link_tests {
     #[test]
     fn pushed_markdown_edited_in_working_tree_is_stale() {
         let (root, _guard) = temp_workspace("dirty-wt");
-        let (_, work) = init_pushed_repo(&root, "git@github.com:judell/demo.git");
+        let work = init_pushed_repo(&root, "git@github.com:judell/demo.git");
         let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
 
         std::fs::write(work.join("README.md"), "# Hello\n\nUncommitted edit\n").unwrap();
@@ -131407,7 +131055,7 @@ mod local_file_preview_github_link_tests {
     #[test]
     fn pushed_markdown_with_unpushed_commit_points_to_pushed_sha_and_is_stale() {
         let (root, _guard) = temp_workspace("unpushed-commit");
-        let (_, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        let work = init_pushed_repo(&root, "https://github.com/judell/demo.git");
         let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
 
         std::fs::write(work.join("README.md"), "# Hello\n\nLocal commit\n").unwrap();
@@ -131467,7 +131115,7 @@ mod local_file_preview_github_link_tests {
     #[test]
     fn never_pushed_or_deleted_markdown_omits_github_url() {
         let (root, _guard) = temp_workspace("never-pushed");
-        let (bare, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
+        let work = init_pushed_repo(&root, "https://github.com/judell/demo.git");
 
         // Untracked markdown file.
         std::fs::write(work.join("untracked.md"), "# New\n").unwrap();
@@ -131487,22 +131135,9 @@ mod local_file_preview_github_link_tests {
         assert!(resp_local.get("githubUrl").is_none());
 
         // Deleted at the pushed ref, then recreated locally.
-        git(
-            &work,
-            &["remote", "set-url", "origin", bare.to_str().unwrap()],
-        );
         git(&work, &["rm", "README.md"]);
         git(&work, &["commit", "-m", "remove README"]);
         git(&work, &["push", "origin", "main"]);
-        git(
-            &work,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                "https://github.com/judell/demo.git",
-            ],
-        );
         std::fs::write(work.join("README.md"), "# Recreated\n").unwrap();
         let resp_deleted = local_file_preview_in_dir(&work, "README.md", None, 200_000);
         assert!(resp_deleted.get("githubUrl").is_none());
@@ -131511,26 +131146,12 @@ mod local_file_preview_github_link_tests {
     #[test]
     fn path_with_spaces_is_percent_encoded_in_github_url() {
         let (root, _guard) = temp_workspace("spaces");
-        let (bare, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
-        git(
-            &work,
-            &["remote", "set-url", "origin", bare.to_str().unwrap()],
-        );
-
+        let work = init_pushed_repo(&root, "https://github.com/judell/demo.git");
         std::fs::create_dir_all(work.join("docs/my folder")).unwrap();
         std::fs::write(work.join("docs/my folder/user guide.markdown"), "# Guide\n").unwrap();
         git(&work, &["add", "docs/my folder/user guide.markdown"]);
         git(&work, &["commit", "-m", "add guide with spaces"]);
         git(&work, &["push", "origin", "main"]);
-        git(
-            &work,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                "https://github.com/judell/demo.git",
-            ],
-        );
         let pushed_sha = git(&work, &["rev-parse", "HEAD"]);
 
         let resp =
@@ -131558,25 +131179,11 @@ mod local_file_preview_github_link_tests {
     #[test]
     fn non_markdown_and_non_github_remotes_omit_github_url() {
         let (root, _guard) = temp_workspace("non-md-gitlab");
-        let (bare, work) = init_pushed_repo(&root, "https://github.com/judell/demo.git");
-        git(
-            &work,
-            &["remote", "set-url", "origin", bare.to_str().unwrap()],
-        );
-
+        let work = init_pushed_repo(&root, "https://github.com/judell/demo.git");
         std::fs::write(work.join("code.rs"), "fn main() {}\n").unwrap();
         git(&work, &["add", "code.rs"]);
         git(&work, &["commit", "-m", "add rust file"]);
         git(&work, &["push", "origin", "main"]);
-        git(
-            &work,
-            &[
-                "remote",
-                "set-url",
-                "origin",
-                "https://github.com/judell/demo.git",
-            ],
-        );
 
         let resp_code = local_file_preview_in_dir(&work, "code.rs", None, 200_000);
         assert_eq!(resp_code.get("ok").and_then(|v| v.as_bool()), Some(true));

@@ -441,7 +441,7 @@
     <VStack when="{ready &amp;&amp; displayed.length === 0 &amp;&amp; latchedQuery === query.trim() &amp;&amp; totalHits === 0 &amp;&amp; searchIndexStatus.value &amp;&amp; searchIndexStatus.value.lastCycleMs}" gap="$space-0_5">
       <Text color="$textColor-secondary" value="No matches." />
       <Text fontSize="$fontSize-xs" color="$textColor-secondary"
-        value="Search matches exact keywords and phrases (quote for a phrase), not meanings — no match means no term matched, not that the item is missing from the index. A trailing * widens the last word to a prefix." />
+        value="Search matches exact keywords and phrases (quote for a phrase), not meanings — no match means no term matched, not that the item is missing from the index. A trailing * widens every word to a prefix." />
     </VStack>
 
     <!-- Hits exist; the filters are hiding them. Name the cause in the

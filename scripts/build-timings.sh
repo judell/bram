@@ -36,7 +36,7 @@ while [ $# -gt 0 ]; do
     --clean) CLEAN=1 ;;
     --keep-scratch) KEEP_SCRATCH=1 ;;
     --out) shift; OUT="${1:-}"; [ -n "$OUT" ] || { echo "--out needs a path" >&2; exit 2; } ;;
-    -h|--help) sed -n '2,24p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
   shift

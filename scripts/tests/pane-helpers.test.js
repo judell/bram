@@ -51,6 +51,29 @@ test("a typed answer follows only the digit that opened its input", async () => 
   same(writes, ["3"]);
 });
 
+test("an image that finishes uploading after a send goes with the next one", async () => {
+  let answerUpload;
+  const upload = new Promise((r) => (answerUpload = r));
+  const w = loadHelpers({
+    globals: {
+      fetch: () => upload,
+      bramPendingPastedImages: [],
+      bramStagingPastedImages: 0,
+      FileReader: function () {
+        this.readAsArrayBuffer = (file) => {
+          this.result = file.bytes;
+          this.onload();
+        };
+      },
+    },
+  });
+  const staged = w.bramStagePastedImage({ type: "image/png", bytes: new ArrayBuffer(4) }, "message-agent");
+  same(w.bramConsumePastedImagePaths("message-agent"), []); // Enter, upload still out
+  answerUpload({ ok: true, json: async () => ({ path: "/paste/1.png" }) });
+  await staged;
+  same(w.bramConsumePastedImagePaths("message-agent"), ["/paste/1.png"]);
+});
+
 test("a refused gate click tells the pane why, and sends no turn", async () => {
   const reason = "a.js is being changed by other. Commit or Drop that item first.";
   const { w, writes } = withHost((cmd) =>

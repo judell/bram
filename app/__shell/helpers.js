@@ -9405,7 +9405,6 @@ window.bramSetActiveVoiceTargetMirror = function (v) {
 window.bramCurrentPasteTarget = function () {
   return window.bramActiveVoiceTargetMirror || "";
 };
-window.bramPastedImageForCurrentTurn = window.bramPastedImageForCurrentTurn || false;
 window.bramPasteImageTraceSigs = window.bramPasteImageTraceSigs || {};
 function bramPendingPastedImageSummary() {
   return (window.bramPendingPastedImages || []).map(function (e) {
@@ -9455,9 +9454,7 @@ document.addEventListener("paste", function (event) {
   // impossible — pasting four screenshots one after another into a
   // single Iterate feedback box dropped all but one (race-dependent
   // first or last). Staleness is now handled by
-  // `bramConsumePastedImagePaths` on turn submission and by the
-  // `bramPastedImageForCurrentTurn` flag below.
-  window.bramPastedImageForCurrentTurn = true;
+  // `bramConsumePastedImagePaths` on turn submission.
   var currentTarget = (window.bramCurrentPasteTarget && window.bramCurrentPasteTarget()) || "";
   var pasteTarget = currentTarget || "message-agent";
   bramTracePasteImage("intake", {
@@ -9504,7 +9501,6 @@ document.addEventListener("dragover", function (event) {
 document.addEventListener("drop", function (event) {
   var imageFiles = bramImageFilesFromDataTransfer(event.dataTransfer);
   if (imageFiles.length === 0) return;
-  window.bramPastedImageForCurrentTurn = true;
   var currentTarget = (window.bramCurrentPasteTarget && window.bramCurrentPasteTarget()) || "";
   var dropTarget = currentTarget || "message-agent";
   bramTracePasteImage("intake", {
@@ -9585,18 +9581,10 @@ window.bramStagePastedImage = function (file, target) {
   });
 };
 window.bramConsumePastedImagePaths = function (target) {
-  if (!window.bramPastedImageForCurrentTurn) {
-    window.bramPendingPastedImages = [];
-    window.bramPastedImageForCurrentTurn = false;
-    bramTracePasteImage("consume", { target: target || "", reason: "no-current-turn", consumed: [], retained: [] });
-    bramNotifyPasteState();
-    return [];
-  }
   var arr = window.bramPendingPastedImages || [];
   if (!target) {
     var allPaths = arr.map(function (e) { return e && e.path; }).filter(Boolean);
     window.bramPendingPastedImages = [];
-    window.bramPastedImageForCurrentTurn = false;
     bramTracePasteImage("consume", { target: "", mode: "drain-all", consumed: allPaths, retained: [] });
     bramNotifyPasteState();
     return allPaths;
@@ -9612,9 +9600,6 @@ window.bramConsumePastedImagePaths = function (target) {
     }
   }
   window.bramPendingPastedImages = kept;
-  if (kept.length === 0) {
-    window.bramPastedImageForCurrentTurn = false;
-  }
   bramTracePasteImage("consume", {
     target: target,
     mode: "target",
@@ -18574,9 +18559,6 @@ function __bramQueueRestageImages(entries) {
   });
   window.bramPendingPastedImages = store;
   if (added) {
-    // Without this, the next consume of any target treats the store as
-    // stale and empties it.
-    window.bramPastedImageForCurrentTurn = true;
     bramNotifyPasteState();
   }
   return added;

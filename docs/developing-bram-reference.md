@@ -1652,8 +1652,8 @@ for pure-JS changes you validated via reload: it refreshes the
 embedded fallback that installed binaries will serve.
 
 **And one sharper fact inside that mode (#332):** `include_dir!`
-embeds all of `app/` while `build.rs` declares `rerun-if-changed` for
-exactly one file under it (the loose-ends skill). So a markup-only
+embeds all of `app/` while `build.rs` declares `rerun-if-changed` only
+for `app/skills` and `app/__shell/reference`. So a markup-only
 edit followed by `cargo build` recompiles nothing, and a raw-binary
 launch silently serves markup from an older vintage. This is
 deliberate — watching `app/` wholesale would recompile a ~55k-line

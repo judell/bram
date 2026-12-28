@@ -105,17 +105,8 @@ struct PtyState {
     master: Box<dyn MasterPty + Send>,
     writer: Box<dyn Write + Send>,
     // issue-405: the terminal shell's pid, so quitting can hang up its
-    // process group (hangup_pty_jobs). None if the platform can't say.
-    //
-    // Unix-only in effect: hangup_pty_jobs is #[cfg(unix)], and its
-    // non-unix twin is an explicit no-op, so on Windows nothing reads this
-    // and rustc's dead-code warning is correct. Renaming to _shell_pid or
-    // dropping the field would break the unix path that genuinely uses it,
-    // and a blanket #[allow(dead_code)] would also mask a future real
-    // disuse; scoping the allowance to the platform where the reader is
-    // compiled out keeps the check live on unix. Mirror of the
-    // #[cfg_attr(not(windows), allow(dead_code))] already used elsewhere
-    // in this file for the same shape.
+    // process group (hangup_pty_jobs). None if the platform can't say. Only
+    // that unix function reads it, hence the allowance below.
     #[cfg_attr(not(unix), allow(dead_code))]
     shell_pid: Option<u32>,
 }
@@ -226,19 +217,9 @@ struct PendingIssueClose {
     #[serde(default)]
     patch_id: Option<String>,
     created_at_ms: i64,
-    // issue-380: the branch this commit was made on, captured at ENQUEUE.
-    //
-    // issue-390 CORRECTION. This field's original comment claimed that at
-    // flush time "the only branch available is whatever is checked out now",
-    // and concluded the value had to be captured early. That premise is
-    // false: which branch contains a commit is a property of the REF GRAPH,
-    // not of the checkout, and `git branch -r --contains <sha>` answers it at
-    // any time. See `merge_branches` below.
-    //
-    // The field is KEPT because it answers a different question -- where the
-    // commit was MADE -- which is real provenance and the honest fallback when
-    // the ref lookup fails or the commit has become unreachable. It is no
-    // longer what the banner names.
+    // issue-380: the branch this commit was made on, captured at enqueue. The
+    // fallback when `merge_branches` below is empty: the ref lookup failed or
+    // the commit has become unreachable.
     #[serde(default)]
     branch: Option<String>,
     // issue-390: the remote branches that CONTAIN this commit, re-derived by
@@ -1265,17 +1246,12 @@ fn first_nonempty_env(names: &[&str]) -> Option<String> {
 // --- Comms-path trace foundation -----------------------------------------
 //
 // Process-global toggle for the comms-path trace log
-// (`resources/bram-traces/bram-trace.log`, with prior runs archived at
-// startup as `resources/bram-traces/bram-trace-YYYY-MM-DD*.log`). Set once at startup by
+// (`.bram/bram-traces/bram-trace.log`, with prior runs archived at
+// startup as `bram-trace-YYYY-MM-DD*.log` beside it). Set once at startup by
 // `init_bram_trace_from_env`; every potential waypoint checks
 // `bram_trace_enabled()` (a single atomic load) before doing any work,
 // so the cost when off is essentially zero. Spec:
 // https://github.com/judell/bram/issues/49#issuecomment-4524234976
-//
-// This commit installs the foundation only. NO call sites are wired up
-// yet — `append_bram_trace_line` is intentionally unused. Subsequent
-// commits add one trace category at a time, per the spec's verification
-// discipline.
 static BRAM_TRACE_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 // Gates PTY menu parsing/display (menus.parseAndDisplay). Default OFF —
@@ -4477,15 +4453,10 @@ fn prepare_bram_trace_log<R: tauri::Runtime>(app: &AppHandle<R>) {
 // Single write API for every trace category. Format:
 //   [<ISO-8601-UTC>] [<category>] <body>
 //
-// No-op when the toggle is off. Truncates the file on first call per
-// session and writes a `[bram-trace] event=session-start pid=<pid>`
-// header before the first real record.
-//
-// `category` is one of the closed-vocabulary tokens from the spec
-// (`bram-trace`, `pty-out`, `pty-in`, `pty-menu`, `auth-record`,
-// `watcher`, `emit`, `route`, `hook`, `iframe`). The function does not
-// validate — the caller is expected to use a token from the spec, and
-// `category` is checked in code review, not at runtime.
+// No-op when the toggle is off. The first call per session writes a
+// `[bram-trace] event=session-start pid=<pid>` header before the first real
+// record. Categories are listed in docs/trace-vocabulary.md; the function
+// does not validate.
 fn append_bram_trace_line<R: tauri::Runtime>(app: &AppHandle<R>, category: &str, body: &str) {
     // bram-uninstall: once the state folder is retired at quit, a trace line
     // would recreate it.
@@ -4517,8 +4488,8 @@ fn append_bram_trace_line<R: tauri::Runtime>(app: &AppHandle<R>, category: &str,
     // pays only a single `write(2)` per line — measurably keeps the
     // PTY read loop responsive under heavy TUI animation. Refs #82.
     //
-    // Append mode is load-bearing: subprocess hooks (e.g. .claude/hooks/
-    // claude-worklist-guard.py) also append to this file via plain open("a").
+    // Append mode is load-bearing: subprocess hooks (bram-guard) also
+    // append to this file.
     // Without O_APPEND on the host's cached fd, the host's position-
     // tracked writeln! would silently overwrite hook bytes appended
     // since the host's last write. That was the root cause of #69
@@ -7581,12 +7552,6 @@ const TERMINAL_ATTENTION_SILENT_MS: i64 = 10_000;
 const TERMINAL_ATTENTION_TAIL_CHARS: usize = 1200;
 const TERMINAL_ATTENTION_PREVIEW_CHARS: usize = 160;
 
-// Scope: one classified shape today (the table is deliberately a single
-// row) plus a candidate inventory. Adding a sibling shape later is one
-// table entry plus a test -- see terminal_attention_tests below. What else
-// might belong here (login prompts, resume pickers, ...) is answered
-// empirically by the `op=candidate` observe-only trace line, never guessed
-// at up front.
 fn terminal_attention_prompt_shape(stripped_tail: &str) -> Option<&'static str> {
     // Markers are lowercase; the tail is lowercased once before matching.
     // Two generations of the Codex hooks re-trust phrasing are covered:
@@ -7600,8 +7565,7 @@ fn terminal_attention_prompt_shape(stripped_tail: &str) -> Option<&'static str> 
     //
     // Re-confirmed 2026-08-22 against Codex CLI v0.148.0 by clearing the
     // trusted_hash entries in ~/.codex/config.toml and relaunching: the live
-    // prompt matched three of these four markers independently, so no entry
-    // was added. That specimen is pinned whole in terminal_attention_tests.
+    // prompt matched every marker below. That specimen is pinned whole in terminal_attention_tests.
     const HOOKS_TRUST_MARKERS: &[&str] = &[
         "hooks need review",
         "hook needs review",
@@ -9137,19 +9101,13 @@ mod antigravity_prompt_specimen_tests {
 //     should be up. Sampling is lossy by nature: a 500 ms ticker against a
 //     repainting TUI will miss short episodes entirely.
 //
-//   * COMPLETION is NOT a PTY fact. Commit 9867a72 latched the terminal text
-//     "Context compacted", but Codex repaints historical rows, so one real
-//     compaction re-armed that latch indefinitely: the archived trace shows
-//     16 consumptions at ~920 ms cadence across 04:43:00-04:43:44Z on
-//     2026-08-21, each emitting a clear and re-arming the turn detector.
-//     Elapsed-time de-duplication cannot repair it -- the same historical
-//     marker repainted again 31 s after the previous burst, so no fixed
-//     window is an episode boundary. Codex's rollout JSONL carries the real
-//     edge: exactly one top-level `type:"compacted"` record per episode, with
-//     a stable `window_id` and a `previous_window_id` that chains them.
+//   * COMPLETION is NOT a PTY fact (issue #268). Codex repaints historical
+//     rows, so "Context compacted" on screen is no episode edge, and no fixed
+//     de-duplication window makes it one. Codex's rollout JSONL carries the
+//     real edge: exactly one top-level `type:"compacted"` record per episode,
+//     with a stable `window_id` and a `previous_window_id` that chains them.
 //
-// So identity is `(session_id, window_id)` and the PTY completion latch is
-// deleted. `Fire` keeps its original meaning -- Bram actually observed the
+// So identity is `(session_id, window_id)`. `Fire` keeps its original meaning -- Bram actually observed the
 // progress shape -- and a completion discovered only from JSONL never
 // manufactures one.
 const COMPACTION_TAIL_CHARS: usize = 600;
@@ -15658,11 +15616,6 @@ fn pty_menu_held_cell() -> &'static Mutex<Option<std::time::Instant>> {
     PTY_MENU_HELD.get_or_init(|| Mutex::new(None))
 }
 
-// Update the menu detection state with a fresh chunk of PTY output.
-// Maintains a rolling 8KB tail buffer; checks for claude's menu signature
-// ("1. Yes" + "2. Yes" within proximity); transitions PTY_MENU accordingly.
-// Logs every state transition to stderr so failures-to-render can be
-// correlated against actual detector activity.
 // dismiss-suppressor-fingerprint-primary: the four-way post-dismiss gate
 // contract as a pure function so both validation directions are unit-pinned.
 //
@@ -17786,10 +17739,8 @@ fn claude_jsonl_last_genuine_user_ts_ms(content: &str) -> Option<i64> {
 // as `schedule_pty_turn_finished` -- and the kill stamp keeps the row down
 // until the next user turn, exactly the double-Esc cancel behavior. Only Claude
 // needs this: a cancelled Codex turn is closed by its own `turn_aborted` record
-// (see the structured interrupt edge above). It is NOT closed by
-// `task_complete`, as this comment previously claimed -- an aborted turn emits
-// `turn_aborted` INSTEAD of `task_complete`, which is why the accounting in the
-// live rollout reads 18 `task_started` = 15 `task_complete` + 3 `turn_aborted`.
+// (see the structured interrupt edge above), which an aborted turn emits
+// instead of `task_complete`.
 fn schedule_single_esc_soft_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, escape_ts_ms: i64) {
     let app_handle = app.clone();
     std::thread::spawn(move || {
@@ -23753,12 +23704,6 @@ mod startup_agent_pick_tests {
     }
 }
 
-// The #210 bounce-back detection (first_output_seen / last_toturn_submit
-// cells, BOUNCE_RECENCY_MS, the report_first_output_seen command, and the
-// orphaned message-bounced emit) was deleted in delete-phase tranche 3a
-// (#214): the send ledger is the outcome-anchored replacement, and the
-// message-bounced listener died with the Resend button in phase 3.
-
 #[tauri::command]
 fn pty_write(app: AppHandle, data: String, state: State<'_, AppState>) -> Result<(), String> {
     pty_write_internal(&app, &state, &data, "unknown")
@@ -24893,8 +24838,6 @@ fn worklist_attach_last_sessions<R: tauri::Runtime>(
                 .cloned()
                 .or_else(|| codex_session_title(&path).ok().flatten()),
             SessionProvider::Opencode => claude_session_title(&path).ok().flatten(),
-            // No session discovery for Antigravity yet
-            // (antigravity-sessions-browser).
             SessionProvider::Antigravity => antigravity_summary_rows_for_id(app, &sid)
                 .map(|(_, title, _)| title)
                 .filter(|title| !title.trim().is_empty())
@@ -29604,7 +29547,6 @@ fn fallback_latest_session_id<R: tauri::Runtime>(
             .ok()
             .flatten()
             .and_then(|p| session_id_for_path(SessionProvider::Opencode, &p)),
-        // Nothing to fall back to until antigravity-sessions-browser.
         SessionProvider::Antigravity => discover_antigravity_sessions(app, Some(1))
             .ok()?
             .into_iter()
@@ -29728,7 +29670,6 @@ fn session_path_for_id<R: tauri::Runtime>(
         }
         SessionProvider::Codex => codex_session_path_for_id(app, id),
         SessionProvider::Opencode => opencode_session_path_for_id(app, id),
-        // No file-discovery for Antigravity yet (antigravity-sessions-browser).
         SessionProvider::Antigravity => antigravity_export_path(app, id),
     }
 }
@@ -31577,8 +31518,7 @@ fn agent_resume_command(provider: &str, session_id: &str) -> Option<String> {
         }),
         // antigravity-provider-switch: `-c/--continue` continues the most
         // recent conversation, and `--conversation <id>` resumes a specific
-        // one (help.txt, resume-by-id.txt). Ids come from hook payloads and
-        // reach this once antigravity-sessions-browser lists sessions.
+        // one (help.txt, resume-by-id.txt).
         "antigravity" => Some(if id.is_empty() {
             "agy --continue".to_string()
         } else {
@@ -36555,13 +36495,9 @@ enum SessionProvider {
     // to a Claude-shaped JSONL, which file discovery then reads
     // (opencode-sessions-browser).
     Opencode,
-    // antigravity-provider-switch: launch, resume and the header switcher only,
-    // as OpenCode did. Its transcript lives under
-    // ~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/, and the
-    // conversation-to-project mapping is unidentified, so every file-discovery
-    // site answers "none" for it until antigravity-sessions-browser. The CLI is
-    // `agy`, not `antigravity`: provider_cli_name is the binary, this label is
-    // the wire string.
+    // The CLI is `agy`, not `antigravity`: provider_cli_name is the binary,
+    // this label is the wire string. Bram exports its transcript to a
+    // Claude-shaped JSONL, as for OpenCode.
     Antigravity,
 }
 
@@ -44776,26 +44712,11 @@ fn has_project_settings(dir: &Path) -> bool {
 }
 
 // search-hold-release-on-setup: "has the user acknowledged this project?"
-// `has_project_settings` alone answers it wrongly, because those are SETTINGS
-// files — written when a setting is first saved, never by Setup. The first-run
-// banner carried the same false belief until scripts/setup-harness.sh caught
-// it on 2026-08-20 (#211 shape: a successful Setup left the banner up); that
-// site was fixed by also consulting core-installed state, and the indexer hold
-// was left behind still asserting, in its own comment, that Setup writes
-// .bram.json. It does not — verified on a scratch project, where Setup wrote 9
-// files including the authorization marker, no .bram.json, and the index
-// stayed held with zero hold-release (#311, Mary: an empty /__search she was
-// about to be told Setup would fix).
-//
-// The authorization marker IS written by Setup, as its first act, so it is the
-// artifact that actually means "acknowledged". Accepting either is stricter
-// about intent, not looser: running Setup is a deliberate act on this project.
-//
-// freestyle-mode-host (decision 2026-11-22): a recorded mode is an
-// acknowledgement too. Choosing Freestyle is as deliberate as running Setup,
-// and Search is one of the things freestyle keeps; without this the index held
-// forever in a freestyle folder (seen on the survey fixture: "holding" with no
-// cycle ever completing).
+// `has_project_settings` alone can't say: those files are written when a
+// setting is first saved, never by Setup. Setup's first act is to write the
+// authorization marker (#311). A recorded folder mode counts too: choosing
+// Freestyle is as deliberate as running Setup, and freestyle keeps Search
+// (decision 2026-11-22).
 fn project_is_managed(dir: &Path) -> bool {
     has_project_settings(dir)
         || resource_relative_path(dir, WORKLIST_AUTH_REL).exists()
@@ -50154,31 +50075,17 @@ mod conversation_state_tests {
 }
 
 // ---------------------------------------------------------------------
-// Session-turns port: replaces the iframe sessionTurns / getToolDetail
-// helper chain (~400 LOC of JSONL walking and shape-massaging) with a
-// host-side derivation that emits the same structured array Transcript
-// renders against today. Pure functions first, then the route entry
-// point (/__turns via read_projected_turns).
-//
-// Output shape (must match the iframe so Transcript.xmlui doesn't
-// need to change other than its DataSource binding):
-//   [{
-//     role: "user" | "assistant",
-//     text: <joined string of text entries>,
-//     entries: [
-//       { kind: "text", text },
-//       { kind: "tool", id, name, summary, errored?, errorText? }
-//     ],
-//     images: [<inline base64 data: URLs OR extracted image paths>]
-//   }, ...]
+// Session turns: derives the structured turn array Transcript renders from
+// a provider's JSONL. Pure functions first, then the route entry point
+// (/__turns via read_projected_turns).
 // ---------------------------------------------------------------------
 
 const IMAGE_MARKER_PREFIX: &str = "[Image: source: ";
 
 // True when `path_bytes` looks like the start of an absolute path the
 // marker contract accepts: either Unix `/...` or Windows `<letter>:\...`.
-// Mirrors the iframe-side regex `(?:/[^\]]+|[A-Za-z]:\\[^\]]+)` in
-// `Globals.xs` so host- and iframe-derived panes agree on what is a marker.
+// Mirrors the pane's regex `(?:/[^\]]+|[A-Za-z]:\\[^\]]+)` in
+// `helpers.js` so host- and iframe-derived panes agree on what is a marker.
 fn image_marker_path_recognized(path_bytes: &[u8]) -> bool {
     if path_bytes.first() == Some(&b'/') {
         return true;
@@ -51364,8 +51271,7 @@ fn st_cap_chars(s: &str, cap: usize) -> String {
 
 // Break a single-line shell command at top-level `;` `|` `||` `&&`
 // separators (quote- and escape-aware) so the Transcript expansion shows
-// one operation per line. Mirrors __bramLineOrientedCommandDisplay in
-// app/__shell/helpers.js.
+// one operation per line.
 fn st_line_oriented_command_display(command: &str) -> String {
     let text = command.replace("\r\n", "\n").replace('\r', "\n");
     let text = text.trim();
@@ -51591,7 +51497,7 @@ fn st_tool_command_markdown(name: &str, input: &serde_json::Value) -> String {
 }
 
 // Full command text for the Transcript's tool expansion (vs. the truncated
-// summary). Only Bash-style tools have one. Mirrors __bramToolCommandDisplay.
+// summary). Only Bash-style tools have one.
 fn st_tool_command_display(name: &str, input: &serde_json::Value) -> String {
     if name == "Bash" {
         if let Some(cmd) = input.get("command").and_then(|v| v.as_str()) {
@@ -51845,8 +51751,6 @@ fn st_edit_tool_diff(name: &str, input: &serde_json::Value) -> String {
         .join("\n")
 }
 
-// Codex variant: exec_command carries the command in input.cmd. Mirrors
-// __bramCodexToolCommandDisplay.
 // Normalize a Codex apply_patch envelope into a standard unified diff so
 // DiffView (via /__diff/annotate) renders it git-style — file headers plus
 // red/green hunks — instead of the raw `*** Begin Patch / *** Add File: /
@@ -58300,22 +58204,6 @@ fn send_ledger_record_text(r: &serde_json::Value) -> String {
     String::new()
 }
 
-// Does this JSONL record constitute DELIVERY of a send whose needle it
-// contains? Returns Some(via_queue) when it does. Claude `user` records
-// and `queued_command` attachments are delivery; Codex user records
-// (event_msg user_message / response_item message role=user) likewise.
-// queue-operation records are bookkeeping written at enqueue time (the
-// send may still be killed before delivery), and assistant records can
-// quote a send's text back — neither is delivery.
-// Synthetic user-shaped bookkeeping (Codex steer/abort notes filtered via
-// st_is_synthetic_codex_message, Claude "[Request interrupted" markers)
-// never counts as delivery — 2026-07-03 Codex acid test: the steer record
-// shadowed the real last user turn and blocked the aborted-latch.
-// Walk every needle occurrence in `text` from `rel_offset`, accepting only
-// a line whose record SEMANTICS constitute delivery (text presence alone is
-// not delivery — queue records carry the text at enqueue time, and
-// assistant records can quote it back). Extracted pure for #307's
-// two-session search; the entry loop calls it once per candidate session.
 // issue-335 phase 1: WHY did a sweep fail to resolve an injected entry? The
 // ledger traced only its two outcomes -- `state=landed` and `state=stranded`
 // -- so a sweep that looked and matched nothing was indistinguishable from a
@@ -59081,6 +58969,17 @@ fn claude_record_is_tool_results_only(r: &serde_json::Value) -> bool {
             .all(|b| b.get("type").and_then(|t| t.as_str()) == Some("tool_result"))
 }
 
+// Does this JSONL record constitute DELIVERY of a send whose needle it
+// contains? Returns Some(via_queue) when it does. Claude `user` records
+// and `queued_command` attachments are delivery; Codex user records
+// (event_msg user_message / response_item message role=user) likewise.
+// queue-operation records are bookkeeping written at enqueue time (the
+// send may still be killed before delivery), and assistant records can
+// quote a send's text back — neither is delivery.
+// Synthetic user-shaped bookkeeping (Codex steer/abort notes filtered via
+// st_is_synthetic_codex_message, Claude "[Request interrupted" markers)
+// never counts as delivery — 2026-07-03 Codex acid test: the steer record
+// shadowed the real last user turn and blocked the aborted-latch.
 fn send_ledger_line_delivers(line: &str) -> Option<bool> {
     let Ok(r) = serde_json::from_str::<serde_json::Value>(line.trim()) else {
         return None;

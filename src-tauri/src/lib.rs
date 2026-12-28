@@ -17264,8 +17264,23 @@ fn pty_codex_action_required_pos(tail: &[u8]) -> Option<usize> {
     None
 }
 
-fn pty_menu_input_clears_inflight(input: &str) -> bool {
-    input == "\x1b" || input == "3\r" || input == "3\n"
+// Whether this answer refuses the prompt and stops the turn, which ends the
+// grant it ran under. `chosen_label` is the option the input picked. A question
+// or picker has no refusing option. Claude's refusals read "No" or "No, and
+// tell Claude what to do differently"; Codex and OpenCode refuse with Esc.
+// Antigravity's "No, …" rows are left out: whether they end its turn is
+// unconfirmed, and its own turn-end marker covers it.
+fn menu_answer_ends_turn(tool: &str, input: &str, chosen_label: Option<&str>) -> bool {
+    if input == "\x1b" {
+        return true;
+    }
+    if matches!(
+        tool,
+        "AskUserQuestion" | "Question" | "Picker" | "Codex hooks trust"
+    ) {
+        return false;
+    }
+    chosen_label.is_some_and(|l| l == "No" || l.starts_with("No, and tell "))
 }
 
 fn menu_option_matches_input(option: &MenuOption, input: &str) -> bool {
@@ -17406,7 +17421,7 @@ fn pty_menu_clear<R: tauri::Runtime>(app: &AppHandle<R>, input: &str) {
         *held = None;
     }
     if let Some((tool, option_labels, signature, rejection_key, chosen_label)) = dismissed {
-        let clears_inflight = pty_menu_input_clears_inflight(input);
+        let clears_inflight = menu_answer_ends_turn(&tool, input, chosen_label.as_deref());
         // A "No" answer is an Esc wearing a menu costume: Claude Code
         // enters its post-rejection wait with no end_turn record, so the
         // JSONL-driven working signal sticks and the banner freezes on
@@ -86707,9 +86722,9 @@ mod agent_status_tests {
 mod pty_menu_tests {
     use super::{
         codex_cancel_output_is_current, codex_command_policy_prefix,
-        extract_pending_tool_call_from_jsonl, format_pending_tool_call,
-        pty_menu_input_clears_inflight, pty_menu_preview_chars, pty_menu_preview_source,
-        pty_menu_same_identity_for_option_carry, pty_output_clears_inflight, st_edit_tool_diff,
+        extract_pending_tool_call_from_jsonl, format_pending_tool_call, pty_menu_preview_chars,
+        pty_menu_preview_source, pty_menu_same_identity_for_option_carry,
+        pty_output_clears_inflight, st_edit_tool_diff,
     };
     use serde_json::json;
 
@@ -87602,31 +87617,25 @@ mod pty_menu_tests {
     }
 
     #[test]
-    fn esc_clears_inflight() {
-        assert!(pty_menu_input_clears_inflight("\x1b"));
-    }
-
-    #[test]
-    fn option_three_clears_inflight() {
-        assert!(pty_menu_input_clears_inflight("3\r"));
-        assert!(pty_menu_input_clears_inflight("3\n"));
-    }
-
-    #[test]
-    fn approving_menu_options_do_not_clear_inflight() {
-        assert!(!pty_menu_input_clears_inflight("1\r"));
-        assert!(!pty_menu_input_clears_inflight("2\r"));
-        assert!(!pty_menu_input_clears_inflight("1\n"));
-        assert!(!pty_menu_input_clears_inflight("2\n"));
-    }
-
-    #[test]
-    fn ordinary_typing_does_not_clear_inflight() {
-        assert!(!pty_menu_input_clears_inflight(
-            "create the file ~/Desktop/foo.bar"
+    fn only_a_refusal_ends_the_turn() {
+        let ends = super::menu_answer_ends_turn;
+        assert!(ends("Bash", "\x1b", None));
+        // Two rows and three rows: the refusal is wherever "No" is.
+        assert!(ends("Bash", "2\r", Some("No")));
+        assert!(ends("Edit", "3\r", Some("No")));
+        assert!(ends(
+            "Bash",
+            "3\r",
+            Some("No, and tell Claude what to do differently (esc)")
         ));
-        assert!(!pty_menu_input_clears_inflight("3"));
-        assert!(!pty_menu_input_clears_inflight(""));
+        assert!(!ends("Bash", "1\r", Some("Yes")));
+        assert!(!ends("Bash", "3\r", Some("Yes, and allow access to x/")));
+        // The third choice of a question is an answer, not a refusal.
+        assert!(!ends("AskUserQuestion", "3\r", Some("Pear")));
+        assert!(!ends("AskUserQuestion", "2\r", Some("No")));
+        assert!(!ends("Picker", "3\r", Some("A session")));
+        assert!(!ends("Bash", "3", None));
+        assert!(!ends("Bash", "create the file ~/Desktop/foo.bar", None));
     }
 
     #[test]

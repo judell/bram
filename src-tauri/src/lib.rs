@@ -57738,7 +57738,7 @@ mod subagent_spine_tests {
 // (#214) and scripts/pane-age-health.py (2026-11-04) found size barely
 // moves pane slowness. What megabytes still measure is findability,
 // resume and search (and the indexer's reindex treadmill), so the bands
-// stay as data and the note below says so. Cost is the live context, in
+// stay as data, never a warning. Cost is the live context, in
 // `session_context_block` (session-context-host, decision note
 // 2026-11-23-session-size-is-data-context-is-the-trigger).
 const SESSION_SIZE_GREEN_MAX_BYTES: u64 = 5 * 1024 * 1024;
@@ -57770,29 +57770,11 @@ fn read_session_size<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, S
     let provider_label = current_provider(app)
         .map(session_provider_label)
         .unwrap_or("unknown");
-    // session-size-note-not-warning (Jon, 2026-10-04): size is information,
-    // not a warning. Past the green band the note says why smaller sessions
-    // help, and points at New session (exiting and typing `claude` by hand
-    // bypassed the launch routine and pairing). `state` stays as data.
-    let reset_command = "";
-    let guidance = if bytes > SESSION_SIZE_GREEN_MAX_BYTES {
-        format!(
-            "Session is {}. Larger sessions aren't necessarily a problem, but \
-             keeping each one smaller and on one theme makes it easier to \
-             find, resume and search later. To start one, use New session on \
-             the Sessions tab.",
-            human_bytes
-        )
-    } else {
-        String::new()
-    };
     let body = serde_json::json!({
         "bytes": bytes,
         "humanBytes": human_bytes,
         "state": state,
         "provider": provider_label,
-        "resetCommand": reset_command,
-        "guidance": guidance,
         "thresholds": {
             "greenMaxBytes": SESSION_SIZE_GREEN_MAX_BYTES,
             "amberMaxBytes": SESSION_SIZE_AMBER_MAX_BYTES,

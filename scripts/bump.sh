@@ -148,7 +148,8 @@ PRE_SHA=$(git rev-parse HEAD)
 
 rollback_disk() {
   echo "  rolling back disk changes..." >&2
-  git checkout -- src-tauri/Cargo.toml src-tauri/tauri.conf.json src-tauri/Cargo.lock 2>/dev/null || true
+  # From HEAD, not the index: a failed commit leaves the bump staged.
+  git checkout HEAD -- src-tauri/Cargo.toml src-tauri/tauri.conf.json src-tauri/Cargo.lock 2>/dev/null || true
 }
 
 rollback_commit() {

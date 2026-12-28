@@ -301,7 +301,9 @@ pub(crate) fn keep_files(root: &Path, state_dir: &Path) -> Vec<(PathBuf, String)
     if let Ok(o) = git {
         if o.status.success() {
             for rel in o.stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
-                let rel = String::from_utf8_lossy(rel).replace('\\', "/");
+                // git separates with `/` on every platform, so a backslash
+                // here is part of a file's name.
+                let rel = String::from_utf8_lossy(rel).to_string();
                 push_file(&mut out, root.join(&rel), rel);
             }
         }
@@ -602,5 +604,22 @@ mod tests {
         assert_eq!((out.copied, out.failed_count), (1, 0), "{:?}", out.failed);
         assert_eq!(copy_all(&files, &dest).copied, 0, "its time was stamped");
         assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1, "no stray");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_name_with_a_backslash_is_kept() {
+        let tmp = Scratch::new();
+        let ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(tmp.path())
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok);
+        std::fs::write(tmp.path().join("a\\b.txt"), "x").unwrap();
+        let files = keep_files(tmp.path(), &tmp.path().join(".bram"));
+        let rels: Vec<&str> = files.iter().map(|f| f.1.as_str()).collect();
+        assert_eq!(rels, vec!["a\\b.txt"]);
     }
 }

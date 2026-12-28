@@ -764,14 +764,18 @@ window.submitAuthorizedWorklistTurn = function (result) {
 // sendKeys writes raw bytes to the PTY with NO trailing newline (unlike
 // toShell which always appends \n). Use it for control sequences like ESC,
 // arrow keys, or single-keypress menu shortcuts.
-window.sendKeys = function (text) {
+// `freeText` marks the text and Enter of a typed menu answer, which the host
+// writes only if it accepted the answer's digit.
+window.sendKeys = function (text, freeText) {
   var invoke = getTauriInvoke();
   if (!invoke) {
     // issue-343: see toShell.
     window.__bramIframeTrace("host-helper", { op: "no-invoke", fn: "sendKeys" });
     return;
   }
-  invoke("queue_pty_intent", { payload: { kind: "sendKeys", data: String(text) } }).catch(function (e) {
+  var payload = { kind: "sendKeys", data: String(text) };
+  if (freeText === true) payload.freeText = true;
+  invoke("queue_pty_intent", { payload: payload }).catch(function (e) {
     console.error("sendKeys queue_pty_intent", e);
     window.__bramIframeTrace("send-keys-invoke-failed", { error: String((e && e.message) || e) });
   });
@@ -851,8 +855,8 @@ window.__bramAnswerTypeSomething = function (key, text, promptId) {
         });
         return;
       }
-      window.sendKeys(said);
-      setTimeout(function () { window.sendKeys("\r"); }, 150);
+      window.sendKeys(said, true);
+      setTimeout(function () { window.sendKeys("\r", true); }, 150);
     }, 250);
   });
 };

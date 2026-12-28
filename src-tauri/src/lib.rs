@@ -24051,6 +24051,7 @@ fn queue_pty_intent_inner<R: tauri::Runtime>(
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
+    let free_text = payload.get("freeText").and_then(|v| v.as_bool()) == Some(true);
     let seq = PTY_INTENT_COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let id = format!("intent-{}-{}", unix_now_ms(), seq);
     let mut line = if kind == "menuAnswer" {
@@ -24069,6 +24070,9 @@ fn queue_pty_intent_inner<R: tauri::Runtime>(
             "at": unix_now_ms(),
         })
     };
+    if free_text {
+        line["freeText"] = serde_json::Value::Bool(true);
+    }
     if let Some(obj) = line.as_object_mut() {
         if let Some(sid) = payload.get("questionSession").and_then(|s| s.as_str()) {
             obj.insert("questionSession".to_string(), serde_json::json!(sid));
@@ -24429,6 +24433,28 @@ fn drain_pty_intents<R: tauri::Runtime>(
                 continue;
             }
         }
+        // The text and Enter of a typed answer belong to the input line its
+        // digit opens. With the digit refused they would land in whatever is
+        // on screen, so the text goes back to the message box.
+        if intent.get("freeText").is_some()
+            && MENU_ANSWER_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "pty-intent",
+                    &format!(
+                        "op=free-text-dropped reason=digit-refused chars={}",
+                        data.chars().count()
+                    ),
+                );
+            }
+            if data != "\r" {
+                let id = intent["id"].as_str().unwrap_or("intent").to_string();
+                boot_restores.push((id, data.to_string()));
+            }
+            continue;
+        }
         let write_result = match kind {
             "toShell" => {
                 let wrapped = format!("{}\n", data);
@@ -24489,6 +24515,10 @@ fn drain_pty_intents<R: tauri::Runtime>(
                     .ok()
                     .and_then(|open| open.as_ref().map(|p| p.prompt_id.clone()));
                 let verdict = menu_answer_identity_verdict(current_prompt_id.as_deref(), prompt_id);
+                MENU_ANSWER_REFUSED.store(
+                    verdict != MenuAnswerIdentityVerdict::Accept,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if verdict == MenuAnswerIdentityVerdict::Accept {
                     let opens_free_text = turn_state_cell()
                         .lock()
@@ -59000,6 +59030,9 @@ fn pane_escape_has_job() -> bool {
 // from that digit until an Enter is written, or for 30 s at most.
 static AUQ_FREE_TEXT_SINCE_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 const AUQ_FREE_TEXT_MAX_MS: i64 = 30_000;
+// Whether the last menu answer from the pane was refused (its prompt had gone).
+static MENU_ANSWER_REFUSED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 fn auq_free_text_open() -> bool {
     let since = AUQ_FREE_TEXT_SINCE_MS.load(std::sync::atomic::Ordering::Relaxed);

@@ -49,12 +49,16 @@ const withHost = (reply = () => undefined) => {
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
 test("a typed answer follows only the digit that opened its input", async () => {
-  const { w, writes } = withHost();
+  const marked = [];
+  const { w, writes } = withHost((cmd, args) => {
+    if (cmd === "queue_pty_intent") marked.push(args.payload.freeText === true);
+  });
   w.bramAgentMenu = { promptId: "p1" };
   w.__bramAnswerTypeSomething("3", "blue", "p1");
   w.__bramAnswerTypeSomething("3", "blue", "p1"); // a double click
   await wait(500);
   same(writes, ["3", "blue", "\r"]);
+  same(marked, [false, true, true]); // so the host can drop them with the digit
   // Another prompt opened before the text was typed.
   writes.length = 0;
   w.bramAgentMenu = { promptId: "p2" };

@@ -19775,35 +19775,12 @@ fn issues_list_upsert_row(list_json: &str, issue: &serde_json::Value) -> Option<
 // Fetch, index and surface ONE issue immediately, instead of waiting for the
 // next issues pass (~45s, and only every ~6th indexer pass). Used for events
 // Bram itself caused — today a close — where the number is already in hand.
-// Mirrors the per-issue block of the issues pass so the indexed row is
-// identical to what that pass would have written.
 fn refresh_issue_now<R: tauri::Runtime>(app: &AppHandle<R>, number: u64) -> Result<(), String> {
     let db = search_index_db_path(app).ok_or("no index db path")?;
     let conn = search_index::open(&db.to_string_lossy()).map_err(|e| e.to_string())?;
     let root = project_root(Some(app)).ok_or("no project root")?;
     let issue = forge_adapter(app).issue_view(&root, number)?;
 
-    let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("");
-    let body = issue.get("body").and_then(|v| v.as_str()).unwrap_or("");
-    let url = issue
-        .get("url")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let author = issue
-        .get("author")
-        .and_then(|v| v.get("login"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let mut content = format!("{}\n{}\n{}", title, body, author);
-    if let Some(comments) = issue.get("comments").and_then(|v| v.as_array()) {
-        for c in comments {
-            if let Some(cb) = c.get("body").and_then(|v| v.as_str()) {
-                content.push('\n');
-                content.push_str(cb);
-            }
-        }
-    }
     let token = issue
         .get("updatedAt")
         .and_then(|v| v.as_str())
@@ -19811,17 +19788,7 @@ fn refresh_issue_now<R: tauri::Runtime>(app: &AppHandle<R>, number: u64) -> Resu
         .unwrap_or_else(unix_now_ms);
     let extra = String::from_utf8(build_enriched_issue(app, number).unwrap_or_default())
         .unwrap_or_default();
-    let row = search_index::IndexRow {
-        kind: "issue".to_string(),
-        source: format!("#{} {}", number, title),
-        date: token.to_string(),
-        link: url,
-        content,
-        intent: String::new(),
-        file: format!("issue:{}", number),
-        tool_ids: None,
-        extra,
-    };
+    let row = issue_index_row(number, token, &issue, extra);
     search_index::index_doc(&conn, &row, token, 0).map_err(|e| e.to_string())?;
 
     // Splice into the cached list so the tab reflects it without a full
@@ -20164,20 +20131,6 @@ fn splice_issue_list_rows(conn: &rusqlite::Connection, issues: &[serde_json::Val
     cache_issues_list_row(conn, &list) != "empty-contradiction"
 }
 
-// True when every issue in the cached list is still in the probe: nothing was
-// deleted or transferred away, so splicing the changed rows is a complete
-// update. Pure, for tests.
-fn cached_issue_list_covered_by(list_json: &str, probe_numbers: &HashSet<u64>) -> bool {
-    match serde_json::from_str::<serde_json::Value>(list_json) {
-        Ok(serde_json::Value::Array(items)) => items.iter().all(|i| {
-            i.get("number")
-                .and_then(|n| n.as_u64())
-                .map_or(false, |n| probe_numbers.contains(&n))
-        }),
-        _ => false,
-    }
-}
-
 // issues-reconcile-drops-transferred: the cached list's numbers the full
 // probe no longer has (deleted, or transferred to another repo). Without this
 // a reconcile rebuilt the list only when a surviving issue changed, so #501
@@ -20199,9 +20152,8 @@ fn cached_issue_numbers_missing_from(list_json: &str, probe_numbers: &HashSet<u6
 #[cfg(test)]
 mod issues_since_tests {
     use super::{
-        cached_issue_list_covered_by, cached_issue_numbers_missing_from,
-        issue_poll_can_go_incremental, issue_poll_next_since, parse_issues_since_response,
-        IssuePollState, ISSUE_RECONCILE_MS,
+        cached_issue_numbers_missing_from, issue_poll_can_go_incremental, issue_poll_next_since,
+        parse_issues_since_response, IssuePollState, ISSUE_RECONCILE_MS,
     };
     use std::collections::HashSet;
 
@@ -20273,20 +20225,6 @@ mod issues_since_tests {
         assert_eq!(issue_poll_next_since(100, &[(1, 150), (2, 120)]), 149);
         assert_eq!(issue_poll_next_since(100, &[]), 100);
         assert_eq!(issue_poll_next_since(200, &[(1, 150)]), 200);
-    }
-
-    #[test]
-    fn a_deleted_issue_in_the_cache_forces_the_full_rebuild() {
-        let probe: HashSet<u64> = [461, 462, 463].into_iter().collect();
-        assert!(cached_issue_list_covered_by(
-            r#"[{"number":462},{"number":461}]"#,
-            &probe
-        ));
-        assert!(!cached_issue_list_covered_by(
-            r#"[{"number":460},{"number":461}]"#,
-            &probe
-        ));
-        assert!(!cached_issue_list_covered_by("not json", &probe));
     }
 
     // issues-reconcile-drops-transferred: the numbers a reconcile must drop.
@@ -44350,7 +44288,6 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
     let collect_for_splice = !issue_pass_should_batch_fetch(total_pending);
     let mut splice_candidates: Vec<serde_json::Value> = Vec::new();
     for (number, token) in pending {
-        let key = format!("issue:{}", number);
         // Full detail for this issue: from the batch when the cold path
         // fetched one AND it covered this number, else the per-issue network
         // call — the only path at all when the forge has no batched fetch,
@@ -44368,27 +44305,6 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
                 adapter.issue_view(&root, number)?
             }
         };
-        let title = issue.get("title").and_then(|v| v.as_str()).unwrap_or("");
-        let body = issue.get("body").and_then(|v| v.as_str()).unwrap_or("");
-        let url = issue
-            .get("url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
-        let author = issue
-            .get("author")
-            .and_then(|v| v.get("login"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let mut content = format!("{}\n{}\n{}", title, body, author);
-        if let Some(comments) = issue.get("comments").and_then(|v| v.as_array()) {
-            for c in comments {
-                if let Some(cb) = c.get("body").and_then(|v| v.as_str()) {
-                    content.push('\n');
-                    content.push_str(cb);
-                }
-            }
-        }
         // Cache the same enriched payload the /__issue route serves, so the
         // route can read straight from the index with byte-identical output
         // (the enrichment cost moves here, off the request path). Reuses the
@@ -44405,17 +44321,7 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
             String::from_utf8(build_enriched_issue_from(issue.clone()).unwrap_or_default())
                 .unwrap_or_default()
         };
-        let row = search_index::IndexRow {
-            kind: "issue".to_string(),
-            source: format!("#{} {}", number, title),
-            date: token.to_string(),
-            link: url,
-            content,
-            intent: String::new(),
-            file: key,
-            tool_ids: None,
-            extra,
-        };
+        let row = issue_index_row(number, token, &issue, extra);
         redacted += search_index::index_doc(&conn, &row, token, 0).map_err(|e| e.to_string())?;
         indexed += 1;
         done += 1;
@@ -44485,12 +44391,7 @@ fn run_issue_index_pass<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<IndexPa
     let spliced = !list_stale
         && indexed > 0
         && splice_candidates.len() == indexed
-        && search_index::get_extra(&conn, "issues:list")
-            .ok()
-            .flatten()
-            .map_or(false, |list| {
-                cached_issue_list_covered_by(&list, &probe_numbers)
-            })
+        && gone.is_empty()
         && splice_issue_list_rows(&conn, &splice_candidates);
     if spliced && bram_trace_enabled() {
         append_bram_trace_line(

@@ -1841,7 +1841,7 @@ window.__bramNewSessionCauseTrailer = function (cause, prev, hasDecisions) {
     ? "Why this session: the conversation moved to another topic; the old one is parked or dropped as the brief says. "
     : "Why this session: a new line of work. ";
   return why +
-    "Check the project history for prior art (/__search; the port is in .bram/.bram-port) and read " + prev +
+    "Search the project history for prior art, the way your conventions say, and read " + prev +
     " where it bears. Then propose a first move in a short paragraph, not a report. " +
     "Don't change files or propose worklist items until we agree." + record;
 };

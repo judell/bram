@@ -2922,6 +2922,13 @@ listen("pty-send-sent", (e) => {
     } catch (_) {}
   };
 
+  // Result first: the pane's idle handler drops the listener waiting for it.
+  const endFailedStart = (idleReason, fields) => {
+    if (active) postEmptyResult(active.source, { requestId: active.requestId, ...fields });
+    postIframeVoiceState("idle", { reason: idleReason });
+    resetActiveState();
+  };
+
   const startRecording = async (target) => {
     const incomingId = target && target.requestId;
     voiceLog("startRecording-enter", {
@@ -2969,12 +2976,7 @@ listen("pty-send-sent", (e) => {
       // A missing component already opened the setup dialog; the generic
       // "not running" toast would only repeat it less usefully.
       if (serverResult.reason !== "setup-missing") notifyWhisperUnavailable(serverResult.reason);
-      postIframeVoiceState("idle", { reason: serverResult.reason || "whisper-unavailable" });
-      const t = active;
-      resetActiveState();
-      if (t && typeof t === "object") {
-        postEmptyResult(t.source, { requestId: t.requestId, reason: "whisper-unavailable" });
-      }
+      endFailedStart(serverResult.reason || "whisper-unavailable", { reason: "whisper-unavailable" });
       return;
     }
     try {
@@ -2990,10 +2992,7 @@ listen("pty-send-sent", (e) => {
         name: e && e.name ? e.name : "",
         message: e && e.message ? e.message : "",
       });
-      postIframeVoiceState("idle", { reason: "getUserMedia-error" });
-      const t = active;
-      resetActiveState();
-      if (t && typeof t === "object") postEmptyResult(t.source, { requestId: t.requestId });
+      endFailedStart("getUserMedia-error");
       return;
     }
     voiceLog("getUserMedia-ok", {
@@ -3013,11 +3012,8 @@ listen("pty-send-sent", (e) => {
         requestId: incomingId,
         error: String(e),
       });
-      postIframeVoiceState("idle", { reason: "mediaRecorder-create-error" });
       stopStream();
-      const t = active;
-      resetActiveState();
-      if (t && typeof t === "object") postEmptyResult(t.source, { requestId: t.requestId });
+      endFailedStart("mediaRecorder-create-error");
       return;
     }
     mediaRecorder.ondataavailable = (e) => {

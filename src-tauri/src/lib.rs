@@ -88697,27 +88697,45 @@ fn needs_you_lane_key(lane: NeedsYouLane) -> &'static str {
 // user replied to. GitHub only. A background refresher fills this cache, so
 // the inbox's event-driven refetch can't turn into a notifications-API storm
 // (#323).
-static NEEDS_YOU_FORGE_LOGIN: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+static NEEDS_YOU_FORGE_LOGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static FORGE_AWAITING_CACHE: std::sync::Mutex<Option<Vec<(NeedsYouLane, serde_json::Value)>>> =
     std::sync::Mutex::new(None);
 
-fn needs_you_forge_login<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
-    NEEDS_YOU_FORGE_LOGIN
-        .get_or_init(|| {
-            project_root(Some(app))
-                .filter(|_| project_forge(app) == Forge::GitHub)
-                .and_then(|root| {
-                    hidden_command("gh")
-                        .current_dir(&root)
-                        .args(["api", "/user", "--jq", ".login"])
-                        .output()
-                        .ok()
-                        .filter(|o| o.status.success())
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        .filter(|s| !s.is_empty())
-                })
-        })
-        .clone()
+fn needs_you_forge_login(root: &Path) -> Option<String> {
+    keep_first_some(&NEEDS_YOU_FORGE_LOGIN, || {
+        hidden_command("gh")
+            .current_dir(root)
+            .args(["api", "/user", "--jq", ".login"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+    })
+}
+
+// Keeps an answer, never a failure: offline or signed out at launch, the next
+// pass asks again.
+fn keep_first_some(
+    cell: &std::sync::OnceLock<String>,
+    ask: impl FnOnce() -> Option<String>,
+) -> Option<String> {
+    if cell.get().is_none() {
+        let _ = cell.set(ask()?);
+    }
+    cell.get().cloned()
+}
+
+#[cfg(test)]
+mod needs_you_login_tests {
+    #[test]
+    fn a_failed_login_lookup_is_asked_again() {
+        let cell = std::sync::OnceLock::new();
+        assert_eq!(super::keep_first_some(&cell, || None), None);
+        let jon = Some("jon".to_string());
+        assert_eq!(super::keep_first_some(&cell, || jon.clone()), jon);
+        assert_eq!(super::keep_first_some(&cell, || panic!("cached")), jon);
+    }
 }
 
 // issue-338 backgrounding (Jon: "background the check carefully at launch so
@@ -89439,7 +89457,7 @@ fn local_issue_sweep_items<R: tauri::Runtime>(
     // it; until then the sweep returns empty and the warming note covers
     // the gap. get_or_init here made the first serve WAIT ~seconds for a
     // gh api /user racing the refresher (testbed, 2026-09-05: 7.7s serve).
-    let Some(login) = NEEDS_YOU_FORGE_LOGIN.get().cloned().flatten() else {
+    let Some(login) = NEEDS_YOU_FORGE_LOGIN.get().cloned() else {
         return out;
     };
     // Cache-only issues read: the gh_issues_list fallback live-builds on a
@@ -89657,7 +89675,9 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
         Some(r) if !r.is_empty() => r,
         _ => return Ok(out),
     };
-    let me = needs_you_forge_login(app);
+    // Without it no reply can be told from your own, so the pass fails rather
+    // than report that nothing awaits you.
+    let me = needs_you_forge_login(&root).ok_or("login")?;
     // all=true: the unread flag is the wrong signal — a notification Jon
     // glanced at in email or on the web is marked read while the thread
     // still awaits his reply (live case 2026-09-04: Walt's comments on
@@ -89758,45 +89778,43 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
             "{}/comments?per_page=100",
             subj_url.replace("/pulls/", "/issues/")
         );
-        if let Some(login) = me.as_ref() {
-            let looked_up = gh_json_out(
-                &root,
-                &[
-                    "api",
-                    comments_url.as_str(),
-                    "--jq",
-                    ".[-1] | ((.user.login // \"\") + \"\\n\" + ((.body // \"\")[0:4000]))",
-                ],
-                "gh last comment author",
-            );
-            if looked_up.is_err() {
-                lookups_failed += 1;
-                // A failed call isn't "nobody replied": a thread shown last
-                // time stays until a call answers. One never confirmed stays
-                // out, so a thread that always fails can't sit here.
-                if !asked {
-                    out.extend(previous.iter().find(|(_, v)| v["id"] == row_id).cloned());
+        let looked_up = gh_json_out(
+            &root,
+            &[
+                "api",
+                comments_url.as_str(),
+                "--jq",
+                ".[-1] | ((.user.login // \"\") + \"\\n\" + ((.body // \"\")[0:4000]))",
+            ],
+            "gh last comment author",
+        );
+        if looked_up.is_err() {
+            lookups_failed += 1;
+            // A failed call isn't "nobody replied": a thread shown last
+            // time stays until a call answers. One never confirmed stays
+            // out, so a thread that always fails can't sit here.
+            if !asked {
+                out.extend(previous.iter().find(|(_, v)| v["id"] == row_id).cloned());
+                continue;
+            }
+        }
+        if let Ok(cout) = looked_up {
+            let raw = String::from_utf8_lossy(&cout).to_string();
+            // alerts-show-whats-new-and-what-was-said: the same call now
+            // returns the body's head (not just its first line); the
+            // first line still names the replier, and the excerpt skips
+            // a signature to reach the content.
+            let (author, comment_body) = match raw.split_once('\n') {
+                Some((a, b)) => (a.trim().to_string(), b.to_string()),
+                None => (raw.trim().to_string(), String::new()),
+            };
+            if !author.is_empty() {
+                if author.eq_ignore_ascii_case(me.as_str()) {
                     continue;
                 }
-            }
-            if let Ok(cout) = looked_up {
-                let raw = String::from_utf8_lossy(&cout).to_string();
-                // alerts-show-whats-new-and-what-was-said: the same call now
-                // returns the body's head (not just its first line); the
-                // first line still names the replier, and the excerpt skips
-                // a signature to reach the content.
-                let (author, comment_body) = match raw.split_once('\n') {
-                    Some((a, b)) => (a.trim().to_string(), b.to_string()),
-                    None => (raw.trim().to_string(), String::new()),
-                };
-                if !author.is_empty() {
-                    if author.eq_ignore_ascii_case(login.as_str()) {
-                        continue;
-                    }
-                    verified = true;
-                    replier = needs_you_replier_phrase(&author, &comment_body);
-                    excerpt = needs_you_excerpt(&comment_body);
-                }
+                verified = true;
+                replier = needs_you_replier_phrase(&author, &comment_body);
+                excerpt = needs_you_excerpt(&comment_body);
             }
         }
         if !verified {

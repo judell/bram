@@ -67340,13 +67340,6 @@ fn context_list<R: tauri::Runtime>(
     serde_json::json!({ "sections": [{ "key": "memory", "items": memory }] })
 }
 
-// Compare the on-disk copy of a hook script against the bundled copy
-// embedded in this binary. Returns false if the on-disk file is missing,
-// unreadable, or differs by even one byte from the bundle. Used by
-// enhance_status to flip claude_installed / codex_installed false when a
-// previously-set-up project still has a stale hook from an older release —
-// without this, the Setup button stays hidden after an upgrade and
-// enhance_run never re-fires to overwrite the stale file.
 // #334 (Walt's ask): the seeded conventions copy opens with a version
 // marker so cross-release size/content series self-document. This is the
 // single source of truth for the installed file's exact bytes — the Setup
@@ -67687,12 +67680,8 @@ fn extract_marker_block<'a>(disk: &'a str, start: &str, end: &str) -> Option<&'a
     Some(&disk[start_idx..end_idx])
 }
 
-// issue-303: pure predicate so it's unit-testable without an AppHandle.
-// True exactly when `disk` still carries the worklist-gate intro sentences
-// the source repo's AGENTS.md hand-authors (the same substrings that used
-// to be hardcoded past in codex_agents_block_current's `is_source_repo`
-// branch, and that codex_agents_has_marker widens for in
-// compute_seed_currency_checks).
+// True when `disk` still carries the worklist-gate intro sentences the source
+// repo's hand-written AGENTS.md opens with.
 const AGENTS_MD_INTRO_WORKLIST_PATH: &str = ".bram/worklist.json";
 
 fn agents_md_has_worklist_gate_intro(disk: &str) -> bool {
@@ -67700,10 +67689,8 @@ fn agents_md_has_worklist_gate_intro(disk: &str) -> bool {
         && disk.contains(AGENTS_MD_INTRO_WORKLIST_PATH)
 }
 
-// issue-303: pure predicate, same reasoning as
-// agents_md_has_worklist_gate_intro above but for the source repo's
-// CLAUDE.md, which carries a live `@app/__shell/conventions.md` import
-// instead of AGENTS.md's prose.
+// The same for the source repo's CLAUDE.md, which carries a live import of the
+// conventions.
 fn claude_md_has_source_repo_import(disk: &str) -> bool {
     disk.contains("@app/__shell/conventions.md")
 }
@@ -67713,16 +67700,9 @@ fn codex_agents_block_current<R: tauri::Runtime>(
     agents_path: &Path,
     is_source_repo: bool,
 ) -> bool {
-    // issue-303: the source repo's AGENTS.md is hand-authored prose, never
-    // the ENHANCE_MARKER-wrapped block Setup installs elsewhere, so there is
-    // no seeded byte sequence to diff against here -- that part of the
-    // shortcut below was real. But returning `true` unconditionally was not
-    // a check, it was a bypass: it reported "current" without ever reading
-    // the file. The only currency question that genuinely applies to
-    // hand-authored content is whether the sentences introducing the
-    // worklist gate -- the same substrings codex_agents_has_marker widens
-    // for in enhance_status -- are still present verbatim. Perform that
-    // real, unbypassed read instead.
+    // The source repo's AGENTS.md is hand-written, never the block Setup
+    // installs elsewhere, so there are no seeded bytes to compare: the
+    // question there is whether the worklist-gate intro is still present.
     if is_source_repo {
         return std::fs::read_to_string(agents_path)
             .map(|s| agents_md_has_worklist_gate_intro(&s))
@@ -67750,24 +67730,11 @@ fn codex_agents_block_current<R: tauri::Runtime>(
         .unwrap_or(false)
 }
 
-// issue-303: the five per-file marker/currency checks that used to
-// special-case is_source_repo inside enhance_status, one bypass apiece.
-// The source repo IS the origin of these seeded files, so "your copy is
-// stale" is never actionable there -- there is nothing to re-seed from.
-// That argues against ever raising the needs-setup banner over one of
-// these (see the single, explicit exemption in enhance_status), but it
-// does NOT argue against checking: drift between app/__shell/conventions.md
-// and an installed .claude/bram-conventions.md, or between AGENTS.md and
-// the worklist-gate intro it's expected to carry, is a real condition a
-// developer working on Bram itself wants to know about. Pretending
-// currency unconditionally is how that drift stays unnoticed. So every
-// field below now performs its real, unbypassed test in every project,
-// including the source repo -- widening a marker match only where the
-// source file's shape is genuinely different (CLAUDE.md's live @-import,
-// AGENTS.md's hand-authored intro prose), never merely to suppress a
-// result. This one struct is shared by enhance_status (which feeds the
-// needs-setup verdict) and source_repo_status_rows (which reports these
-// same results as plain facts on the Status tab's "Source repo" section).
+// issue-303: what the seeded files on disk look like. Every check really runs
+// in every project, the source repo included; only the text matched differs
+// there, where CLAUDE.md and AGENTS.md are hand-written. Shared by
+// enhance_status, which decides whether a mismatch raises the Setup banner,
+// and by source_repo_status_rows.
 struct SeedCurrencyChecks {
     claude_md_has_marker: bool,
     sidecar_exists: bool,
@@ -67784,12 +67751,6 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     let claude_md = proj.join("CLAUDE.md");
     let sidecar = proj.join(ENHANCE_SIDECAR_REL);
     let codex_agents = proj.join(ENHANCE_CODEX_AGENTS_REL);
-    // CLAUDE.md: the source repo's own CLAUDE.md legitimately differs in
-    // shape from a seeded project's -- it carries a live
-    // `@app/__shell/conventions.md` import rather than the Setup-managed
-    // marker block, because it IS the file that import points at. Widening
-    // the match here tests for the genuinely different thing this file
-    // actually contains, not a way to dodge a mismatch.
     let claude_md_has_marker = std::fs::read_to_string(&claude_md)
         .map(|s| {
             s.contains(ENHANCE_MARKER_START)
@@ -67797,21 +67758,13 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
                 || (is_source_repo && claude_md_has_source_repo_import(&s))
         })
         .unwrap_or(false);
-    // Sidecar existence and currency: no is_source_repo bypass at all. The
-    // source repo has no installed .claude/bram-conventions.md by design
-    // (the bundle at app/__shell/conventions.md IS the canonical text, not
-    // a seeded copy of it), so the honest, unbypassed answer there is
-    // "absent" / "not current" -- a real, checked fact, not a suppressed
-    // one. A stray sidecar that somehow appears (or drifts) is now
-    // genuinely detected instead of hidden behind an unconditional `true`.
+    // The source repo has no sidecar by design: app/__shell/conventions.md is
+    // the original, not a seeded copy.
     let sidecar_exists = sidecar.exists();
     // Claude's own seeded file only. The reference files every provider
     // reads are checked once, provider-neutrally, in the needs-setup verdict
     // (reference-staleness-every-provider).
     let claude_sidecar_current = sidecar.exists() && sidecar_matches_seeded(app, &sidecar);
-    // AGENTS.md: same genuine-shape reasoning as CLAUDE.md above -- the
-    // source repo's AGENTS.md really does carry this hand-authored prose,
-    // never a Setup-managed marker block.
     let codex_agents_has_marker = std::fs::read_to_string(&codex_agents)
         .map(|s| {
             s.contains(ENHANCE_MARKER_START)
@@ -67829,16 +67782,10 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     }
 }
 
-// issue-303: reports the SeedCurrencyChecks results for the Status tab's
-// "Source repo" section -- coordination_status includes this section only
-// when is_source_repo is true. Every detail below is a statement of what
-// was found, never a remedy: Setup does not write CLAUDE.md, the sidecar,
-// or AGENTS.md's marker block in the source repo (run_enhance skips those
-// writes unconditionally), so there is no "run Setup to fix this" to offer
-// here the way the same signals' Agent Coordination rows offer it
-// elsewhere. That's also why a mismatch here never raises the needs-setup
-// banner (see the exemption note in enhance_status) even though it's
-// faithfully reported.
+// issue-303: the SeedCurrencyChecks results for the Status tab's "Source repo"
+// section, which only the source repo shows. Setup doesn't write these files
+// there, so no row offers "Run Setup", and a mismatch never raises the
+// needs-setup banner (see the exemption in enhance_status).
 fn source_repo_status_rows<R: tauri::Runtime>(
     app: &AppHandle<R>,
     proj: &Path,
@@ -67931,13 +67878,6 @@ fn source_repo_status_rows<R: tauri::Runtime>(
 #[cfg(test)]
 mod seed_currency_check_tests {
     use super::{agents_md_has_worklist_gate_intro, claude_md_has_source_repo_import};
-
-    // issue-303: these two predicates are what replaced the old
-    // `is_source_repo { return true }` bypasses in codex_agents_block_current
-    // and the CLAUDE.md / AGENTS.md marker-widening arms of
-    // compute_seed_currency_checks. Before this change nothing exercised
-    // that logic at all -- the source-repo path was a hardcoded constant, not
-    // a check, so there was nothing to test. Now there is.
 
     #[test]
     fn agents_md_intro_present_when_both_substrings_are_present() {
@@ -68657,8 +68597,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     let worklist_auth = resource_relative_path(&proj, WORKLIST_AUTH_REL);
     let active_provider = current_provider(app);
     let is_source_repo = proj.join(ENHANCE_SOURCE_BUNDLE_REL).exists();
-    // issue-303: every branch below now runs its real, unbypassed check —
-    // see compute_seed_currency_checks for the reasoning on each field.
     let seed_checks = compute_seed_currency_checks(app, &proj, is_source_repo);
     let claude_md_has_marker = seed_checks.claude_md_has_marker;
     let sidecar_exists = seed_checks.sidecar_exists;
@@ -68714,19 +68652,10 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
         && codex_agents_has_marker
         && (!codex_hook_block_current || !codex_agents_current || !codex_instr_current);
     // issue-303: the ONE place is_source_repo affects the needs-setup
-    // verdict. The source repo IS the origin of the seeded doc files (the
-    // conventions sidecar, the CLAUDE.md / AGENTS.md marker blocks) -- there
-    // is nothing to re-seed those FROM, so a doc-currency mismatch there is
-    // never actionable and must not raise the Setup banner. That does NOT
-    // extend to hook registration (core_installed, the PreToolUse /
-    // permission-menu hooks, the Codex developer-instructions block):
-    // run_enhance writes those in the source repo exactly as it does
-    // everywhere else (its "idempotent installs" run unconditionally), so a
-    // missing or stale hook there is exactly as actionable as anywhere else
-    // and must still raise the banner. Every check feeding claude_docs_current
-    // / codex_docs_current still runs for real and reports its true result —
-    // see the Status tab's "Source repo" section — this only decides whether
-    // that result gates the banner.
+    // verdict. The source repo IS the origin of the seeded doc files, so a
+    // mismatch there has nothing to re-seed from and must not raise the
+    // banner. Hook registration is not exempt: run_enhance writes the hooks
+    // and the Codex instructions block there as everywhere else.
     // reference-staleness-every-provider: what Setup installs for every
     // provider at once. The approval record, and the seeded
     // .claude/bram-reference/ files that every provider's agent reads

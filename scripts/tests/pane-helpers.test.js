@@ -2,6 +2,7 @@
 // Run: node scripts/tests/pane-helpers.test.js
 const assert = require("node:assert");
 const loadHelpers = require("./helpers-window.js");
+const rates = require("../../app/tools/resources/model-rates.json");
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
@@ -192,6 +193,19 @@ test("a session deleted from the search results leaves them", () => {
   const lists = [[{ id: "a", provider: "codex", title: "A" }, { id: "b", provider: "codex", title: "B" }]];
   same(w.__bramSessionsSearchRows(hits, lists, ["a"]).map((r) => r.id), ["b"]);
   same(w.__bramSessionsSearchRows(hits, [], ["a"]).map((r) => r.title), ["B"]); // the list already dropped it
+});
+
+test("a dated price applies to calls made on or after its day, and only those", () => {
+  const w = loadHelpers();
+  const label = "Gemini 4 Argon (Medium)";
+  const nov = Date.UTC(2026, 10, 30, 23, 59), dec = Date.UTC(2026, 11, 1);
+  same(w.__bramModelRatesRow(rates, label, nov).cacheRead, 0.1);
+  same(w.__bramModelRatesRow(rates, label, dec).cacheRead, 0.2);
+  same(w.__bramModelRatesRow(rates, "gemini-3.8-flash", dec).output, 3.75);
+  const s = (id, ms) => ({ provider: "antigravity", id, calls: 1, output: 1e6, models: [label], firstMs: ms, lastMs: ms });
+  same(w.__bramCostSessionFolds({ sessions: [s("a", nov), s("b", dec)] }, rates).map((f) => f.usd), [10, 20]);
+  const ctx = { tokens: 10.1e6, floor: 0.1e6, calls: 2, model: label, lastCallAtMs: dec };
+  same(/\$2\.00 at list prices/.test(w.__bramSessionContextLead("context", ctx, rates)), true);
 });
 
 (async () => {

@@ -17822,7 +17822,7 @@ window.__bramStorySessionLine = function (contextBlock, rates, turnsPayload, top
   var s = "Session so far: " + prompts + (prompts === 1 ? " prompt, " : " prompts, ") + ctx.calls + (ctx.calls === 1 ? " call, " : " calls, ") +
     nWrote + (nWrote === 1 ? " file written" : " files written");
   if (typeof ctx.floor === "number") s += ", context from " + K(ctx.floor) + " to " + K(ctx.tokens);
-  var row = window.__bramModelRatesRow(rates, ctx.model);
+  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs);
   if (row && typeof ctx.calls === "number" && typeof ctx.tokens === "number") {
     // The context grew from the floor to now over the session, so price each
     // call at the midpoint rather than at today's size; it is an estimate.
@@ -21239,12 +21239,18 @@ window.__bramSessionContextInfoTitle = function (key) {
   return key === "floor" ? "Floor" : "Context";
 };
 // The rates row for a model id, through `aliases` (Antigravity reports
-// display labels such as "Gemini 4 Neon (High)"), or null.
-window.__bramModelRatesRow = function (rates, model) {
+// display labels such as "Gemini 4 Neon (High)"), or null. A row's
+// `from<YYYY-MM-DD>` block replaces its prices for calls made on or after that
+// day (UTC); `atMs` is when the call was made, not now.
+window.__bramModelRatesRow = function (rates, model, atMs) {
   if (!rates || !rates.models || !model) return null;
   var id = (rates.aliases && rates.aliases[model]) || model;
   var row = rates.models[id];
-  return row && typeof row.cacheRead === "number" ? row : null;
+  if (!row || typeof row.cacheRead !== "number") return null;
+  var day = window.__bramTokenDate(atMs);
+  Object.keys(row).filter(function (k) { return /^from\d{4}-\d\d-\d\d$/.test(k) && !!day && k.slice(4) <= day; })
+    .sort().forEach(function (k) { row = Object.assign({}, row, row[k]); });
+  return row;
 };
 // The modal's opening line, grounded in calls and the ratio to a fresh
 // call (Jon, 2026-11-23: "the headline fails to contextualize: not grounded
@@ -21260,7 +21266,7 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
   var K = window.__bramTokenK;
   var floor = typeof ctx.floor === "number" ? ctx.floor : 0;
   var gap = Math.max(0, ctx.tokens - floor);
-  var row = window.__bramModelRatesRow(rates, ctx.model);
+  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs);
   var dollars = "";
   var cold = "";
   if (row && row.cacheRead > 0) {
@@ -21309,7 +21315,7 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
 // Every row carries the ratio to a fresh call; dollars are list prices.
 window.__bramContextSavingRows = function (ctx, rates) {
   if (!ctx || typeof ctx.tokens !== "number" || typeof ctx.floor !== "number" || ctx.floor <= 0 || ctx.tokens <= ctx.floor) return [];
-  var row = window.__bramModelRatesRow(rates, ctx.model);
+  var row = window.__bramModelRatesRow(rates, ctx.model, ctx.lastCallAtMs);
   if (!row) return [];
   var per = ctx.tokens - ctx.floor;
   var ratio = Math.round((ctx.tokens / ctx.floor) * 10) / 10;
@@ -23179,13 +23185,14 @@ window.__bramTokenUsd = function (d) {
 window.__bramTokenProviderName = function (key) {
   return { claude: "Claude", codex: "Codex", opencode: "OpenCode", antigravity: "Antigravity" }[key] || key;
 };
-// A session row's list prices: its last model's row in model-rates.json.
+// A session row's list prices: its last model's row in model-rates.json, as of
+// its last call (the row has totals, so a price change inside it can't be split).
 window.__bramTokenRatesFor = function (row, rates) {
   var models = (row && row.models) || [];
-  return models.length ? window.__bramModelRatesRow(rates, models[models.length - 1]) : null;
+  return models.length ? window.__bramModelRatesRow(rates, models[models.length - 1], row.lastMs) : null;
 };
 window.__bramTokenListPricesText = function (rates) {
-  var base = "Dollars are list prices from Bram's rates file (`app/tools/resources/model-rates.json`), for the session's last model. " +
+  var base = "Dollars are list prices from Bram's rates file (`app/tools/resources/model-rates.json`), for the session's last model on the day of its last call. " +
     "Cache reads are priced at the cached-input rate, uncached input at the input rate, cache writes at the 5-minute rate, and output at the output rate. " +
     "An item's dollars are approximate: its context is priced at the cached-input rate and its output at the output rate of the session it ran in. " +
     "On a subscription this is quota, not dollars: it shows relative weight, not a bill.";
@@ -23826,7 +23833,7 @@ window.__bramCostSessionFolds = function (report, rates) {
   });
   return order.map(function (k) {
     var f = by[k];
-    f.rate = window.__bramTokenRatesFor({ models: f.models }, rates);
+    f.rate = window.__bramTokenRatesFor(f, rates);
     f.usd = __bramCostUsdOf(f, f.rate);
     return f;
   });

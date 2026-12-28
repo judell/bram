@@ -28363,16 +28363,21 @@ fn catch_up_readiness(tail: &str, provider: SessionProvider) -> CatchUpReadiness
     }
 }
 
+// Screen text without whitespace, lowercased: wrapping and padding vary with
+// the pane width, the words do not.
+fn squash_screen(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_whitespace())
+        .collect::<String>()
+        .to_lowercase()
+}
+
 // Codex's idle composer: its header and, ending the screen, the footer
 // "? for shortcuts" (0.162.1 specimen: "›Ask Codex to do anything … ← for
 // agents · ? for shortcuts"). The header keeps a stale Claude footer, which
 // can also read "? for shortcuts", from passing.
 fn codex_composer_ready(tail: &str) -> bool {
-    let squashed: String = tail
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let squashed = squash_screen(tail);
     squashed.contains("openaicodex") && squashed.ends_with("?forshortcuts")
 }
 
@@ -28385,11 +28390,7 @@ fn codex_composer_ready(tail: &str) -> bool {
 // anything…" with its ellipsis character, is drawn only while the composer
 // is idle and empty, so it counts too.
 fn opencode_composer_ready(tail: &str) -> bool {
-    let squashed: String = tail
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let squashed = squash_screen(tail);
     squashed.contains("ctrl+pcommands") || squashed.contains("askanything\u{2026}")
 }
 
@@ -28397,11 +28398,7 @@ fn opencode_composer_ready(tail: &str) -> bool {
 // shortcuts footer. Anchor the footer at the end; the account-specific model
 // text after the footer marker is intentionally not part of this signal.
 fn antigravity_composer_ready(tail: &str) -> bool {
-    let squashed: String = tail
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let squashed = squash_screen(tail);
     let Some(footer) = squashed.rfind("?forshortcuts") else {
         return false;
     };
@@ -28505,11 +28502,7 @@ mod opencode_composer_ready_tests {
 // "⏵⏵ auto mode on (shift+tab", so a full-hint match held the brief 30 s
 // (2026-10-27 20:56Z).
 fn claude_boot_composer_ready(text: &str) -> bool {
-    let s: String = text
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let s = squash_screen(text);
     if !s.contains("claudecodev") {
         return false;
     }
@@ -28542,11 +28535,7 @@ fn codex_catch_up_composer_ready(tail: &str) -> bool {
     if codex_composer_ready(tail) {
         return true;
     }
-    let squashed: String = tail
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect::<String>()
-        .to_lowercase();
+    let squashed = squash_screen(tail);
     // codex-catch-up-composer-narrow-pane: a narrow pane cuts the placeholder
     // at its width ("Ask Codex to do anythi", Windows matrix 2026-10-28
     // 19:06Z), so only its start is required.
@@ -29335,31 +29324,19 @@ fn emit_group_catch_up_offer<R: tauri::Runtime>(
 ) {
     let payload = match (to, sources.first()) {
         (Some(tp), Some(((fp, fid), path, turns))) => {
-            let listed: Vec<(serde_json::Value, (String, usize, String))> = sources
+            let turn_text = catch_up_sources_turn_text(app, &sources);
+            let listed: Vec<serde_json::Value> = sources
                 .iter()
                 .map(|((sp, sid), spath, sturns)| {
-                    let title = session_title_by_id(app, *sp, sid);
-                    let who = catch_up_from_label(*sp, sid, title.as_deref());
-                    (
-                        serde_json::json!({
-                            "provider": session_provider_label(*sp),
-                            "id": sid,
-                            "title": title,
-                            "path": spath,
-                            "turns": sturns,
-                        }),
-                        (who, *sturns, spath.clone()),
-                    )
+                    serde_json::json!({
+                        "provider": session_provider_label(*sp),
+                        "id": sid,
+                        "title": session_title_by_id(app, *sp, sid),
+                        "path": spath,
+                        "turns": sturns,
+                    })
                 })
                 .collect();
-            let turn_text = if listed.len() == 1 {
-                let (who, n, p) = &listed[0].1;
-                catch_up_turn_text(who, *n, p)
-            } else {
-                let parts: Vec<(String, usize, String)> =
-                    listed.iter().map(|(_, x)| x.clone()).collect();
-                catch_up_group_turn_text(&parts)
-            };
             serde_json::json!({
                 "active": true,
                 "fromProvider": session_provider_label(*fp),
@@ -29368,7 +29345,7 @@ fn emit_group_catch_up_offer<R: tauri::Runtime>(
                 "toProvider": session_provider_label(tp),
                 "path": path,
                 "turns": turns,
-                "sources": listed.into_iter().map(|(v, _)| v).collect::<Vec<_>>(),
+                "sources": listed,
                 "turnText": turn_text,
                 "atMs": unix_now_ms(),
             })

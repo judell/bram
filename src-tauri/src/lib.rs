@@ -36195,7 +36195,10 @@ fn auto_rebase_and_push<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Option<
     }
     let branch =
         git_run(app, &["rev-parse", "--abbrev-ref", "HEAD"]).map(|s| s.trim().to_string())?;
-    git_run(app, &["fetch", "origin"])?;
+    let fetch = git_run_capture_lock_retry(app, &["fetch", "origin"], "git-push", "fetch");
+    if !fetch.ok {
+        return Err(fetch.combined_for_display());
+    }
 
     if upstream_is_fast_forward(app, &branch) {
         if bram_trace_enabled() {

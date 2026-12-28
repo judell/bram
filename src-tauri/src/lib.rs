@@ -24278,7 +24278,7 @@ fn queue_feedback_draft<R: tauri::Runtime>(
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return Err(format!("create feedback-drafts dir: {}", e));
     }
-    let path = feedback_draft_path(&dir, &feedback_id).ok_or("invalid feedback_id".to_string())?;
+    let path = draft_markdown_path(&dir, &feedback_id).ok_or("invalid feedback_id".to_string())?;
     let bytes = text.len();
     std::fs::write(&path, text.as_bytes()).map_err(|e| format!("write feedback draft: {}", e))?;
     if bram_trace_enabled() {
@@ -72885,27 +72885,21 @@ fn state_dir_entry_for(name: &str) -> Option<&'static OwnedEntry> {
 // ignores it (same-turn resolve -> commit). An unreadable board keeps the
 // record live. The fourth value is true when a fresh record was set aside.
 fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<String>, bool) {
-    let claim_ids: Vec<String> = std::fs::read_to_string(
-        root.join(state_dir_on_disk_name(root))
-            .join(INFLIGHT_CLAIM_REL),
-    )
-    .ok()
-    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    .and_then(|v| {
-        v.get("ids").and_then(|ids| ids.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|id| id.as_str().map(String::from))
-                .collect()
+    let state = root.join(state_dir_on_disk_name(root));
+    let read = |rel: &str| {
+        let raw = std::fs::read_to_string(state.join(rel)).ok()?;
+        serde_json::from_str::<serde_json::Value>(&raw).ok()
+    };
+    let claim_ids: Vec<String> = read(INFLIGHT_CLAIM_REL)
+        .and_then(|v| {
+            v.get("ids").and_then(|ids| ids.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|id| id.as_str().map(String::from))
+                    .collect()
+            })
         })
-    })
-    .unwrap_or_default();
-    let fresh_auth = std::fs::read_to_string(
-        root.join(state_dir_on_disk_name(root))
-            .join(WORKLIST_AUTH_REL),
-    )
-    .ok()
-    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    .filter(|v| {
+        .unwrap_or_default();
+    let fresh_auth = read(WORKLIST_AUTH_REL).filter(|v| {
         let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("none");
         let issued = v.get("issuedAtMs").and_then(|i| i.as_i64()).unwrap_or(0);
         kind != "none"
@@ -72915,25 +72909,20 @@ fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<
                 &[],
                 now_ms,
                 WorklistAuthUse::Reconcile,
-                &declared_work_at(&root.join(state_dir_on_disk_name(root))),
+                &declared_work_at(&state),
             )
             .is_ok()
     });
     let mut stale_authorization = false;
-    let board_ids: Option<std::collections::HashSet<String>> = std::fs::read_to_string(
-        root.join(state_dir_on_disk_name(root))
-            .join("worklist.json"),
-    )
-    .ok()
-    .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-    .and_then(|w| {
-        w.get("items").and_then(|i| i.as_array()).map(|arr| {
-            arr.iter()
-                .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
-                .map(String::from)
-                .collect()
-        })
-    });
+    let board_ids: Option<std::collections::HashSet<String>> =
+        read("worklist.json").and_then(|w| {
+            w.get("items").and_then(|i| i.as_array()).map(|arr| {
+                arr.iter()
+                    .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
+                    .map(String::from)
+                    .collect()
+            })
+        });
     let auth_kind = fresh_auth.and_then(|v| {
         let on_board = match &board_ids {
             None => true,
@@ -72957,7 +72946,6 @@ fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<
     // still authorizes its ids, so it is a live claim too. Pruned in memory
     // only: this is a dry run's reader, not a writer.
     let auth_kind = auth_kind.or_else(|| {
-        let state = root.join(state_dir_on_disk_name(root));
         let parked: Vec<WorklistAuthorizationRecord> =
             read_json_list(&state.join(WORKLIST_AUTH_PARKED_REL));
         if parked.is_empty() {
@@ -73755,17 +73743,13 @@ fn startup_live_owner(root: &Path) -> (bool, u32, bool) {
 
 fn state_migrate_outcome_json(outcome: &StateMigrateOutcome, at_ms: i64) -> serde_json::Value {
     let mut v = serde_json::json!({
-        "outcome": null, "reason": null, "osError": null, "attempts": null,
+        "outcome": outcome.kind(), "reason": outcome.reason(), "osError": null, "attempts": null,
         "restored": null, "rolledBack": null, "entry": null, "moved": null,
         "entries": null, "atMs": at_ms,
     });
     match outcome {
-        StateMigrateOutcome::Skipped(reason) => {
-            v["outcome"] = "skipped".into();
-            v["reason"] = (*reason).into();
-        }
+        StateMigrateOutcome::Skipped(_) => {}
         StateMigrateOutcome::Moved { entries, .. } => {
-            v["outcome"] = "moved".into();
             v["entries"] = (*entries).into();
         }
         StateMigrateOutcome::Blocked {
@@ -73773,34 +73757,26 @@ fn state_migrate_outcome_json(outcome: &StateMigrateOutcome, at_ms: i64) -> serd
             attempts,
             restored,
         } => {
-            v["outcome"] = "blocked".into();
             v["osError"] = (*os_error).into();
             v["attempts"] = (*attempts).into();
             v["restored"] = (*restored).into();
         }
         StateMigrateOutcome::Abandoned {
-            reason,
-            attempts,
-            restored,
+            attempts, restored, ..
         } => {
-            v["outcome"] = "abandoned".into();
-            v["reason"] = (*reason).into();
             v["attempts"] = (*attempts).into();
             v["restored"] = (*restored).into();
         }
         StateMigrateOutcome::MovedSelective { entries, .. } => {
-            v["outcome"] = "moved-selective".into();
             v["entries"] = (*entries).into();
         }
         StateMigrateOutcome::SelectiveFailed {
-            reason,
             os_error,
             entry,
             moved,
             rolled_back,
+            ..
         } => {
-            v["outcome"] = "selective-failed".into();
-            v["reason"] = (*reason).into();
             v["osError"] = (*os_error).into();
             v["entry"] = entry.clone().into();
             v["moved"] = (*moved).into();
@@ -74675,10 +74651,6 @@ fn draft_markdown_path(dir: &Path, id: &str) -> Option<PathBuf> {
         return None;
     }
     Some(dir.join(format!("{}.md", id)))
-}
-
-fn feedback_draft_path(drafts_dir: &Path, feedback_id: &str) -> Option<PathBuf> {
-    draft_markdown_path(drafts_dir, feedback_id)
 }
 
 // multi-item-feedback-addressing: the item ids a feedback ref names. A ref
@@ -78920,8 +78892,7 @@ fn write_inflight_claim_at(path: &Path, claim: &InflightClaim) -> bool {
     let Ok(body) = serde_json::to_string_pretty(claim) else {
         return false;
     };
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{}\n", body)).is_ok() && std::fs::rename(&tmp, path).is_ok()
+    atomic_write_text(path, &format!("{}\n", body)).is_ok()
 }
 
 fn inflight_claim_ids_and_claimed_at<R: tauri::Runtime>(
@@ -79354,13 +79325,6 @@ fn jsonl_completion_provider_for_path(path: &std::path::Path) -> Option<JsonlCom
     // path. Substring matching with a hardcoded `/` separator misclassifies
     // every Windows session file (`C:\Users\…\.claude\projects\…`) as
     // `unknown`, which silently disables the JSONL completion detector.
-    for component in path.components() {
-        match component.as_os_str().to_str() {
-            Some(".claude") => return Some(JsonlCompletionProvider::Claude),
-            Some(".codex") => return Some(JsonlCompletionProvider::Codex),
-            _ => {}
-        }
-    }
     path.to_string_lossy()
         .split(['/', '\\'])
         .find_map(|component| match component {
@@ -81902,11 +81866,7 @@ fn write_delegated_bindings_at(path: &Path, bindings: &DelegatedBindings) -> boo
     })) else {
         return false;
     };
-    let tmp = path.with_extension("json.tmp");
-    if std::fs::write(&tmp, format!("{}\n", body)).is_err() {
-        return false;
-    }
-    std::fs::rename(&tmp, path).is_ok()
+    atomic_write_text(path, &format!("{}\n", body)).is_ok()
 }
 
 fn delegated_bindings_file<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
@@ -82842,11 +82802,7 @@ fn shared_files_busy_refusal<R: tauri::Runtime>(
     if bound.is_empty() {
         return None;
     }
-    let items: Vec<serde_json::Value> = worklist_file(app)
-        .and_then(|p| std::fs::read_to_string(&p).ok())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|doc| doc.get("items").and_then(|v| v.as_array().cloned()))
-        .unwrap_or_default();
+    let items = worklist_doc_items(app);
     let conflicts = shared_files_busy_conflicts(requested, &bound, &items);
     let (id, busy, files) = conflicts.into_iter().next()?;
     append_bram_trace_line(
@@ -83093,19 +83049,7 @@ fn pending_background_tasks(tasks: Option<&serde_json::Value>) -> (usize, String
         let kind = t.get("type").and_then(|v| v.as_str()).unwrap_or("?");
         let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
         seen.push(format!("{}:{}", trace_token(kind), trace_token(status)));
-        let finished = matches!(
-            status.to_ascii_lowercase().as_str(),
-            "completed"
-                | "complete"
-                | "done"
-                | "failed"
-                | "killed"
-                | "stopped"
-                | "cancelled"
-                | "canceled"
-                | "exited"
-        );
-        if kind != "subagent" && !finished {
+        if kind != "subagent" && !background_status_finished(status) {
             pending += 1;
         }
     }
@@ -83128,19 +83072,7 @@ fn pending_own_background_tasks(
     let Some(text) = transcript else {
         return (pending_any, 0, seen);
     };
-    let mut own = 0;
-    for t in tasks.and_then(|v| v.as_array()).into_iter().flatten() {
-        let kind = t.get("type").and_then(|v| v.as_str()).unwrap_or("?");
-        let status = t.get("status").and_then(|v| v.as_str()).unwrap_or("?");
-        if kind == "subagent" || background_status_finished(status) {
-            continue;
-        }
-        if let Some(id) = t.get("id").and_then(|v| v.as_str()) {
-            if !id.is_empty() && text.contains(id) {
-                own += 1;
-            }
-        }
-    }
+    let own = own_pending_task_ids(tasks, text).len();
     (pending_any, own, seen)
 }
 
@@ -83467,10 +83399,7 @@ fn write_subagent_starts_at(
     });
     let body =
         serde_json::to_string_pretty(&serde_json::json!({ "version": 1, "agents": map })).ok()?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, format!("{}\n", body)).ok()?;
-    std::fs::rename(&tmp, path).ok()?;
-    Some(())
+    atomic_write_text(path, &format!("{}\n", body)).ok()
 }
 
 fn record_subagent_start_at(path: &Path, agent: &str, now_ms: i64) -> Option<u64> {
@@ -85322,10 +85251,6 @@ fn parse_worklist_draft(raw: &str) -> Option<(String, String)> {
     ))
 }
 
-fn worklist_draft_path(drafts_dir: &Path, item_id: &str) -> Option<PathBuf> {
-    draft_markdown_path(drafts_dir, item_id)
-}
-
 // Citation sibling path (issue-232-citation-objects):
 // resources/worklist-citations/<id>.json, parallel to worklist-drafts/<id>.md.
 // Same id-safety check as the draft path — no traversal from a crafted id.
@@ -85371,7 +85296,7 @@ fn resolve_worklist_item_draft(
     };
     let item_id = item.get("id").and_then(|v| v.as_str()).unwrap_or("");
     let draft = drafts_dir
-        .and_then(|dir| worklist_draft_path(dir, item_id))
+        .and_then(|dir| draft_markdown_path(dir, item_id))
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|raw| parse_worklist_draft(&raw));
 
@@ -85508,16 +85433,8 @@ fn worklist_doc<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
                 *item = resolve_worklist_item_draft(drafts_dir.as_deref(), item);
             }
         }
-        doc
-    } else {
-        serde_json::json!({
-            "description": "",
-            "items": [],
-            "exists": exists,
-            "resourcesExists": resources_exists,
-            "path": path_str,
-        })
     }
+    doc
 }
 
 fn coordination_ago(ms: i64, now: i64) -> String {
@@ -85571,17 +85488,9 @@ fn coordination_trace_line_iso(line: &str) -> String {
         .unwrap_or_default()
 }
 
-fn trace_field_i64(line: &str, name: &str) -> Option<i64> {
-    let token = format!("{}=", name);
-    let start = line.find(&token)? + token.len();
-    let rest = &line[start..];
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    digits.parse::<i64>().ok()
-}
-
-fn trace_json_field_i64(line: &str, name: &str) -> Option<i64> {
-    let token = format!("\"{}\":", name);
-    let start = line.find(&token)? + token.len();
+// The digits right after `token` (`bytes=`, `"maxDriftMs":`).
+fn trace_field_i64(line: &str, token: &str) -> Option<i64> {
+    let start = line.find(token)? + token.len();
     let rest = &line[start..];
     let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     digits.parse::<i64>().ok()
@@ -85736,13 +85645,13 @@ fn startup_run_summary(
         }
         last_seen = iso.clone();
         if line.contains("heartbeat-batch") {
-            if let Some(max_drift) = trace_json_field_i64(line, "maxDriftMs") {
+            if let Some(max_drift) = trace_field_i64(line, "\"maxDriftMs\":") {
                 heartbeat_max_drift = heartbeat_max_drift.max(max_drift);
             }
         }
         if line.contains("[pty-in]") {
             pty_chunks += 1;
-            if let Some(bytes) = trace_field_i64(line, "bytes") {
+            if let Some(bytes) = trace_field_i64(line, "bytes=") {
                 pty_bytes += bytes;
             }
         }
@@ -86403,11 +86312,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         .unwrap_or_default();
     let mut counts: HashMap<String, usize> = HashMap::new();
     for item in &items {
-        let status = item
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("proposed")
-            .to_string();
+        let status = worklist_item_status(item).to_string();
         *counts.entry(status).or_insert(0) += 1;
     }
     let applied_count = *counts.get("applied").unwrap_or(&0);
@@ -86537,12 +86442,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     set_missing_action(&mut hooks_rows, "Run Setup");
     let applied_items: Vec<&serde_json::Value> = items
         .iter()
-        .filter(|item| {
-            item.get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("proposed")
-                == "applied"
-        })
+        .filter(|item| worklist_item_status(item) == "applied")
         .collect();
     let changed_files = project_root_path
         .as_ref()
@@ -91778,10 +91678,7 @@ fn needs_you_reminder_row(
     if !id.starts_with("reminder-") {
         return None;
     }
-    let status = item
-        .get("status")
-        .and_then(|v| v.as_str())
-        .unwrap_or("proposed");
+    let status = worklist_item_status(item);
     // A begun or applied reminder is ordinary work now -- the worklist source
     // owns it and titles it honestly. A claimed one is with the agent, not
     // awaiting you (the same gate the worklist source applies).
@@ -91906,10 +91803,7 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
             classified.push(row);
             continue;
         }
-        let status = item
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("proposed");
+        let status = worklist_item_status(&item);
         let begun = item.get("begunAtMs").is_some();
         let waiting = status == "applied" || (status == "proposed" && begun);
         if !waiting || claimed.contains(&id) {
@@ -92480,12 +92374,7 @@ fn write_worklist_authorization_record<R: tauri::Runtime>(
     // Look up each requested id in the on-disk worklist and embed its
     // resolved body (metadata + draft prose + feedback) so the agent reads
     // it via /__worklist/resolve instead of re-reading worklist.json.
-    let on_disk_items: Vec<serde_json::Value> = worklist_file(app)
-        .and_then(|p| std::fs::read_to_string(&p).ok())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|doc| doc.get("items").cloned())
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default();
+    let on_disk_items = worklist_doc_items(app);
     let drafts_dir = worklist_drafts_dir(app);
 
     let mut record = build_worklist_authorization_record(
@@ -92739,16 +92628,6 @@ struct LocalFileGithubLink {
 enum LocalFileCompareTarget<'a> {
     WorkingTree(&'a [u8]),
     Commit(&'a str),
-}
-
-fn is_markdown_preview(path: &std::path::Path, render_mode: &str) -> bool {
-    if render_mode == "markdown" {
-        return true;
-    }
-    path.extension()
-        .and_then(|e| e.to_str())
-        .map(|ext| matches!(ext.to_ascii_lowercase().as_str(), "md" | "markdown"))
-        .unwrap_or(false)
 }
 
 fn git_output_in_dir(root: &std::path::Path, args: &[&str]) -> Option<Vec<u8>> {
@@ -93055,7 +92934,7 @@ fn local_file_preview_at_commit_in_dir(
         "truncated": truncated,
         "size": content.len(),
     });
-    if is_markdown_preview(&as_path, render_mode) {
+    if render_mode == "markdown" {
         if let Some(obj) = payload.as_object_mut() {
             let link =
                 local_file_github_link_in_dir(root, clean, LocalFileCompareTarget::Commit(sha));
@@ -93189,7 +93068,7 @@ fn local_file_preview_in_dir(
             "truncated": truncated,
             "size": meta.len()
         });
-        if is_markdown_preview(&path, render_mode) {
+        if render_mode == "markdown" {
             if let Some(rp) = repo_path.as_deref() {
                 let full_bytes;
                 let compare_bytes = if truncated {
@@ -93237,12 +93116,7 @@ fn observe_pending_advances<R: tauri::Runtime>(app: &AppHandle<R>, doc: &serde_j
             let Some(id) = item.get("id").and_then(|v| v.as_str()) else {
                 continue;
             };
-            if item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("proposed")
-                != "proposed"
-            {
+            if worklist_item_status(item) != "proposed" {
                 continue;
             }
             // Durable begun (1b74dc3). Before that stamp this check would have
@@ -95656,7 +95530,7 @@ fn worklist_lifecycle_comment_body(
 // The plan a proposal shows: the "After" half of the item's draft.
 fn worklist_item_plan<R: tauri::Runtime>(app: &AppHandle<R>, item_id: &str) -> Option<String> {
     let dir = worklist_drafts_dir(app)?;
-    let path = worklist_draft_path(&dir, item_id)?;
+    let path = draft_markdown_path(&dir, item_id)?;
     let raw = std::fs::read_to_string(path).ok()?;
     parse_worklist_draft(&raw).map(|(_, after)| after)
 }
@@ -97191,19 +97065,9 @@ fn worklist_history_item_diff(
             if prev == next {
                 return String::from("No item data changed.");
             }
-            let Some(prev_obj) = prev.as_object() else {
-                return format!(
-                    "- {}\n+ {}",
-                    worklist_history_json_line(prev),
-                    worklist_history_json_line(next)
-                );
-            };
-            let Some(next_obj) = next.as_object() else {
-                return format!(
-                    "- {}\n+ {}",
-                    worklist_history_json_line(prev),
-                    worklist_history_json_line(next)
-                );
+            // Items are always objects (`worklist_history_item_state`).
+            let (Some(prev_obj), Some(next_obj)) = (prev.as_object(), next.as_object()) else {
+                return String::new();
             };
             let mut keys: BTreeSet<String> = BTreeSet::new();
             for key in prev_obj.keys() {
@@ -97226,11 +97090,7 @@ fn worklist_history_item_diff(
                     lines.push(format!("+ \"{}\": {}", key, worklist_history_json_line(v)));
                 }
             }
-            if lines.is_empty() {
-                String::from("No item data changed.")
-            } else {
-                lines.join("\n")
-            }
+            lines.join("\n")
         }
     }
 }
@@ -100060,10 +99920,7 @@ fn route_request<R: tauri::Runtime>(
             let label = wl.get("items")?.as_array()?.iter().find_map(|item| {
                 let id = item.get("id").and_then(|v| v.as_str())?;
                 if ids.iter().any(|c| c == id) {
-                    let status = item
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("proposed");
+                    let status = worklist_item_status(item);
                     Some(if status == "applied" {
                         "TO COMMIT"
                     } else {
@@ -101746,13 +101603,7 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
         (Some(link), Ok(dir)) => {
             let root = dir.to_string_lossy().to_string();
             let file = |rel: &str| dir.join(rel).to_string_lossy().to_string();
-            let os = if cfg!(windows) {
-                "Windows"
-            } else if cfg!(target_os = "macos") {
-                "macOS"
-            } else {
-                "Linux"
-            };
+            let os = local_machine_identity().0;
             let signed = format!(
                 "Bram's Claude (Bram {}, main thread, selftest, {}, selftest) speaking from the Selftest project (github.com/example/bram-guard-selftest):\n\nguard self-test",
                 env!("CARGO_PKG_VERSION"),
@@ -102089,21 +101940,9 @@ fn guard_selftest<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
             "ok={} cases={} failed={} missing={} extra={}",
             ok,
             cases.len(),
-            if failed.is_empty() {
-                "-".to_string()
-            } else {
-                failed.join(",")
-            },
-            if missing.is_empty() {
-                "-".to_string()
-            } else {
-                missing.join(",")
-            },
-            if extra.is_empty() {
-                "-".to_string()
-            } else {
-                extra.join(",")
-            }
+            ids_csv(&failed),
+            ids_csv(&missing),
+            ids_csv(&extra)
         ),
     );
     // guard-link-per-project: where the shared link points right now, and
@@ -102934,17 +102773,6 @@ fn plan_step_verb(step: &serde_json::Value) -> &str {
     step.get("verb").and_then(|v| v.as_str()).unwrap_or("")
 }
 
-fn plan_step_strings(step: &serde_json::Value, key: &str) -> Vec<String> {
-    step.get(key)
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
 // plan-phases-start-when-predecessors-land: a start step may carry
 // `after: [ids]`, the items it waits for. Each must be on the board and either
 // begun already or started by an EARLIER step of the same plan, so a step can
@@ -103004,7 +102832,7 @@ fn validate_worklist_plan_steps(
     let plan_started: HashSet<String> = steps
         .iter()
         .filter(|s| matches!(plan_step_verb(s), "start" | "resume"))
-        .flat_map(|s| plan_step_strings(s, "ids"))
+        .flat_map(|s| worklist_json_ids(s, "ids"))
         .collect();
     let mut started_earlier: HashSet<String> = HashSet::new();
     for step in steps {
@@ -103016,11 +102844,11 @@ fn validate_worklist_plan_steps(
                 verb
             ));
         }
-        let ids: Vec<String> = plan_step_strings(step, "ids");
+        let ids: Vec<String> = worklist_json_ids(step, "ids");
         if ids.is_empty() {
             return Err(format!("a {} step names no ids", verb));
         }
-        let after: Vec<String> = plan_step_strings(step, "after");
+        let after: Vec<String> = worklist_json_ids(step, "after");
         if !after.is_empty() && verb != "start" {
             return Err(format!(
                 "after is only for a start step; the {} of {} can't wait",
@@ -103146,7 +102974,7 @@ fn validate_worklist_plan_steps(
         let start_steps: Vec<(Vec<String>, Vec<String>)> = steps
             .iter()
             .filter(|s| plan_step_verb(s) == "start")
-            .map(|s| (plan_step_strings(s, "ids"), plan_step_strings(s, "after")))
+            .map(|s| (worklist_json_ids(s, "ids"), worklist_json_ids(s, "after")))
             .collect();
         let items: Vec<serde_json::Value> = doc
             .get("items")
@@ -103481,7 +103309,7 @@ fn worklist_plan_phases_on_click(plan: &serde_json::Value, now_ms: i64) -> Vec<P
         .unwrap_or_default();
     if !steps
         .iter()
-        .any(|s| plan_step_verb(s) == "start" && !plan_step_strings(s, "after").is_empty())
+        .any(|s| plan_step_verb(s) == "start" && !worklist_json_ids(s, "after").is_empty())
     {
         return Vec::new();
     }
@@ -103489,10 +103317,10 @@ fn worklist_plan_phases_on_click(plan: &serde_json::Value, now_ms: i64) -> Vec<P
         .iter()
         .filter(|s| plan_step_verb(s) == "start")
         .map(|s| {
-            let after = plan_step_strings(s, "after");
+            let after = worklist_json_ids(s, "after");
             let first = after.is_empty();
             PlanPhase {
-                ids: plan_step_strings(s, "ids"),
+                ids: worklist_json_ids(s, "ids"),
                 after,
                 status: if first {
                     PlanPhaseStatus::Delivered
@@ -104917,11 +104745,6 @@ fn misaddressed_ref_items(fref: &str) -> Option<Vec<String>> {
     }
 }
 
-// How a flag's items read in a trace line or a note: "a" or "a+b+c".
-fn misaddressed_items_label(ids: &[String]) -> String {
-    ids.join("+")
-}
-
 // The note appended to a resent feedback record. The original text stays
 // above it, so the record is corrected, not rewritten.
 fn misaddressed_note(item_id: &str, at_iso: &str) -> String {
@@ -104970,7 +104793,7 @@ fn misaddressed_flag_item_verdict(
     if from_ids.iter().any(|f| f == target) {
         return Err((409, "same-item"));
     }
-    Ok(misaddressed_items_label(&from_ids))
+    Ok(from_ids.join("+"))
 }
 
 fn handle_worklist_misaddressed<R: tauri::Runtime>(
@@ -105032,7 +104855,7 @@ fn handle_worklist_misaddressed<R: tauri::Runtime>(
                 trace("op=flag-refused reason=bad-ref".to_string());
                 return json_reply(400, serde_json::json!({ "error": "bad feedbackRef" }));
             };
-            let item_id = misaddressed_items_label(&item_ids);
+            let item_id = item_ids.join("+");
             let draft_live = feedback_drafts_dir(app)
                 .map(|d| d.join(format!("{}.md", fref)).is_file())
                 .unwrap_or(false);
@@ -105840,15 +105663,7 @@ fn handle_iterate_end<R: tauri::Runtime>(
             return json_error(400, format!("invalid JSON: {}", e));
         }
     };
-    let ids: Vec<String> = req_json
-        .get("ids")
-        .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| v.as_str().map(String::from))
-                .collect()
-        })
-        .unwrap_or_default();
+    let ids = worklist_json_ids(&req_json, "ids");
     if ids.is_empty() {
         return json_error(400, "ids[] required");
     }
@@ -106269,10 +106084,7 @@ fn worklist_commit_files_for_ids(
             .iter()
             .find(|it| it.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
             .ok_or_else(|| format!("worklist item not found: {}", id))?;
-        let status = item
-            .get("status")
-            .and_then(|v| v.as_str())
-            .unwrap_or("proposed");
+        let status = worklist_item_status(item);
         if status != "applied" && status != "proposed" {
             return Err(format!(
                 "worklist commit requires applied status: {} is {}",
@@ -107818,17 +107630,7 @@ fn landed_by_merge_in(
     if id.is_empty() || paths.is_empty() {
         return None;
     }
-    let git = |args: &[&str]| -> Option<String> {
-        let out = hidden_command("git")
-            .current_dir(root)
-            .args(args)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
-    };
+    let git = |args: &[&str]| gate_git(root, args).ok();
     let since = format!("--since=@{}", since_s);
     let grep = format!("--grep={}", id);
     let listing = git(&[
@@ -109009,7 +108811,10 @@ fn gate_worktree_snapshot<R: tauri::Runtime>(
     gate_raw_snapshot_in(&root, files)
 }
 
-fn gate_git(root: &std::path::Path, args: &[String]) -> Result<String, String> {
+fn gate_git(
+    root: &std::path::Path,
+    args: &[impl AsRef<std::ffi::OsStr>],
+) -> Result<String, String> {
     let out = hidden_command("git")
         .current_dir(root)
         .args(args)
@@ -109558,10 +109363,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             else {
                 continue; // files_for_ids below reports the missing id
             };
-            let status = item
-                .get("status")
-                .and_then(|v| v.as_str())
-                .unwrap_or("proposed");
+            let status = worklist_item_status(item);
             if status != "proposed" {
                 continue;
             }
@@ -110236,14 +110038,14 @@ mod worklist_authorization_tests {
     use super::{
         apply_worklist_mutation, build_worklist_authorization_record, changelog_removal_bucket,
         classify_worklist_removals, draft_markdown_path, enqueue_pending_worklist_push_mirror_path,
-        ensure_no_unrelated_staged_files, ensure_worklist_commit_authorized, feedback_draft_path,
+        ensure_no_unrelated_staged_files, ensure_worklist_commit_authorized,
         inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_payload,
         read_json_list, resource_relative_path, retire_worklist_authorization_record,
         split_diff_by_file, staged_path_covered_by, staged_paths_left_behind,
         turn_text_has_direct_edit_opt_out, validate_post_commit_prune_status,
         validate_worklist_advance_status, validate_worklist_mutate_authorization,
         work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
-        worklist_commit_consumed_retry_message, worklist_commit_files_for_ids, worklist_draft_path,
+        worklist_commit_consumed_retry_message, worklist_commit_files_for_ids,
         worklist_item_display_name, worklist_iteration_comment_body,
         worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
         worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
@@ -113530,11 +113332,7 @@ mod worklist_authorization_tests {
             Some(dir.join("issue-145.md"))
         );
         assert_eq!(
-            worklist_draft_path(dir, "issue-145"),
-            Some(dir.join("issue-145.md"))
-        );
-        assert_eq!(
-            feedback_draft_path(dir, "1780200000-issue-145"),
+            draft_markdown_path(dir, "1780200000-issue-145"),
             Some(dir.join("1780200000-issue-145.md"))
         );
         assert_eq!(draft_markdown_path(dir, ""), None);
@@ -120490,8 +120288,7 @@ fn file_content_type(path: &str) -> &'static str {
 }
 
 fn http_header(name: &str, value: &str) -> tiny_http::Header {
-    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes())
-        .unwrap_or_else(|_| tiny_http::Header::from_bytes(&b"X-Bram"[..], &b"1"[..]).unwrap())
+    tiny_http::Header::from_bytes(name.as_bytes(), value.as_bytes()).unwrap()
 }
 
 // Answers GET/HEAD /__open-file and returns (status, body bytes) for the route
@@ -121120,12 +120917,7 @@ fn handle_tauri_scheme<R: tauri::Runtime>(
             .status(200)
             .header("Content-Type", mime)
             .body(bytes)
-            .unwrap_or_else(|_| {
-                http::Response::builder()
-                    .status(500)
-                    .body(Vec::new())
-                    .unwrap()
-            });
+            .unwrap();
     }
 
     // Tier 3: other /__* paths — xd-internal HTTP endpoints (sessions,
@@ -121238,12 +121030,7 @@ fn handle_target_scheme<R: tauri::Runtime>(
             .status(403)
             .header("Content-Type", "text/plain; charset=utf-8")
             .body(b"forbidden: the target pane has no access to Bram host routes".to_vec())
-            .unwrap_or_else(|_| {
-                http::Response::builder()
-                    .status(403)
-                    .body(Vec::new())
-                    .unwrap()
-            });
+            .unwrap();
     }
     // Project sub-resources at absolute non-`__` paths (e.g. /xmlui/foo.js,
     // /Main.xmlui) — proxy straight to the project upstream, mirroring the
@@ -122540,21 +122327,13 @@ pub fn run() {
                 .and_then(|p| std::fs::read_to_string(resource_relative_path(p, ".bram-port")).ok())
                 .and_then(|s| s.trim().parse::<u16>().ok())
                 .filter(|&p| (49152..=65535).contains(&p));
-            let (server, sticky) = match previous_port {
-                Some(prev) => match tiny_http::Server::http(format!("127.0.0.1:{}", prev)) {
-                    Ok(s) => (s, true),
-                    Err(_) => (
-                        tiny_http::Server::http("127.0.0.1:0").map_err(|e| {
-                            format!("failed to bind right-pane http server: {}", e)
-                        })?,
-                        false,
-                    ),
-                },
-                None => (
-                    tiny_http::Server::http("127.0.0.1:0")
-                        .map_err(|e| format!("failed to bind right-pane http server: {}", e))?,
-                    false,
-                ),
+            let previous = previous_port
+                .and_then(|prev| tiny_http::Server::http(format!("127.0.0.1:{}", prev)).ok());
+            let sticky = previous.is_some();
+            let server = match previous {
+                Some(s) => s,
+                None => tiny_http::Server::http("127.0.0.1:0")
+                    .map_err(|e| format!("failed to bind right-pane http server: {}", e))?,
             };
             let port = server
                 .server_addr()
@@ -122617,13 +122396,6 @@ pub fn run() {
             start_launch_run_at_launch(app.handle());
             // doorway-say-in-assistant-voice: last sitting's unanswered message.
             drop_doorway_say_notes_at_launch(app.handle());
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app.handle(),
-                    "jsonl-turn-end",
-                    "op=init providers=claude,codex codexMarker=event_msg/task_complete",
-                );
-            }
             // Remove any stale inflight sentinel from a prior session
             // that didn't complete cleanly. Refs #84.
             note_process_start();
@@ -123443,21 +123215,9 @@ pub fn run() {
                             if p.starts_with(&proj_root_path) && in_ignored_dir(p) {
                                 continue;
                             }
-                            let rel = p
-                                .strip_prefix(&proj_root_path)
-                                .ok()
-                                .map(|r| r.to_string_lossy().replace('\\', "/"))
-                                .unwrap_or_else(|| {
-                                    p.file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("")
-                                        .to_string()
-                                });
-                            if is_bram_trace_live_rel(&proj_root_path, &rel)
-                                || is_bram_trace_archive_rel(&proj_root_path, &rel)
-                            {
+                            let Some(rel) = trace_rel_path(p) else {
                                 continue;
-                            }
+                            };
                             append_bram_trace_line(
                                 &app_handle,
                                 "watcher",
@@ -125904,15 +125664,7 @@ mod conventions_split_tests {
     // in the bundle.
     #[test]
     fn orientation_template_is_bundled() {
-        let base: std::path::PathBuf = [
-            env!("CARGO_MANIFEST_DIR"),
-            "..",
-            "app",
-            "__shell",
-            "reference",
-        ]
-        .iter()
-        .collect();
+        let base = app_path("__shell/reference");
         assert!(base.join("orientation.md").is_file());
         for f in [
             "index.html",

@@ -846,7 +846,7 @@ observe → display → gate → retire sequence.
    after the events that invalidate the state key (`worklist-changed`,
    `git-status-changed`) and once at startup, guarded so concurrent
    triggers collapse to one run. The board serve calls only
-   `membership_partition` (the read-only entry point,
+   `membership_partition_keyed` (the read-only entry point,
    `allow_compute=false` hard-coded at its single call site), which reads
    the memo — now TWO-SLOT, current plus previous — and never falls
    through to a compute: an exact-state hit returns `fresh=true`, a miss

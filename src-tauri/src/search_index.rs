@@ -31,43 +31,10 @@ use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Result};
 /// extraction ran 23-66 ms against FTS writes of 17.9-73.5 s, roughly 1000:1.
 /// That is why the FTS table has no cheap path and a content-preserving copy
 /// would not help.
-// Bumped to force a full rebuild when stored row values change but the per-doc
-// change token (mtime) doesn't — so unchanged docs re-index instead of keeping
-// stale values. v3: session/history `link` → internal tab routes. v4: history
-// `source` → descriptive item id(s) instead of the "1 applied" summary.
-// v8: add the `extra` column carrying a hit's self-contained structured detail
-// (the serialized WorklistHistoryGroup for history rows), so the expander needs
-// no recency-limited re-fetch.
-// v9: issue rows now store the fully-enriched issue payload in `extra` (for
-// cache-first /__issue serving) plus a synthetic "issues:list" row. Existing
-// issue rows carry empty `extra` at the old token, so force a rebuild to
-// backfill them (indexed=0/skipped=230 otherwise).
-// v10: Claude session extraction includes tool_result / tool_use / thinking
-// text (search-index-tool-output-coverage). v11: Codex extraction includes its
-// tool records too (custom_tool_call[_output], function_call, patch_apply_end —
-// search-index-codex-tool-output-coverage). v12 adds a lower-weight `intent`
-// column for already-cached Haiku descriptions plus a `session_tools` routing
-// table for targeted refreshes. Each bump forces a rebuild that back-indexes
-// all sessions with the wider coverage.
-// issue-379: bumped 12 -> 13 to force the DROP-and-rebuild path in
-// `ensure_schema`. A redactor that only covers NEW rows leaves the leak in
-// place -- credentials indexed before this change are already stored in the
-// FTS table and retrievable in full via /__search/doc. Reusing the existing
-// version-mismatch rebuild purges them with no migration code.
-// codex-conversation-text-is-unindexed: bumped 13 -> 14 for the same reason in
-// the other direction. `codex_message_search_text` had no arm for the shape
-// current Codex rollouts use for conversation, so every existing session row
-// was written with the prose MISSING -- tool traffic indexed, not one word
-// either party said. Teaching the extractor does not retroactively add text to
-// rows already stored, and the incremental pass is mtime/size-gated, so an
-// unchanged file is never re-read: without this bump the fix would reach only
-// sessions that change afterwards and the whole existing Codex archive would
-// stay unsearchable while the index reported itself healthy. Not a shape
-// change, and still correctly a rebuild -- exactly the case the comment below
-// names.
-// session-links-by-id: bumped 14 -> 15. A session row's `link` became
-// `/sessions?session=<provider>:<id>` (was the bare `/sessions`); rows already
-// stored keep the old link, and the mtime/size gate never rewrites them.
+///
+/// The meaning counts because an unchanged doc is never re-read (the pass is
+/// gated on mtime and size): without a bump, rows already stored keep their
+/// old values.
 const SCHEMA_VERSION: i64 = 15;
 
 /// A row to index. `content` is the searchable text; `file` is the source
@@ -159,27 +126,8 @@ const BOOKKEEPING_VERSION_KEY: &str = "bookkeeping_version";
 
 /// Ensure the schema exists at the current version.
 ///
-/// `SCHEMA_VERSION` means **the FTS table's shape, or the semantics of the
-/// content stored in it** -- and it is the only rebuild trigger. Bumping it
-/// drops and recreates everything, which is NOT a free reset: measured
-/// 2026-09-10, ~50 minutes over 440 MB of session JSONL, during which Search,
-/// History, Commits and Issues all serve from a partly-empty index. The cost is
-/// tokenization rather than reading -- across eight real passes, extraction ran
-/// 23-66 ms against FTS writes of 17.9-73.5 s, roughly 1000:1 -- which is why
-/// there is no cheaper path for the FTS table and why a content-preserving copy
-/// would not help either.
-///
-/// So bump `SCHEMA_VERSION` when the FTS table's columns change, or when the
-/// MEANING of what is stored in it changes and old rows must be purged (#379's
-/// redaction is the type case: not a shape change, and still correctly a
-/// rebuild). Do NOT bump it for a change confined to `indexed_files` or
-/// `session_tools` -- those are ordinary tables, and `BOOKKEEPING_VERSION`
-/// above exists so that case costs nothing.
-///
-/// search-index-leaves-the-cache-directory established the price above; this
-/// split (schema-version-stops-being-the-only-knob) is what stops the price
-/// being paid by default, because a single knob meant the destructive path was
-/// not a choice.
+/// Another `SCHEMA_VERSION` drops and recreates everything; see its comment for
+/// what that costs and when to bump it.
 fn ensure_schema(conn: &Connection) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     let rebuilding = version != SCHEMA_VERSION;
@@ -831,12 +779,11 @@ pub const PATCH_MAX_LINE: usize = 2000;
 pub const PATCH_MAX_TOTAL: usize = 256 * 1024;
 
 /// Incremental, bounded sanitizer for one commit patch. Byte-feed; line
-/// buffering stops at PATCH_MAX_LINE + 1 (enough to know the line is long),
-/// so a multi-megabyte single line never materializes. Semantics match the
-/// historical batch sanitize: long lines become "[long line elided]\n",
-/// retention stops at PATCH_MAX_TOTAL with dropped bytes counted as
-/// stripped-line length + 1, and a final "[patch truncated]\n" marker lands
-/// when anything was dropped.
+/// buffering stops at PATCH_MAX_LINE + 1 (enough to know the line is long), so
+/// a multi-megabyte single line never materializes. Long lines become "[long
+/// line elided]\n", retention stops at PATCH_MAX_TOTAL with dropped bytes
+/// counted as stripped-line length + 1, and a final "[patch truncated]\n"
+/// marker lands when anything was dropped.
 pub struct PatchSanitizer {
     out: String,
     line: Vec<u8>,
@@ -908,15 +855,6 @@ impl PatchSanitizer {
         }
         (self.out, self.elided, self.dropped)
     }
-}
-
-/// Batch form, retained for parity testing: identical output to feeding the
-/// bytes through PatchSanitizer.
-#[cfg(test)]
-pub fn sanitize_commit_patch(patch: &str) -> (String, usize, usize) {
-    let mut s = PatchSanitizer::new();
-    s.feed(patch.as_bytes());
-    s.finish()
 }
 
 /// Streaming parser for `git show --format=%x1e%H%x1f --patch` output:
@@ -1215,7 +1153,7 @@ mod tests {
     // issue-250 regression: multi-megabyte historical patches must index with
     // truncation AND with bounded retained bytes during capture.
     #[test]
-    fn patch_stream_bounds_retention_and_matches_batch_sanitize() {
+    fn patch_stream_bounds_retention_and_keeps_the_exact_text() {
         // Three commits: a 5 MB many-line patch, a single 4 MB line, a small one.
         let big_lines = format!("{}\n", "x".repeat(200));
         let big = big_lines.repeat(25_000); // ~5 MB
@@ -1243,18 +1181,17 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["aaa", "bbb", "ccc"]
         );
-        // Streaming output is byte-identical to the historical batch sanitize.
-        for (sha, raw_patch) in [("aaa", &big), ("bbb", &one_line), ("ccc", &small)] {
-            let batch = sanitize_commit_patch(raw_patch);
-            let streamed = &records.iter().find(|(s, _)| s == sha).unwrap().1;
-            assert_eq!(streamed, &batch, "parity for {}", sha);
-        }
-        // Truncation happened where it should…
-        assert!(records[0].1 .0.ends_with("[patch truncated]\n"));
-        assert!(records[0].1 .2 > 4 * 1024 * 1024, "big patch dropped bytes");
-        assert!(records[1].1 .0.contains("[long line elided]"));
-        assert_eq!(records[1].1 .1, 1, "one elided line");
-        assert_eq!(records[2].1 .2, 0, "small patch intact");
+        // The exact text, so a byte lost or doubled at a chunk or record
+        // boundary fails.
+        let kept = PATCH_MAX_TOTAL.div_ceil(big_lines.len());
+        let (text, elided, dropped) = &records[0].1;
+        assert!(*text == big_lines.repeat(kept) + "[patch truncated]\n");
+        assert_eq!((*elided, *dropped), (0, (25_000 - kept) * big_lines.len()));
+        assert_eq!(
+            records[1].1,
+            ("diff --git a b\n[long line elided]\n".to_string(), 1, 0)
+        );
+        assert_eq!(records[2].1, (small, 0, 0));
         // …and capture never retained more than the cap + one line buffer.
         assert!(
             max_retained <= PATCH_MAX_TOTAL + PATCH_MAX_LINE + 2,

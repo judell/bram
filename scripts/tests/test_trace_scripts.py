@@ -49,3 +49,25 @@ class TruncatedArchiveTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertIn("is cut short", done.stderr)
                 self.assertTrue(done.stdout)
+
+
+class DiffTraceTests(unittest.TestCase):
+    def diff(self, before, after):
+        with tempfile.TemporaryDirectory() as folder:
+            files = [Path(folder) / name for name in ("before", "after")]
+            for file, text in zip(files, (before, after)):
+                file.write_text(text)
+            return subprocess.run(
+                ["bash", str(SCRIPTS / "diff-trace.sh"), *map(str, files)],
+                capture_output=True,
+                text=True,
+            )
+
+    def test_snapshots_with_nothing_to_match_are_still_compared(self):
+        same = self.diff("[turn] op=a\n", "[turn] op=a\n")
+        self.assertIn("No structural differences detected.", same.stdout)
+        self.assertEqual(same.returncode, 0)
+        added = self.diff("plain\n", "[turn] op=a\n")
+        self.assertIn("+ [turn]", added.stdout)
+        self.assertIn("~ [turn]  before=0  after=1", added.stdout)
+        self.assertEqual(added.returncode, 1)

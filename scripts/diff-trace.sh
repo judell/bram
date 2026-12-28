@@ -43,10 +43,14 @@ echo "============================================================"
 echo "Structural reporter"
 echo "============================================================"
 
+# Every match of a pattern in a file; none is an empty answer, not a failure
+# (grep's exit 1 would end the script under set -e).
+matches() { grep -oE "$1" "$2" || [ $? -eq 1 ]; }
+
 # Count distinct event kinds on each side. An event kind appearing or
 # disappearing entirely is the strongest structural signal.
-before_kinds=$(grep -oE '^\[[^]]+\]' "$before" | sort -u)
-after_kinds=$(grep -oE '^\[[^]]+\]' "$after" | sort -u)
+before_kinds=$(matches '^\[[^]]+\]' "$before" | sort -u)
+after_kinds=$(matches '^\[[^]]+\]' "$after" | sort -u)
 
 added_kinds=$(comm -13 <(echo "$before_kinds") <(echo "$after_kinds") || true)
 removed_kinds=$(comm -23 <(echo "$before_kinds") <(echo "$after_kinds") || true)
@@ -70,8 +74,8 @@ before_count_file=$(mktemp)
 after_count_file=$(mktemp)
 trap 'rm -f "$before_count_file" "$after_count_file"' EXIT
 
-grep -oE '^\[[^]]+\]' "$before" | sort | uniq -c | sed 's/^ *//' > "$before_count_file"
-grep -oE '^\[[^]]+\]' "$after"  | sort | uniq -c | sed 's/^ *//' > "$after_count_file"
+matches '^\[[^]]+\]' "$before" | sort | uniq -c | sed 's/^ *//' > "$before_count_file"
+matches '^\[[^]]+\]' "$after"  | sort | uniq -c | sed 's/^ *//' > "$after_count_file"
 
 # Join on the kind column and print rows where counts differ. Each
 # count-file line is "N [kind]"; the kind is the rest of the line
@@ -81,7 +85,7 @@ count_diffs=$(awk '
     sub(/^[0-9]+ /, "", line)
     return line
   }
-  FNR == NR { b[key_of($0)] = $1; next }
+  FILENAME == ARGV[1] { b[key_of($0)] = $1; next }
   { a[key_of($0)] = $1 }
   END {
     for (k in b) {
@@ -102,8 +106,8 @@ fi
 
 # `reason=` values changing on otherwise-comparable lines is a useful
 # secondary signal.
-before_reasons=$(grep -oE 'reason=[A-Za-z_-]+' "$before" | sort -u)
-after_reasons=$(grep -oE 'reason=[A-Za-z_-]+' "$after" | sort -u)
+before_reasons=$(matches 'reason=[A-Za-z_-]+' "$before" | sort -u)
+after_reasons=$(matches 'reason=[A-Za-z_-]+' "$after" | sort -u)
 added_reasons=$(comm -13 <(echo "$before_reasons") <(echo "$after_reasons") || true)
 removed_reasons=$(comm -23 <(echo "$before_reasons") <(echo "$after_reasons") || true)
 if [ -n "$added_reasons" ]; then

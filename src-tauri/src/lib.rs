@@ -5848,6 +5848,74 @@ fn git_run_allow_exit<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> O
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+// A path as git prints it in line-based output (status, --numstat,
+// --name-only, `diff --git` headers), as its real name. Git wraps a name in
+// quotes and escapes it when it holds a quote, a backslash, a control
+// character or, by default (core.quotePath), any non-ASCII byte: `café.txt`
+// is printed as `"caf\303\251.txt"`. An unquoted name comes back as it is.
+fn git_unquote_path(printed: &str) -> String {
+    let Some(inner) = printed
+        .strip_prefix('"')
+        .and_then(|rest| rest.strip_suffix('"'))
+    else {
+        return printed.to_string();
+    };
+    let bytes = inner.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 == bytes.len() {
+            out.push(bytes[i]);
+            i += 1;
+            continue;
+        }
+        let octal = bytes
+            .get(i + 1..i + 4)
+            .and_then(|d| std::str::from_utf8(d).ok())
+            .and_then(|d| u8::from_str_radix(d, 8).ok());
+        if let Some(byte) = octal {
+            out.push(byte);
+            i += 4;
+            continue;
+        }
+        out.push(match bytes[i + 1] {
+            b'a' => 7,
+            b'b' => 8,
+            b't' => b'\t',
+            b'n' => b'\n',
+            b'v' => 11,
+            b'f' => 12,
+            b'r' => b'\r',
+            other => other,
+        });
+        i += 2;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+// The new-side path of a `diff --git ` header, given what follows that
+// prefix: `a/<p> b/<p>`, with either side quoted when its name needs it.
+fn diff_header_new_path(rest: &str) -> Option<String> {
+    if rest.ends_with('"') {
+        // A quote inside a quoted name is escaped, so ` "b/` starts the side.
+        let at = rest.rfind(" \"b/")?;
+        return git_unquote_path(&rest[at + 1..])
+            .strip_prefix("b/")
+            .map(str::to_string);
+    }
+    // Both sides name the same path unless this is a rename: split in half,
+    // so a name holding " b/" stays whole.
+    let half = rest.len() / 2;
+    if let (Some(a), Some(b)) = (rest.get(..half), rest.get(half..)) {
+        if let (Some(a), Some(b)) = (a.strip_prefix("a/"), b.strip_prefix(" b/")) {
+            if a == b {
+                return Some(b.to_string());
+            }
+        }
+    }
+    rest.split_once(" b/").map(|(_, b)| b.to_string())
+}
+
 // Update-availability check. Fetched once from GitHub at first request and
 // cached for the process lifetime — repeat hits are cheap and we don't
 // want to thrash the API's 60/hr anonymous limit. `XMLUI_DESKTOP_FAKE_CURRENT`
@@ -74224,18 +74292,7 @@ fn parse_line_diff(text: &str) -> Vec<LineDiffFile> {
     let mut in_hunks = false;
     for line in text.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
-            // Renames are off, so both sides name the same path: "a/P b/P".
-            let mut path = String::new();
-            if rest.len() >= 5 && (rest.len() - 5) % 2 == 0 {
-                let n = (rest.len() - 5) / 2;
-                if let (Some(a), Some(b)) = (rest.strip_prefix("a/"), rest.get(n + 3..)) {
-                    if let Some(b) = b.strip_prefix("b/") {
-                        if a.get(..n) == Some(b) {
-                            path = b.to_string();
-                        }
-                    }
-                }
-            }
+            let path = diff_header_new_path(rest).unwrap_or_default();
             out.push(LineDiffFile {
                 path,
                 ..Default::default()
@@ -74273,11 +74330,15 @@ fn parse_line_diff(text: &str) -> Vec<LineDiffFile> {
                 cur.old_blob = old.to_string();
                 cur.new_blob = new.to_string();
             }
-        } else if let Some(p) = line.strip_prefix("+++ b/") {
-            cur.path = p.trim_end_matches('\t').to_string();
-        } else if let Some(p) = line.strip_prefix("--- a/") {
-            // A deleted file's new side is /dev/null; its path is here.
-            cur.path = p.trim_end_matches('\t').to_string();
+        } else if let Some(p) = line
+            .strip_prefix("+++ ")
+            // A deleted file's new side is /dev/null; its path is on "---".
+            .or_else(|| line.strip_prefix("--- "))
+        {
+            let name = git_unquote_path(p.trim_end_matches('\t'));
+            if let Some(path) = name.strip_prefix("b/").or_else(|| name.strip_prefix("a/")) {
+                cur.path = path.to_string();
+            }
         }
     }
     out.retain(|f| !f.path.is_empty());
@@ -74694,7 +74755,7 @@ fn membership_universe(
             };
             // Binary files numstat as "-\t-"; they carry no line counts and
             // contribute a (0, 0) universe entry — present, but lineless.
-            let path = p.trim().trim_matches('"').to_string();
+            let path = git_unquote_path(p);
             if path.is_empty() {
                 continue;
             }
@@ -74726,7 +74787,7 @@ fn membership_universe(
             let Some(rest) = line.strip_prefix("?? ") else {
                 continue;
             };
-            let path = rest.trim().trim_matches('"').to_string();
+            let path = git_unquote_path(rest);
             if path.is_empty() {
                 continue;
             }
@@ -74953,7 +75014,7 @@ fn membership_partition_engine_keyed<R: tauri::Runtime>(
         let mut untracked: Vec<String> = git(&["ls-files", "--others", "--exclude-standard"])
             .unwrap_or_default()
             .lines()
-            .map(|s| s.to_string())
+            .map(git_unquote_path)
             .collect();
         untracked.sort();
         let mut roster: Vec<String> = begun_files
@@ -96124,26 +96185,18 @@ const WORKLIST_UNTRACKED_DIFF_LIMIT: usize = 20;
 
 // issue-317: split one batched `git diff` into per-file bodies, so batching
 // does not cost the per-file `cap_patch` treatment. Keys on the b-side path of
-// each `diff --git a/<p> b/<p>` header, which is what the caller declared;
-// quoted paths (git quotes when a path needs escaping) are unquoted so the
-// lookup matches the declared string.
-fn split_diff_by_file(batched: &str) -> Vec<(&str, String)> {
-    let mut out: Vec<(&str, String)> = Vec::new();
-    let mut current: Option<&str> = None;
+// each `diff --git a/<p> b/<p>` header, unquoted, so the lookup matches the
+// string the caller declared.
+fn split_diff_by_file(batched: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    let mut current: Option<String> = None;
     let mut body = String::new();
     for line in batched.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(path) = current.take() {
                 out.push((path, std::mem::take(&mut body)));
             }
-            // Unquoted: `a/<p> b/<p>`. Quoted (git escapes paths needing it):
-            // `"a/<p>" "b/<p>"` — the b-side marker is then ` "b/`, so try
-            // that first or the quote is mistaken for part of the path.
-            current = rest
-                .split(" \"b/")
-                .nth(1)
-                .map(|p| p.trim().trim_end_matches('"'))
-                .or_else(|| rest.split(" b/").nth(1).map(|p| p.trim()));
+            current = diff_header_new_path(rest);
         }
         if current.is_some() {
             body.push_str(line);
@@ -98176,7 +98229,7 @@ fn route_request<R: tauri::Runtime>(
             if line.len() < 4 {
                 continue;
             }
-            let path = line[2..].trim_start().trim_matches('"').to_string();
+            let path = git_unquote_path(line[2..].trim_start());
             if path.is_empty()
                 || bram_state_rel_strip(&state_root, &path).is_some()
                 || path == ".bram.json"
@@ -105394,6 +105447,16 @@ fn worklist_change_index<R: tauri::Runtime>(
     all_paths: &[String],
 ) -> Option<WorklistChangeIndex> {
     let root = project_root(Some(app))?;
+    Some(worklist_change_index_in(root, all_paths, |args| {
+        git_run(app, args)
+    }))
+}
+
+fn worklist_change_index_in(
+    root: std::path::PathBuf,
+    all_paths: &[String],
+    git: impl Fn(&[&str]) -> Result<String, String>,
+) -> WorklistChangeIndex {
     let mut idx = WorklistChangeIndex {
         root,
         status_by_path: std::collections::HashMap::new(),
@@ -105406,18 +105469,18 @@ fn worklist_change_index<R: tauri::Runtime>(
         spawns: 0,
     };
     if all_paths.is_empty() {
-        return Some(idx);
+        return idx;
     }
 
     let status_args = worklist_status_args(all_paths);
-    let porcelain = git_run(app, &status_args).unwrap_or_default();
+    let porcelain = git(&status_args).unwrap_or_default();
     idx.spawns += 1;
     for line in porcelain.lines() {
         if line.len() < 4 {
             continue;
         }
         let (xy, rest) = line.split_at(2);
-        let path = rest.trim_start().trim_matches('"').to_string();
+        let path = git_unquote_path(rest.trim_start());
         let status = if xy.contains('?') || xy.contains('A') {
             "new"
         } else if xy.contains('D') {
@@ -105432,15 +105495,14 @@ fn worklist_change_index<R: tauri::Runtime>(
     for f in all_paths {
         num_args.push(f.as_str());
     }
-    let numstat = git_run(app, &num_args).unwrap_or_default();
+    let numstat = git(&num_args).unwrap_or_default();
     idx.spawns += 1;
     for line in numstat.lines() {
         let mut parts = line.splitn(3, '\t');
         let a = parts.next().unwrap_or("0").parse::<i64>().unwrap_or(0);
         let r = parts.next().unwrap_or("0").parse::<i64>().unwrap_or(0);
         if let Some(path) = parts.next() {
-            idx.counts
-                .insert(path.trim_matches('"').to_string(), (a, r));
+            idx.counts.insert(git_unquote_path(path), (a, r));
         }
     }
 
@@ -105450,13 +105512,12 @@ fn worklist_change_index<R: tauri::Runtime>(
     for f in all_paths {
         hunk_args.push(f.as_str());
     }
-    let head_diff = git_run(app, &hunk_args).unwrap_or_default();
+    let head_diff = git(&hunk_args).unwrap_or_default();
     idx.spawns += 1;
     for (path, body) in split_diff_by_file(&head_diff) {
         let n = body.lines().filter(|l| l.starts_with("@@")).count() as i64;
-        idx.hunks_by_path.insert(path.to_string(), n);
-        idx.head_diff_by_path
-            .insert(path.to_string(), body.to_string());
+        idx.hunks_by_path.insert(path.clone(), n);
+        idx.head_diff_by_path.insert(path, body);
     }
 
     // The displayed per-item diff bodies come from plain `git diff` (unstaged
@@ -105467,14 +105528,14 @@ fn worklist_change_index<R: tauri::Runtime>(
     for f in all_paths {
         body_args.push(f.as_str());
     }
-    let unstaged = git_run(app, &body_args).unwrap_or_default();
+    let unstaged = git(&body_args).unwrap_or_default();
     idx.spawns += 1;
     for (path, body) in split_diff_by_file(&unstaged) {
-        idx.diff_by_path.insert(path.to_string(), body);
+        idx.diff_by_path.insert(path, body);
     }
 
     worklist_add_ignored_entries(&mut idx, all_paths);
-    Some(idx)
+    idx
 }
 
 fn worklist_add_ignored_entries(idx: &mut WorklistChangeIndex, all_paths: &[String]) {
@@ -106221,11 +106282,7 @@ fn landed_by_merge_in(
             let mut args = vec!["diff", "--name-only", parent, sha, "--"];
             args.extend(paths.iter().map(|p| p.as_str()));
             if let Some(out) = git(&args) {
-                touched.extend(
-                    out.lines()
-                        .map(|l| l.trim().to_string())
-                        .filter(|l| !l.is_empty()),
-                );
+                touched.extend(out.lines().filter(|l| !l.is_empty()).map(git_unquote_path));
             }
         }
         if touched.is_empty() {
@@ -106300,11 +106357,7 @@ fn worklist_item_landed_since<R: tauri::Runtime>(
         if newest.is_none() {
             newest = Some((sha.to_string(), subject.to_string()));
         }
-        touched.extend(
-            lines
-                .map(|l| l.trim().to_string())
-                .filter(|l| !l.is_empty()),
-        );
+        touched.extend(lines.filter(|l| !l.is_empty()).map(git_unquote_path));
     }
     let Some((sha, subject)) = newest else {
         // issue-497: no ordinary commit qualified. A merge that names the item
@@ -107392,6 +107445,16 @@ fn gate_git(
     Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
+// The paths a git listing names, as they are on disk: `-z` output is never
+// quoted, so these keys equal the ones git_staged_files returns.
+fn gate_git_paths(root: &std::path::Path, args: &[String]) -> Result<Vec<String>, String> {
+    Ok(gate_git(root, args)?
+        .split('\0')
+        .filter(|p| !p.is_empty())
+        .map(str::to_string)
+        .collect())
+}
+
 fn gate_raw_snapshot_in(
     root: &std::path::Path,
     files: &[String],
@@ -107407,26 +107470,20 @@ fn gate_raw_snapshot_in(
         git_base_rev(root),
         "--name-only".to_string(),
         "--no-renames".to_string(),
+        "-z".to_string(),
         "--".to_string(),
     ];
     diff.extend(files.iter().cloned());
-    for l in gate_git(root, &diff)?.lines() {
-        if !l.trim().is_empty() {
-            paths.insert(l.trim().to_string());
-        }
-    }
+    paths.extend(gate_git_paths(root, &diff)?);
     let mut others = vec![
         "ls-files".to_string(),
         "--others".to_string(),
         "--exclude-standard".to_string(),
+        "-z".to_string(),
         "--".to_string(),
     ];
     others.extend(files.iter().cloned());
-    for l in gate_git(root, &others)?.lines() {
-        if !l.trim().is_empty() {
-            paths.insert(l.trim().to_string());
-        }
-    }
+    paths.extend(gate_git_paths(root, &others)?);
     for p in paths {
         let blob = gate_raw_blob_in(root, &p)?;
         out.insert(p, blob);
@@ -107463,15 +107520,11 @@ fn gate_index_mismatch_in(
         "diff".to_string(),
         "--name-only".to_string(),
         "--no-renames".to_string(),
+        "-z".to_string(),
         "--".to_string(),
     ];
     args.extend(staged.iter().cloned());
-    Ok(gate_git(root, &args)?
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(str::to_string)
-        .collect())
+    gate_git_paths(root, &args)
 }
 
 // The whole-file drift check, after staging. Returns (reason, paths) for the
@@ -107680,6 +107733,119 @@ mod gate_routes_by_membership_tests {
         let deleted: BTreeMap<String, String> = [("a".into(), "-".into())].into_iter().collect();
         let del_staged = deleted.clone();
         assert!(gate_state_drift(&deleted, &del_staged).is_empty());
+    }
+}
+
+// Files whose names git prints quoted, against real git: each step of a
+// Worklist commit must key them by the name the item declares.
+#[cfg(test)]
+mod quoted_path_tests {
+    use super::*;
+
+    // A quote can't be in a Windows file name.
+    fn names() -> Vec<String> {
+        let mut v = vec!["café.txt".to_string(), "with space.txt".to_string()];
+        if !cfg!(windows) {
+            v.push("a \"quoted\" one.txt".to_string());
+        }
+        v
+    }
+
+    // Every name committed once and then edited, plus a new accented file.
+    fn repo(tag: &str) -> (PathBuf, Vec<String>) {
+        let root =
+            std::env::temp_dir().join(format!("bram-quoted-{}-{}", tag, uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let g = |args: &[&str]| git_in(&root, None, args).unwrap();
+        g(&["init", "-q"]);
+        g(&["config", "user.email", "t@example.com"]);
+        g(&["config", "user.name", "T"]);
+        g(&["config", "commit.gpgsign", "false"]);
+        g(&["config", "core.autocrlf", "false"]);
+        for n in names() {
+            std::fs::write(root.join(&n), "one\n").unwrap();
+        }
+        g(&["add", "-A"]);
+        g(&["commit", "-q", "-m", "base"]);
+        for n in names() {
+            std::fs::write(root.join(&n), "one\ntwo\n").unwrap();
+        }
+        std::fs::write(root.join("né.txt"), "new\n").unwrap();
+        let mut files = names();
+        files.push("né.txt".to_string());
+        (root, files)
+    }
+
+    #[test]
+    fn unquotes_what_git_quotes() {
+        assert_eq!(git_unquote_path("plain name.txt"), "plain name.txt");
+        assert_eq!(
+            git_unquote_path(r#""docs/caf\303\251.txt""#),
+            "docs/café.txt"
+        );
+        assert_eq!(git_unquote_path(r#""a \"b\"\t\\c""#), "a \"b\"\t\\c");
+        assert_eq!(
+            diff_header_new_path("a/x b/y b/x b/y").as_deref(),
+            Some("x b/y")
+        );
+        assert_eq!(
+            diff_header_new_path(r#"a/old.txt "b/caf\303\251.txt""#).as_deref(),
+            Some("café.txt")
+        );
+    }
+
+    #[test]
+    fn commit_gate_sees_no_drift() {
+        let (root, files) = repo("gate");
+        let snap = gate_raw_snapshot_in(&root, &files).unwrap();
+        assert_eq!(snap.len(), files.len());
+        assert!(!snap.values().any(|blob| blob == "-"), "{snap:?}");
+        git_in(&root, None, &["add", "-A"]).unwrap();
+        let staged: Vec<String> = snap.keys().cloned().collect();
+        assert_eq!(
+            gate_drift_after_staging(&root, &snap, &staged).unwrap(),
+            None
+        );
+        std::fs::write(root.join("café.txt"), "late\n").unwrap();
+        assert_eq!(
+            gate_index_mismatch_in(&root, &staged).unwrap(),
+            vec!["café.txt".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn board_shows_their_changes() {
+        let (root, files) = repo("board");
+        let idx = worklist_change_index_in(root.clone(), &files, |args| git_in(&root, None, args));
+        for n in names() {
+            assert_eq!(idx.status_by_path.get(&n), Some(&"modified"), "{n}");
+            assert_eq!(idx.counts.get(&n), Some(&(1, 0)), "{n}");
+            assert_eq!(idx.hunks_by_path.get(&n), Some(&1), "{n}");
+            assert!(idx.diff_by_path[&n].contains("+two"), "{n}");
+        }
+        assert_eq!(idx.status_by_path.get("né.txt"), Some(&"new"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn membership_reads_their_names() {
+        let (root, files) = repo("membership");
+        let spawns = std::cell::Cell::new(0usize);
+        let universe = membership_universe(&root, &files, &spawns);
+        for n in &files {
+            assert_eq!(universe.get(n), Some(&(1, 0)), "{n}");
+        }
+        git_in(&root, None, &["add", "-A"]).unwrap();
+        let tree = git_in(&root, None, &["write-tree"]).unwrap();
+        let text = membership_diff_u0(&root, "HEAD", tree.trim(), &files, &spawns).unwrap();
+        let mut credited: Vec<String> =
+            parse_line_diff(&text).into_iter().map(|f| f.path).collect();
+        credited.sort();
+        let mut wanted = files.clone();
+        wanted.sort();
+        assert_eq!(credited, wanted);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
 

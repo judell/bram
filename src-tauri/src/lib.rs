@@ -37536,16 +37536,23 @@ fn retire_stale_opencode_exports(dir: &Path) {
     else {
         return;
     };
-    let stale = cache.join(OPENCODE_RETIRED_EXPORT_DIR).join(project);
-    if stale.exists() {
-        let _ = std::fs::remove_dir_all(&stale);
+    for retired in OPENCODE_RETIRED_EXPORT_DIRS {
+        let stale = cache.join(retired).join(project);
+        if stale.exists() {
+            let _ = std::fs::remove_dir_all(&stale);
+        }
     }
 }
 
 // opencode-replies-from-session-part: raise the suffix when the projection
-// changes, as for ANTIGRAVITY_EXPORT_DIR. v2: replies read from `session_part`.
-const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v2";
-const OPENCODE_RETIRED_EXPORT_DIR: &str = "opencode-sessions";
+// changes, as for ANTIGRAVITY_EXPORT_DIR. v2: replies read from `session_part`;
+// v3 is the cleanup branch's (#537); v4: a background command's end as a note.
+const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v4";
+const OPENCODE_RETIRED_EXPORT_DIRS: &[&str] = &[
+    "opencode-sessions",
+    "opencode-sessions-v2",
+    "opencode-sessions-v3",
+];
 
 fn opencode_directory_spellings(canonical: &str, raw: &str) -> [String; 4] {
     let normalized = |path: &str| {
@@ -37897,6 +37904,23 @@ fn opencode_session_jsonl(
                         msg.insert("stop_reason".into(), serde_json::json!("end_turn"));
                     }
                 }
+            }
+            // A background command's end, in the envelope Claude writes for
+            // one, so it reads as the same note (st_notification_turn).
+            "synthetic" if d["metadata"]["source"] == "shell" => {
+                let state = d["metadata"]["state"].as_str().unwrap_or("completed");
+                let exit = d["metadata"]["exit"]
+                    .as_i64()
+                    .map(|n| format!(" (exit code {n})"))
+                    .unwrap_or_default();
+                lines.push(serde_json::json!({
+                    "type": "user", "uuid": id, "sessionId": sid, "timestamp": timestamp,
+                    "message": { "role": "user", "content": format!(
+                        "<task-notification>\n<task-id>{}</task-id>\n<status>{state}</status>\n<summary>Background command \"{}\" {state}{exit}</summary>\n</task-notification>",
+                        d["metadata"]["shellID"].as_str().unwrap_or(""),
+                        d["description"].as_str().unwrap_or(""),
+                    ) },
+                }));
             }
             _ => skipped += 1,
         }
@@ -38772,6 +38796,19 @@ fn antigravity_system_message(content: &str) -> &str {
     }
 }
 
+fn antigravity_edits(args: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
+    let edits: Vec<serde_json::Value> = match args.get("Edits")? {
+        serde_json::Value::String(s) => serde_json::from_str(s).ok()?,
+        v => v.as_array()?.clone(),
+    };
+    Some(
+        edits
+            .iter()
+            .map(|e| serde_json::json!({ "old_string": e["Target"], "new_string": e["Replacement"] }))
+            .collect(),
+    )
+}
+
 // agy-file-edits-in-pane: the four tools the local transcripts actually hold
 // file and shell work in, in Claude's names and fields, so the Transcript's
 // existing rows and diffs work. Any other tool keeps agy's name and arguments.
@@ -38796,14 +38833,26 @@ fn antigravity_translate_tool_call(
             }
             ("Write".to_string(), serde_json::Value::Object(input))
         }
-        "edit_file" => (
-            "Edit".to_string(),
-            serde_json::json!({
-                "file_path": str_opt("Path").unwrap_or_default(),
-                "old_string": str_opt("Target").unwrap_or_default(),
-                "new_string": str_opt("Replacement").unwrap_or_default(),
-            }),
-        ),
+        // Several changes in one call come as `Edits`: an array in the full
+        // log, the same array as a string in the compact one. A string the
+        // compact log cut short doesn't parse, and reads as no change.
+        "edit_file" => {
+            let file_path = str_opt("Path").unwrap_or_default();
+            match antigravity_edits(args) {
+                Some(edits) => (
+                    "MultiEdit".to_string(),
+                    serde_json::json!({ "file_path": file_path, "edits": edits }),
+                ),
+                None => (
+                    "Edit".to_string(),
+                    serde_json::json!({
+                        "file_path": file_path,
+                        "old_string": str_opt("Target").unwrap_or_default(),
+                        "new_string": str_opt("Replacement").unwrap_or_default(),
+                    }),
+                ),
+            }
+        }
         "run_command" => {
             let mut input = serde_json::Map::new();
             input.insert(
@@ -38986,13 +39035,16 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // calls translated to Claude's names/inputs for Transcript diffs & summaries;
 // v4: the planner step's model on the assistant record, and a message from
 // another conversation (a parent's brief, a child's report) as a user turn;
-// v5: keep `sender=system` notices as notes rather than user speech.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v5";
+// v5: keep `sender=system` notices as notes rather than user speech;
+// v6 is the cleanup branch's (#537); v7: every change of a multi-change edit.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v7";
 const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions",
     "antigravity-sessions-v2",
     "antigravity-sessions-v3",
     "antigravity-sessions-v4",
+    "antigravity-sessions-v5",
+    "antigravity-sessions-v6",
 ];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
@@ -39550,6 +39602,37 @@ mod antigravity_transcript_tests {
         assert_eq!(turns[0]["role"], "system");
         assert_eq!(turns[0]["notification"], true);
         assert!(!turns.iter().any(|turn| turn["role"] == "user"));
+    }
+
+    // Session 5dbf916b, cut down: the full log's array and the compact log's
+    // string of the same call.
+    #[test]
+    fn an_edit_with_several_changes_shows_each_one() {
+        let edits =
+            r#"[{"Replacement":"one\nnew A","Target":"one"},{"Replacement":"","Target":"gone B"}]"#;
+        let compact = serde_json::Value::String(edits.to_string()).to_string();
+        for form in [edits, compact.as_str()] {
+            let source = format!(
+                r#"{{"type":"PLANNER_RESPONSE","tool_calls":[{{"name":"edit_file","args":{{"Path":"/p/a.rs","Edits":{form}}}}}]}}"#
+            );
+            let (jsonl, _) = antigravity_transcript_jsonl("x", &source).unwrap();
+            let record: serde_json::Value =
+                serde_json::from_str(jsonl.lines().next().unwrap()).unwrap();
+            let call = &record["message"]["content"][0];
+            assert_eq!(call["name"], "MultiEdit");
+            assert_eq!(call["input"]["file_path"], "/p/a.rs");
+            let diff = super::st_edit_tool_diff("MultiEdit", &call["input"]);
+            assert!(
+                diff.contains("+new A") && diff.contains("-gone B"),
+                "{diff}"
+            );
+        }
+        // Cut short by the compact log: still a row, with no diff.
+        let (name, _) = super::antigravity_translate_tool_call(
+            "edit_file",
+            &serde_json::json!({ "Path": "/p/a.rs", "Edits": "[{\"Repl\n<truncated 9 bytes>" }),
+        );
+        assert_eq!(name, "Edit");
     }
 
     #[test]
@@ -40575,6 +40658,26 @@ mod opencode_export_tests {
             (true.into(), "interrupted".into())
         );
         assert_eq!(empty, 1, "m4 is empty; m3's error finish is not counted");
+    }
+
+    // Copied from session ses_d6b83de1affebn9ekJ4KYSmzR1.
+    #[test]
+    fn a_background_commands_end_is_a_note_not_the_users_words() {
+        let conn = db();
+        conn.execute(
+            "INSERT INTO session_message VALUES ('m8', 'ses_a', 'synthetic', 8, ?1)",
+            [r#"{"metadata":{"source":"shell","shellID":"sh_2947","jobID":"sh_2947","state":"completed","truncated":false,"exit":0},"time":{"created":1797787525811},"text":"<background-result kind=\"shell\" id=\"sh_2947\" state=\"completed\" command=\"sleep 30 && echo Alpha-done\">\nAlpha-done\n\n</background-result>","description":"sleep 30 && echo Alpha-done"}"#],
+        )
+        .unwrap();
+        let (text, skipped, _) = opencode_session_jsonl(&conn, "ses_a", "").unwrap();
+        assert_eq!(skipped, 1, "only the unknown row");
+        let turns = st_parse_lines_to_turns(&text);
+        let note = turns.last().unwrap();
+        assert_eq!(note["role"], "system");
+        assert_eq!(
+            note["text"],
+            "Background command \"sleep 30 && echo Alpha-done\" completed (exit code 0)"
+        );
     }
 
     #[test]

@@ -25163,21 +25163,10 @@ fn record_turn_context<R: tauri::Runtime>(app: &AppHandle<R>, turn_text: &str) {
         ("iterate:", "iterate"),
         ("drop:", "drop"),
     ] {
-        let Some(rest) = trimmed.strip_prefix(prefix) else {
+        if !trimmed.starts_with(prefix) {
             continue;
-        };
-        let ids: Vec<String> = serde_json::from_str::<serde_json::Value>(rest.trim())
-            .ok()
-            .and_then(|v| {
-                v.get("items").and_then(|i| i.as_array()).map(|items| {
-                    items
-                        .iter()
-                        .filter_map(|it| it.get("id").and_then(|x| x.as_str()))
-                        .map(String::from)
-                        .collect()
-                })
-            })
-            .unwrap_or_default();
+        }
+        let ids = item_turn_ids(turn_text);
         // item-waiting-on-background-work: Start/Resume or Drop on a waiting
         // item ends its declared wait; feedback doesn't (see
         // turn_kind_ends_wait).
@@ -25855,15 +25844,12 @@ fn host_notes_dropping_kind(notes: Vec<HostNote>, kind: &str) -> (Vec<HostNote>,
     (kept, dropped)
 }
 
-// A brand-new session has no earlier turns to correct and reads the current
-// conventions, so a pending state-folder-moved note is dropped, not delivered.
-fn drop_state_moved_notes_for_new_session<R: tauri::Runtime>(app: &AppHandle<R>) {
+fn drop_host_notes_of_kind<R: tauri::Runtime>(app: &AppHandle<R>, kind: &str, reason: &str) {
     let Some(path) = host_notes_file(app) else {
         return;
     };
     let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let (kept, dropped) =
-        host_notes_dropping_kind(read_json_list::<HostNote>(&path), STATE_MOVED_NOTE_KIND);
+    let (kept, dropped) = host_notes_dropping_kind(read_json_list::<HostNote>(&path), kind);
     if dropped.is_empty() {
         return;
     }
@@ -25872,34 +25858,9 @@ fn drop_state_moved_notes_for_new_session<R: tauri::Runtime>(app: &AppHandle<R>)
             app,
             "host-note",
             &format!(
-                "op=dropped kind={} reason=new-session ids={}",
-                STATE_MOVED_NOTE_KIND,
-                dropped.join(",")
-            ),
-        );
-    }
-}
-
-// doorway-say-in-assistant-voice: a message a page showed and the user never
-// answered belongs to that sitting; at the next launch it is dropped, not
-// delivered to whatever the user writes days later.
-fn drop_doorway_say_notes_at_launch<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let Some(path) = host_notes_file(app) else {
-        return;
-    };
-    let _guard = host_notes_lock().lock().unwrap_or_else(|p| p.into_inner());
-    let (kept, dropped) =
-        host_notes_dropping_kind(read_json_list::<HostNote>(&path), DOORWAY_SAY_NOTE_KIND);
-    if dropped.is_empty() {
-        return;
-    }
-    if write_host_notes(&path, &kept).is_ok() {
-        append_bram_trace_line(
-            app,
-            "host-note",
-            &format!(
-                "op=dropped kind={} reason=launch ids={}",
-                DOORWAY_SAY_NOTE_KIND,
+                "op=dropped kind={} reason={} ids={}",
+                kind,
+                reason,
                 dropped.join(",")
             ),
         );
@@ -26737,7 +26698,7 @@ fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
     // The one funnel every launch passes: a brand-new session never gets the
     // state-folder-moved correction (it has no earlier turns to correct).
     if launch.fresh {
-        drop_state_moved_notes_for_new_session(&launch.app);
+        drop_host_notes_of_kind(&launch.app, STATE_MOVED_NOTE_KIND, "new-session");
     }
     // setup-banner-survives-reload: a new agent process starts here, so the
     // Setup-complete banner's condition may have cleared; the pane refetches.
@@ -121449,8 +121410,10 @@ pub fn run() {
             // issue-498-launch-run-command: the repo's launch command, if
             // it has one and the user allowed it here.
             start_launch_run_at_launch(app.handle());
-            // doorway-say-in-assistant-voice: last sitting's unanswered message.
-            drop_doorway_say_notes_at_launch(app.handle());
+            // doorway-say-in-assistant-voice: a message a page showed and the
+            // user never answered belongs to that sitting; it is dropped here,
+            // not delivered to whatever the user writes days later.
+            drop_host_notes_of_kind(app.handle(), DOORWAY_SAY_NOTE_KIND, "launch");
             // Remove any stale inflight sentinel from a prior session
             // that didn't complete cleanly. Refs #84.
             note_process_start();

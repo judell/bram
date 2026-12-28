@@ -61509,16 +61509,19 @@ mod shell_marker_tests {
     }
 }
 
+// An empty temp folder for one test; `name` must be unique among the callers.
+#[cfg(test)]
+fn test_scratch(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bram-test-{}-{}", name, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 #[cfg(test)]
 mod project_managed_tests {
+    use super::test_scratch as scratch;
     use super::{has_project_settings, project_is_managed, WORKLIST_AUTH_REL};
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let d = std::env::temp_dir().join(format!("bram-managed-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
-    }
 
     #[test]
     fn setup_marker_alone_counts_as_managed() {
@@ -69857,21 +69860,10 @@ fn stray_home_scaffold_marker(home: &Path, root: &Path) -> Option<PathBuf> {
 
 #[cfg(test)]
 mod home_scaffold_tests {
+    use super::test_scratch as scratch;
     use super::{
         nested_managed_parent, path_is_home_dir, stray_home_scaffold_marker, WORKLIST_AUTH_REL,
     };
-    use std::path::PathBuf;
-
-    fn scratch(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bram-home-scaffold-{}-{}",
-            name,
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create scratch dir");
-        dir
-    }
 
     #[test]
     fn root_equal_to_home_is_refused_even_uncanonicalized() {
@@ -70971,17 +70963,10 @@ fn seed_opencode_instructions(
 
 #[cfg(test)]
 mod opencode_instructions_tests {
+    use super::test_scratch as scratch;
     use super::{
         opencode_instructions_current, seed_opencode_instructions, ENHANCE_OPENCODE_CONFIG_REL,
     };
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bram-oc-instr-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     fn seed(dir: &std::path::Path, source: bool) -> (Vec<String>, Vec<String>) {
         let (mut wrote, mut skipped) = (Vec::new(), Vec::new());
@@ -71002,7 +70987,7 @@ mod opencode_instructions_tests {
 
     #[test]
     fn creates_the_config_then_leaves_it_alone() {
-        let dir = scratch("create");
+        let dir = scratch("oc-create");
         assert!(!opencode_instructions_current(&dir, false));
         let (wrote, _) = seed(&dir, false);
         assert_eq!(wrote.len(), 1);
@@ -71018,7 +71003,7 @@ mod opencode_instructions_tests {
 
     #[test]
     fn merges_into_a_users_config_and_keeps_their_entries() {
-        let dir = scratch("merge");
+        let dir = scratch("oc-merge");
         std::fs::create_dir_all(dir.join(".opencode")).unwrap();
         std::fs::write(
             dir.join(ENHANCE_OPENCODE_CONFIG_REL),
@@ -71040,7 +71025,7 @@ mod opencode_instructions_tests {
 
     #[test]
     fn a_commented_config_is_reported_not_rewritten() {
-        let dir = scratch("jsonc");
+        let dir = scratch("oc-jsonc");
         std::fs::create_dir_all(dir.join(".opencode")).unwrap();
         let original = "// mine\n{\"model\":\"x\"}\n";
         std::fs::write(dir.join(ENHANCE_OPENCODE_CONFIG_REL), original).unwrap();
@@ -71060,7 +71045,7 @@ mod opencode_instructions_tests {
 
     #[test]
     fn the_source_repo_gets_what_its_agents_md_names() {
-        let dir = scratch("source");
+        let dir = scratch("oc-source");
         seed(&dir, true);
         assert_eq!(
             instructions(&dir),
@@ -71360,6 +71345,7 @@ fn seed_antigravity_hooks(
 
 #[cfg(test)]
 mod antigravity_hooks_tests {
+    use super::test_scratch as scratch;
     use super::{
         antigravity_guard_command, antigravity_hooks_group, antigravity_hooks_state_of,
         seed_antigravity_hooks, AntigravityHooksState::*, ANTIGRAVITY_GUARD_MATCHER,
@@ -71367,14 +71353,6 @@ mod antigravity_hooks_tests {
     };
 
     const CMD: &str = "\"/Users/example/.bram/bram-guard\" guard antigravity-worklist";
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bram-agy-hooks-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     // The registered command, run the way agy runs it (a shell), against
     // fake guards. The silent one is Bram 0.8.1's answer to a hook it
@@ -71843,18 +71821,11 @@ fn seed_antigravity_rules(
 
 #[cfg(test)]
 mod antigravity_rules_tests {
+    use super::test_scratch as scratch;
     use super::{
         antigravity_rule_header, antigravity_rule_path, antigravity_rule_slices,
         antigravity_rules_current, seed_antigravity_rules, ANTIGRAVITY_RULE_MAX_BYTES,
     };
-
-    fn scratch(name: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("bram-agy-rules-{}-{}", name, std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
 
     // What seeded_conventions_bytes produces: the version stamp, then the
     // bundled conventions.
@@ -83589,17 +83560,18 @@ fn handle_dispatch<R: tauri::Runtime>(app: &AppHandle<R>, body: &[u8]) -> u16 {
     200
 }
 
+// The permit for exactly this intent, consumed: a permit is single-use.
+fn take_assignment_permit(intent: &guard_policy::AssignmentIntent) -> Option<AssignmentPermit> {
+    let mut permits = assignment_permits();
+    let i = permits.iter().position(|p| p.intent == *intent)?;
+    Some(permits.swap_remove(i))
+}
+
 fn handle_assignment_intent<R: tauri::Runtime>(app: &AppHandle<R>, raw: &str) -> (u16, Vec<u8>) {
     let Ok(intent) = serde_json::from_str::<guard_policy::AssignmentIntent>(raw) else {
         return (400, br#"{"error":"invalid assignment intent"}"#.to_vec());
     };
-    let permit = {
-        let mut permits = assignment_permits();
-        permits
-            .iter()
-            .position(|p| p.intent == intent)
-            .map(|i| permits.swap_remove(i))
-    };
+    let permit = take_assignment_permit(&intent);
     let Some(p) = permit.filter(|p| dispatch_owner_active(app, &p.provider, &p.session)) else {
         return (
             403,
@@ -84021,30 +83993,10 @@ mod delegated_binding_tests {
                 issued: std::time::Instant::now(),
             });
         }
-        let mismatch = {
-            let mut permits = assignment_permits();
-            permits
-                .iter()
-                .position(|p| p.intent == other)
-                .map(|i| permits.swap_remove(i))
-        };
-        assert!(mismatch.is_none());
-        let first = {
-            let mut permits = assignment_permits();
-            permits
-                .iter()
-                .position(|p| p.intent == intent)
-                .map(|i| permits.swap_remove(i))
-        };
-        assert!(first.is_some());
-        let replay = {
-            let mut permits = assignment_permits();
-            permits
-                .iter()
-                .position(|p| p.intent == intent)
-                .map(|i| permits.swap_remove(i))
-        };
-        assert!(replay.is_none());
+        assert!(take_assignment_permit(&other).is_none());
+        assert!(take_assignment_permit(&intent).is_some());
+        // Consumed: a replay finds nothing.
+        assert!(take_assignment_permit(&intent).is_none());
     }
 
     #[test]
@@ -126194,8 +126146,6 @@ mod setup_reason_tests {
 
     #[test]
     fn antigravity_reasons_match_verdict_and_scope() {
-        use super::provider_needs_setup_for;
-
         let missing_hook = SetupReasonInputs {
             antigravity_hooks_ok: false,
             ..healthy()
@@ -126248,18 +126198,11 @@ mod setup_reason_tests {
                             antigravity_rules_current: rules_ok,
                             ..healthy()
                         };
-                        let antigravity_needs = wanted && (!core || !rules_ok || !hooks_ok);
-                        let verdict = provider_needs_setup_for(
-                            Some(SessionProvider::Antigravity),
-                            false,
-                            false,
-                            false,
-                            antigravity_needs,
-                        );
+                        let expected = wanted && (!core || !rules_ok || !hooks_ok);
                         let reasons = setup_reasons(Some(SessionProvider::Antigravity), i);
                         assert_eq!(
                             !reasons.is_empty(),
-                            verdict,
+                            expected,
                             "wanted={wanted} core={core} hooks_ok={hooks_ok} rules_ok={rules_ok}: {reasons:?}"
                         );
                     }

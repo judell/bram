@@ -8813,7 +8813,7 @@ mod codex_session_lock_tests {
     fn a_fresh_partner_catch_up_is_held_at_the_dialog() {
         use super::{catch_up_readiness, CatchUpReadiness};
         assert_eq!(
-            catch_up_readiness(LOCKED, SessionProvider::Codex, true),
+            catch_up_readiness(LOCKED, SessionProvider::Codex),
             CatchUpReadiness::Prompt("codex-session-lock")
         );
     }
@@ -23733,16 +23733,11 @@ enum StartupAgentPick {
     Ask,
 }
 
-fn startup_agent_pick(
-    agent_configured: bool,
-    installed: [bool; 4],
-    has_sessions: [bool; 4],
-) -> StartupAgentPick {
-    // The launch ladder already decides when the project named an agent, and
-    // its sole-CLI rung covers a machine with one agent installed. With two or
-    // more installed and nothing named, starting one is a guess unless this
-    // project's own history names exactly one of them.
-    if agent_configured || installed.iter().filter(|on_path| **on_path).count() < 2 {
+fn startup_agent_pick(installed: [bool; 4], has_sessions: [bool; 4]) -> StartupAgentPick {
+    // The launch ladder's sole-CLI rung covers a machine with one agent
+    // installed. With two or more installed and nothing named, starting one is
+    // a guess unless this project's own history names exactly one of them.
+    if installed.iter().filter(|on_path| **on_path).count() < 2 {
         return StartupAgentPick::Configured;
     }
     let mut evidenced = STARTUP_AGENTS.iter().copied().filter(|provider| {
@@ -23781,7 +23776,6 @@ fn startup_agent_pick_for(app: &AppHandle, startup_policy: AgentStartupPolicy) -
     // don't answer the question either. Every provider alike.
     let undecided = folder_mode(&determine_project_root()) == FolderModeState::Undecided;
     startup_agent_pick(
-        false,
         installed_agent_flags(),
         session_evidence(session_flags(app), undecided),
     )
@@ -23923,11 +23917,11 @@ mod startup_agent_pick_tests {
     fn an_undecided_folder_asks_despite_one_agents_sessions() {
         let claude_only = [true, false, false, false];
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, session_evidence(claude_only, true)),
+            startup_agent_pick(ALL_INSTALLED, session_evidence(claude_only, true)),
             StartupAgentPick::Ask
         );
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, session_evidence(claude_only, false)),
+            startup_agent_pick(ALL_INSTALLED, session_evidence(claude_only, false)),
             StartupAgentPick::Evidence(SessionProvider::Claude)
         );
     }
@@ -23941,33 +23935,21 @@ mod startup_agent_pick_tests {
     }
 
     #[test]
-    fn configured_agent_always_decides() {
-        assert_eq!(
-            startup_agent_pick(true, ALL_INSTALLED, NO_SESSIONS),
-            StartupAgentPick::Configured
-        );
-        assert_eq!(
-            startup_agent_pick(true, ALL_INSTALLED, [true, true, true, true]),
-            StartupAgentPick::Configured
-        );
-    }
-
-    #[test]
     fn one_cli_leaves_it_to_the_sole_cli_rung() {
         assert_eq!(
-            startup_agent_pick(false, [true, false, false, false], NO_SESSIONS),
+            startup_agent_pick([true, false, false, false], NO_SESSIONS),
             StartupAgentPick::Configured
         );
         assert_eq!(
-            startup_agent_pick(false, [false, true, false, false], NO_SESSIONS),
+            startup_agent_pick([false, true, false, false], NO_SESSIONS),
             StartupAgentPick::Configured
         );
         assert_eq!(
-            startup_agent_pick(false, [false, false, true, false], NO_SESSIONS),
+            startup_agent_pick([false, false, true, false], NO_SESSIONS),
             StartupAgentPick::Configured
         );
         assert_eq!(
-            startup_agent_pick(false, [false, false, false, true], NO_SESSIONS),
+            startup_agent_pick([false, false, false, true], NO_SESSIONS),
             StartupAgentPick::Configured
         );
     }
@@ -23975,19 +23957,19 @@ mod startup_agent_pick_tests {
     #[test]
     fn sessions_for_one_agent_pick_it() {
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, [false, true, false, false]),
+            startup_agent_pick(ALL_INSTALLED, [false, true, false, false]),
             StartupAgentPick::Evidence(SessionProvider::Codex)
         );
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, [true, false, false, false]),
+            startup_agent_pick(ALL_INSTALLED, [true, false, false, false]),
             StartupAgentPick::Evidence(SessionProvider::Claude)
         );
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, [false, false, true, false]),
+            startup_agent_pick(ALL_INSTALLED, [false, false, true, false]),
             StartupAgentPick::Evidence(SessionProvider::Opencode)
         );
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, [false, false, false, true]),
+            startup_agent_pick(ALL_INSTALLED, [false, false, false, true]),
             StartupAgentPick::Evidence(SessionProvider::Antigravity)
         );
     }
@@ -23996,16 +23978,12 @@ mod startup_agent_pick_tests {
     fn two_installed_agents_can_still_use_evidence() {
         // Claude and OpenCode installed, OpenCode the only one with sessions.
         assert_eq!(
-            startup_agent_pick(
-                false,
-                [true, false, true, false],
-                [false, false, true, false]
-            ),
+            startup_agent_pick([true, false, true, false], [false, false, true, false]),
             StartupAgentPick::Evidence(SessionProvider::Opencode)
         );
         // ... and with no sessions anywhere, the card asks.
         assert_eq!(
-            startup_agent_pick(false, [true, false, true, false], NO_SESSIONS),
+            startup_agent_pick([true, false, true, false], NO_SESSIONS),
             StartupAgentPick::Ask
         );
     }
@@ -24014,11 +23992,7 @@ mod startup_agent_pick_tests {
     fn sessions_for_an_uninstalled_agent_do_not_pick_it() {
         // OpenCode ran here once but its CLI is gone: starting it would fail.
         assert_eq!(
-            startup_agent_pick(
-                false,
-                [true, true, false, false],
-                [false, false, true, false]
-            ),
+            startup_agent_pick([true, true, false, false], [false, false, true, false]),
             StartupAgentPick::Ask
         );
     }
@@ -24026,15 +24000,15 @@ mod startup_agent_pick_tests {
     #[test]
     fn no_evidence_or_two_agents_with_sessions_asks() {
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, NO_SESSIONS),
+            startup_agent_pick(ALL_INSTALLED, NO_SESSIONS),
             StartupAgentPick::Ask
         );
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, [true, true, true, true]),
+            startup_agent_pick(ALL_INSTALLED, [true, true, true, true]),
             StartupAgentPick::Ask
         );
         assert_eq!(
-            startup_agent_pick(false, ALL_INSTALLED, [true, false, true, false]),
+            startup_agent_pick(ALL_INSTALLED, [true, false, true, false]),
             StartupAgentPick::Ask
         );
     }
@@ -28051,10 +28025,10 @@ fn switch_agent(
                     ) {
                         let app2 = app.clone();
                         std::thread::spawn(move || {
-                            fresh_partner_catch_up(&app2, target_provider, members, sources, true)
+                            fresh_partner_catch_up(&app2, target_provider, members, sources)
                         });
                     } else {
-                        fresh_partner_catch_up(app, target_provider, members, sources, false);
+                        fresh_partner_catch_up(app, target_provider, members, sources);
                     }
                     return;
                 }
@@ -28065,7 +28039,7 @@ fn switch_agent(
                         return;
                     }
                 }
-                emit_catch_up_offer(app, pair_from.as_ref(), Some(target_provider), None);
+                emit_group_catch_up_offer(app, None, Vec::new());
                 return;
             }
             if phase != LaunchPhase::Written {
@@ -28814,14 +28788,10 @@ enum CatchUpReadiness {
     Waiting,
 }
 
-fn catch_up_readiness(
-    tail: &str,
-    provider: SessionProvider,
-    wait_for_composer: bool,
-) -> CatchUpReadiness {
+fn catch_up_readiness(tail: &str, provider: SessionProvider) -> CatchUpReadiness {
     if let Some(shape) = prompt_shape_for_provider(tail, Some(provider)) {
         CatchUpReadiness::Prompt(shape)
-    } else if !wait_for_composer || composer_ready(provider, tail) {
+    } else if composer_ready(provider, tail) {
         CatchUpReadiness::Ready
     } else {
         CatchUpReadiness::Waiting
@@ -29133,7 +29103,6 @@ fn fresh_partner_catch_up<R: tauri::Runtime>(
     target_provider: SessionProvider,
     members: Vec<(SessionProvider, String)>,
     sources: Vec<CatchUpSource>,
-    wait_for_composer: bool,
 ) {
     let provider = session_provider_label(target_provider);
     let started = unix_now_ms();
@@ -29170,7 +29139,7 @@ fn fresh_partner_catch_up<R: tauri::Runtime>(
         // does. Each agent's composer markers are its own, so a stashed screen
         // from the agent being left can't read as ready.
         let tail = pty_tail_snippet_or_drained(TERMINAL_ATTENTION_TAIL_CHARS);
-        let mut r = catch_up_readiness(&tail, target_provider, wait_for_composer);
+        let mut r = catch_up_readiness(&tail, target_provider);
         // OpenCode's own state report since this launch began counts as its
         // composer being up (this wait starts only after the launch is
         // confirmed, ~8 s in). A prompt on screen still holds.
@@ -29267,7 +29236,7 @@ fn fresh_partner_catch_up<R: tauri::Runtime>(
             );
         }
         if queued.is_ok() {
-            emit_catch_up_offer(app, None, None, None);
+            emit_group_catch_up_offer(app, None, Vec::new());
             return;
         }
     } else if bram_trace_enabled() {
@@ -29300,14 +29269,14 @@ mod catch_up_readiness_tests {
 
     #[test]
     fn codex_waits_for_its_composer() {
-        assert_eq!(r(SHELL, CODEX, true), Waiting);
-        assert_eq!(r(CLAUDE, CODEX, true), Waiting);
-        assert_eq!(r(COMPOSER, CODEX, true), Ready);
+        assert_eq!(r(SHELL, CODEX), Waiting);
+        assert_eq!(r(CLAUDE, CODEX), Waiting);
+        assert_eq!(r(COMPOSER, CODEX), Ready);
     }
 
     #[test]
     fn a_prompt_holds_the_turn() {
-        assert_eq!(r(UPDATE, CODEX, true), Prompt("codex-update"));
+        assert_eq!(r(UPDATE, CODEX), Prompt("codex-update"));
     }
 
     // Codex 0.162.1's update prompt from live bytes through strip_ansi
@@ -29317,7 +29286,7 @@ mod catch_up_readiness_tests {
 
     #[test]
     fn live_update_paint_holds_and_its_composer_is_not_ready() {
-        assert_eq!(r(LIVE_UPDATE, CODEX, true), Prompt("codex-update"));
+        assert_eq!(r(LIVE_UPDATE, CODEX), Prompt("codex-update"));
         assert!(!super::codex_composer_ready(LIVE_UPDATE));
     }
 
@@ -29327,11 +29296,11 @@ mod catch_up_readiness_tests {
 
     #[test]
     fn codex_composer_above_usage_warnings_is_ready_for_a_catch_up() {
-        assert_eq!(r(LIVE_LIMIT_WARNING, CODEX, true), Ready);
+        assert_eq!(r(LIVE_LIMIT_WARNING, CODEX), Ready);
         // Idle detection keeps its stricter end-of-screen rule.
         assert!(!super::codex_composer_ready(LIVE_LIMIT_WARNING));
         // A shell screen that merely mentions Codex is still waiting.
-        assert_eq!(r("$ codex --help ? for shortcuts", CODEX, true), Waiting);
+        assert_eq!(r("$ codex --help ? for shortcuts", CODEX), Waiting);
     }
 
     // codex-catch-up-composer-narrow-pane: Codex 0.165.0 in the Windows demo's
@@ -29341,19 +29310,16 @@ mod catch_up_readiness_tests {
 
     #[test]
     fn a_narrow_pane_codex_composer_is_ready_for_a_catch_up() {
-        assert_eq!(r(NARROW_LIMIT_WARNING, CODEX, true), Ready);
+        assert_eq!(r(NARROW_LIMIT_WARNING, CODEX), Ready);
         // A shell line that only quotes the placeholder's start still waits.
-        assert_eq!(
-            r("PS C:\\> echo 'Ask Codex to' ; codex", CODEX, true),
-            Waiting
-        );
+        assert_eq!(r("PS C:\\> echo 'Ask Codex to' ; codex", CODEX), Waiting);
     }
 
     #[test]
-    fn without_waiting_only_a_prompt_holds() {
-        assert_eq!(r(SHELL, CLAUDE_P, false), Ready);
+    fn claude_never_waits_for_a_composer() {
+        assert_eq!(r(SHELL, CLAUDE_P), Ready);
         // A Codex-only shape doesn't hold a Claude target.
-        assert_eq!(r(UPDATE, CLAUDE_P, false), Ready);
+        assert_eq!(r(UPDATE, CLAUDE_P), Ready);
     }
 
     // opencode-partner-handoff: OpenCode 2.1.4's idle screen (2026-10-23
@@ -29363,8 +29329,8 @@ mod catch_up_readiness_tests {
     #[test]
     fn opencode_waits_for_its_prompt() {
         let oc = SessionProvider::Opencode;
-        assert_eq!(r("bash-3.2$ opencode", oc, true), Waiting);
-        assert_eq!(r(OPENCODE, oc, true), Ready);
+        assert_eq!(r("bash-3.2$ opencode", oc), Waiting);
+        assert_eq!(r(OPENCODE, oc), Ready);
     }
 }
 
@@ -29795,19 +29761,6 @@ fn catch_up_group_turn_text(sources: &[(String, usize, String)]) -> String {
         CATCH_UP_TURN_MARK,
         parts.join("; ")
     )
-}
-
-fn emit_catch_up_offer<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    from: Option<&(SessionProvider, String)>,
-    to: Option<SessionProvider>,
-    digest: Option<(String, usize)>,
-) {
-    let sources = match (from, digest) {
-        (Some(f), Some((path, turns))) => vec![(f.clone(), path, turns)],
-        _ => Vec::new(),
-    };
-    emit_group_catch_up_offer(app, to, sources);
 }
 
 // The pane's "Catch <agent> up" notice. Replayable (a cross-provider switch
@@ -31562,18 +31515,6 @@ fn create_new_session(
         other => return Err(format!("unknown agent provider: {}", other)),
     };
     refuse_agent_typing_if_policy_none(&app, "new-session")?;
-    // antigravity-new-session-named (2026-12-15, agy 1.5.20): Antigravity
-    // was refused here from antigravity-provider-switch on, because its
-    // queued name had never been seen to land. The provider switch has used
-    // that path since: `agy` launches fresh, agy's session hook names the
-    // conversation, and the queued title lands through rename_session
-    // (antigravity_set_title). New session goes the same way.
-    // session-groups (2026-10-28 05:15Z): OpenCode is named like the others.
-    // This once skipped it ("Bram can't rename them"), but Bram writes
-    // OpenCode titles into its database (opencode-session-rename) and the
-    // queued name applies to OpenCode since fresh-partner-takes-partner-name;
-    // skipping it left a New session titled with its first message.
-    let names_session = true;
     let trimmed = title.trim().to_string();
     if trimmed.is_empty() {
         return Err("session name is required".to_string());
@@ -31590,23 +31531,18 @@ fn create_new_session(
     };
     // Queue the title so the new session is renamed to the exact name when its
     // session file surfaces. The title is metadata, never a user turn.
-    if names_session {
-        write_pending_session_title(
-            &app,
-            provider_key,
-            &trimmed,
-            session_id.clone(),
-            "new-session",
-        );
-    }
+    write_pending_session_title(
+        &app,
+        provider_key,
+        &trimmed,
+        session_id.clone(),
+        "new-session",
+    );
     if bram_trace_enabled() {
         append_bram_trace_line(
             &app,
             "session-new",
-            &format!(
-                "op=create provider={} named={}",
-                provider_key, names_session
-            ),
+            &format!("op=create provider={}", provider_key),
         );
     }
     // Same kill sequence as reload_agent_session. The FRESH launch is NOT

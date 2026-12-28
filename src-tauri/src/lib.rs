@@ -1226,8 +1226,7 @@ fn parse_cli_flags() {
             std::process::exit(0);
         }
         // issue-483-task-candidates-report: the same report as
-        // GET /__tasks/candidates, headless (Claude and Codex sessions by
-        // root; the route also reads OpenCode and Antigravity).
+        // GET /__tasks/candidates, headless.
         "--task-candidates" => {
             let Some(dir) = args.get(2) else {
                 eprintln!("bram: --task-candidates requires a project root path");
@@ -40120,24 +40119,28 @@ fn antigravity_export_path<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) -> O
     antigravity_export_path_for_project(app, id, &root)
 }
 
-fn antigravity_export_path_for_project<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    id: &str,
-    root: &Path,
-) -> Option<PathBuf> {
+fn antigravity_transcript_source(id: &str) -> Option<PathBuf> {
     let source_dir = antigravity_conversation_dir(id)?.join("logs");
     let regular = source_dir.join("transcript.jsonl");
     let full = source_dir.join("transcript_full.jsonl");
     // `transcript_full.jsonl` holds untruncated records and native JSON tool
     // args; compact `transcript.jsonl` stringifies every arg, which often makes
     // it slightly larger on disk despite truncating long steps.
-    let source = match (regular.metadata().ok(), full.metadata().ok()) {
-        (None, None) => return None,
-        (Some(_), None) => regular,
-        (None, Some(_)) => full,
-        (Some(_), Some(b)) if b.len() > 0 => full,
-        (Some(_), Some(_)) => regular,
-    };
+    match (regular.metadata().ok(), full.metadata().ok()) {
+        (None, None) => None,
+        (Some(_), None) => Some(regular),
+        (None, Some(_)) => Some(full),
+        (Some(_), Some(b)) if b.len() > 0 => Some(full),
+        (Some(_), Some(_)) => Some(regular),
+    }
+}
+
+fn antigravity_export_path_for_project<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    id: &str,
+    root: &Path,
+) -> Option<PathBuf> {
+    let source = antigravity_transcript_source(id)?;
     let export = app
         .path()
         .app_cache_dir()
@@ -130330,6 +130333,8 @@ struct TaskSessionFile {
     id: String,
     path: PathBuf,
     mtime_ms: i64,
+    // The transcript itself, for a session with no file to read.
+    text: Option<String>,
 }
 
 fn task_mtime_ms(path: &Path) -> i64 {
@@ -130369,6 +130374,7 @@ fn task_session_files_for_root(root: &Path) -> Vec<TaskSessionFile> {
                     id,
                     path,
                     mtime_ms,
+                    text: None,
                 });
             }
         }
@@ -130383,6 +130389,7 @@ fn task_session_files_for_root(root: &Path) -> Vec<TaskSessionFile> {
                     id,
                     path,
                     mtime_ms,
+                    text: None,
                 });
             }
         }
@@ -130400,11 +130407,16 @@ fn task_is_shell_tool(name: &str) -> bool {
 // The shell commands of one session, from the Transcript's own projection
 // (not its cache: this must not disturb the live pane's window).
 fn task_steps_from_session(file: &TaskSessionFile) -> Vec<TaskStep> {
-    let Ok(text) = std::fs::read_to_string(&file.path) else {
-        return Vec::new();
+    let read;
+    let text = match &file.text {
+        Some(text) => text,
+        None => {
+            read = std::fs::read_to_string(&file.path).unwrap_or_default();
+            &read
+        }
     };
     let mut out = Vec::new();
-    for turn in st_parse_lines_to_turns(&text) {
+    for turn in st_parse_lines_to_turns(text) {
         let ts_ms = turn
             .get("ts")
             .and_then(|v| v.as_str())
@@ -130583,8 +130595,41 @@ fn task_first_word_runnable(word: &str, root: &Path, path_dirs: &[PathBuf]) -> b
     false
 }
 
+// OpenCode's and Antigravity's sessions for a project root, converted in memory:
+// the exports the route reads are in the app's cache folder, which only the
+// running app knows.
+fn task_exported_sessions_for_root(root: &Path) -> Vec<TaskSessionFile> {
+    let canonical = canonical_path_string(root);
+    let session = |provider, id: String, mtime_ms, text| TaskSessionFile {
+        agent: session_provider_label(provider).into(),
+        path: PathBuf::from(&id),
+        id,
+        mtime_ms,
+        text: Some(text),
+    };
+    let mut out = Vec::new();
+    if let Some(conn) = opencode_open_db() {
+        let raw = root.to_string_lossy();
+        let rows = opencode_project_session_rows_in(&conn, &canonical, &raw, -1);
+        for (id, title, updated_ms) in rows.unwrap_or_default() {
+            if let Ok((text, ..)) = opencode_session_jsonl(&conn, &id, &title) {
+                out.push(session(SessionProvider::Opencode, id, updated_ms, text));
+            }
+        }
+    }
+    for (id, _, updated_ms) in antigravity_summary_rows(&canonical) {
+        let text = antigravity_transcript_source(&id)
+            .and_then(|source| std::fs::read_to_string(source).ok())
+            .and_then(|raw| antigravity_transcript_jsonl(&id, &raw).ok());
+        if let Some((text, _)) = text {
+            out.push(session(SessionProvider::Antigravity, id, updated_ms, text));
+        }
+    }
+    out
+}
+
 fn task_candidates_for_cli(root: &Path) -> serde_json::Value {
-    task_candidates_run(root, Vec::new(), false).0
+    task_candidates_run(root, task_exported_sessions_for_root(root), false).0
 }
 
 fn task_candidates_route<R: tauri::Runtime>(app: &AppHandle<R>, all: bool) -> Vec<u8> {
@@ -130604,6 +130649,7 @@ fn task_candidates_route<R: tauri::Runtime>(app: &AppHandle<R>, all: bool) -> Ve
                 id: rec.id,
                 mtime_ms: (rec.mtime as i64).saturating_mul(1000),
                 path: rec.path,
+                text: None,
             });
         }
     }

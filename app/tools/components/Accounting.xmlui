@@ -1,6 +1,7 @@
 <Component
   name="Accounting"
   var.period="{'7d'}"
+  var.mountKey="{window.__bramStoryMountKey()}"
   var.tokenInfoKey="{''}"
   var.expandedKey="{''}"
   var.showAllSessions="{false}"
@@ -28,7 +29,7 @@
   <DataSource id="antigravityTitles" url="/__sessions/list" queryParams="{{ provider: 'antigravity', limit: 500 }}" />
   <DataSource id="tokenRates" url="/tools/resources/model-rates.json" />
   <DataSource id="costSettings" url="/__settings" />
-  <DataSource id="tokens" url="{window.__bramCostUrl(window.__bramCostSince(period))}" />
+  <DataSource id="tokens" url="{window.__bramCostUrl(window.__bramCostSince(period, mountKey))}" />
 
   <VStack padding="$space-6" gap="$space-4" height="*">
     <PinnedHeader gap="$space-4">

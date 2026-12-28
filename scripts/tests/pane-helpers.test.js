@@ -290,6 +290,19 @@ test("the Cost table titles every provider's sessions", () => {
   same(w.__bramCostSessionRows(report, lists, rates, {}, true).map((r) => r.title), ["One", "Two"]);
 });
 
+test("the Cost period starts afresh when the page is reopened", () => {
+  let now = Date.UTC(2026, 11, 1);
+  class Clock extends Date {
+    constructor(...a) { super(...(a.length ? a : [now])); }
+    static now() { return now; }
+  }
+  const w = loadHelpers({ globals: { Date: Clock } });
+  const first = w.__bramCostSince("7d", 1);
+  now += 3 * 86400000;
+  same(w.__bramCostSince("7d", 1), first); // one URL while the page is open
+  same(w.__bramCostSince("7d", 2), "2026-11-27T00:00:00.000Z");
+});
+
 test("Claude's cache writes: one-hour in the main thread, five-minute in subagents", () => {
   const w = loadHelpers();
   const s = (provider, thread) => ({ provider, id: "s", thread, calls: 1, cacheCreation: 1e6, models: ["claude-opus-5"], firstMs: 1, lastMs: 1 });

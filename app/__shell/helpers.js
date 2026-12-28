@@ -23290,10 +23290,11 @@ window.__bramCostPeriod = function (v) {
   return __bramCostPeriods[v] ? v : "7d";
 };
 // The period's start as ISO, through the Log's clock-reading helper (keyed
-// by the period, so it is computed once per choice); "" means no bound.
-window.__bramCostSince = function (period) {
+// by the period and the page's mount, so it is computed once per choice and
+// again when the page is reopened); "" means no bound.
+window.__bramCostSince = function (period, mountKey) {
   var p = __bramCostPeriods[period] || __bramCostPeriods["7d"];
-  return p.minutes > 0 ? window.__bramStorySince(p.minutes, "cost:" + period) : "";
+  return p.minutes > 0 ? window.__bramStorySince(p.minutes, "cost:" + mountKey + ":" + period) : "";
 };
 window.__bramCostUrl = function (since) {
   return "/__token-accounting" + (since ? "?since=" + encodeURIComponent(since) : "");

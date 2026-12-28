@@ -7892,15 +7892,17 @@ window.__bramSetupCompleteMessage = function (provider, result) {
   var fromMode = !!(result && result.mode && result.ran && typeof result.ran === "object");
   if (fromMode) result = result.ran;
   var wrote = result && Array.isArray(result.wrote) ? result.wrote : null;
+  // The mode banner carries a "Start a new session" button (Jon, 2026-11-22:
+  // do the thing, don't point at the tab), so its sentence names it, whichever
+  // agent runs. Codex may also have hooks to trust.
+  var restart = fromMode
+    ? "Setup complete. Start a new session to load the instructions."
+    : "Setup complete. Restart Bram to load the updated instructions.";
+  if (fromMode && provider !== "codex") return restart;
   if (!wrote) return fallback;
   var paths = wrote.map(function (p) { return String(p).replace(/\\/g, "/").toLowerCase(); });
   var any = function (test) { return paths.some(test); };
   var endsWith = function (p, s) { return p === s || p.slice(-s.length - 1) === "/" + s; };
-  // The mode banner carries a "Start a new session" button (Jon, 2026-11-22:
-  // do the thing, don't point at the tab), so its sentence just names it.
-  var restart = fromMode
-    ? "Setup complete. Start a new session to load the instructions."
-    : "Setup complete. Restart Bram to load the updated instructions.";
   if (provider === "claude") {
     var claudeInstr = any(function (p) {
       return endsWith(p, "claude.md") || endsWith(p, ".claude/bram-conventions.md") ||
@@ -7912,9 +7914,7 @@ window.__bramSetupCompleteMessage = function (provider, result) {
     var codexInstr = any(function (p) { return endsWith(p, "agents.md"); });
     var codexHooks = any(function (p) { return endsWith(p, ".codex/config.toml"); });
     var trust = "Bram's hooks changed: open the terminal and use `/hooks` to trust them.";
-    if (codexInstr && codexHooks) return restart + " " + trust;
-    if (codexInstr) return restart;
-    if (codexHooks) return "Setup complete. " + trust;
+    if (codexHooks) return (codexInstr || fromMode ? restart : "Setup complete.") + " " + trust;
     // Setup writes developer_instructions without listing it in `wrote`, so
     // an empty Codex list can still hide a change: restarting is the safe ask.
     return restart;

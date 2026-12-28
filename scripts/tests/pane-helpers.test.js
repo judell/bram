@@ -347,6 +347,20 @@ test("a send refused at a screen names that screen", () => {
   assert.match(said("antigravity-folder-trust", "antigravity"), /trust this folder/);
 });
 
+test("after a Workflow choice every agent's banner names its button", () => {
+  const w = loadHelpers();
+  const says = (activeProvider, wrote, source) =>
+    w.__bramSetupPendingMessage({ activeProvider, agentLaunchedAtMs: 1, lastSetup: { atMs: 2, source, wrote } }, 0);
+  const wrote = ["/p/.claude/settings.json", "/p/.agents/rules/bram.md", "/h/.codex/config.toml"];
+  for (const agent of ["claude", "opencode", "antigravity"]) {
+    same(says(agent, wrote, "mode"), "Setup complete. Start a new session to load the instructions.");
+  }
+  assert.match(says("codex", wrote, "mode"), /Start a new session .* `\/hooks` to trust them/);
+  // The general Setup banner keeps its decided text.
+  same(says("opencode", wrote, "run"), "Setup complete. OpenCode picks it up as it runs.");
+  same(says("antigravity", wrote, "run"), "Setup complete. Restart Bram to load the updated rules.");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

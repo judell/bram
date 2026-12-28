@@ -15726,6 +15726,13 @@ window.__bramCountOccurrences = function (text, needle) {
 // feeds to FindableList as `data` (undecorated — __bramFindPlan owns the search
 // decoration). Head block (message + stats) then one per file diff. Stable `id`
 // keys the inner List in the no-search pass-through.
+// The site a commit's or issue's link opens. A github.com repo is GitHub's even
+// with "gitlab" in its name.
+window.__bramForgeLabel = function (url) {
+  var u = String(url || "").toLowerCase();
+  return u.indexOf("https://github.com/") !== 0 && u.indexOf("gitlab") >= 0 ? "GitLab" : "GitHub";
+};
+
 // commit-detail-forge-link-opens: the forge URL rides on the head row, as
 // IssueDetail's does, because the row template's click handler can't reach
 // CommitDetail's $props.

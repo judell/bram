@@ -41,7 +41,7 @@
         <VStack when="{$item.kind === 'body'}" gap="$space-3">
           <Link when="{$item.url}" noIndicator onClick="openExternal($item.url)">
             <Text fontWeight="$fontWeight-bold"
-              value="{'Open issue #' + $item.number + ' on ' + (($item.url || '').includes('gitlab') ? 'GitLab' : 'GitHub') + ' ↗'}" />
+              value="{'Open issue #' + $item.number + ' on ' + (window.__bramForgeLabel($item.url)) + ' ↗'}" />
           </Link>
           <Text fontSize="$fontSize-sm"
             color="{$item.state === 'OPEN' ? '$color-success-700' : '$textColor-secondary'}"

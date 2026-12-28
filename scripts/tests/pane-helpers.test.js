@@ -68,6 +68,12 @@ test("a typed answer follows only the digit that opened its input", async () => 
   same(writes, ["3"]);
 });
 
+test("a forge link names the site it opens", () => {
+  const w = loadHelpers();
+  same(w.__bramForgeLabel("https://github.com/o/gitlab-tools/issues/1"), "GitHub");
+  same(w.__bramForgeLabel("https://gitlab.example.com/o/r/-/issues/1"), "GitLab");
+});
+
 test("an image that finishes uploading after a send goes with the next one", async () => {
   let answerUpload;
   const upload = new Promise((r) => (answerUpload = r));

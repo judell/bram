@@ -29,14 +29,14 @@ not enough.
 1. Make a harmless content edit to one Codex artifact, for example the Bram hook block in `~/.codex/config.toml`.
 2. Make a harmless content edit to one Claude artifact, for example `{project}/.claude/bram-conventions.md`.
 3. Start Claude in the project.
-4. Expect one Agent Coordination setup or refresh banner.
-5. Click setup or refresh.
+4. Expect one Agent Coordination banner.
+5. Click **Run Setup**.
 6. Expect the completion message to tell you to restart Bram, then start
    Claude or Codex again in the terminal.
 7. Repeat the harmless edits to the same trigger files.
 8. Start Codex in the project.
-9. Expect one Agent Coordination setup or refresh banner.
-10. Click setup or refresh.
+9. Expect one Agent Coordination banner.
+10. Click **Run Setup**.
 11. Expect Codex to ask for hook review or approval in the terminal on a
     following turn.
 
@@ -45,8 +45,8 @@ not enough.
 1. Make a harmless content edit to one Codex artifact, for example the Bram hook block in `~/.codex/config.toml`.
 2. Make a harmless content edit to one Claude artifact, for example `{project}/.claude/bram-conventions.md`.
 3. Start Codex in the project.
-4. Expect one Agent Coordination setup or refresh banner.
-5. Click setup or refresh.
+4. Expect one Agent Coordination banner.
+5. Click **Run Setup**.
 6. Expect Codex to ask for hook review or approval in the terminal on a
    following turn.
 7. Expect the completion message to tell you to restart Bram, then start

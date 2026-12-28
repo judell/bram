@@ -68540,9 +68540,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // kept separate from hook registration, which IS actionable there.
     let claude_docs_current = claude_md_has_marker && sidecar_exists && claude_sidecar_current;
     let codex_docs_current = codex_agents_has_marker && codex_agents_current;
-    let codex_install_stale_only = core_installed
-        && codex_agents_has_marker
-        && (!codex_hook_block_current || !codex_agents_current || !codex_instr_current);
     // issue-303: the ONE place is_source_repo affects the needs-setup
     // verdict. The source repo IS the origin of the seeded doc files, so a
     // mismatch there has nothing to re-seed from and must not raise the
@@ -68775,8 +68772,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     body["staleForgotAtMs"] = serde_json::json!(STALE_FORGOT_AT_MS.get().copied());
     body["providerSetupKind"] = if process_older_than_checkout && provider_needs_setup {
         json!("restart-older-process")
-    } else if matches!(active_provider, Some(SessionProvider::Codex)) && codex_install_stale_only {
-        json!("codex-hook-refresh")
     } else {
         json!("repo-setup")
     };

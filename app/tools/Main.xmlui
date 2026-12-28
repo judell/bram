@@ -1264,8 +1264,7 @@
        host now answers providerNeedsSetup project-level when no provider is
        active, so a fresh/failure-path launch (auto-setup skipped or failed)
        finally shows the manual-fallback banner. The message (below) is
-       already provider-neutral; the codex-hook-refresh variant only appears
-       when Codex is the active provider. -->
+       provider-neutral. -->
   <VStack
     when="{enhanceStatus.value && enhanceStatus.value.providerNeedsSetup && !setupCompleteProvider && window.__bramProjectFolderIsOk(enhanceStatus.value) && enhanceStatus.value.mode !== 'undecided' && enhanceStatus.value.mode !== 'freestyle'}"
     padding="$space-4"

@@ -400,6 +400,19 @@ test("after a Workflow choice every agent's banner names its button", () => {
   same(says("antigravity", wrote, "run"), "Setup complete. Restart Bram to load the updated rules.");
 });
 
+test("the Setup banner names what's wrong for every agent", () => {
+  const w = loadHelpers();
+  const reasons = {
+    claude: "claude-hook-missing", codex: "codex-hook-missing",
+    opencode: "opencode-plugin-missing", antigravity: "antigravity-hook-missing",
+  };
+  for (const [activeProvider, code] of Object.entries(reasons)) {
+    const status = { activeProvider, setupReasons: [code], providerSetupKind: "repo-setup" };
+    same(w.__bramSetupBanner(status, "heading"), "Agent Coordination Needs Attention");
+    assert.match(w.__bramSetupBanner(status, "text"), /Worklist (isn't|may not be) enforced/);
+  }
+});
+
 test("what Setup wrote is shown from the project's root, the home config in full", () => {
   const w = loadHelpers();
   const shown = (projectRoot, wrote) => {

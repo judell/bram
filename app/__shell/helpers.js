@@ -8397,7 +8397,6 @@ window.__bramSetupBanner = function (status, field) {
   var s = status || {};
   var reasons = s.setupReasons || [];
   var kind = s.providerSetupKind;
-  var refresh = kind === "codex-hook-refresh";
   var older = kind === "restart-older-process";
   var firstInstall = reasons.indexOf("not-installed") >= 0 || !reasons.length;
   var found = reasons
@@ -8412,13 +8411,6 @@ window.__bramSetupBanner = function (status, field) {
     return false;
   }
   if (field === "runnable") return true;
-  if (refresh) {
-    if (field === "heading") return "Refresh Agent Coordination";
-    if (field === "text")
-      return "Bram was upgraded. Refresh the coordination files so Claude and Codex use the current conventions and hooks.";
-    if (field === "button") return "Refresh Coordination";
-    return "About agent coordination refresh";
-  }
   if (firstInstall) {
     if (field === "heading") return "Set Up Agent Coordination";
     if (field === "text")

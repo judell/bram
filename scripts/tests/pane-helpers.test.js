@@ -150,6 +150,27 @@ test("the transcript's row snapshot is the main list's, not a subagent peek's", 
   same(w.__bramLastTranscriptEvents, []);
 });
 
+test("the inspector tap keeps following after XMLUI trims its buffer", () => {
+  const w = loadHelpers();
+  const seen = [];
+  w.logToHost = (p) => p.subkind === "inspector-event" && seen.push(p.entry.n);
+  const logs = (w._xsLogs = [{ n: 0 }]);
+  const add = (...ns) => ns.forEach((n) => logs.push({ n }));
+  w.__startInspectorTap();
+  add(1, 2, 3, 4);
+  w.__inspectorTapTick();
+  logs.splice(0, 3); // the trim: oldest entries go, in place
+  add(5);
+  w.__inspectorTapTick();
+  same(seen, [1, 2, 3, 4, 5]);
+  logs.length = 0; // the Inspector's Clear
+  w.__inspectorTapTick();
+  add(6);
+  w.__inspectorTapTick();
+  w.__inspectorTapTick();
+  same(seen, [1, 2, 3, 4, 5, 6]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

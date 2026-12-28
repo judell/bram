@@ -20449,7 +20449,10 @@ function getTauriInvoke() {
 // drop per-keystroke noise, etc.) remains a follow-up.
 var __inspectorTap = {
   intervalId: null,
-  highWater: 0,
+  // The newest entry already forwarded; null when the buffer was empty. Not an
+  // index: XMLUI trims the array in place at its cap, and the Inspector's Clear
+  // empties it, so positions move.
+  last: null,
   perTickCap: 50,
 };
 function __inspectorTrace(subkind, fields) {
@@ -20477,13 +20480,20 @@ function __inspectorTapTick() {
     var logs = window._xsLogs;
     if (!logs || typeof logs.length !== "number") return;
     var total = logs.length;
-    if (total <= __inspectorTap.highWater) return;
-    var available = total - __inspectorTap.highWater;
+    if (total === 0) {
+      __inspectorTap.last = null;
+      return;
+    }
+    var from = __inspectorTap.last === null ? 0 : logs.lastIndexOf(__inspectorTap.last) + 1;
+    // Trimmed away between ticks: take the newest entries.
+    if (from === 0 && __inspectorTap.last !== null) from = Math.max(0, total - __inspectorTap.perTickCap);
+    var available = total - from;
+    if (available <= 0) return;
     var toSend = Math.min(available, __inspectorTap.perTickCap);
     var t0 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
     for (var i = 0; i < toSend; i++) {
       __inspectorTrace("inspector-event", {
-        entry: logs[__inspectorTap.highWater + i],
+        entry: logs[from + i],
       });
     }
     if (available > toSend) {
@@ -20491,10 +20501,8 @@ function __inspectorTapTick() {
         dropped: available - toSend,
         totalSeen: total,
       });
-      __inspectorTap.highWater = total;
-    } else {
-      __inspectorTap.highWater += toSend;
     }
+    __inspectorTap.last = logs[total - 1];
     var t1 = (typeof performance !== "undefined" && performance.now) ? performance.now() : Date.now();
     __inspectorTrace("inspector-tap-tick", {
       batch: toSend,
@@ -20507,10 +20515,9 @@ function __startInspectorTap() {
   if (__inspectorTap.intervalId !== null) return;
   try {
     var logs = window._xsLogs;
-    __inspectorTap.highWater =
-      logs && typeof logs.length === "number" ? logs.length : 0;
+    __inspectorTap.last = (logs && logs[logs.length - 1]) || null;
   } catch (e) {
-    __inspectorTap.highWater = 0;
+    __inspectorTap.last = null;
   }
   __inspectorTap.intervalId = setInterval(__inspectorTapTick, 200);
 }

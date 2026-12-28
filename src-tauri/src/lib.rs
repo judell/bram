@@ -54977,7 +54977,7 @@ struct SubagentState {
     source: String,
     reason: String,
     since_ms: i64,
-    // What made a finished row finished: "notice" | "sidecar" |
+    // What made a finished row finished: "notice" | "sidecar" | "journal" |
     // "stop-idle" | "idle" (Codex, OpenCode) | "". Feeds `reason`; not pane-visible.
     #[serde(skip)]
     finished_via: &'static str,
@@ -55012,21 +55012,103 @@ struct ParentRecord {
     output_dir: Option<String>,
 }
 
-// The parent transcript, read once for all agents. It only grows, so a change
-// costs a read of the new lines; a shorter file or another path starts over.
-// Without this, one appended line cost several searches of the whole text per
-// agent, and a session with hundreds of agents fell minutes behind.
+// Reads the lines added to a file that only grows.
 #[derive(Default)]
-struct ParentScan {
-    path: PathBuf,
+struct GrowingFile {
     len_mtime: (u64, i64),
     // Bytes read, up to the last complete line.
     offset: u64,
+    // Tests pin that only new lines are read.
+    bytes_read: u64,
+}
+
+impl GrowingFile {
+    // The complete lines added since the last call, and whether they are the
+    // file's first (a file that got shorter starts over). None when nothing
+    // changed or the read failed; the next call retries a failure.
+    fn new_lines(&mut self, path: &Path) -> Option<(bool, String)> {
+        use std::io::{Read, Seek, SeekFrom};
+        let md = std::fs::metadata(path).ok();
+        let len_mtime = md.map_or((0, 0), |md| {
+            (
+                md.len(),
+                md.modified().ok().and_then(system_time_ms).unwrap_or(0),
+            )
+        });
+        if self.len_mtime == len_mtime {
+            return None;
+        }
+        if len_mtime.0 < self.offset {
+            self.offset = 0;
+        }
+        let first = self.offset == 0;
+        let mut new = Vec::new();
+        if len_mtime.0 > 0 {
+            let mut f = std::fs::File::open(path).ok()?;
+            f.seek(SeekFrom::Start(self.offset)).ok()?;
+            f.read_to_end(&mut new).ok()?;
+        }
+        self.len_mtime = len_mtime;
+        self.bytes_read += new.len() as u64;
+        new.truncate(new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1));
+        self.offset += new.len() as u64;
+        Some((first, String::from_utf8_lossy(&new).into_owned()))
+    }
+}
+
+// A line of a Claude workflow run's journal.jsonl.
+#[derive(serde::Deserialize)]
+struct WorkflowJournalLine {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(rename = "agentId", default)]
+    agent_id: String,
+}
+
+// workflow-agent-finish-from-journal: the agents of one workflow run that have
+// returned their result. The parent transcript only announces the whole run.
+#[derive(Default)]
+struct WorkflowJournal {
+    file: GrowingFile,
+    done: HashSet<String>,
+}
+
+impl WorkflowJournal {
+    fn sync(&mut self, path: &Path) {
+        let Some((first, text)) = self.file.new_lines(path) else {
+            return;
+        };
+        if first {
+            self.done.clear();
+        }
+        for line in text.lines() {
+            match serde_json::from_str::<WorkflowJournalLine>(line) {
+                Ok(l) if l.kind == "result" => self.done.insert(l.agent_id),
+                Ok(l) if l.kind == "started" => self.done.remove(&l.agent_id),
+                _ => false,
+            };
+        }
+    }
+
+    // A result has no timestamp. An agent started after the journal's last
+    // write was resumed from outside the run.
+    fn finished(&self, agent_id: &str, last_start_ms: Option<i64>) -> bool {
+        self.done.contains(agent_id) && last_start_ms.is_none_or(|t| t <= self.file.len_mtime.1)
+    }
+}
+
+// The parent transcript, read once for all agents. Without this, one appended
+// line cost several searches of the whole text per agent, and a session with
+// hundreds of agents fell minutes behind.
+#[derive(Default)]
+struct ParentScan {
+    path: PathBuf,
+    file: GrowingFile,
+    // Per workflow run directory.
+    journals: std::collections::HashMap<PathBuf, WorkflowJournal>,
     agents: std::collections::HashMap<String, ParentRecord>,
     // Each transcript's model, with the length it was read at.
     models: std::collections::HashMap<PathBuf, (u64, String)>,
-    // Bytes read from the parent; tests pin that only new lines are read.
-    bytes_read: u64,
 }
 
 impl ParentScan {
@@ -55038,38 +55120,20 @@ impl ParentScan {
     }
 
     fn sync(&mut self, path: &Path) {
-        use std::io::{Read, Seek, SeekFrom};
-        let (len, mtime) = std::fs::metadata(path)
-            .map(|md| {
-                (
-                    md.len(),
-                    md.modified().ok().and_then(system_time_ms).unwrap_or(0),
-                )
-            })
-            .unwrap_or((0, 0));
-        if self.path != path || len < self.offset {
+        if self.path != path {
             *self = ParentScan {
                 path: path.to_path_buf(),
                 ..Default::default()
             };
-        } else if self.len_mtime == (len, mtime) {
-            return;
         }
-        let mut new = Vec::new();
-        let read = std::fs::File::open(path).and_then(|mut f| {
-            f.seek(SeekFrom::Start(self.offset))?;
-            f.read_to_end(&mut new)
-        });
         // A read failure adds no evidence, which only pushes a row toward
-        // waiting, never toward a false finish. The next refresh retries.
-        if read.is_err() {
-            return;
+        // waiting, never toward a false finish.
+        if let Some((first, text)) = self.file.new_lines(path) {
+            if first {
+                self.agents.clear();
+            }
+            self.add_lines(&text);
         }
-        self.len_mtime = (len, mtime);
-        let complete = new.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
-        self.offset += complete as u64;
-        self.bytes_read += new.len() as u64;
-        self.add_lines(&String::from_utf8_lossy(&new[..complete]));
     }
 
     fn add_lines(&mut self, text: &str) {
@@ -55446,6 +55510,17 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         return agents;
     }
     scan.sync(session_path);
+    let run_dirs: HashSet<&PathBuf> = files
+        .iter()
+        .filter(|f| f.workflow_id.is_some())
+        .map(|f| &f.dir)
+        .collect();
+    for dir in run_dirs {
+        scan.journals
+            .entry(dir.clone())
+            .or_default()
+            .sync(&dir.join("journal.jsonl"));
+    }
     let starts = read_subagent_starts(app);
     // issue-478: a roster refresh is when a new brief becomes readable.
     delegated_narrow_pending(app);
@@ -55485,8 +55560,15 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
         // sidecar's own flag — see st_sidecar_finished. A live binding
         // still vetoes either.
         let sidecar_finished = st_sidecar_finished(&meta.request_shape, meta.finished);
+        let journal_finished = scan
+            .journals
+            .get(&sf.dir)
+            .is_some_and(|j| j.finished(&sf.agent_id, last_start));
         let parent_finished = stopped_at_ms.is_some()
-            || st_roster_parent_finished(bound, notice_finished || sidecar_finished);
+            || st_roster_parent_finished(
+                bound,
+                notice_finished || sidecar_finished || journal_finished,
+            );
         let state = st_subagent_state(
             parent_finished,
             bound,
@@ -55502,6 +55584,8 @@ fn st_gather_subagent_rows<R: tauri::Runtime>(
             "task-stopped"
         } else if parent_finished && notice_finished {
             "notice"
+        } else if parent_finished && journal_finished {
+            "journal"
         } else if parent_finished {
             "sidecar"
         } else {
@@ -55644,7 +55728,7 @@ fn read_subagent_roster<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>
 
 #[cfg(test)]
 mod subagent_spine_tests {
-    use super::{st_spine_apply, st_spine_reason, ParentScan, SubagentState};
+    use super::{st_spine_apply, st_spine_reason, ParentScan, SubagentState, WorkflowJournal};
 
     const NOW: i64 = 10_000_000_000;
 
@@ -55762,6 +55846,34 @@ mod subagent_spine_tests {
         assert_eq!(st_spine_reason(Some(&running), &finished), "sidecar");
     }
 
+    // Lines as Claude Code 2.1.3xx writes them (run wf_2d687261-983).
+    #[test]
+    fn a_workflow_agent_finishes_on_its_journal_result() {
+        let dir = std::env::temp_dir().join(format!("bram-journal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("journal.jsonl");
+        let mut text = [
+            r#"{"type":"launched","inputSha256":"038c"}"#,
+            r#"{"type":"started","key":"v2:8e","agentId":"a1","label":"web:tests","phase":"Research"}"#,
+            r#"{"type":"started","key":"v2:bf","agentId":"a2","label":"web:docs","phase":"Research"}"#,
+            r#"{"type":"result","key":"v2:8e","agentId":"a1","result":{"entries":[]},"toolsUsed":["Bash"]}"#,
+        ]
+        .join("\n")
+            + "\n";
+        std::fs::write(&path, &text).unwrap();
+        let mut j = WorkflowJournal::default();
+        j.sync(&path);
+        assert!(j.finished("a1", None) && j.finished("a1", Some(1)));
+        assert!(!j.finished("a2", None));
+        // Started again, by a message after the run or by the run itself.
+        assert!(!j.finished("a1", Some(super::unix_now_ms() + 60_000)));
+        text.push_str("{\"type\":\"started\",\"key\":\"v2:8e\",\"agentId\":\"a1\"}\n");
+        std::fs::write(&path, &text).unwrap();
+        j.sync(&path);
+        assert!(!j.finished("a1", None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // An unchanged parent isn't read; a grown one costs its new lines only.
     #[test]
     fn parent_scan_reads_only_new_lines() {
@@ -55772,11 +55884,11 @@ mod subagent_spine_tests {
         std::fs::write(&path, notice).unwrap();
         let mut scan = ParentScan::default();
         scan.sync(&path);
-        assert_eq!(scan.bytes_read, notice.len() as u64);
+        assert_eq!(scan.file.bytes_read, notice.len() as u64);
         assert!(scan.lookup("a1", None).finished);
         assert_eq!(scan.lookup("a2", None), Default::default());
         scan.sync(&path);
-        assert_eq!(scan.bytes_read, notice.len() as u64);
+        assert_eq!(scan.file.bytes_read, notice.len() as u64);
 
         let interim = "{\"type\":\"user\",\"message\":{\"role\":\"user\",\"content\":\"<task-notification>\\n<task-id>a2</task-id>\\n<status>completed</status>\\n<summary>Agent \\\"x\\\" is waiting on its own background work</summary>\\n</task-notification>\"},\"timestamp\":\"2026-11-20T23:09:00Z\"}\n";
         let mut f = std::fs::OpenOptions::new()
@@ -55786,7 +55898,7 @@ mod subagent_spine_tests {
         std::io::Write::write_all(&mut f, interim.as_bytes()).unwrap();
         drop(f);
         scan.sync(&path);
-        assert_eq!(scan.bytes_read, (notice.len() + interim.len()) as u64);
+        assert_eq!(scan.file.bytes_read, (notice.len() + interim.len()) as u64);
         assert!(scan.lookup("a1", None).finished);
         let a2 = scan.lookup("a2", None);
         assert!(!a2.finished);

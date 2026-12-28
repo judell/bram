@@ -83,7 +83,9 @@ $appSource = Join-Path $repoRoot "app"
 $servesFromDisk = $false
 try {
   $existing = Get-Item -LiteralPath $appLink -ErrorAction SilentlyContinue
-  if ($existing -and $existing.Target -and (Split-Path -Parent $existing.Target[0]) -ne $repoRoot) {
+  # Target is a list in Windows PowerShell 5.1 and one string in PowerShell 7.
+  $target = if ($existing) { @($existing.Target) | Select-Object -First 1 } else { $null }
+  if ($target -and (Split-Path -Parent $target) -ne $repoRoot) {
     Remove-Item -LiteralPath $appLink -Force -Recurse   # points elsewhere; re-point it
     $existing = $null
   }

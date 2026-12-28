@@ -160,6 +160,17 @@
               <Image src="{window.imageSrcForPath($item)}" maxHeight="220px" fit="contain" />
             </Items>
           </VStack>
+          <!-- images a turn produced or named in the repo, as the Transcript
+               shows them -->
+          <VStack when="{$item.kind === 'files'}" gap="$space-2" paddingVertical="$space-1">
+            <Items data="{$item.files || []}">
+              <VStack gap="$space-0_5">
+                <Image src="{window.imageSrcForPath($item.path)}" maxHeight="220px" fit="contain" />
+                <Text fontSize="$fontSize-sm" color="$textColor-secondary" breakMode="anywhere"
+                  value="{$item.repoPath || $item.path}" />
+              </VStack>
+            </Items>
+          </VStack>
           <!-- tool call (foldable) -->
           <VStack when="{$item.kind === 'tool'}" gap="$space-0_5">
             <Link noIndicator="true" onClick="expanded = window.__bramExpandTool(expanded, $item, '', 'session-detail')">

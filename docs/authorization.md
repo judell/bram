@@ -354,6 +354,13 @@ rename needs both paths covered. Every patch or edit of `worklist.json` is
 checked on the file it would leave: a delete or a replacement counts as
 removing the items, and a move onto or away from that file is refused.
 
+**The project is found, not assumed.** Every provider's guard walks up from the
+file (an edit or a patch target) or from the hook's cwd (shell and MCP) to the
+nearest `.bram/`. So an agent started in a subfolder is judged by its project,
+and an edit or patch to another Bram project by that project's board
+(`codex_target_root` for patches, `write_edit_branch` for the rest). A direct
+edit authorized in the session's own project carries over.
+
 **The subagent lifecycle check reads only inline command text.**
 `subagent_lifecycle_denied` (`guard_policy.rs`) denies a subagent's Bash
 call when the payload carries an `agent_id` and the command string contains

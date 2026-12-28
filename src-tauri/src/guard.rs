@@ -1179,7 +1179,7 @@ fn authority_guarded_dispatch(
 // first — the payload cwd tracks the shell's persistent `cd`, and a session
 // working outside the repo resolved a root with no .bram/.bram-port,
 // silently losing every POST (2026-07-18 pane-blind windows). Codex has no
-// equivalent env pin; its hook payloads carry the project cwd.
+// equivalent env pin; its hook payloads carry the session's cwd.
 fn resolve_project_root(provider: &str, payload: &serde_json::Value) -> PathBuf {
     let cwd = str_field(payload, "cwd");
     if provider == "claude-rs" {
@@ -1187,6 +1187,13 @@ fn resolve_project_root(provider: &str, payload: &serde_json::Value) -> PathBuf 
             if !dir.is_empty() {
                 return PathBuf::from(dir);
             }
+        }
+    }
+    // Codex started in a subfolder names that folder; the breadcrumb goes to
+    // the project whose board decided.
+    if provider == "codex-rs" {
+        if let Some(root) = crate::guard_policy::find_project_root(&cwd) {
+            return root;
         }
     }
     if !cwd.is_empty() {

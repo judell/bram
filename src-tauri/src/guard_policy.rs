@@ -113,7 +113,7 @@ fn deny_coverage_parts(
         reason.push_str(&format!(":worktree={}", worktree));
     }
     if let Some(root) = project_root {
-        msg.push_str(&claude_coverage_root_line(root));
+        msg.push_str(&coverage_root_line(root));
         reason.push_str(&format!(":root={}", root.display()));
     }
     if let (Some(sr), Some(detail)) = (session_root, session_bypass_detail) {
@@ -127,9 +127,8 @@ fn deny_coverage_parts(
     (reason, msg)
 }
 
-/// The `resolved_project_root=` line shared by `deny_coverage` and
-/// `deny_bash_coverage` (issue-280).
-fn claude_coverage_root_line(project_root: &Path) -> String {
+/// The `resolved_project_root=` line every coverage denial ends with (issue-280).
+fn coverage_root_line(project_root: &Path) -> String {
     format!(
         "\nresolved_project_root={} (marker: {}; if this is not the repo root, a stray marker file captured this subtree — remove that {})",
         project_root.display(),
@@ -3584,7 +3583,7 @@ pub(crate) fn codex_addressed_turn_advisory(payload: &Value) -> Option<String> {
     let project_root = find_project_root(cwd)?;
     let rels: Vec<String> = patch_targets(ti)
         .iter()
-        .filter_map(|t| codex_normalize_target(&project_root, t))
+        .filter_map(|t| codex_normalize_target(&project_root, Path::new(cwd), t))
         .collect();
     addressed_advisory_for(&project_root, "codex-rs", &rels)
 }
@@ -3595,11 +3594,12 @@ pub(crate) fn codex_addressed_turn_advisory(payload: &Value) -> Option<String> {
 // plugin sends the project root as `cwd`.
 pub(crate) fn opencode_addressed_turn_advisory(payload: &Value) -> Option<String> {
     let ti = payload.get("tool_input")?;
-    let project_root = find_project_root(payload.get("cwd")?.as_str()?)?;
+    let cwd = payload.get("cwd")?.as_str()?;
+    let project_root = find_project_root(cwd)?;
     let rels: Vec<String> = match str_field(payload, "tool_name").as_str() {
         "apply_patch" => patch_targets(ti)
             .iter()
-            .filter_map(|t| codex_normalize_target(&project_root, t))
+            .filter_map(|t| codex_normalize_target(&project_root, Path::new(cwd), t))
             .collect(),
         "Edit" | "Write" => ti
             .get("file_path")
@@ -4670,7 +4670,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         return allow("post-commit-push-grace", "-");
     }
     let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the Worklist first, ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).".to_string();
-    body.push_str(&claude_coverage_root_line(&project_root));
+    body.push_str(&coverage_root_line(&project_root));
     if push_cmd(&command) {
         body.push_str("\n  - This looks like a push. The user can click Push in the Commits tab; an agent push is allowed only in the 10-minute window after a gate commit (see judell/bram#283).");
     }
@@ -5102,10 +5102,6 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 // gates, the MCP surface, push-grace and draft-path shapes. Everything below is
 // where Codex differs (OpenCode's `patch` also takes the apply_patch branch):
 //
-// - **No project-root walk.** `cwd` IS the root, so there is no
-//   `find_project_root`, no `resolve_session_root`, and no issue-262 cross-root
-//   bypass. A cwd with no `.bram/.worklist-authorization.json` allows
-//   unconditionally.
 // - **No transcript, no prose opt-out at PreToolUse.** The host writes a
 //   `direct-edit` record for the opt-out phrase, and PreToolUse reads that
 //   record through `fresh_bypass()`. Codex registers no prompt hook.
@@ -5174,20 +5170,20 @@ fn py_splitlines(s: &str) -> Vec<&str> {
 
 // --- codex path / authorization helpers --------------------------------------
 
-/// Codex `normalize_target`: `os.path.abspath(os.path.join(cwd, target))`.
-/// The join against the PROJECT cwd is the difference from the Claude core's
-/// `normalize_target`, which abspaths the target against the PROCESS cwd.
-fn codex_normalize_target(cwd: &Path, target: &str) -> Option<String> {
+/// `target` relative to `root`, or None outside it. A relative one is joined to
+/// `base`, the hook payload's cwd, which can be a folder inside the project;
+/// the Claude core's `normalize_target` uses the process cwd.
+fn codex_normalize_target(root: &Path, base: &Path, target: &str) -> Option<String> {
     if target.is_empty() {
         return None;
     }
-    let abs_target = abspath_of(&cwd.join(target));
-    let abs_cwd = abspath_of(cwd);
-    if abs_target == abs_cwd {
+    let abs_target = abspath_of(&base.join(target));
+    let abs_root = abspath_of(root);
+    if abs_target == abs_root {
         return Some(String::new());
     }
     let sep = std::path::MAIN_SEPARATOR;
-    let prefix = format!("{}{}", abs_cwd.to_string_lossy(), sep);
+    let prefix = format!("{}{}", abs_root.to_string_lossy(), sep);
     let t = abs_target.to_string_lossy().into_owned();
     if t.starts_with(&prefix) {
         Some(t[prefix.len()..].replace(sep, "/"))
@@ -5421,14 +5417,14 @@ fn removed_block_text(patch: &str) -> String {
 /// path (Codex sends absolute ones): hunks applied, an added file's lines, or
 /// nothing after a delete. None means "too unusual to apply confidently", which
 /// routes the caller to the patch-text heuristics.
-fn worklist_content_after_apply_patch(cwd: &Path, patch: &str) -> Option<String> {
+fn worklist_content_after_apply_patch(root: &Path, base: &Path, patch: &str) -> Option<String> {
     let lines = py_splitlines(patch);
     let names_board = |line: &str, head: &str| {
         line.strip_prefix(head)
-            .and_then(|path| codex_normalize_target(cwd, path.trim_end()))
-            .is_some_and(|rel| is_worklist_rel(cwd, &rel))
+            .and_then(|path| codex_normalize_target(root, base, path.trim_end()))
+            .is_some_and(|rel| is_worklist_rel(root, &rel))
     };
-    let mut content = current_worklist_text(cwd);
+    let mut content = current_worklist_text(root);
     let mut saw_worklist_update = false;
     let mut i = 0usize;
     while i < lines.len() {
@@ -5507,9 +5503,10 @@ fn worklist_content_after_apply_patch(cwd: &Path, patch: &str) -> Option<String>
 }
 
 /// Whether the patch has a `*** Move to:` with worklist.json at either end.
-fn patch_moves_worklist(cwd: &Path, patch: &str) -> bool {
-    let is_board =
-        |path: &str| codex_normalize_target(cwd, path).is_some_and(|r| is_worklist_rel(cwd, &r));
+fn patch_moves_worklist(root: &Path, base: &Path, patch: &str) -> bool {
+    let is_board = |path: &str| {
+        codex_normalize_target(root, base, path).is_some_and(|r| is_worklist_rel(root, &r))
+    };
     let mut source_is_board = false;
     for line in py_splitlines(patch) {
         if let Some(from) = line.strip_prefix("*** Update File: ") {
@@ -5780,14 +5777,6 @@ fn worklist_new_content_from_tool_input(cwd: &Path, tool_input: &Value) -> Optio
 
 // --- codex deny messages -----------------------------------------------------
 
-fn coverage_root_line(cwd: &Path) -> String {
-    format!(
-        "\nresolved_project_root={} (marker: {}, anchored at cwd)",
-        abspath_of(cwd).display(),
-        state_rel(cwd, AUTH_LEAF)
-    )
-}
-
 /// The reason code for those violations, as the Claude policy names them.
 fn draft_only_reason(bad: &DraftViolations) -> &'static str {
     let has = |what: &str| {
@@ -5911,29 +5900,57 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
             return codex_deny(reason, &body, "-");
         }
     }
-    // PreToolUse path: the managed-repo marker is required, and unlike the
-    // Claude guard there is no walk — cwd is the root or nothing is.
-    if !state_path(&cwd, AUTH_LEAF).exists() {
-        return codex_allow("passed-checks", "-");
+    // As in the Claude policy, an edit is judged by the board of the project
+    // the file is in, and anything else by the project it runs in.
+    let session_root = find_project_root(&cwd.to_string_lossy());
+    let mut roots: Vec<PathBuf> = session_root.into_iter().collect();
+    if tool_name == "apply_patch" {
+        for t in patch_targets(&ti) {
+            match codex_target_root(&cwd, &t) {
+                Some(root) if !roots.contains(&root) => roots.push(root),
+                _ => {}
+            }
+        }
     }
+    let mut verdict = codex_allow("passed-checks", "-");
+    for root in &roots {
+        verdict = codex_decision_in(root, &cwd, payload, &tool_name, &ti);
+        if verdict.decision == "deny" {
+            break;
+        }
+    }
+    verdict
+}
 
-    let covered = worklist_covered_files(&cwd);
+/// The project a patch target belongs to.
+fn codex_target_root(base: &Path, target: &str) -> Option<PathBuf> {
+    let abs = abspath_of(&base.join(target));
+    find_project_root(&abs.parent()?.to_string_lossy())
+}
 
+/// One call judged by one project's board.
+fn codex_decision_in(
+    root: &Path,
+    base: &Path,
+    payload: &Value,
+    tool_name: &str,
+    ti: &Value,
+) -> ShadowVerdict {
+    let covered = worklist_covered_files(root);
     let agent_id = str_field(payload, "agent_id");
     if !agent_id.trim().is_empty() {
-        if let Some(v) = codex_subagent_verdict(&cwd, &tool_name, &ti, &agent_id) {
+        if let Some(v) = codex_subagent_verdict(root, base, tool_name, ti, &agent_id) {
             return v;
         }
     }
-
     if tool_name == "apply_patch" {
-        return codex_apply_patch_branch(&cwd, &ti, &covered);
+        return codex_apply_patch_branch(root, base, ti, &covered);
     }
     if tool_name == "Bash" {
-        return codex_bash_branch(&cwd, &ti, &covered);
+        return codex_bash_branch(root, base, ti, &covered);
     }
     if tool_name.starts_with("mcp__") {
-        return codex_mcp_branch(&cwd, &tool_name, &ti, &covered);
+        return codex_mcp_branch(root, tool_name, ti, &covered);
     }
     codex_allow("passed-checks", "-")
 }
@@ -5960,7 +5977,8 @@ fn codex_writes_user_mode_record(tool_name: &str, tool_input: &Value) -> Option<
 /// codex-patch-subagent-rules: the two subagent rules for a call that carries
 /// an `agent_id`. `None` leaves the call to its branch.
 fn codex_subagent_verdict(
-    cwd: &Path,
+    root: &Path,
+    base: &Path,
     tool_name: &str,
     tool_input: &Value,
     agent_id: &str,
@@ -5968,11 +5986,11 @@ fn codex_subagent_verdict(
     let refuse = |reason: &str, body: &str, target: &str| {
         Some(codex_deny(reason, body, &codex_target(target)))
     };
-    let worklist_write = |rel: &str| subagent_worklist_write_denied(cwd, Some(rel), agent_id);
+    let worklist_write = |rel: &str| subagent_worklist_write_denied(root, Some(rel), agent_id);
     if tool_name == "apply_patch" {
         let text = patch_text(tool_input);
         for t in &patch_targets(tool_input) {
-            let Some(rel) = codex_normalize_target(cwd, t) else {
+            let Some(rel) = codex_normalize_target(root, base, t) else {
                 continue;
             };
             if worklist_write(&rel) {
@@ -5982,7 +6000,7 @@ fn codex_subagent_verdict(
                     &rel,
                 );
             }
-            if subagent_intent_write_denied(cwd, Some(&rel), agent_id, &text) {
+            if subagent_intent_write_denied(root, Some(&rel), agent_id, &text) {
                 return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, &rel);
             }
         }
@@ -5995,7 +6013,7 @@ fn codex_subagent_verdict(
             bash_writes(&command) || (has_redirect(&command) && redirect_is_write(&command));
         if writes {
             for raw in redirect_targets(&command) {
-                let rel = codex_normalize_target(cwd, &raw);
+                let rel = codex_normalize_target(root, base, &raw);
                 if rel.as_deref().is_some_and(worklist_write) {
                     return refuse("subagent-worklist-write", SUBAGENT_WORKLIST_WRITE_BODY, "-");
                 }
@@ -6007,11 +6025,12 @@ fn codex_subagent_verdict(
     } else if tool_name.starts_with("mcp__") && mcp_is_mutation(tool_name) {
         let mut strings: Vec<String> = Vec::new();
         collect_strings(tool_input, &mut strings);
-        for rel in &mcp_candidate_paths(tool_input, cwd, |s| codex_normalize_target(cwd, s)) {
+        for rel in &mcp_candidate_paths(tool_input, root, |s| codex_normalize_target(root, root, s))
+        {
             if worklist_write(rel) {
                 return refuse("subagent-worklist-write", SUBAGENT_WORKLIST_WRITE_BODY, rel);
             }
-            if subagent_intent_write_denied(cwd, Some(rel), agent_id, &strings.join("\n")) {
+            if subagent_intent_write_denied(root, Some(rel), agent_id, &strings.join("\n")) {
                 return refuse("subagent-lifecycle-call", SUBAGENT_LIFECYCLE_BODY, rel);
             }
         }
@@ -6030,14 +6049,15 @@ fn codex_target(rel: &str) -> String {
 }
 
 fn codex_apply_patch_branch(
-    cwd: &Path,
+    root: &Path,
+    base: &Path,
     tool_input: &Value,
     covered: &HashSet<String>,
 ) -> ShadowVerdict {
     let raw_targets = patch_targets(tool_input);
     let trace_target = raw_targets
         .first()
-        .map(|t| codex_normalize_target(cwd, t).unwrap_or_else(|| t.clone()))
+        .map(|t| codex_normalize_target(root, base, t).unwrap_or_else(|| t.clone()))
         .map(|t| codex_target(&t))
         .unwrap_or_else(|| "-".to_string());
 
@@ -6054,10 +6074,10 @@ verify coverage."
 
     let touches_worklist = raw_targets
         .iter()
-        .any(|t| codex_normalize_target(cwd, t).is_some_and(|r| is_worklist_rel(cwd, &r)));
+        .any(|t| codex_normalize_target(root, base, t).is_some_and(|r| is_worklist_rel(root, &r)));
     if touches_worklist {
         let patch_body = patch_text(tool_input);
-        if patch_moves_worklist(cwd, &patch_body) {
+        if patch_moves_worklist(root, base, &patch_body) {
             return codex_deny(
                 "worklist-moved-by-patch",
                 "apply_patch blocked: a patch can't move a file onto .bram/worklist.json, or \
@@ -6065,7 +6085,7 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 &trace_target,
             );
         }
-        match worklist_content_after_apply_patch(cwd, &patch_body) {
+        match worklist_content_after_apply_patch(root, base, &patch_body) {
             Some(new_content) => {
                 if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
                     if !bad.is_empty() {
@@ -6076,7 +6096,7 @@ move it away. Change it in place with an `*** Update File` hunk.",
                         );
                     }
                 }
-                let old_text = current_worklist_text(cwd);
+                let old_text = current_worklist_text(root);
                 let (removed, status_changed) = worklist_state_changes(
                     &codex_items_by_id(&old_text),
                     &codex_items_by_id(&new_content),
@@ -6104,7 +6124,7 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 }
             }
             None => {
-                let removed = patch_removes_worklist_items(cwd, &patch_body);
+                let removed = patch_removes_worklist_items(root, &patch_body);
                 if !removed.is_empty() {
                     return codex_deny(
                         "mechanical-worklist-change",
@@ -6124,23 +6144,27 @@ move it away. Change it in place with an `*** Update File` hunk.",
         }
     }
 
+    let session_root = find_project_root(&base.to_string_lossy());
     let mut violations: Vec<String> = Vec::new();
     for t in &raw_targets {
-        let Some(rel) = codex_normalize_target(cwd, t) else {
-            continue; // outside the project tree
+        if codex_target_root(base, t).as_deref() != Some(root) {
+            continue; // another project's file, judged by its own board, or none's
+        }
+        let Some(rel) = codex_normalize_target(root, base, t) else {
+            continue;
         };
-        if is_worklist_rel(cwd, &rel)
-            || is_worklist_draft(cwd, &rel)
-            || is_worklist_citation(cwd, &rel)
-            || is_decision_candidates_list(cwd, &rel)
+        if is_worklist_rel(root, &rel)
+            || is_worklist_draft(root, &rel)
+            || is_worklist_citation(root, &rel)
+            || is_decision_candidates_list(root, &rel)
         {
             continue;
         }
-        if state_leaf(cwd, &rel) == Some(WORKLIST_RESULT_LEAF) {
+        if state_leaf(root, &rel) == Some(WORKLIST_RESULT_LEAF) {
             continue;
         }
-        if state_leaf(cwd, &rel) == Some(WORKLIST_INTENT_LEAF) {
-            let (verdict, detail) = intent_write_verdict(cwd);
+        if state_leaf(root, &rel) == Some(WORKLIST_INTENT_LEAF) {
+            let (verdict, detail) = intent_write_verdict(root);
             if verdict == "deny" {
                 return codex_deny(
                     "intent-pending",
@@ -6150,7 +6174,7 @@ move it away. Change it in place with an `*** Update File` hunk.",
             }
             continue;
         }
-        if let Some(w) = active_withdrawn_approval(cwd) {
+        if let Some(w) = active_withdrawn_approval(root) {
             return codex_deny(
                 "withdrawn-approval",
                 &withdrawn_approval_body(&w),
@@ -6158,9 +6182,10 @@ move it away. Change it in place with an `*** Update File` hunk.",
             );
         }
         let (is_covered, _) = coverage_verdict(covered, &rel);
-        if is_covered || fresh_bypass(cwd, &rel) {
+        let (bypassed, ..) = cross_root_bypass_verdict(root, &rel, session_root.as_deref());
+        if is_covered || bypassed {
             if is_covered {
-                trace_would_deny_unaddressed(cwd, "codex-rs", "apply_patch", &rel);
+                trace_would_deny_unaddressed(root, "codex-rs", "apply_patch", &rel);
             }
             continue;
         }
@@ -6174,16 +6199,21 @@ item in {}, and no fresh direct-edit authorization covers \
 it. Propose the change in the worklist first (status: 'proposed'), wait for the \
 user's approved: payload, then retry.{}",
             bad,
-            state_rel(cwd, WORKLIST_LEAF),
-            coverage_root_line(cwd)
+            state_rel(root, WORKLIST_LEAF),
+            coverage_root_line(root)
         );
-        let (reason, _) = deny_coverage_parts(&violations[0], Some(cwd), None, None);
+        let (reason, _) = deny_coverage_parts(&violations[0], Some(root), None, None);
         return codex_deny(reason, &message, &trace_target);
     }
     codex_allow("passed-checks", &trace_target)
 }
 
-fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) -> ShadowVerdict {
+fn codex_bash_branch(
+    root: &Path,
+    base: &Path,
+    tool_input: &Value,
+    covered: &HashSet<String>,
+) -> ShadowVerdict {
     let command = tool_input
         .get("command")
         .and_then(|v| v.as_str())
@@ -6199,11 +6229,11 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         }
         return codex_allow("passed-checks", "-");
     }
-    if command.contains(&state_rel(cwd, WORKLIST_DRAFTS_LEAF)) {
+    if command.contains(&state_rel(root, WORKLIST_DRAFTS_LEAF)) {
         return codex_allow("passed-checks", "-");
     }
     if command.contains(".worklist-intent.json") {
-        let (verdict, detail) = intent_write_verdict(cwd);
+        let (verdict, detail) = intent_write_verdict(root);
         if verdict == "deny" {
             return codex_deny(
                 "intent-pending",
@@ -6216,17 +6246,17 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         }
         return codex_allow("passed-checks", "-");
     }
-    if let Some(w) = active_withdrawn_approval(cwd) {
+    if let Some(w) = active_withdrawn_approval(root) {
         return codex_deny("withdrawn-approval", &withdrawn_approval_body(&w), "-");
     }
-    if !covered.is_empty() || fresh_bypass(cwd, "*") {
+    if !covered.is_empty() || fresh_bypass(root, "*") {
         // issue-387: same coarse-allow refinement as the Claude Bash branch.
-        trace_bash_would_deny(cwd, "codex-rs", &command, covered, |raw| {
-            codex_normalize_target(cwd, raw)
+        trace_bash_would_deny(root, "codex-rs", &command, covered, |raw| {
+            codex_normalize_target(root, base, raw)
         });
         return codex_allow("passed-checks", "-");
     }
-    if push_cmd(&command) && post_commit_push_grace(cwd) {
+    if push_cmd(&command) && post_commit_push_grace(root) {
         return codex_allow("post-commit-push-grace", "-");
     }
     let mut message = format!(
@@ -6234,8 +6264,8 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
 {} has no proposed or applied items covering the change. \
 Propose the work in the worklist first, or have the user issue a direct-edit \
 authorization.{}",
-        state_rel(cwd, WORKLIST_LEAF),
-        coverage_root_line(cwd)
+        state_rel(root, WORKLIST_LEAF),
+        coverage_root_line(root)
     );
     if push_cmd(&command) {
         message.push_str(
@@ -6248,13 +6278,13 @@ tab; an agent push is allowed only in the 10-minute window after a gate commit \
     let reason = format!(
         "bash-write-no-coverage:token={}:root={}",
         token,
-        cwd.display()
+        root.display()
     );
     codex_deny(reason, &message, "-")
 }
 
 fn codex_mcp_branch(
-    cwd: &Path,
+    root: &Path,
     tool_name: &str,
     tool_input: &Value,
     covered: &HashSet<String>,
@@ -6262,7 +6292,11 @@ fn codex_mcp_branch(
     if !mcp_is_mutation(tool_name) {
         return codex_allow("passed-checks", "-");
     }
-    let candidates = mcp_candidate_paths(tool_input, cwd, |s| codex_normalize_target(cwd, s));
+    // Joined to the root, not the cwd: an MCP server resolves a relative path in
+    // its own folder, and in a subfolder every bare word in the input (`x` as a
+    // file's content) would read as a new file there.
+    let candidates =
+        mcp_candidate_paths(tool_input, root, |s| codex_normalize_target(root, root, s));
     if candidates.is_empty() {
         // judell/bram#384: same fix as the Claude branch above -- a
         // write-verb NAME with nothing in tool_input that structurally
@@ -6271,12 +6305,12 @@ fn codex_mcp_branch(
         // has no transcript opt-out at PreToolUse by design, so that side
         // never applied here anyway). See `trace_mcp_write_verb_no_candidates`
         // for the one residual this accepts and how it stays observable.
-        trace_mcp_write_verb_no_candidates(cwd, "codex-rs", tool_name);
+        trace_mcp_write_verb_no_candidates(root, "codex-rs", tool_name);
         return codex_allow("mcp-no-candidate-paths", "-");
     }
-    let touches_worklist = candidates.iter().any(|rel| is_worklist_rel(cwd, rel));
+    let touches_worklist = candidates.iter().any(|rel| is_worklist_rel(root, rel));
     if touches_worklist && tool_input.is_object() {
-        let Some(new_content) = worklist_new_content_from_tool_input(cwd, tool_input) else {
+        let Some(new_content) = worklist_new_content_from_tool_input(root, tool_input) else {
             return codex_deny(
                 "mcp-worklist-write",
                 &format!(
@@ -6297,7 +6331,7 @@ shape whose resulting content the guard can inspect.",
                 );
             }
         }
-        let old_text = current_worklist_text(cwd);
+        let old_text = current_worklist_text(root);
         let (removed, status_changed) = worklist_state_changes(
             &codex_items_by_id(&old_text),
             &codex_items_by_id(&new_content),
@@ -6321,15 +6355,15 @@ shape whose resulting content the guard can inspect.",
     }
     let mut violations: Vec<String> = Vec::new();
     for rel in candidates.iter().cloned() {
-        if is_worklist_rel(cwd, &rel)
-            || is_worklist_draft(cwd, &rel)
-            || is_worklist_citation(cwd, &rel)
-            || is_decision_candidates_list(cwd, &rel)
-            || is_coordination_file(cwd, &rel)
+        if is_worklist_rel(root, &rel)
+            || is_worklist_draft(root, &rel)
+            || is_worklist_citation(root, &rel)
+            || is_decision_candidates_list(root, &rel)
+            || is_coordination_file(root, &rel)
         {
             continue;
         }
-        if let Some(w) = active_withdrawn_approval(cwd) {
+        if let Some(w) = active_withdrawn_approval(root) {
             return codex_deny(
                 "withdrawn-approval",
                 &withdrawn_approval_body(&w),
@@ -6337,9 +6371,9 @@ shape whose resulting content the guard can inspect.",
             );
         }
         let (is_covered, _) = coverage_verdict(covered, &rel);
-        if is_covered || fresh_bypass(cwd, &rel) {
+        if is_covered || fresh_bypass(root, &rel) {
             if is_covered {
-                trace_would_deny_unaddressed(cwd, "codex-rs", tool_name, &rel);
+                trace_would_deny_unaddressed(root, "codex-rs", tool_name, &rel);
             }
             continue;
         }
@@ -6353,10 +6387,10 @@ Propose the change in the worklist first, wait for the user's approved: \
 payload, then retry.{}",
             tool_name,
             violations.join(", "),
-            state_rel(cwd, WORKLIST_LEAF),
-            coverage_root_line(cwd)
+            state_rel(root, WORKLIST_LEAF),
+            coverage_root_line(root)
         );
-        let (reason, _) = deny_coverage_parts(&violations[0], Some(cwd), None, None);
+        let (reason, _) = deny_coverage_parts(&violations[0], Some(root), None, None);
         return codex_deny(reason, &message, "-");
     }
     codex_allow("passed-checks", "-")
@@ -7827,7 +7861,7 @@ mod guard_policy_tests {
         let root = scratch("mcp-candidates");
         std::fs::create_dir_all(root.join("app")).unwrap();
         std::fs::write(root.join("app/x.xmlui"), "").unwrap();
-        let norm = |s: &str| codex_normalize_target(&root, s);
+        let norm = |s: &str| codex_normalize_target(&root, &root, s);
         let empty: Vec<String> = Vec::new();
 
         // Found via a key MCP_PATH_KEYS always recognized (existing file).
@@ -9565,6 +9599,7 @@ mod codex_guard_policy_tests {
         let new_item_content = pretty(&new_item_doc);
         let applied = worklist_content_after_apply_patch(
             &root,
+            &root,
             &replacement_patch(&old_content, &new_item_content),
         );
         assert_eq!(applied.as_deref(), Some(new_item_content.as_str()));
@@ -9783,22 +9818,22 @@ request (route=None, nonce=None, age=0s)"
             Path::new("/nonexistent-issue-469"),
             WORKLIST_REL
         ));
-        // Codex normalize_target joins against the PROJECT cwd, not the process cwd.
+        // Codex normalize_target joins against the payload cwd, not the process cwd.
         let root = Path::new("/tmp/proj");
         assert_eq!(
-            codex_normalize_target(root, "app/x.txt").as_deref(),
+            codex_normalize_target(root, root, "app/x.txt").as_deref(),
             Some("app/x.txt")
         );
         assert_eq!(
-            codex_normalize_target(root, "/tmp/proj/app/x.txt").as_deref(),
+            codex_normalize_target(root, root, "/tmp/proj/app/x.txt").as_deref(),
             Some("app/x.txt")
         );
-        assert_eq!(codex_normalize_target(root, "/etc/hosts"), None);
+        assert_eq!(codex_normalize_target(root, root, "/etc/hosts"), None);
         assert_eq!(
-            codex_normalize_target(root, "/tmp/proj").as_deref(),
+            codex_normalize_target(root, root, "/tmp/proj").as_deref(),
             Some("")
         );
-        assert_eq!(codex_normalize_target(root, ""), None);
+        assert_eq!(codex_normalize_target(root, root, ""), None);
         assert_eq!(py_splitlines("a\nb\r\nc\rd"), vec!["a", "b", "c", "d"]);
         assert_eq!(py_splitlines("a\n"), vec!["a"]);
         assert!(py_splitlines("").is_empty());
@@ -11016,6 +11051,68 @@ mod guard_gap_tests {
             }
         }
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Codex names its own cwd in the hook, a subfolder when it was started in one.
+    #[test]
+    fn codex_in_a_subfolder_is_judged_by_its_project() {
+        let root = project("subfolder");
+        let sub = root.join("app");
+        let v = patch("codex-rs", &sub, "*** Update File: b.txt\n@@\n-a\n+b");
+        assert_eq!(v.decision, "deny");
+        assert!(
+            v.message.contains("app/b.txt is not covered"),
+            "{}",
+            v.message
+        );
+        let v = patch("codex-rs", &sub, "*** Update File: a.txt\n@@\n-a\n+b");
+        assert_eq!(v.decision, "allow", "{}", v.message);
+        let board_patch = "*** Delete File: ../.bram/worklist.json";
+        let v = patch("codex-rs", &sub, board_patch);
+        assert_eq!(v.reason, "mechanical-worklist-change");
+        for (rel, want) in [("app/b.txt", "deny"), ("app/a.txt", "allow")] {
+            let input = json!({"path": root.join(rel).to_string_lossy(), "content": "x"});
+            let v = decide("codex-rs", &sub, "mcp__fs__write_file", input);
+            assert_eq!(v.decision, want, "{rel}: {}", v.message);
+        }
+        board(&root, json!([]));
+        let v = decide("codex-rs", &sub, "Bash", json!({"command": "rm a.txt"}));
+        assert_eq!(v.decision, "deny");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_patch_to_another_project_is_judged_by_that_projects_board() {
+        let here = project("patch-here");
+        let there = project("patch-there");
+        let outside = std::env::temp_dir().join(format!("bram-gap-plain-{}", std::process::id()));
+        let edit = |file: &Path| format!("*** Update File: {}\n@@\n-a\n+b", file.to_string_lossy());
+        for provider in ["codex-rs", "opencode-rs"] {
+            let v = patch(provider, &here, &edit(&there.join("app/b.txt")));
+            assert_eq!(v.decision, "deny", "{provider}");
+            let root_line = format!("resolved_project_root={}", there.display());
+            assert!(v.message.contains(&root_line), "{}", v.message);
+            let board_file = there.join(WORKLIST_REL);
+            let v = patch(
+                provider,
+                &here,
+                &format!("*** Delete File: {}", board_file.display()),
+            );
+            assert_eq!(v.reason, "mechanical-worklist-change", "{provider}");
+            // Its board covers this one; and a file in no project is nobody's.
+            for file in [there.join("app/a.txt"), outside.join("x.txt")] {
+                let v = patch(provider, &here, &edit(&file));
+                assert_eq!(v.decision, "allow", "{provider}: {}", v.message);
+            }
+        }
+        // A direct edit authorized in this session's project carries over, as
+        // it does for a Claude edit.
+        let grant = json!({"kind": "direct-edit", "paths": ["*"], "issuedAtMs": now_ms()});
+        std::fs::write(here.join(DIRECT_EDIT_REL), grant.to_string()).unwrap();
+        let v = patch("codex-rs", &here, &edit(&there.join("app/b.txt")));
+        assert_eq!(v.decision, "allow", "{}", v.message);
+        let _ = std::fs::remove_dir_all(&here);
+        let _ = std::fs::remove_dir_all(&there);
     }
 
     #[test]

@@ -274,6 +274,29 @@ fn a_real_user_message_starts_the_turn() {
     assert_eq!(p.calls.len() - p.turn_start.0, 2);
 }
 
+#[test]
+fn an_injected_record_does_not_restart_the_turn() {
+    let user = |extra: &str, text: &str| {
+        format!(
+            r#"{{"type":"user"{extra},"timestamp":"2026-11-01T10:00:00.000Z","message":{{"role":"user","content":"{text}"}}}}"#
+        )
+    };
+    let starts = |second: String| {
+        let mut p = ClaudeParser::new(false);
+        let call = |id| assistant(id, "2026-11-01T10:00:01.000Z", 1, 1, 1, 1);
+        p.feed(&[user("", "one"), call("m1"), second, call("m2")].join("\n"));
+        p.turn_start.0
+    };
+    assert_eq!(starts(user(r#","isMeta":true"#, "note")), 0);
+    assert_eq!(starts(user(r#","isCompactSummary":true"#, "summary")), 0);
+    assert_eq!(starts(user("", "[Request interrupted by user]")), 0);
+    // A finished background task does begin a turn.
+    assert_eq!(
+        starts(user("", "<task-notification>done</task-notification>")),
+        1
+    );
+}
+
 fn raw(at: i64, model: &str, context: u64, cache_read: u64, output: u64) -> RawCall {
     RawCall {
         key: format!("k{at}"),

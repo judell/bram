@@ -1950,22 +1950,23 @@ impl ClaudeParser {
                     }
                 }
                 if !has_result {
-                    self.turn_start = (self.calls.len(), at_ms);
                     self.turn(at_ms, &text, injected);
                 }
             }
-            Some(Content::Text(t)) => {
-                self.turn_start = (self.calls.len(), at_ms);
-                self.turn(at_ms, &t, injected);
-            }
+            Some(Content::Text(t)) => self.turn(at_ms, &t, injected),
             _ => {}
         }
     }
 
     /// Record a turn the user sent, unless the record is one the agent did
-    /// not hand back to them.
+    /// not hand back to them. A background task's notification begins a run of
+    /// calls too, though the user sent nothing.
     fn turn(&mut self, at_ms: i64, text: &str, injected: bool) {
-        if !self.collect_reads || injected || !user_sent(text) {
+        let sent = !injected && user_sent(text);
+        if sent || (!injected && text.trim_start().starts_with("<task-notification>")) {
+            self.turn_start = (self.calls.len(), at_ms);
+        }
+        if !self.collect_reads || !sent {
             return;
         }
         self.turns.push(TurnEvent {

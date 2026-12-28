@@ -79,7 +79,7 @@ pub(crate) struct View {
     /// The last copy, only when it went to `copy_path` (a copy made before
     /// the folder changed isn't this folder's).
     pub last: Option<LastCopy>,
-    /// A kept file is newer than the last copy. None when there's no copy.
+    /// A kept file isn't in the copy as it is now. None when there's no copy.
     pub changed_since: Option<bool>,
     pub running: bool,
     /// Why this folder can't take copies (inside the repo, say), in words.
@@ -392,15 +392,13 @@ pub(crate) fn copy_all(files: &[(PathBuf, String)], dest: &Path) -> LastCopy {
     out
 }
 
-/// A kept file changed after the last copy began.
-pub(crate) fn changed_since(files: &[(PathBuf, String)], at_ms: i64) -> bool {
-    let at = SystemTime::UNIX_EPOCH + Duration::from_millis(at_ms.max(0) as u64);
-    files.iter().any(|(p, _)| {
-        std::fs::metadata(p)
-            .ok()
-            .and_then(|m| mtime(&m))
-            .map_or(false, |t| t > at)
-    })
+/// Something a copy into `dest` would copy: the test `copy_all` uses, so a
+/// file with an old date, a deleted copy, or a copy another repo wrote over
+/// all count.
+pub(crate) fn changed_since(files: &[(PathBuf, String)], dest: &Path) -> bool {
+    files
+        .iter()
+        .any(|(src, rel)| !unchanged(src, &dest.join(rel)))
 }
 
 /// Claims the one copy slot; false when a copy is already running.
@@ -547,6 +545,36 @@ mod tests {
         assert!(dest.join("old.txt").is_file(), "never deletes in the copy");
         let second = copy_all(&files, &dest);
         assert_eq!(second.copied, 0, "an unchanged file is skipped");
-        assert!(!changed_since(&files, crate::unix_now_ms() + 60_000));
+        assert!(!changed_since(&files, &dest));
+    }
+
+    #[test]
+    fn changed_since_compares_with_the_copy_not_the_clock() {
+        let tmp = Scratch::new();
+        let (src, dest) = (tmp.path().join("repo"), tmp.path().join("keep/repo"));
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        let mut files = vec![(src.join("a.txt"), "a.txt".to_string())];
+        assert!(changed_since(&files, &dest), "nothing is copied yet");
+        copy_all(&files, &dest);
+        assert!(!changed_since(&files, &dest));
+        // Moved in with an old date, as mv and unzip leave it.
+        std::fs::write(src.join("old.txt"), "old").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(src.join("old.txt"))
+            .unwrap()
+            .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000_000))
+            .unwrap();
+        files.push((src.join("old.txt"), "old.txt".to_string()));
+        assert!(changed_since(&files, &dest), "an old date is still new");
+        copy_all(&files, &dest);
+        assert!(!changed_since(&files, &dest));
+        // A same-named repo copied over this one's file (C10-1).
+        std::fs::write(dest.join("a.txt"), "the other repo's").unwrap();
+        assert!(changed_since(&files, &dest));
+        copy_all(&files, &dest);
+        std::fs::remove_dir_all(&dest).unwrap();
+        assert!(changed_since(&files, &dest), "the copy was deleted");
     }
 }

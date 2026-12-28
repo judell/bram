@@ -46089,7 +46089,7 @@ fn safekeeping_view(root: &Path) -> safekeeping::View {
         .cloned();
     let changed_since = last.as_ref().map(|l| {
         let files = safekeeping::keep_files(root, &bram_state_dir(root));
-        safekeeping::changed_since(&files, l.at_ms)
+        safekeeping::changed_since(&files, Path::new(&l.to))
     });
     safekeeping::View {
         folder_exists: !record.folder.is_empty() && Path::new(&record.folder).is_dir(),

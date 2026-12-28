@@ -8693,7 +8693,7 @@ var __bramOfferTurns = [
 ];
 window.__bramRefusedOffer = function (evtValue) {
   var p = evtValue && evtValue.payload;
-  if (!p || !p.text || p.aborted || (evtValue && evtValue.replayed)) return null;
+  if (!p || !p.text || (evtValue && evtValue.replayed)) return null;
   for (var i = 0; i < __bramOfferTurns.length; i++) {
     if (String(p.text).indexOf(__bramOfferTurns[i].prefix) !== -1) return __bramOfferTurns[i];
   }
@@ -18416,11 +18416,8 @@ window.__bramSendLedgerGoOn = function (payload) {
 };
 // Apply a host `send-restore` event: the restored text goes into the
 // composer box and the persisted draft, so the restore survives remounts.
-// Aborted restores (p.aborted === true) skip when the composer already holds
-// a non-empty draft that differs from the restored text — an already-delivered
-// message must not clutter a new draft (2026-07-03 acid test). Strand restores
-// (p.aborted falsy) always apply: the text was never delivered and must be
-// preserved. When a restore does apply and the composer is non-empty, the
+// A restore always applies: the text was never delivered and must be
+// preserved. When the composer is non-empty, the
 // restored text is appended below a blank line rather than overwriting.
 // Called from Main.xmlui / Workspace.xmlui ChangeListeners with their
 // respective composer refs.
@@ -18726,13 +18723,6 @@ window.__bramApplySendRestore = function (snapshot, box, toastApi) {
       existing = String(box.value);
     }
   } catch (e) { existing = ""; }
-  var aborted = !!(p && p.aborted);
-  if (aborted && existing.trim() !== "" && existing !== text) {
-    try {
-      window.__bramIframeTrace("send-restore", { chars: text.length, skipped: true });
-    } catch (e) {}
-    return;
-  }
   var merged;
   if (existing.trim() === "" || existing === text) {
     merged = text;

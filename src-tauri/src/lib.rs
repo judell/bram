@@ -24984,7 +24984,6 @@ fn drain_pty_intents<R: tauri::Runtime>(
             serde_json::json!({
                 "id": ids,
                 "text": text,
-                "aborted": false,
                 "reason": reason,
                 "shape": prompt_shape,
                 "provider": current_provider_label,
@@ -63334,35 +63333,31 @@ fn send_ledger_auto_resend_enabled<R: tauri::Runtime>(app: &AppHandle<R>) -> boo
 // #306: the per-batch restore plan. One composer emit carrying every
 // restored entry's text (oldest first, blank-line separated — the same
 // merge shape the iframe applies against an existing draft), one
-// clear-decision covering the batch. `aborted` is true only when every
-// entry is aborted, so a mixed batch keeps the always-apply strand
-// semantics; `clear_input` is true when any entry left stale text in the
-// terminal input.
+// clear-decision covering the batch: `clear_input` is true when any entry
+// left stale text in the terminal input.
 struct RestoreBatchPlan {
     ids: String,
     text: String,
-    aborted: bool,
     clear_input: bool,
 }
 
-fn restore_batch_plan(restores: &[(String, String, bool, bool)]) -> Option<RestoreBatchPlan> {
+fn restore_batch_plan(restores: &[(String, String, bool)]) -> Option<RestoreBatchPlan> {
     if restores.is_empty() {
         return None;
     }
     let texts: Vec<&str> = restores
         .iter()
-        .map(|(_, text, _, _)| text.as_str())
+        .map(|(_, text, _)| text.as_str())
         .filter(|t| !t.is_empty())
         .collect();
     Some(RestoreBatchPlan {
         ids: restores
             .iter()
-            .map(|(id, _, _, _)| id.as_str())
+            .map(|(id, _, _)| id.as_str())
             .collect::<Vec<_>>()
             .join("+"),
         text: texts.join("\n\n"),
-        aborted: restores.iter().all(|(_, _, aborted, _)| *aborted),
-        clear_input: restores.iter().any(|(_, _, _, stale)| *stale),
+        clear_input: restores.iter().any(|(_, _, stale)| *stale),
     })
 }
 
@@ -63370,8 +63365,8 @@ fn restore_batch_plan(restores: &[(String, String, bool, bool)]) -> Option<Resto
 mod restore_batch_tests {
     use super::restore_batch_plan;
 
-    fn r(id: &str, text: &str, aborted: bool, stale: bool) -> (String, String, bool, bool) {
-        (id.to_string(), text.to_string(), aborted, stale)
+    fn r(id: &str, text: &str, stale: bool) -> (String, String, bool) {
+        (id.to_string(), text.to_string(), stale)
     }
 
     #[test]
@@ -63379,41 +63374,19 @@ mod restore_batch_tests {
         // The #306 live case: N=2, payload_in_tail=false on both — the
         // old code wrote two Ctrl-C (Claude Code's exit gesture) and the
         // iframe coalesced the two emits, dropping the first entry's text.
-        let plan = restore_batch_plan(&[
-            r("a", "first message", false, false),
-            r("b", "/artifacts", false, false),
-        ])
-        .expect("plan");
+        let plan =
+            restore_batch_plan(&[r("a", "first message", false), r("b", "/artifacts", false)])
+                .expect("plan");
         assert_eq!(plan.text, "first message\n\n/artifacts");
         assert!(!plan.clear_input, "swallowed strands have nothing to clear");
-        assert!(!plan.aborted);
         assert_eq!(plan.ids, "a+b");
     }
 
     #[test]
     fn any_stale_entry_yields_exactly_one_clear() {
-        let plan = restore_batch_plan(&[
-            r("a", "x", false, true),
-            r("b", "y", false, true),
-            r("c", "z", false, false),
-        ])
-        .expect("plan");
+        let plan = restore_batch_plan(&[r("a", "x", true), r("b", "y", true), r("c", "z", false)])
+            .expect("plan");
         assert!(plan.clear_input, "stale text clears once for the batch");
-    }
-
-    #[test]
-    fn aborted_only_when_every_entry_is_aborted() {
-        assert!(
-            restore_batch_plan(&[r("a", "x", true, true)])
-                .unwrap()
-                .aborted
-        );
-        assert!(
-            !restore_batch_plan(&[r("a", "x", true, true), r("b", "y", false, false)])
-                .unwrap()
-                .aborted,
-            "a mixed batch keeps strand always-apply semantics"
-        );
     }
 
     #[test]
@@ -63424,17 +63397,13 @@ mod restore_batch_tests {
 
 enum SendLedgerAction {
     // Restore the user's words to the composer and clear whatever was
-    // left in the terminal input. `aborted: false` = user-caused strand
-    // (message never delivered); `aborted: true` = landed-then-aborted
-    // (message delivered, response interrupted — CC restored the text
-    // into the terminal input, which is a concatenation trap for
-    // agent-pane users; relocate that affordance to the composer).
+    // left in the terminal input: the message was never delivered, or
+    // was retracted before the agent took it.
     Restore {
         id: String,
         text: String,
-        aborted: bool,
         // #306: does the terminal input actually hold stale text this
-        // restore should clear? true for landed-then-aborted (CC re-stages
+        // restore should clear? true for retracted sends (CC re-stages
         // the message into its input) and for strands whose payload is
         // visible in the PTY tail; false for swallowed strands, where a
         // clear byte has nothing to clear and — on Claude, where the clear
@@ -63788,7 +63757,6 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                     actions.push(SendLedgerAction::Restore {
                         id: entry.id.clone(),
                         text,
-                        aborted: false,
                         input_stale: payload_in_tail,
                     });
                 } else if auto_resend && !entry.retried {
@@ -63829,7 +63797,6 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                         actions.push(SendLedgerAction::Restore {
                             id: entry.id.clone(),
                             text,
-                            aborted: false,
                             input_stale: false,
                         });
                     }
@@ -63972,7 +63939,6 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                             actions.push(SendLedgerAction::Restore {
                                 id: entry.id.clone(),
                                 text: send_ledger_restore_text(app, entry),
-                                aborted: false,
                                 // CC re-staged the retracted text into its
                                 // input; the clear is what relocates it.
                                 input_stale: true,
@@ -64048,13 +64014,12 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
         // ChangeListener transport, silently dropping all but the last
         // entry's text from the composer while the banner claimed
         // otherwise (the trace shows one stage:enter for two emits).
-        let mut restores: Vec<(String, String, bool, bool)> = Vec::new();
+        let mut restores: Vec<(String, String, bool)> = Vec::new();
         for action in actions {
             match action {
                 SendLedgerAction::Restore {
                     id,
                     text,
-                    aborted,
                     input_stale,
                 } => {
                     if bram_trace_enabled() {
@@ -64062,15 +64027,14 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                             app,
                             "send-ledger",
                             &format!(
-                                "op=restore id={} aborted={} chars={} input_stale={}",
+                                "op=restore id={} chars={} input_stale={}",
                                 id,
-                                aborted,
                                 text.chars().count(),
                                 input_stale
                             ),
                         );
                     }
-                    restores.push((id, text, aborted, input_stale));
+                    restores.push((id, text, input_stale));
                 }
                 SendLedgerAction::AutoResend { id, payload } => {
                     if bram_trace_enabled() {
@@ -64100,7 +64064,7 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
             }
             let _ = app.emit(
                 "send-restore",
-                serde_json::json!({ "id": plan.ids, "text": plan.text, "aborted": plan.aborted }),
+                serde_json::json!({ "id": plan.ids, "text": plan.text }),
             );
             if plan.clear_input {
                 // Provider-aware input clear, the same bytes as the pane-send

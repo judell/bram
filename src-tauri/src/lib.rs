@@ -89957,13 +89957,26 @@ mod needs_you_dismissal_retention_tests {
 }
 
 fn needs_you_dismissed_pairs<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<(String, String, i64)> {
-    let Some(root) = project_root(Some(app)) else {
-        return Vec::new();
+    project_root(Some(app))
+        .and_then(|root| {
+            read_needs_you_dismissed(&resource_relative_path(&root, NEEDS_YOU_DISMISSED_REL)).ok()
+        })
+        .unwrap_or_default()
+}
+
+// The stored dismissals; a missing file is none. Err: the file is there but
+// can't be read, so nothing may be written over it.
+fn read_needs_you_dismissed(path: &Path) -> Result<Vec<(String, String, i64)>, String> {
+    let text = match std::fs::read_to_string(path) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("read {}: {}", path.display(), e)),
     };
-    std::fs::read_to_string(resource_relative_path(&root, NEEDS_YOU_DISMISSED_REL))
-        .ok()
-        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
-        .and_then(|d| d.get("dismissed").and_then(|v| v.as_array()).cloned())
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("parse {}: {}", path.display(), e))?;
+    Ok(doc
+        .get("dismissed")
+        .and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|e| {
@@ -89975,7 +89988,7 @@ fn needs_you_dismissed_pairs<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<(Stri
                 })
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
 // needs-you-dismissals-survive-forge-outage: the issue a forge row is about,
@@ -90138,24 +90151,47 @@ mod needs_you_dismissal_match_tests {
     }
 }
 
-fn write_needs_you_dismissed<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    pairs: &[(String, String, i64)],
-) {
-    let Some(root) = project_root(Some(app)) else {
-        return;
-    };
+fn write_needs_you_dismissed(path: &Path, pairs: &[(String, String, i64)]) -> Result<(), String> {
     let arr: Vec<serde_json::Value> = pairs
         .iter()
         .map(|(id, m, at)| serde_json::json!({ "id": id, "marker": m, "dismissedAtMs": at }))
         .collect();
     let doc = serde_json::json!({ "version": 2, "dismissed": arr });
-    let path = resource_relative_path(&root, NEEDS_YOU_DISMISSED_REL);
-    if let Ok(body) = serde_json::to_string_pretty(&doc) {
-        let tmp = path.with_extension("json.tmp");
-        if std::fs::write(&tmp, format!("{}\n", body)).is_ok() {
-            let _ = std::fs::rename(&tmp, &path);
-        }
+    let body = serde_json::to_string_pretty(&doc).map_err(|e| e.to_string())?;
+    atomic_write_text(path, &format!("{}\n", body))
+}
+
+fn add_needs_you_dismissal(path: &Path, id: &str, marker: &str, now_ms: i64) -> Result<(), String> {
+    let mut pairs = read_needs_you_dismissed(path)?;
+    if pairs.iter().any(|(i, m, _)| i == id && m == marker) {
+        return Ok(());
+    }
+    pairs.push((id.to_string(), marker.to_string(), now_ms));
+    write_needs_you_dismissed(path, &pairs)
+}
+
+#[cfg(test)]
+mod needs_you_dismissal_store_tests {
+    use super::*;
+
+    // A dismissal that wasn't stored is an error, and a file that can't be
+    // read keeps its bytes.
+    #[test]
+    fn a_dismissal_that_cannot_be_saved_says_so() {
+        let path = test_scratch("needs-you-dismissed").join("d.json");
+        add_needs_you_dismissal(&path, "a", "m1", 1).unwrap();
+        add_needs_you_dismissal(&path, "b", "m2", 2).unwrap();
+        assert_eq!(read_needs_you_dismissed(&path).unwrap().len(), 2);
+        std::fs::write(&path, "{\"dismissed\": [{").unwrap();
+        assert!(add_needs_you_dismissal(&path, "c", "m3", 3).is_err());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "{\"dismissed\": [{"
+        );
+        // The rename has nowhere to land.
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(write_needs_you_dismissed(&path, &[]).is_err());
     }
 }
 
@@ -90519,10 +90555,19 @@ fn handle_needs_you_dismiss<R: tauri::Runtime>(
     if id.is_empty() || marker.is_empty() {
         return json_error(400, "id and activityMarker required");
     }
-    let mut pairs = needs_you_dismissed_pairs(app);
-    if !pairs.iter().any(|(i, m, _)| i == id && m == marker) {
-        pairs.push((id.to_string(), marker.to_string(), unix_now_ms()));
-        write_needs_you_dismissed(app, &pairs);
+    let saved = project_root(Some(app))
+        .ok_or_else(|| "no project root".to_string())
+        .and_then(|root| {
+            let path = resource_relative_path(&root, NEEDS_YOU_DISMISSED_REL);
+            add_needs_you_dismissal(&path, id, marker, unix_now_ms())
+        });
+    if let Err(e) = saved {
+        append_bram_trace_line(
+            app,
+            "needs-you",
+            &format!("op=dismiss-failed id={} error={}", id, e.replace(' ', "_")),
+        );
+        return json_error(500, &e);
     }
     append_bram_trace_line(
         app,
@@ -90861,12 +90906,21 @@ fn serve_needs_you<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str,
         // touching the record.
         let (kept, pruned) = retain_needs_you_dismissals(dismissed, unix_now_ms());
         if pruned > 0 {
+            let saved = project_root(Some(app)).map(|root| {
+                write_needs_you_dismissed(
+                    &resource_relative_path(&root, NEEDS_YOU_DISMISSED_REL),
+                    &kept,
+                )
+            });
             append_bram_trace_line(
                 app,
                 "needs-you",
-                &format!("op=dismiss-pruned reason=aged n={}", pruned),
+                &format!(
+                    "op=dismiss-pruned reason=aged n={} saved={}",
+                    pruned,
+                    matches!(saved, Some(Ok(()))) as u8
+                ),
             );
-            write_needs_you_dismissed(app, &kept);
         }
     }
 

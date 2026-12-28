@@ -109,7 +109,7 @@ editing it.
 - Comments are not expanded in GitLab list/view payloads
   (`commentsCount` carries the number; bodies need a notes fetch).
 - **Notifications read** (issue-338 "Awaiting You" forge source): the inbox
-  reads `gh api /notifications?participating=true` and verifies a thread's
+  reads `gh api /repos/<repo>/notifications?participating=true` and verifies a thread's
   latest-comment author, both GitHub-only. GitLab's analogue is the **todos
   API** (`glab api /todos`), an unbuilt follow-up — the adapter gains a
   read-only `notifications`/`todos` capability with the GitHub arm first.

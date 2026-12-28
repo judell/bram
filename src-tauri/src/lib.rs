@@ -88691,8 +88691,8 @@ fn needs_you_lane_key(lane: NeedsYouLane) -> &'static str {
     }
 }
 
-// issue-338 v2: forge-activity source. GitHub's notifications feed (gh api
-// /notifications, participating threads) nominates "someone acted on a thread
+// issue-338 v2: forge-activity source. The repo's notifications feed (gh api
+// /repos/<repo>/notifications, participating threads) nominates "someone acted on a thread
 // you're in"; checking whose the latest comment is self-clears threads the
 // user replied to. GitHub only. A background refresher fills this cache, so
 // the inbox's event-driven refetch can't turn into a notifications-API storm
@@ -89684,11 +89684,11 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
     // #328/#334, read but unanswered, invisible to the unread-only feed).
     // Who-moved-last (the latest-comment author gate below) is the real
     // test; querying read threads too lets it do that job.
-    let stdout = match gh_json_out(
-        &root,
-        &["api", "/notifications?all=true&participating=true"],
-        "gh notifications",
-    ) {
+    // This repo's feed: in the account's, other repos' threads use up the
+    // page and the cap below, and this project's go unseen.
+    // https://docs.github.com/en/rest/activity/notifications#list-repository-notifications-for-the-authenticated-user
+    let feed = format!("/repos/{}/notifications?all=true&participating=true", repo);
+    let stdout = match gh_json_out(&root, &["api", feed.as_str()], "gh notifications") {
         Ok(s) => s,
         Err(_) => {
             return Err("fetch");
@@ -89706,14 +89706,6 @@ fn forge_awaiting_items_fetch<R: tauri::Runtime>(
     // GitHub returns threads newest-first; the cap bounds the per-thread
     // author lookups the all=true universe would otherwise admit.
     for t in threads.iter().take(30) {
-        let repo_full = t
-            .get("repository")
-            .and_then(|r| r.get("full_name"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        if !repo_full.eq_ignore_ascii_case(repo.as_str()) {
-            continue;
-        }
         let reason = t.get("reason").and_then(|v| v.as_str()).unwrap_or("");
         let subject = t.get("subject");
         let title = subject

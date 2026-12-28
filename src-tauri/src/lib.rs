@@ -50905,8 +50905,7 @@ fn image_marker_path_recognized(path_bytes: &[u8]) -> bool {
 }
 
 // Strip a leading run of "Read this screenshot: @<path>" frames (the PTY
-// image-attachment preamble). Mirrors the client regex
-// ^(\s*Read this screenshot: @\S+\s*)+ in __bramStripImagePaths.
+// image-attachment preamble): ^(\s*Read this screenshot: @\S+\s*)+
 fn st_strip_read_screenshot_prefix(text: &str) -> &str {
     let mut rest = text;
     loop {
@@ -50975,8 +50974,7 @@ fn st_strip_image_markers(text: &str) -> String {
 }
 
 // Full display strip: image markers, then the "Read this screenshot: @…"
-// preamble, then trim. Byte-for-byte mirror of __bramStripImagePaths in
-// app/__shell/helpers.js.
+// preamble, then trim.
 fn st_strip_image_paths(text: &str) -> String {
     let stripped = st_strip_image_markers(text);
     st_strip_read_screenshot_prefix(&stripped)
@@ -53953,9 +53951,7 @@ fn st_tag_value(text: &str, tag: &str) -> String {
 //
 // Reclassified here, beside the task-notification path, for the same reason
 // and into the same shape: role "system" + notification, which the pane
-// renders as a quiet note that is never attributed to the user, and which
-// __bramProjectedLastExchange skips when computing the last exchange -- also
-// correct, since a slash command is not a user turn.
+// renders as a quiet note that is never attributed to the user.
 //
 // Only matched at the START of a record, so a user who legitimately types
 // `<command-name>` in prose is untouched. The frame comes in two orders:

@@ -14348,7 +14348,7 @@ const AGENT_TURN_IDLE_THRESHOLD_MS: u128 = 800;
 
 // Sentinel-clear gate (#91 follow-up). The emit threshold above
 // (~800ms) misfires on natural inter-burst pauses; a real
-// end-of-turn typically shows silence >= 3s. clear_active_sentinel
+// end-of-turn typically shows silence >= 3s. The sentinel clear
 // fires only when the silence-detected turn-end exceeds this gate,
 // avoiding premature spinner clears mid-burst.
 const MIN_SILENCE_FOR_SENTINEL_CLEAR_MS: u128 = 3000;
@@ -15295,7 +15295,14 @@ fn pty_agent_turn_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
                     unix_now_ms(),
                     claimed_after,
                 );
-                clear_active_sentinel(app);
+                // The claim's lifetime is the attribution window
+                // (`record_claim_interval`), so a claim kept across silence
+                // credits later edits to its item: one lived two hours that
+                // way. The next turn's start re-arms it on purpose, which
+                // keeps a multi-turn apply attributed (#286).
+                if let Some((ids, _)) = &sentinel_state {
+                    clear_inflight_claim_sentinel(app, ids, "silence");
+                }
             }
             // issue-521: a screen-detected finish clears the claim above but
             // used to leave the addressed-turn context, which holds Commit
@@ -73042,16 +73049,9 @@ fn state_dir_plan_core(root: &Path, now_ms: i64) -> StateDirPlan {
             }
         }
     }
-    let tracked: Option<Vec<String>> = hidden_command("git")
-        .current_dir(root)
-        .args(["ls-files", "-z", "--", state_name])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| {
-            o.stdout
-                .split(|b| *b == 0)
+    let tracked: Option<Vec<String>> =
+        git_output_in_dir(root, &["ls-files", "-z", "--", state_name]).map(|out| {
+            out.split(|b| *b == 0)
                 .filter(|s| !s.is_empty())
                 .map(|s| String::from_utf8_lossy(s).into_owned())
                 .collect()
@@ -73116,14 +73116,8 @@ Bram keeps personal settings in .bram/settings.json and never writes the root fi
 // The personal (non-team) top-level keys in HEAD's .bram.json; None when
 // HEAD's copy can't be read or parsed.
 fn head_settings_personal_keys(root: &Path) -> Option<Vec<String>> {
-    let out = hidden_command("git")
-        .current_dir(root)
-        .args(["show", "HEAD:.bram.json"])
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    let v: serde_json::Value = serde_json::from_slice(&out.stdout).ok()?;
+    let out = git_output_in_dir(root, &["show", "HEAD:.bram.json"])?;
+    let v: serde_json::Value = serde_json::from_slice(&out).ok()?;
     Some(
         v.as_object()?
             .keys()
@@ -73175,16 +73169,7 @@ recommend Drop), otherwise remove them in a commit.",
 // "<HEAD blob> <working blob>" when the tracked root .bram.json differs from
 // HEAD, else None (untracked, clean, absent, or git unavailable).
 fn root_settings_signature(root: &Path) -> Option<String> {
-    let git = |args: &[&str]| {
-        hidden_command("git")
-            .current_dir(root)
-            .args(args)
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    };
+    let git = |args: &[&str]| git_stdout_in_dir(root, args).map(|s| s.trim().to_string());
     let head = git(&["rev-parse", "HEAD:.bram.json"])?;
     let work = git(&["hash-object", "--", ".bram.json"])?;
     (head != work).then(|| format!("{} {}", head, work))
@@ -79228,41 +79213,6 @@ fn emit_or_defer_tools_pane_reload<R: tauri::Runtime>(app: &AppHandle<R>, force:
     }
     trace_emit_signal(app, "tools-pane-reload");
     let _ = app.emit("tools-pane-reload", ());
-}
-
-// Read the current sentinel's claimed ids and call the regular clear
-// path with them — used by the agent-turn-end hook to fire a clear
-// without the caller having to know who's claimed. No-op if the
-// sentinel is absent or has no ids. Refs #91 follow-up.
-fn clear_active_sentinel<R: tauri::Runtime>(app: &AppHandle<R>) {
-    // claim-lock-bounded-and-explained (the id under-names this; ids are
-    // immutable, see judell/bram#276): this used to short-circuit on an
-    // `approved` claim, asserting that approved claims outlive turns. That rule
-    // was RETIRED by separate-authorization-from-claim (`debcbbf`) — the claim
-    // is execution state and the turn ending is its terminus; authorization is
-    // the half that endures. The sibling turn-end site was converted; this one,
-    // which the pty-silence path rides, was missed.
-    //
-    // What that costs is ATTRIBUTION, not a dimmed row. `record_claim_interval`
-    // runs on claim write and on claim clear — the clear deliberately before the
-    // file is removed, so the boundary's left edge is the prior claim. The
-    // claim's lifetime IS the attribution interval that membership reads to
-    // decide which lines belong to which item. A claim preserved across agent
-    // silence widens the window in which changes are credited to that item.
-    //
-    // Field receipt: a claim lived from 17:23:42 (`skip-clear ...
-    // approved-claim-live`, this path refusing) to 19:26:31 (`clear-at-turn-end`
-    // finally arriving). Any edit landing in those two hours would have been
-    // attributed to that item and committable under its id.
-    //
-    // Clearing here restores what `debcbbf` intended: re-armed at turn start,
-    // cleared at turn end, never spanning agent silence. The re-arm is
-    // deliberately untouched — it is what keeps a legitimate multi-turn apply
-    // attributed (#286).
-    // This function's one caller is the PTY-silence turn-end path.
-    if let Some((ids, _claimed_at)) = inflight_claim_ids_and_claimed_at(app) {
-        clear_inflight_claim_sentinel(app, &ids, "silence");
-    }
 }
 
 fn clear_active_sentinel_with_reason<R: tauri::Runtime>(app: &AppHandle<R>, reason: &str) {
@@ -93781,32 +93731,40 @@ fn stranded_approval_ids<R: tauri::Runtime>(
     if latest_activity > issued && issued >= process_start {
         return None;
     }
-    trace_stranded_approval(app, &ids, age_ms, issued);
+    trace_stranded(
+        app,
+        "auth-record",
+        issued,
+        &ids,
+        format_args!("age_ms={}", age_ms),
+    );
     Some((ids, age_ms))
 }
 
-// One trace line per stranded record (keyed by issue time), not per board
-// serve — the serve runs constantly and the condition persists until acted
-// on.
-fn trace_stranded_approval<R: tauri::Runtime>(
+// One trace line per stranded approval or claim (keyed by its category and
+// time), not per evaluation: the board serve and the Status build both run
+// constantly while the condition persists until something acts on it.
+fn trace_stranded<'a, R: tauri::Runtime>(
     app: &AppHandle<R>,
-    ids: &std::collections::HashSet<String>,
-    age_ms: i64,
-    issued: i64,
+    category: &'static str,
+    since: i64,
+    ids: impl IntoIterator<Item = &'a String>,
+    ages: std::fmt::Arguments<'_>,
 ) {
-    static TRACED: OnceLock<Mutex<std::collections::HashSet<i64>>> = OnceLock::new();
+    static TRACED: OnceLock<Mutex<std::collections::HashSet<(&'static str, i64)>>> =
+        OnceLock::new();
     let fresh = TRACED
         .get_or_init(|| Mutex::new(Default::default()))
         .lock()
-        .map(|mut s| s.insert(issued))
+        .map(|mut s| s.insert((category, since)))
         .unwrap_or(false);
     if fresh {
-        let mut sorted: Vec<&String> = ids.iter().collect();
+        let mut sorted: Vec<&String> = ids.into_iter().collect();
         sorted.sort();
         append_bram_trace_line(
             app,
-            "auth-record",
-            &format!("op=stranded ids={:?} age_ms={}", sorted, age_ms),
+            category,
+            &format!("op=stranded ids={:?} {}", sorted, ages),
         );
     }
 }
@@ -93869,39 +93827,14 @@ fn stranded_claim_ids<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<(Vec<Stri
     if quiet_ms < STRANDED_CLAIM_QUIET_MS {
         return None;
     }
-    trace_stranded_claim(app, &ids, age_ms, quiet_ms, claimed_at);
+    trace_stranded(
+        app,
+        "inflight-sentinel",
+        claimed_at,
+        &ids,
+        format_args!("age_ms={} quiet_ms={}", age_ms, quiet_ms),
+    );
     Some((ids, age_ms, quiet_ms))
-}
-
-// One line per stranded claim (keyed by its claim time), not per evaluation:
-// the board serve and the Status build both run constantly while the condition
-// persists until something acts on it. Same dedup shape as
-// trace_stranded_approval.
-fn trace_stranded_claim<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    ids: &[String],
-    age_ms: i64,
-    quiet_ms: i64,
-    claimed_at: i64,
-) {
-    static TRACED: OnceLock<Mutex<std::collections::HashSet<i64>>> = OnceLock::new();
-    let fresh = TRACED
-        .get_or_init(|| Mutex::new(Default::default()))
-        .lock()
-        .map(|mut s| s.insert(claimed_at))
-        .unwrap_or(false);
-    if fresh {
-        let mut sorted: Vec<&String> = ids.iter().collect();
-        sorted.sort();
-        append_bram_trace_line(
-            app,
-            "inflight-sentinel",
-            &format!(
-                "op=stranded ids={:?} age_ms={} quiet_ms={}",
-                sorted, age_ms, quiet_ms
-            ),
-        );
-    }
 }
 
 fn stranded_claim_row<R: tauri::Runtime>(app: &AppHandle<R>) -> serde_json::Value {
@@ -96071,16 +96004,6 @@ fn issue_close_queue_mark_host_removals(
     removed
 }
 
-// close-queue-host-removals-announced-not-withdrawn: any add OR remove is a
-// change the pane must see -- an enqueue shows a new "will close" row, a
-// removal clears one.
-fn issue_close_queue_set_changed(
-    last_known: &std::collections::HashSet<(u64, String)>,
-    current: &std::collections::HashSet<(u64, String)>,
-) -> bool {
-    last_known != current
-}
-
 // issue-382-withdraw-queued-close: of the pairs that vanished, which ones
 // need a via=file-edit trace? A pair the withdraw route already removed
 // (and traced+audited via=pane) is registered in `route_marked` and gets
@@ -96095,6 +96018,35 @@ fn issue_close_queue_classify_vanished(
         .into_iter()
         .filter(|pair| !route_marked.remove(pair))
         .collect()
+}
+
+// The trace line, host note and audit record of a close leaving the queue
+// without closing; `via` is "pane" or "file-edit".
+fn record_issue_close_withdrawn<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    issue: u64,
+    sha: &str,
+    via: &str,
+) {
+    append_bram_trace_line(
+        app,
+        "issue-close-queue",
+        &format!("op=withdrawn issue={} sha={} via={}", issue, sha, via),
+    );
+    queue_host_note(
+        app,
+        "issue-close-withdrawn",
+        close_withdrawn_note_text(issue, sha, via),
+    );
+    append_audit_record(
+        app,
+        serde_json::json!({
+            "kind": "issue-close-withdrawn",
+            "issue": issue,
+            "commit": sha,
+            "via": via,
+        }),
+    );
 }
 
 // issue-382-withdraw-queued-close: diff the current on-disk close queue
@@ -96128,7 +96080,7 @@ fn detect_issue_close_queue_withdrawals<R: tauri::Runtime>(
     // edit -- so it is the one announcer. The Commits tab refetched the queue
     // only on git-status-changed, which a Push fires seconds BEFORE the flush
     // closes anything, so a completed close stayed on screen until reload.
-    let changed = issue_close_queue_set_changed(last_known, &current);
+    let changed = *last_known != current;
     let vanished = issue_close_queue_vanished_pairs(last_known, &current);
     let unattributed = issue_close_queue_classify_vanished(
         vanished,
@@ -96141,27 +96093,7 @@ fn detect_issue_close_queue_withdrawals<R: tauri::Runtime>(
             "[issue-close-queue] op=withdrawn issue={} sha={} via=file-edit",
             issue, sha
         );
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "issue-close-queue",
-                &format!("op=withdrawn issue={} sha={} via=file-edit", issue, sha),
-            );
-        }
-        queue_host_note(
-            app,
-            "issue-close-withdrawn",
-            close_withdrawn_note_text(issue, &sha, "file-edit"),
-        );
-        append_audit_record(
-            app,
-            serde_json::json!({
-                "kind": "issue-close-withdrawn",
-                "issue": issue,
-                "commit": sha,
-                "via": "file-edit",
-            }),
-        );
+        record_issue_close_withdrawn(app, issue, &sha, "file-edit");
     }
     *last_known = current;
     if changed {
@@ -96249,27 +96181,7 @@ fn handle_issue_close_queue_withdraw<R: tauri::Runtime>(
             br#"{"ok":false,"reason":"no matching record"}"#.to_vec(),
         );
     }
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "issue-close-queue",
-            &format!("op=withdrawn issue={} sha={} via=pane", issue, commit_sha),
-        );
-    }
-    queue_host_note(
-        app,
-        "issue-close-withdrawn",
-        close_withdrawn_note_text(issue, commit_sha, "pane"),
-    );
-    append_audit_record(
-        app,
-        serde_json::json!({
-            "kind": "issue-close-withdrawn",
-            "issue": issue,
-            "commit": commit_sha,
-            "via": "pane",
-        }),
-    );
+    record_issue_close_withdrawn(app, issue, commit_sha, "pane");
     (
         200,
         "application/json; charset=utf-8",
@@ -96846,9 +96758,9 @@ mod close_on_push_tests {
     use super::{
         close_issue_pr_comment, enqueue_pending_issue_close_path,
         issue_close_queue_classify_vanished, issue_close_queue_mark_host_removals,
-        issue_close_queue_set_changed, issue_close_queue_vanished_pairs,
-        parse_close_issue_selections, read_json_list, read_pending_issue_closes_settled,
-        withdraw_pending_issue_close, withdraw_pending_issue_close_path, PendingIssueClose,
+        issue_close_queue_vanished_pairs, parse_close_issue_selections, read_json_list,
+        read_pending_issue_closes_settled, withdraw_pending_issue_close,
+        withdraw_pending_issue_close_path, PendingIssueClose,
     };
     use std::collections::HashSet;
 
@@ -97094,32 +97006,6 @@ mod close_on_push_tests {
             vec![(396, "aaaa".to_string())]
         );
     }
-
-    // Add-only and remove-only both announce. Fails if the emit is gated on
-    // removals alone (an enqueue must show its "will close" row too).
-    #[test]
-    fn set_changed_covers_adds_and_removes() {
-        let a: HashSet<(u64, String)> = [(1, "x".to_string())].into();
-        let ab: HashSet<(u64, String)> = [(1, "x".to_string()), (2, "y".to_string())].into();
-        assert!(issue_close_queue_set_changed(&a, &ab));
-        assert!(issue_close_queue_set_changed(&ab, &a));
-        assert!(!issue_close_queue_set_changed(&ab, &ab.clone()));
-    }
-}
-
-fn worklist_feedback_ref_item_id(feedback_ref: &str) -> Option<String> {
-    if feedback_ref.is_empty()
-        || feedback_ref.contains('/')
-        || feedback_ref.contains('\\')
-        || feedback_ref.contains("..")
-    {
-        return None;
-    }
-    let (ts, item_id) = feedback_ref.split_once('-')?;
-    if ts.is_empty() || !ts.chars().all(|c| c.is_ascii_digit()) || item_id.is_empty() {
-        return None;
-    }
-    Some(item_id.to_string())
 }
 
 // The comment an iterate posts: the user's own feedback, quoted, under
@@ -97177,9 +97063,6 @@ fn mirror_worklist_iteration_feedback_to_issues<R: tauri::Runtime>(
     feedback: &str,
 ) {
     if feedback.trim().is_empty() {
-        return;
-    }
-    if worklist_feedback_ref_item_id(feedback_ref).is_none() {
         return;
     }
     let doc = worklist_doc(app);
@@ -107711,19 +107594,6 @@ fn git_staged_files<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<String>
         .collect())
 }
 
-fn git_run_owned<R: tauri::Runtime>(app: &AppHandle<R>, args: &[String]) -> Result<String, String> {
-    let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let out = hidden_command("git")
-        .current_dir(&root)
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 // worklist-commit-waits-out-index-lock: another git process (an editor's
 // background status, a hook, a second Bram) can hold `.git/index.lock` for a
 // few milliseconds. The gate used to answer 500 to that. These helpers wait
@@ -107781,10 +107651,9 @@ fn worklist_git_lock_retry<R: tauri::Runtime>(
     app: &AppHandle<R>,
     args: &[&str],
 ) -> Result<String, String> {
-    let owned: Vec<String> = args.iter().map(|a| a.to_string()).collect();
     let verb = args.first().copied().unwrap_or("").to_string();
     let result = retry_on_index_lock(
-        || git_run_owned(app, &owned),
+        || git_run(app, args),
         std::time::Duration::from_millis(INDEX_LOCK_RETRY_STEP_MS),
         std::time::Duration::from_millis(INDEX_LOCK_RETRY_MAX_WAIT_MS),
         |attempt| {
@@ -110464,7 +110333,7 @@ mod worklist_authorization_tests {
         validate_worklist_advance_status, validate_worklist_mutate_authorization,
         work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
         worklist_commit_consumed_retry_message, worklist_commit_files_for_ids, worklist_draft_path,
-        worklist_feedback_ref_item_id, worklist_item_display_name, worklist_iteration_comment_body,
+        worklist_item_display_name, worklist_iteration_comment_body,
         worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
         worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
         worklist_raw_parseable, AuthExtension, DeclaredWork, ParsedWorklistAuthorization,
@@ -113888,13 +113757,6 @@ mod worklist_authorization_tests {
 
     #[test]
     fn lifecycle_iteration_feedback_uses_parseable_trailers() {
-        assert_eq!(
-            worklist_feedback_ref_item_id("1783133550173-issue-209-mirror"),
-            Some("issue-209-mirror".to_string())
-        );
-        assert_eq!(worklist_feedback_ref_item_id("issue-209-mirror"), None);
-        assert_eq!(worklist_feedback_ref_item_id("../issue-209"), None);
-
         let body = worklist_iteration_comment_body(
             SIG,
             "issue-209-mirror",

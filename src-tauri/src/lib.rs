@@ -25377,14 +25377,40 @@ fn read_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>) -> WorklistWait {
         .unwrap_or_default()
 }
 
-fn write_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>, wait: &WorklistWait, reason: &str) {
-    if let Some(root) = project_root(Some(app)) {
-        let path = resource_relative_path(&root, WORKLIST_WAIT_REL);
-        if wait.ids.is_empty() {
-            let _ = std::fs::remove_file(&path);
-        } else if let Ok(text) = serde_json::to_string(wait) {
-            let _ = std::fs::write(&path, text);
+// The file is what keeps a waiting item's authorization alive, so nothing is
+// told a wait is set (or gone) unless the file says so.
+fn save_worklist_wait(path: &Path, wait: &WorklistWait) -> Result<(), String> {
+    let done = if wait.ids.is_empty() {
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
         }
+    } else {
+        std::fs::write(
+            path,
+            serde_json::to_string(wait).map_err(|e| e.to_string())?,
+        )
+    };
+    done.map_err(|e| e.to_string())
+}
+
+fn write_worklist_wait<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    wait: &WorklistWait,
+    reason: &str,
+) -> Result<(), String> {
+    let saved = project_root(Some(app))
+        .ok_or_else(|| "no project folder".to_string())
+        .and_then(|root| {
+            save_worklist_wait(&resource_relative_path(&root, WORKLIST_WAIT_REL), wait)
+        });
+    if let Err(e) = saved {
+        append_bram_trace_line(
+            app,
+            "worklist-wait",
+            &format!("op=write-failed reason={} error={}", reason, e),
+        );
+        return Err(e);
     }
     emit_replayable_payload(app, "worklist-wait-changed", wait);
     if bram_trace_enabled() {
@@ -25402,6 +25428,7 @@ fn write_worklist_wait<R: tauri::Runtime>(app: &AppHandle<R>, wait: &WorklistWai
             ),
         );
     }
+    Ok(())
 }
 
 /// Drop `gone` from the declared wait (the agent is back on those items, or
@@ -25412,7 +25439,7 @@ fn clear_worklist_wait_ids<R: tauri::Runtime>(app: &AppHandle<R>, gone: &[String
     }
     let wait = read_worklist_wait(app);
     if let Some(next) = worklist_wait_without(&wait, gone) {
-        write_worklist_wait(app, &next, reason);
+        let _ = write_worklist_wait(app, &next, reason);
     }
 }
 
@@ -25453,7 +25480,9 @@ fn handle_worklist_wait<R: tauri::Runtime>(
             // The clamp is reported, not refused: the work is still declared,
             // and the agent learns the deadline it actually got.
             let capped = wait.until_ms.is_some() && wait.until_ms < requested_until;
-            write_worklist_wait(app, &wait, "declared");
+            if let Err(e) = write_worklist_wait(app, &wait, "declared") {
+                return json_error(500, format!("the wait was not saved, send it again: {}", e));
+            }
             (
                 200,
                 JSON,
@@ -25474,6 +25503,21 @@ mod worklist_wait_tests {
         worklist_wait_from_request, worklist_wait_without, WorklistWait, WorklistWaitRequest,
         WORKLIST_WAIT_MAX_MS,
     };
+
+    #[test]
+    fn a_wait_that_could_not_be_written_is_an_error() {
+        let dir = std::env::temp_dir().join(format!("bram-wait-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wait = worklist_wait_from_request(req(&["a"], "", None), 1).unwrap();
+        let none = worklist_wait_without(&wait, &["a".to_string()]).unwrap();
+        let file = dir.join("wait.json");
+        assert!(super::save_worklist_wait(&dir.join("gone").join("wait.json"), &wait).is_err());
+        assert!(super::save_worklist_wait(&file, &wait).is_ok());
+        assert!(super::save_worklist_wait(&file, &none).is_ok());
+        assert!(!file.exists());
+        assert!(super::save_worklist_wait(&file, &none).is_ok());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     // authorization-outlasts-declared-wait: the declaration's reach is capped
     // at a day; the route reports the clamp as `capped`.

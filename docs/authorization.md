@@ -238,7 +238,10 @@ so a dead approval cannot keep the board locked.
 
 What counts as an interrupt depends on the agent. For Claude and Codex a
 user Esc in the terminal or from the pane marks it at the keystroke
-(`pty_menu_clear`). OpenCode stops a running turn only on a second Esc
+(`pty_menu_clear`). So does refusing a permission prompt there: the chosen
+row reads "No" or "No, and tell …", whichever number it has
+(`menu_answer_ends_turn`). Answering a question or a picker never does.
+OpenCode stops a running turn only on a second Esc
 within 5 s, so a single Esc interrupts nothing there. With Bram's OpenCode
 plugin in place, the mark (and the claim clear) wait for OpenCode's own
 `session.execution.interrupted` event (`opencode_turn_interrupted`), which

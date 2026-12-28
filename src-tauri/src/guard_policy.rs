@@ -4461,6 +4461,102 @@ fn claude_decision_inner(caller: &str, payload: &Value) -> ShadowVerdict {
     write_edit_branch(caller, payload, &tool_name)
 }
 
+/// The checks on what a command publishes (forge bodies, commit messages), for
+/// every provider: the refusal's reason code and text. They ask nothing about a
+/// Worklist, so each policy runs them before it looks for a project: signatures
+/// are required in every repo (conventions.md, 'Signing agent-authored forge
+/// artifacts').
+fn forge_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
+    if let Some(matched) = gh_body_at_match(command) {
+        return Some((
+            "gh-body-at-antipattern".to_string(),
+            format!(
+                "gh --body takes a literal string, not stdin or a file reference.\nUse --body-file - (stdin) or --body-file <path> instead.\nDetected: {}",
+                matched
+            ),
+        ));
+    }
+    let (cb_verdict, cb_detail) = crossboundary_signature_verdict(command, cwd);
+    // #331: an unreadable named body is still denied (fail-open would defeat
+    // the check), but it is a DIFFERENT failure from an unsigned body and
+    // must say so — the flat "crossboundary-unsigned" cost the Windows filer
+    // three turns of re-verifying a signature the guard never read.
+    if cb_verdict == "unparsed"
+        && !matches!(
+            cb_detail,
+            "body-file-stdin" | "no-body-flag" | "input-file-stdin" | "input-json-no-body"
+        )
+    {
+        let path = body_file_arg(command)
+            .or_else(|| input_file_arg(command))
+            .or_else(|| forge_positional_body_file(command))
+            .unwrap_or_else(|| "<unresolved path>".to_string());
+        return Some((
+            format!("crossboundary-unparsed:{}", cb_detail),
+            format!(
+                "The body file for this forge write could not be read, so its signature could not be verified:\n    {}\nAn unreadable named body is denied rather than silently bypassed (conventions.md, 'Signing agent-authored forge artifacts'). Check the path and retry — quoted and MSYS-style paths are accepted.",
+                path
+            ),
+        ));
+    }
+    if cb_verdict == "unsigned" {
+        // Built by crossboundary_unsigned_message (issue-365) so it names this
+        // checkout's expected locator.
+        return Some((
+            "crossboundary-unsigned".to_string(),
+            crossboundary_unsigned_message(cwd),
+        ));
+    }
+    // guard-checks-the-signature-version: only reachable once the body parsed
+    // AND the signature is well-formed, so "signed but stale" is a distinct
+    // verdict from unsigned rather than a subset of it.
+    let (ver_verdict, ver_signed, ver_expected) = signature_version_verdict(command, cwd);
+    if ver_verdict == "mismatch" {
+        return Some((
+            format!("crossboundary-stale-version:{}", ver_signed),
+            stale_signature_version_message(&ver_signed, &ver_expected),
+        ));
+    }
+    // forge-body-fold-enforced: a signed, current body that is long must fold.
+    let (fold_verdict, fold_lines, fold_chars) = forge_body_fold_verdict(command, cwd);
+    if fold_verdict == "unfolded" {
+        return Some((
+            "long-forge-body-unfolded".to_string(),
+            long_forge_body_unfolded_message(fold_lines, fold_chars),
+        ));
+    }
+    let (sha_verdict, sha_detail) = forge_sha_verdict(command, cwd);
+    if sha_verdict == "bad" {
+        return Some((
+            format!("forge-sha-unresolved:{}", sha_detail),
+            format!(
+                "The body contains a full commit SHA that does not resolve in this repository:\n    {}\nA fabricated or rebase-orphaned SHA renders as an ordinary link and 404s silently. Resolve the real hash with `git rev-parse <short-sha>` (or `git log --oneline`) and retry. See judell/bram#277.",
+                sha_detail
+            ),
+        ));
+    }
+    if sha_verdict == "unpushed" {
+        return Some((
+            format!("forge-sha-unpushed:{}", sha_detail),
+            forge_sha_unpushed_message(&sha_detail),
+        ));
+    }
+    let (su_verdict, su_where) = session_url_verdict(command, cwd);
+    if su_verdict == "deny" {
+        return Some((
+            "no-session-url".to_string(),
+            format!(
+                "This commit or forge write carries an agent session URL or Claude-Session \
+                 trailer (found in: {}). Session links are private telemetry; publishing \
+                 them is irreversible and no opt-in exists. Remove the trailer/URL and \
+                 retry. See conventions.md, 'No session URLs in public artifacts'.",
+                su_where
+            ),
+        ));
+    }
+    None
+}
+
 fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     let ti = tool_input(payload);
     let command = ti
@@ -4473,124 +4569,8 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     let preview: String = command.chars().take(200).collect();
     let cwd_s = cwd.to_string_lossy().to_string();
 
-    if let Some(matched) = gh_body_at_match(&command) {
-        return deny_msg(
-            "gh-body-at-antipattern",
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &format!(
-                "gh --body takes a literal string, not stdin or a file reference.\nUse --body-file - (stdin) or --body-file <path> instead.\nDetected: {}",
-                matched
-            ),
-        );
-    }
-    let (cb_verdict, cb_detail) = crossboundary_signature_verdict(&command, &cwd);
-    // #331: an unreadable named body is still denied (fail-open would defeat
-    // the check), but it is a DIFFERENT failure from an unsigned body and
-    // must say so — the flat "crossboundary-unsigned" cost the Windows filer
-    // three turns of re-verifying a signature the guard never read.
-    if cb_verdict == "unparsed"
-        && !matches!(
-            cb_detail,
-            "body-file-stdin" | "no-body-flag" | "input-file-stdin" | "input-json-no-body"
-        )
-    {
-        let path = body_file_arg(&command)
-            .or_else(|| input_file_arg(&command))
-            .or_else(|| forge_positional_body_file(&command))
-            .unwrap_or_else(|| "<unresolved path>".to_string());
-        return deny_msg(
-            format!("crossboundary-unparsed:{}", cb_detail),
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &format!(
-                "The body file for this forge write could not be read, so its signature could not be verified:\n    {}\nAn unreadable named body is denied rather than silently bypassed (conventions.md, 'Signing agent-authored forge artifacts'). Check the path and retry — quoted and MSYS-style paths are accepted.",
-                path
-            ),
-        );
-    }
-    if cb_verdict == "unsigned" {
-        // Built by crossboundary_unsigned_message (issue-365) so it names this
-        // checkout's expected locator.
-        return deny_msg(
-            "crossboundary-unsigned",
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &crossboundary_unsigned_message(&cwd),
-        );
-    }
-    // guard-checks-the-signature-version: only reachable once the body parsed
-    // AND the signature is well-formed, so "signed but stale" is a distinct
-    // verdict from unsigned rather than a subset of it.
-    let (ver_verdict, ver_signed, ver_expected) = signature_version_verdict(&command, &cwd);
-    if ver_verdict == "mismatch" {
-        return deny_msg(
-            format!("crossboundary-stale-version:{}", ver_signed),
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &stale_signature_version_message(&ver_signed, &ver_expected),
-        );
-    }
-    // forge-body-fold-enforced: a signed, current body that is long must fold.
-    let (fold_verdict, fold_lines, fold_chars) = forge_body_fold_verdict(&command, &cwd);
-    if fold_verdict == "unfolded" {
-        return deny_msg(
-            "long-forge-body-unfolded",
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &long_forge_body_unfolded_message(fold_lines, fold_chars),
-        );
-    }
-    let (sha_verdict, sha_detail) = forge_sha_verdict(&command, &cwd);
-    if sha_verdict == "bad" {
-        return deny_msg(
-            format!("forge-sha-unresolved:{}", sha_detail),
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &format!(
-                "The body contains a full commit SHA that does not resolve in this repository:\n    {}\nA fabricated or rebase-orphaned SHA renders as an ordinary link and 404s silently. Resolve the real hash with `git rev-parse <short-sha>` (or `git log --oneline`) and retry. See judell/bram#277.",
-                sha_detail
-            ),
-        );
-    }
-    if sha_verdict == "unpushed" {
-        return deny_msg(
-            format!("forge-sha-unpushed:{}", sha_detail),
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &forge_sha_unpushed_message(&sha_detail),
-        );
-    }
-    let (su_verdict, su_where) = session_url_verdict(&command, &cwd);
-    if su_verdict == "deny" {
-        return deny_msg(
-            "no-session-url",
-            "-",
-            "Bash",
-            &preview,
-            &cwd_s,
-            &format!(
-                "This commit or forge write carries an agent session URL or Claude-Session \
-                 trailer (found in: {}). Session links are private telemetry; publishing \
-                 them is irreversible and no opt-in exists. Remove the trailer/URL and \
-                 retry. See conventions.md, 'No session URLs in public artifacts'.",
-                su_where
-            ),
-        );
+    if let Some((reason, body)) = forge_refusal(&command, &cwd) {
+        return deny_msg(reason, "-", "Bash", &preview, &cwd_s, &body);
     }
     let agent_id = str_field(payload, "agent_id");
     if subagent_lifecycle_denied(&command, &agent_id) {
@@ -5947,6 +5927,13 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
     if let Some(hit) = codex_writes_user_mode_record(&tool_name, &ti) {
         return codex_deny(USER_MODE_RECORD_BODY, &hit);
     }
+    if tool_name == "Bash" {
+        if let Some((reason, body)) = forge_refusal(&str_field(&ti, "command"), &cwd) {
+            let mut v = deny(reason, "-");
+            v.message = body;
+            return v;
+        }
+    }
     // PreToolUse path: the managed-repo marker is required, and unlike the
     // Claude guard there is no walk — cwd is the root or nothing is.
     if !state_path(&cwd, AUTH_LEAF).exists() {
@@ -6233,92 +6220,6 @@ fn codex_bash_branch(cwd: &Path, tool_input: &Value, covered: &HashSet<String>) 
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    if let Some(matched) = gh_body_at_match(&command) {
-        return codex_deny(
-            &format!(
-                "gh --body takes a literal string, not stdin or a file reference.\n\
-Use --body-file - (stdin) or --body-file <path> instead.\nDetected: {}",
-                matched
-            ),
-            "-",
-        );
-    }
-    let (cb_verdict, cb_detail) = crossboundary_signature_verdict(&command, cwd);
-    // #331: same split as the Claude site — codex_deny's reason is the first
-    // message line, so the distinct first line is what makes the trace
-    // distinguish unreadable from unsigned.
-    if cb_verdict == "unparsed"
-        && !matches!(
-            cb_detail,
-            "body-file-stdin" | "no-body-flag" | "input-file-stdin" | "input-json-no-body"
-        )
-    {
-        let path = body_file_arg(&command)
-            .or_else(|| input_file_arg(&command))
-            .or_else(|| forge_positional_body_file(&command))
-            .unwrap_or_else(|| "<unresolved path>".to_string());
-        return codex_deny(
-            &format!(
-                "The body file for this forge write could not be read, so its signature could not be verified.\n    {}\nAn unreadable named body is denied rather than silently bypassed (conventions.md, 'Signing agent-authored forge artifacts'). Check the path and retry — quoted and MSYS-style paths are accepted.",
-                path
-            ),
-            "-",
-        );
-    }
-    if cb_verdict == "unsigned" {
-        // Same split as the Claude site — shared builder (issue-365) so the
-        // two deny sites cannot drift on the locator-teaching line.
-        return codex_deny(&crossboundary_unsigned_message(cwd), "-");
-    }
-    // Same placement as the Claude site, shared message builder so the two
-    // cannot drift.
-    let (ver_verdict, ver_signed, ver_expected) = signature_version_verdict(&command, cwd);
-    if ver_verdict == "mismatch" {
-        return codex_deny(
-            &stale_signature_version_message(&ver_signed, &ver_expected),
-            "-",
-        );
-    }
-    // forge-body-fold-enforced: same placement and message as the Claude site.
-    // The traced reason is the stable code, not the message's first line, so
-    // `reason=long-forge-body-unfolded` greps the same on both providers.
-    let (fold_verdict, fold_lines, fold_chars) = forge_body_fold_verdict(&command, cwd);
-    if fold_verdict == "unfolded" {
-        let mut v = deny("long-forge-body-unfolded", "-");
-        v.message = long_forge_body_unfolded_message(fold_lines, fold_chars);
-        return v;
-    }
-    let (sha_verdict, sha_detail) = forge_sha_verdict(&command, cwd);
-    if sha_verdict == "bad" {
-        return codex_deny(
-            &format!(
-                "The body contains a full commit SHA that does not resolve in this \
-repository:\n    {}\nA fabricated or rebase-orphaned SHA renders as an ordinary \
-link and 404s silently. Resolve the real hash with `git rev-parse <short-sha>` \
-and retry. See judell/bram#277.",
-                sha_detail
-            ),
-            "-",
-        );
-    }
-    if sha_verdict == "unpushed" {
-        return codex_deny(&forge_sha_unpushed_message(&sha_detail), "-");
-    }
-
-    let (su_verdict, su_where) = session_url_verdict(&command, cwd);
-    if su_verdict == "deny" {
-        return codex_deny(
-            &format!(
-                "This commit or forge write carries an agent session URL or Claude-Session \
-                 trailer (found in: {}). Session links are private telemetry; publishing \
-                 them is irreversible and no opt-in exists. Remove the trailer/URL and \
-                 retry. See conventions.md, 'No session URLs in public artifacts'.",
-                su_where
-            ),
-            "-",
-        );
-    }
-
     // #299 (case 1): a pure forge read is a read. Unlike the Claude guard this
     // side has no `gh issue <verb>` write pattern, so the forge verbs were
     // never captured here and this changes no verdict — it is pinned so a
@@ -9867,7 +9768,7 @@ mod codex_guard_policy_tests {
         let p = td.join("long.md");
         std::fs::write(&p, &body).unwrap();
         let cmd = format!("gh issue comment 5 --body-file {}", p.display());
-        let v = codex_bash_branch(&td, &serde_json::json!({ "command": cmd }), &HashSet::new());
+        let v = decide(&td, "Bash", serde_json::json!({ "command": cmd }));
         assert_eq!(v.decision, "deny");
         assert_eq!(v.reason, "long-forge-body-unfolded");
         let chars = body[sig.len()..].trim().chars().count();
@@ -10155,10 +10056,7 @@ request (route=None, nonce=None, age=0s)"
         );
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
-            (
-                "deny",
-                "gh --body takes a literal string, not stdin or a file reference."
-            )
+            ("deny", "gh-body-at-antipattern")
         );
 
         assert!(v.message.contains("\nDetected: gh issue comment"));
@@ -10169,10 +10067,7 @@ request (route=None, nonce=None, age=0s)"
             "Bash",
             serde_json::json!({"command": "gh issue comment 5 --body \"no signature here\""}),
         );
-        assert_eq!(v.decision, "deny");
-        assert!(v.reason.starts_with(
-            "This agent-authored forge artifact lacks the full repository-qualified signature"
-        ));
+        assert_eq!(v.reason, "crossboundary-unsigned");
 
         // A push with a fresh consumed approval rides the grace.
         std::fs::write(
@@ -11249,6 +11144,22 @@ mod guard_gap_tests {
                 let v = decide(provider, &root, "Bash", json!({ "command": command }));
                 assert_eq!(v.decision, "allow", "{provider}: {command}");
             }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unsigned_forge_write_is_refused_outside_a_bram_project_too() {
+        let root = std::env::temp_dir().join(format!("bram-gap-forge-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        for provider in PROVIDERS {
+            let run = |command: &str| decide(provider, &root, "Bash", json!({"command": command}));
+            let v = run("gh issue comment 5 --body \"no signature\"");
+            assert_eq!(v.reason, "crossboundary-unsigned", "{provider}");
+            let v = run("git commit -m 'x https://claude.ai/code/session_x'");
+            assert_eq!(v.reason, "no-session-url", "{provider}");
+            // No Worklist here, so nothing else is refused.
+            assert_eq!(run("git commit -m x").decision, "allow", "{provider}");
         }
         let _ = std::fs::remove_dir_all(&root);
     }

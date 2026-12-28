@@ -6255,8 +6255,8 @@ fn clear_codex_reload_target<R: tauri::Runtime>(
 // Real-time detection of claude's permission menu by tapping the PTY
 // byte stream. Necessary because the JSONL file lags claude's actual
 // state by ~10-20s (claude buffers a turn's records and flushes as one
-// batch), so /__sessions/latest-pending can never see a tool_use until
-// after the user has already responded. The PTY is the only signal
+// batch), so reading the file can never see a tool_use until after the
+// user has already responded. The PTY is the only signal
 // available *while* the menu is on screen.
 //
 // PTY_TAIL holds a rolling ~8KB of the most recent PTY output bytes.
@@ -50738,16 +50738,6 @@ fn rename_session<R: tauri::Runtime>(
     Ok(b"{\"ok\":true}".to_vec())
 }
 
-fn read_latest_session<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Result<Vec<u8>, String> {
-    let Some(path) = latest_session_path(app, preferred)? else {
-        return Ok(Vec::new());
-    };
-    std::fs::read(&path).map_err(|e| e.to_string())
-}
-
 // Fast lookup for the most-recent Claude session JSONL by mtime alone.
 // Avoids `discover_claude_sessions` which reads each file to extract a
 // title — fine for the Sessions tab but catastrophic to call on every
@@ -51166,138 +51156,6 @@ fn read_latest_session_tail<R: tauri::Runtime>(
     let mut out = Vec::with_capacity((file_size - start_offset) as usize);
     file.read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
-}
-
-// Detect whether the latest session has a pending tool_use awaiting
-// permission. Returns JSON describing the tool, or `{"pending":null}`
-// when not pending. Reads ~32KB of the file's tail so the walk-back
-// can find a complete most-recent record even when it contains a
-// large Edit/MultiEdit tool_use (10-15KB is not unusual). DO NOT
-// shrink below ~16KB: text.lines().rev() needs the start of the
-// latest record to be in the buffer, otherwise the leading partial
-// line fails JSON parse and the walk lands on an older record —
-// producing false negatives on the menu.
-fn read_latest_session_pending<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    _preferred: Option<SessionProvider>,
-) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let _start = std::time::Instant::now();
-    let Some(path) = latest_claude_session_path(app)? else {
-        return Ok(br#"{"pending":null}"#.to_vec());
-    };
-    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let file_size = file.metadata().map_err(|e| e.to_string())?.len();
-    let want: u64 = 32 * 1024;
-    let read_from = file_size.saturating_sub(want);
-    file.seek(SeekFrom::Start(read_from))
-        .map_err(|e| e.to_string())?;
-    let mut tail = Vec::with_capacity((file_size - read_from) as usize);
-    file.read_to_end(&mut tail).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&tail);
-    // Walk newest-first. Collect tool_result.tool_use_id values from user
-    // records into `resolved`, then when we find an assistant record with
-    // tool_use blocks, return the FIRST unresolved one. This handles the
-    // multi-tool-batch case: claude proposes A+B in one turn, user approves
-    // A, tool_result A is the latest user record but B is still pending.
-    let mut pending: Option<serde_json::Value> = None;
-    let mut resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
-    let mut last_break_reason: &'static str = "no-record";
-    for line in text.lines().rev() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let typ = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if typ != "assistant" && typ != "user" {
-            continue;
-        }
-        let content = r
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .and_then(|c| c.as_array());
-        if typ == "user" {
-            // Collect tool_result.tool_use_id from this user record and
-            // keep walking back. A user record with NO tool_result content
-            // (a genuine user message) means there's no pending tool
-            // because the user has already responded — break.
-            let Some(arr) = content else {
-                last_break_reason = "user-no-content";
-                break;
-            };
-            let mut had_tool_result = false;
-            for c in arr {
-                if c.get("type").and_then(|t| t.as_str()) == Some("tool_result") {
-                    had_tool_result = true;
-                    if let Some(id) = c.get("tool_use_id").and_then(|v| v.as_str()) {
-                        resolved.insert(id.to_string());
-                    }
-                }
-            }
-            if !had_tool_result {
-                last_break_reason = "user-no-tool-result";
-                break;
-            }
-            continue;
-        }
-        if content.is_none() {
-            last_break_reason = "assistant-no-content";
-            break;
-        }
-        let arr = content.unwrap();
-        let has_tool_use = arr
-            .iter()
-            .any(|c| c.get("type").and_then(|t| t.as_str()) == Some("tool_use"));
-        if !has_tool_use {
-            last_break_reason = "assistant-no-tool-use";
-            break;
-        }
-        // Return the first tool_use whose id is NOT in `resolved`.
-        for c in arr {
-            if c.get("type").and_then(|t| t.as_str()) != Some("tool_use") {
-                continue;
-            }
-            let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
-            if resolved.contains(id) {
-                continue;
-            }
-            pending = Some(c.clone());
-            break;
-        }
-        last_break_reason = if pending.is_some() {
-            "tool-use-found"
-        } else {
-            "all-tools-resolved"
-        };
-        break;
-    }
-    // Always log the outcome (cheap; helps diagnose missing-menu reports).
-    let tool_name = pending
-        .as_ref()
-        .and_then(|p| p.get("name"))
-        .and_then(|n| n.as_str())
-        .unwrap_or("");
-    eprintln!(
-        "[pending-endpoint] reason={} tool={} tail_bytes={}",
-        last_break_reason,
-        tool_name,
-        file_size - read_from,
-    );
-    let body = serde_json::json!({ "pending": pending });
-    let result = serde_json::to_vec(&body).map_err(|e| e.to_string());
-    let elapsed = _start.elapsed();
-    if elapsed > std::time::Duration::from_millis(10) {
-        eprintln!(
-            "[pending-endpoint] slow: {}ms (file_size={}, tail_read={})",
-            elapsed.as_millis(),
-            file_size,
-            file_size - read_from
-        );
-    }
-    result
 }
 
 #[derive(Clone, Debug)]
@@ -52106,110 +51964,6 @@ fn active_session_path<R: tauri::Runtime>(
         }
     }
     freshest_session_path(app)
-}
-
-// Host-side `is the agent waiting for the assistant to speak` derivation.
-// Mirrors the iframe helper isWaitingForAssistant(jsonlText) in Globals.xs:
-// returns true when the most recent meaningful record is a user message
-// (tool_result-only user records are skipped). Used by the Transcript
-// tab's "agent is thinking" spinner and the TextArea `enabled` binding.
-fn read_waiting_for_assistant<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, String> {
-    use std::io::{Read, Seek, SeekFrom};
-    let Some(path) = active_session_path(app)? else {
-        return Ok(br#"{"waiting":false}"#.to_vec());
-    };
-    let mut file = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-    let file_size = file.metadata().map_err(|e| e.to_string())?.len();
-    // Last 50 records typically fit in 32 KB even on heavy turns.
-    let want: u64 = 32 * 1024;
-    let read_from = file_size.saturating_sub(want);
-    file.seek(SeekFrom::Start(read_from))
-        .map_err(|e| e.to_string())?;
-    let mut tail = Vec::with_capacity((file_size - read_from) as usize);
-    file.read_to_end(&mut tail).map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&tail);
-    let mut last_role: Option<&str> = None;
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(r) = serde_json::from_str::<serde_json::Value>(line) else {
-            continue;
-        };
-        let typ = r.get("type").and_then(|v| v.as_str()).unwrap_or("");
-        if typ == "user" {
-            let Some(content) = r.get("message").and_then(|m| m.get("content")) else {
-                continue;
-            };
-            if let Some(arr) = content.as_array() {
-                let all_tool_result = !arr.is_empty()
-                    && arr
-                        .iter()
-                        .all(|c| c.get("type").and_then(|t| t.as_str()) == Some("tool_result"));
-                if all_tool_result {
-                    continue;
-                }
-            }
-            last_role = Some("user");
-        } else if typ == "assistant" {
-            let Some(content) = r.get("message").and_then(|m| m.get("content")) else {
-                continue;
-            };
-            let has_text = content.as_str().map(|s| !s.is_empty()).unwrap_or(false)
-                || content
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .any(|c| c.get("type").and_then(|t| t.as_str()) == Some("text"))
-                    })
-                    .unwrap_or(false);
-            if has_text {
-                last_role = Some("assistant");
-            }
-        } else if typ == "event_msg" {
-            if let Some(payload) = r.get("payload") {
-                match payload.get("type").and_then(|v| v.as_str()) {
-                    Some("user_message") => last_role = Some("user"),
-                    Some("agent_message") => last_role = Some("assistant"),
-                    _ => {}
-                }
-            }
-        } else if typ == "response_item" {
-            if let Some(payload) = r.get("payload") {
-                if payload.get("type").and_then(|v| v.as_str()) == Some("message") {
-                    let has_text = payload
-                        .get("content")
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter().any(|c| {
-                                let c_typ = c.get("type").and_then(|v| v.as_str());
-                                let has_text = c
-                                    .get("text")
-                                    .and_then(|v| v.as_str())
-                                    .map(|t| !t.is_empty())
-                                    .unwrap_or(false);
-                                matches!(
-                                    c_typ,
-                                    Some("input_text") | Some("output_text") | Some("text")
-                                ) && has_text
-                            })
-                        })
-                        .unwrap_or(false);
-                    if has_text {
-                        match payload.get("role").and_then(|v| v.as_str()) {
-                            Some("user") => last_role = Some("user"),
-                            Some("assistant") => last_role = Some("assistant"),
-                            _ => {}
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let waiting = last_role == Some("user");
-    let body = serde_json::json!({ "waiting": waiting });
-    serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -67300,37 +67054,6 @@ fn read_projected_turns<R: tauri::Runtime>(
         });
     }
     Ok(bytes)
-}
-
-// Single-tool lookup: scan all JSONL records for the tool_use (or codex
-// function_call) by id, plus its matching tool_result, return
-// { input, result }. result is { lines, remaining } or null.
-
-// Cheap variant for polling: just the file size + mtime. Lets Transcript
-// detect changes without re-fetching the full (multi-MB) JSONL each
-// tick. The frontend then bumps a cache-busting param to trigger a
-// real fetch only when size has changed.
-fn read_latest_session_meta<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    preferred: Option<SessionProvider>,
-) -> Result<Vec<u8>, String> {
-    let Some(path) = latest_session_path(app, preferred)? else {
-        return Ok(b"null".to_vec());
-    };
-    let md = std::fs::metadata(&path).map_err(|e| e.to_string())?;
-    let mtime = md
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    let body = format!(r#"{{"size":{},"mtime":{},"now":{}}}"#, md.len(), mtime, now);
-    Ok(body.into_bytes())
 }
 
 fn percent_encode(s: &str) -> String {
@@ -102023,20 +101746,6 @@ fn route_request<R: tauri::Runtime>(
         };
     }
 
-    // Mirror of isWaitingForAssistant(jsonlText) iframe helper. Returns
-    // {waiting: bool} — true when the most recent meaningful record is
-    // a user message (tool_result-only records skipped). Replaces the
-    // iframe-side suffix walk on every fanout / keystroke.
-    if path == "__waiting-for-assistant" {
-        return match read_waiting_for_assistant(app) {
-            Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
-            Err(e) => {
-                eprintln!("[http /__waiting-for-assistant] {}", e);
-                (500, "text/plain; charset=utf-8", e.into_bytes())
-            }
-        };
-    }
-
     // Size of the active session JSONL plus a green/amber/red state and
     // per-agent reset guidance. Polled by the Status tab so the user
     // gets a calm warning before the iframe-slowdown threshold is hit.
@@ -102198,21 +101907,6 @@ fn route_request<R: tauri::Runtime>(
             (
                 "application/json; charset=utf-8",
                 unpair_session(app, &session_id, provider),
-            )
-        } else if rest == "latest" {
-            (
-                "text/plain; charset=utf-8",
-                read_latest_session(app, provider),
-            )
-        } else if rest == "latest-meta" {
-            (
-                "application/json; charset=utf-8",
-                read_latest_session_meta(app, provider),
-            )
-        } else if rest == "latest-pending" {
-            (
-                "application/json; charset=utf-8",
-                read_latest_session_pending(app, provider),
             )
         } else if rest == "content" {
             (
@@ -127146,8 +126840,7 @@ pub fn run() {
                 // xmlui freeze: 798 heartbeat-drift with git-status already
                 // fixed). Trailing-edge fires the FINAL state after the burst
                 // quiets, so unlike the leading-edge debounce removed earlier
-                // it does not strand the last write (the isWaitingForAssistant
-                // flip). Turn-end detection stays per-event below — only the
+                // it does not strand the last write. Turn-end detection stays per-event below — only the
                 // webview emits are deferred.
                 let session_emit_debounce = Duration::from_millis(400);
                 let mut pending_session_emit_since: Option<Instant> = None;

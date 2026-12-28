@@ -27739,6 +27739,15 @@ fn switch_agent(
                         .filter(|_| offer)
                         .map(|id| (target_provider, id)),
                 );
+                // fresh-partner-empty-digest-leaves-session-pending (#459): a
+                // fresh partner is briefed from the whole group of the session
+                // being left, not that session alone.
+                let members = match (resume_reason, pair_from.as_ref()) {
+                    ("fresh-for-new-session", Some(from)) => {
+                        fresh_partner_members(app, from, target_provider)
+                    }
+                    _ => Vec::new(),
+                };
                 // new-session-switch-starts-fresh-partner: pair the fresh
                 // partner with the session it was started for; a Codex one
                 // pairs once its id surfaces (PENDING_PAIR). Also a queued
@@ -27764,6 +27773,7 @@ fn switch_agent(
                                     at_ms: unix_now_ms(),
                                     source: pair_source,
                                     generation,
+                                    briefed: members.clone(),
                                 });
                             }
                         }
@@ -27775,16 +27785,8 @@ fn switch_agent(
                 // partner has missed everything, so it gets the latest turns.
                 // session-groups: a resumed group member gets one catch-up
                 // covering every other member, since it last caught up on each.
-                // fresh-partner-empty-digest-leaves-session-pending (#459): a
-                // fresh partner is briefed from the whole group of the session
-                // being left, not that session alone.
-                let members = match (resume_reason, pair_from.as_ref()) {
-                    ("fresh-for-new-session", Some(from)) => {
-                        fresh_partner_members(app, from, target_provider)
-                    }
-                    _ => Vec::new(),
-                };
-                let sources = fresh_partner_sources(app, &members);
+                let partner = target_sid.clone().map(|id| (target_provider, id));
+                let sources = fresh_partner_sources(app, &members, partner.as_ref());
                 // A fresh Codex session has no file, name or pair until its
                 // first message, so the catch-up is sent rather than offered:
                 // the partner gets its context and surfaces at once, before
@@ -28828,11 +28830,12 @@ fn fresh_partner_members<R: tauri::Runtime>(
 fn fresh_partner_sources<R: tauri::Runtime>(
     app: &AppHandle<R>,
     members: &[(SessionProvider, String)],
+    partner: Option<&(SessionProvider, String)>,
 ) -> Vec<CatchUpSource> {
     members
         .iter()
         .filter_map(|(p, id)| {
-            let (path, turns) = write_session_digest(app, *p, id, false, None)?;
+            let (path, turns) = write_session_digest(app, *p, id, false, partner)?;
             Some(((*p, id.clone()), path, turns))
         })
         .collect()
@@ -29212,13 +29215,22 @@ fn session_turns<R: tauri::Runtime>(
     Some((total, turns))
 }
 
-// Record a session's turn total as it is entered.
+// Record how far a digest reached, under the reader's own key.
 fn record_session_published<R: tauri::Runtime>(app: &AppHandle<R>, key: &str, total: usize) {
+    update_session_digest_published(app, |marks| {
+        marks.insert(key.to_string(), serde_json::json!(total));
+    });
+}
+
+fn update_session_digest_published<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    change: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>),
+) {
     let Some(path) = session_digest_published_path(app) else {
         return;
     };
     let mut marks = read_session_digest_published(app);
-    marks.insert(key.to_string(), serde_json::json!(total));
+    change(&mut marks);
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
@@ -29271,11 +29283,34 @@ mod session_group_catch_up_tests {
         let b = session_digest_mark_key(Some(&cx), SessionProvider::Claude, "c1");
         assert_eq!(a, "opencode-ses_o1|claude-c1");
         assert_ne!(a, b);
-        // No reader: the source's own count, as pairs kept it.
+        // No reader yet: the briefing of a fresh partner without an id.
         assert_eq!(
             session_digest_mark_key(None, SessionProvider::Claude, "c1"),
             "claude-c1"
         );
+    }
+
+    // Claude -> fresh Codex -> fresh OpenCode -> back to Claude: OpenCode's
+    // briefing on Codex must not count as Claude having read it.
+    #[test]
+    fn briefing_a_fresh_partner_marks_nothing_read_for_the_others() {
+        let claude = (SessionProvider::Claude, "c1".to_string());
+        let opencode = (SessionProvider::Opencode, "ses_o1".to_string());
+        let codex = (SessionProvider::Codex, "x1".to_string());
+        let mut marks = serde_json::Map::new();
+        // OpenCode's id isn't known when it is briefed.
+        marks.insert(
+            session_digest_mark_key(None, codex.0, &codex.1),
+            serde_json::json!(12),
+        );
+        assert_eq!(digest_mark(&marks, Some(&claude), codex.0, &codex.1), None);
+        // Once OpenCode has an id, the briefing counts for it alone.
+        claim_briefing_marks(&mut marks, &opencode, std::slice::from_ref(&codex));
+        assert_eq!(
+            digest_mark(&marks, Some(&opencode), codex.0, &codex.1),
+            Some(12)
+        );
+        assert_eq!(digest_mark(&marks, Some(&claude), codex.0, &codex.1), None);
     }
 
     // A catch-up from several members is still recognized as a catch-up,
@@ -29398,9 +29433,9 @@ fn render_session_digest(
 // when nothing new happened or the session can't be read.
 // session-groups: `reader` is the session the digest is for. Its count is
 // per (reader, source), "<reader>|<source>", so catching one member up
-// doesn't mark anything read for another; with no reader count yet it falls
-// back to the source's own count (how pairs kept it), so a migrated pair
-// resumes where it left off.
+// doesn't mark anything read for another. A fresh partner that has no id yet
+// is briefed under the source's own key, and claims that count once it has
+// one (claim_briefing_marks). No other reader looks at it.
 fn session_digest_mark_key(
     reader: Option<&(SessionProvider, String)>,
     provider: SessionProvider,
@@ -29413,6 +29448,34 @@ fn session_digest_mark_key(
     }
 }
 
+fn digest_mark(
+    marks: &serde_json::Map<String, serde_json::Value>,
+    reader: Option<&(SessionProvider, String)>,
+    provider: SessionProvider,
+    id: &str,
+) -> Option<usize> {
+    marks
+        .get(&session_digest_mark_key(reader, provider, id))
+        .and_then(|v| v.as_u64())
+        .map(|m| m as usize)
+}
+
+// `briefed`: the sessions `partner` was briefed on before it had an id.
+fn claim_briefing_marks(
+    marks: &mut serde_json::Map<String, serde_json::Value>,
+    partner: &(SessionProvider, String),
+    briefed: &[(SessionProvider, String)],
+) {
+    for (provider, id) in briefed {
+        if let Some(total) = digest_mark(marks, None, *provider, id) {
+            marks.insert(
+                session_digest_mark_key(Some(partner), *provider, id),
+                serde_json::json!(total),
+            );
+        }
+    }
+}
+
 fn write_session_digest<R: tauri::Runtime>(
     app: &AppHandle<R>,
     provider: SessionProvider,
@@ -29422,12 +29485,7 @@ fn write_session_digest<R: tauri::Runtime>(
 ) -> Option<(String, usize)> {
     let (total, window) = session_turns(app, provider, id)?;
     let mark = if since_mark {
-        let marks = read_session_digest_published(app);
-        marks
-            .get(&session_digest_mark_key(reader, provider, id))
-            .or_else(|| marks.get(&session_digest_mark_key(None, provider, id)))
-            .and_then(|v| v.as_u64())
-            .map(|m| m as usize)
+        digest_mark(&read_session_digest_published(app), reader, provider, id)
     } else {
         None
     };
@@ -29605,6 +29663,8 @@ struct PendingPair {
     // waited for is never coming; on 2026-10-27 21:24Z the reload's own
     // session change resolved it to an old OpenCode session instead.
     generation: u64,
+    // The sessions this fresh partner was briefed on before it had an id.
+    briefed: Vec<(SessionProvider, String)>,
 }
 
 static PENDING_PAIR: Mutex<Option<PendingPair>> = Mutex::new(None);
@@ -29649,9 +29709,16 @@ fn resolve_pending_pair<R: tauri::Runtime>(app: &AppHandle<R>, provider: Session
     }
     let from = pending.from.clone();
     let source = pending.source;
+    let briefed = pending.briefed.clone();
     *guard = None;
     drop(guard);
-    record_pair_for(app, &from, &(provider, live), source);
+    let partner = (provider, live);
+    if !briefed.is_empty() {
+        update_session_digest_published(app, |marks| {
+            claim_briefing_marks(marks, &partner, &briefed)
+        });
+    }
+    record_pair_for(app, &from, &partner, source);
 }
 
 // new-session-switch-starts-fresh-partner: whether a switch starts a fresh
@@ -31258,7 +31325,8 @@ fn create_new_session(
     // provider-session-digest-for-codex: the new partner has no history, so
     // its brief points at the latest turns of the session it was created for.
     if let Some((p, id)) = pair_with.as_ref() {
-        let _ = write_session_digest(&app, *p, id, false, None);
+        let partner = pair_known_sid.clone().map(|sid| (new_provider, sid));
+        let _ = write_session_digest(&app, *p, id, false, partner.as_ref());
     }
     let generation = begin_agent_launch();
     // pair-offer-warns-before-replacing: a newer launch ends the situation the
@@ -31331,6 +31399,7 @@ fn create_new_session(
                             at_ms: unix_now_ms(),
                             source: "switch-new-session",
                             generation,
+                            briefed: vec![from.clone()],
                         });
                     }
                 }

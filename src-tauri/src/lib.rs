@@ -43594,7 +43594,8 @@ fn run_codex_search_index_pass_filtered<R: tauri::Runtime>(
             extra: String::new(),
         };
         let write_started = std::time::Instant::now();
-        search_index::index_doc(&conn, &row, mtime, size).map_err(|e| e.to_string())?;
+        stats.redacted +=
+            search_index::index_doc(&conn, &row, mtime, size).map_err(|e| e.to_string())?;
         write_elapsed += write_started.elapsed();
         stats.indexed += 1;
         note_session_content_indexed(&row.file, intent_read_ms);

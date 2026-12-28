@@ -1653,6 +1653,7 @@ mod guard_mode_tests {
             let child = antigravity_policy_payload(&v);
             assert_eq!(child["agent_id"], "child");
             assert!(child.get("session_id").is_none());
+            assert!(child.get("tool_use_id").is_none());
         }
     }
 
@@ -1879,41 +1880,6 @@ mod guard_mode_tests {
         );
     }
 
-    #[test]
-    fn guard_mode_menu_hook_is_inert_on_a_bare_root() {
-        // The contract: no <root>/.bram, no write anywhere under root.
-        let root = scratch("inert");
-        let payload = serde_json::json!({
-            "hook_event_name": "PermissionRequest",
-            "tool_name": "Bash",
-            "cwd": root.to_string_lossy(),
-        });
-        let code = authority_menu_hook("codex-rs", &payload, std::time::Instant::now());
-        assert_eq!(code, 0);
-        assert_eq!(count_entries(&root), 0, "guard mode created files");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn breadcrumb_lands_when_resources_exists() {
-        let root = scratch("crumb");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        let payload = serde_json::json!({
-            "hook_event_name": "PermissionRequest",
-            "tool_name": "Bash",
-            "cwd": root.to_string_lossy(),
-        });
-        authority_menu_hook("codex-rs", &payload, std::time::Instant::now());
-        let log = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
-            .expect("breadcrumb written");
-        assert!(
-            log.contains("codex-rs PermissionRequest Bash"),
-            "log: {log}"
-        );
-        assert!(log.contains("post=skipped port=none"), "log: {log}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     // issue-439: over the cap, the guard says so once and then stays quiet.
     #[test]
     fn over_the_cap_writes_the_paused_marker_once() {
@@ -1937,50 +1903,37 @@ mod guard_mode_tests {
     }
 
     #[test]
-    fn claude_authority_fails_closed_on_unparseable_stdin() {
-        // Python twin: the catch-all — decision=error trace, "denied by
-        // default" stderr, exit 2. The pre-fix Rust behavior was allow/exit 0
-        // with no receipt.
-        let root = scratch("fault-claude-stdin");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        let code = authority_fail_closed(
-            &root,
-            "claude-rs",
-            "Write",
-            GuardFault::UnparseableStdin("expected value at line 1 column 1".into()),
-            std::time::Instant::now(),
-        );
-        assert_eq!(code, 2, "Claude fail-closed must exit 2 (blocking)");
-        let log = read_crumbs(&root);
-        assert!(log.contains("claude-rs PreToolUse Write"), "log: {log}");
-        assert!(log.contains("decided=error target=- ms="), "log: {log}");
-        assert!(log.contains("reason=unparseable stdin:"), "log: {log}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn codex_authority_fails_closed_on_unparseable_stdin() {
-        // Python twin: codex-guard-stdin-fail-closed — deny() protocol
-        // (stdout deny JSON, exit 0). The trace label is decided=error on
-        // both providers (codex-stdin-fault-decided-error), so guard faults
-        // grep apart from ordinary policy denials.
-        let root = scratch("fault-codex-stdin");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        let code = authority_fail_closed(
-            &root,
-            "codex-rs",
-            "apply_patch",
-            GuardFault::UnparseableStdin("EOF while parsing".into()),
-            std::time::Instant::now(),
-        );
-        assert_eq!(code, 0, "Codex denies via stdout protocol, exit 0");
-        let log = read_crumbs(&root);
-        assert!(
-            log.contains("codex-rs PreToolUse apply_patch"),
-            "log: {log}"
-        );
-        assert!(log.contains("decided=error target=- ms="), "log: {log}");
-        let _ = std::fs::remove_dir_all(&root);
+    fn authority_fails_closed_on_unparseable_stdin() {
+        // Claude blocks on exit 2; the other three deny by a JSON answer on
+        // stdout, exit 0. The trace label is decided=error for all of them
+        // (codex-stdin-fault-decided-error), so guard faults grep apart from
+        // ordinary policy denials.
+        for (provider, tool, shown, exit) in [
+            ("claude-rs", "Write", "Write", 2),
+            ("codex-rs", "apply_patch", "apply_patch", 0),
+            ("opencode-rs", "Write", "Write", 0),
+            ("antigravity-rs", "", "?", 0),
+        ] {
+            let root = scratch(&format!("fault-{provider}-stdin"));
+            crate::guard_policy::test_make_state_dir(&root).unwrap();
+            let code = authority_fail_closed(
+                &root,
+                provider,
+                tool,
+                GuardFault::UnparseableStdin("EOF while parsing".into()),
+                std::time::Instant::now(),
+            );
+            assert_eq!(code, exit, "{provider}");
+            let log = read_crumbs(&root);
+            for part in [
+                format!("{provider} PreToolUse {shown} "),
+                "decided=error target=- ms=".into(),
+                "reason=unparseable stdin:".into(),
+            ] {
+                assert!(log.contains(&part), "{provider}: no {part:?} in {log}");
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     // opencode-worklist-guard: the shapes the 2026-10-23 spike captured from
@@ -2210,24 +2163,6 @@ mod guard_mode_tests {
             ),
             "allow"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn opencode_authority_fails_closed_on_unparseable_stdin() {
-        let root = scratch("fault-opencode-stdin");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        let code = authority_fail_closed(
-            &root,
-            "opencode-rs",
-            "Write",
-            GuardFault::UnparseableStdin("EOF while parsing".into()),
-            std::time::Instant::now(),
-        );
-        assert_eq!(code, 0, "OpenCode denies via its stdout JSON line, exit 0");
-        let log = read_crumbs(&root);
-        assert!(log.contains("opencode-rs PreToolUse Write"), "log: {log}");
-        assert!(log.contains("decided=error target=- ms="), "log: {log}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2500,24 +2435,6 @@ mod guard_mode_tests {
             log.contains("antigravity-rs PreToolUse Write decided=deny"),
             "log: {log}"
         );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn antigravity_authority_fails_closed_on_unparseable_stdin() {
-        let root = scratch("fault-antigravity-stdin");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        let code = authority_fail_closed(
-            &root,
-            "antigravity-rs",
-            "",
-            GuardFault::UnparseableStdin("EOF while parsing".into()),
-            std::time::Instant::now(),
-        );
-        assert_eq!(code, 0, "agy denies via its stdout JSON line, exit 0");
-        let log = read_crumbs(&root);
-        assert!(log.contains("antigravity-rs PreToolUse ?"), "log: {log}");
-        assert!(log.contains("decided=error target=- ms="), "log: {log}");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -2945,8 +2862,10 @@ mod guard_mode_tests {
             "tool_name": "Bash",
             "cwd": root.to_string_lossy(),
         });
-        authority_menu_hook("codex-rs", &payload, std::time::Instant::now());
-        authority_menu_hook("claude-rs", &payload, std::time::Instant::now());
+        for provider in ["codex-rs", "claude-rs"] {
+            let code = authority_menu_hook(provider, &payload, std::time::Instant::now());
+            assert_eq!(code, 0, "{provider}");
+        }
         assert_eq!(count_entries(&root), 0, "guard mode created files");
         std::fs::create_dir_all(root.join(".bram")).unwrap();
         authority_menu_hook("codex-rs", &payload, std::time::Instant::now());
@@ -3048,35 +2967,6 @@ mod guard_mode_tests {
         assert_eq!(out["session_id"], "parent-1");
         assert_eq!(out["tool_use_id"], "call_abc123");
         assert!(out.get("agent_id").is_none());
-
-        let fallback = serde_json::json!({
-            "conversationId": "parent-1",
-            "rootConversationId": "parent-1",
-            "stepIdx": 9,
-            "workspacePaths": ["/tmp/ws"],
-            "toolCall": {
-                "name": "send_message",
-                "args": { "Recipient": "child-1" }
-            }
-        });
-        let out_fallback = antigravity_policy_payload(&fallback);
-        assert_eq!(out_fallback["tool_use_id"], "9");
-
-        let child = serde_json::json!({
-            "conversationId": "child-1",
-            "rootConversationId": "parent-1",
-            "stepIdx": 3,
-            "workspacePaths": ["/tmp/ws"],
-            "toolCall": {
-                "id": "call_child",
-                "name": "send_message",
-                "args": { "Recipient": "parent-1" }
-            }
-        });
-        let out_child = antigravity_policy_payload(&child);
-        assert_eq!(out_child["agent_id"], "child-1");
-        assert!(out_child.get("session_id").is_none());
-        assert!(out_child.get("tool_use_id").is_none());
     }
 
     #[test]
@@ -3132,13 +3022,5 @@ mod guard_mode_tests {
             "lastUserInput": "ignored"
         });
         assert!(session_report_body("antigravity", &child, "tok").is_none());
-
-        let legacy_parent = serde_json::json!({
-            "conversationId": "legacy-1",
-            "lastUserInput": "hello"
-        });
-        let legacy_body =
-            session_report_body("antigravity", &legacy_parent, "tok").expect("legacy");
-        assert_eq!(legacy_body["session"], "legacy-1");
     }
 }

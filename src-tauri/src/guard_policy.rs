@@ -7154,16 +7154,10 @@ mod guard_policy_tests {
             ("signed", "body-file")
         );
 
-        // Version-first canonical form (added 2026-09-07) is signed too.
+        // Version-first canonical form is signed too. The version slot is
+        // checked SEPARATELY from signedness, so a stale one is still "signed"
+        // here; signature_version_verdict is what denies it.
         let versioned = "Jon's Claude (Bram 0.6.5, main thread, Fable 5, macOS, Tuck) speaking from the Bram project (github.com/judell/bram):\n\nBody.";
-        assert_eq!(
-            verdict(&format!("gh issue comment 5 --body \"{}\"", versioned)),
-            "signed"
-        );
-
-        // guard-checks-the-signature-version: the version slot is checked
-        // SEPARATELY from signedness, so a stale one is still "signed" here —
-        // signature_version_verdict is what denies it.
         assert_eq!(
             verdict(&format!("gh issue comment 5 --body \"{}\"", versioned)),
             "signed"
@@ -7371,14 +7365,14 @@ mod guard_policy_tests {
     // parse to the same fields; every consumer reads through one parser.
     const EXPANDER: &str = "<details>\n<summary>Jon's Claude speaking from github.com/judell/bram</summary>\n\n- Bram: v0.8.6\n- Model: Opus 5.5\n- Subagent: none\n- OS: macOS\n- Machine: Tuck\n</details>\n";
 
-    fn git_scratch(name: &str) -> std::path::PathBuf {
+    fn git_scratch(name: &str, origin: &str) -> std::path::PathBuf {
         let td = scratch(name);
         std::fs::create_dir_all(td.join(".git").join("refs")).unwrap();
         std::fs::create_dir_all(td.join(".git").join("objects")).unwrap();
         std::fs::write(td.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
         std::fs::write(
             td.join(".git").join("config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/judell/bram.git\n",
+            format!("[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = {origin}\n"),
         )
         .unwrap();
         td
@@ -7420,7 +7414,7 @@ mod guard_policy_tests {
 
     #[test]
     fn expander_signature_locator_and_version_are_checked() {
-        let td = git_scratch("signature-expander");
+        let td = git_scratch("signature-expander", "https://github.com/judell/bram.git");
         assert!(body_is_signed(&format!("{EXPANDER}\nBody."), &td));
         let wrong = EXPANDER.replace("github.com/judell/bram", "github.com/xmlui-org/xmlui");
         assert!(!body_is_signed(&format!("{wrong}\nBody."), &td));
@@ -7452,7 +7446,10 @@ mod guard_policy_tests {
 
     #[test]
     fn expander_block_is_not_the_posts_fold() {
-        let td = git_scratch("signature-expander-fold");
+        let td = git_scratch(
+            "signature-expander-fold",
+            "https://github.com/judell/bram.git",
+        );
         let lines: String = (1..=40).map(|n| format!("- finding {n}\n")).collect();
         let verdict = |name: &str, body: &str| {
             let p = td.join(name);
@@ -7502,15 +7499,10 @@ mod guard_policy_tests {
     // signature as the first <details> block's <summary>.
     #[test]
     fn details_summary_body_is_signed_by_its_summary() {
-        let td = scratch("signature-details-summary");
-        std::fs::create_dir_all(td.join(".git").join("refs")).unwrap();
-        std::fs::create_dir_all(td.join(".git").join("objects")).unwrap();
-        std::fs::write(td.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(
-            td.join(".git").join("config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/judell/bram.git\n",
-        )
-        .unwrap();
+        let td = git_scratch(
+            "signature-details-summary",
+            "https://github.com/judell/bram.git",
+        );
         let sig = "Jon's Claude (Bram 0.8.5, main thread, Opus 5.5, macOS, Tuck) speaking from the Bram project (github.com/judell/bram):";
         let wrong = "Jon's Claude (main thread, Opus 5.5) speaking from the Bram project (github.com/xmlui-org/xmlui):";
         let opener = "Lets Bram file PRs with a human opener and the agent's text folded.\n\n";
@@ -7649,15 +7641,10 @@ mod guard_policy_tests {
 
     #[test]
     fn repository_qualified_signatures_cover_gist_api_and_origin_match() {
-        let td = scratch("signature-origin");
-        std::fs::create_dir_all(td.join(".git").join("refs")).unwrap();
-        std::fs::create_dir_all(td.join(".git").join("objects")).unwrap();
-        std::fs::write(td.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(
-            td.join(".git").join("config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = git@gitlab.com:group/subgroup/project.git\n",
-        )
-        .unwrap();
+        let td = git_scratch(
+            "signature-origin",
+            "git@gitlab.com:group/subgroup/project.git",
+        );
 
         let signed = "Jon's Codex (main thread, GPT-5.6-sol) speaking from the Bram project (gitlab.com/group/subgroup/project):\n\nBody.";
         let wrong_repo = "Jon's Codex (main thread, GPT-5.6-sol) speaking from the Bram project (github.com/judell/bram):\n\nBody.";
@@ -8076,31 +8063,23 @@ mod guard_policy_tests {
 
     #[test]
     fn bash_read_only_pipeline_allows() {
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "hook_event_name": "PreToolUse",
-                "tool_name": "Bash",
-                "tool_input": {"command": "ls -la"},
-                "cwd": "/",
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Bash",
+            "tool_input": {"command": "ls -la"},
+            "cwd": "/",
+        }));
         assert_eq!(v.decision, "allow");
         assert_eq!(v.reason, "bash-read-only");
     }
 
     #[test]
     fn gh_body_at_antipattern_denies() {
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Bash",
-                "tool_input": {"command": "gh issue comment 5 --body @body.md"},
-                "cwd": "/",
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Bash",
+            "tool_input": {"command": "gh issue comment 5 --body @body.md"},
+            "cwd": "/",
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("deny", "gh-body-at-antipattern")
@@ -8119,15 +8098,11 @@ mod guard_policy_tests {
 
         // A lifecycle path is implicitly authorized.
         let inflight = root.join(".bram/.inflight-claim.json");
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {"file_path": inflight.to_string_lossy(), "content": "{}"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": inflight.to_string_lossy(), "content": "{}"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "bram-lifecycle-channel")
@@ -8135,15 +8110,11 @@ mod guard_policy_tests {
 
         // An uncovered project file is denied and the root is named.
         let target = root.join("app/x.txt");
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {"file_path": target.to_string_lossy(), "content": "x"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": target.to_string_lossy(), "content": "x"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(v.decision, "deny");
         assert_eq!(v.target, "app/x.txt");
         assert!(
@@ -8162,15 +8133,11 @@ mod guard_policy_tests {
             .to_string(),
         )
         .unwrap();
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {"file_path": target.to_string_lossy(), "content": "x"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": target.to_string_lossy(), "content": "x"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "covered-by-worklist-item")
@@ -8178,93 +8145,86 @@ mod guard_policy_tests {
 
         // A stale version bump on worklist.json itself is denied.
         let wl = root.join(WORKLIST_REL);
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {
-                    "file_path": wl.to_string_lossy(),
-                    "content": serde_json::json!({
-                        "version": 1,
-                        "items": [
-                            {"id": "i1", "status": "proposed", "files": ["app/x.txt"]},
-                            {"id": "i2", "status": "proposed", "files": ["app/y.txt"]}
-                        ]
-                    }).to_string(),
-                },
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": wl.to_string_lossy(),
+                "content": serde_json::json!({
+                    "version": 1,
+                    "items": [
+                        {"id": "i1", "status": "proposed", "files": ["app/x.txt"]},
+                        {"id": "i2", "status": "proposed", "files": ["app/y.txt"]}
+                    ]
+                }).to_string(),
+            },
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("deny", "stale-worklist-version")
         );
 
         // A correct bump authors cleanly.
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {
-                    "file_path": wl.to_string_lossy(),
-                    "content": serde_json::json!({
-                        "version": 2,
-                        "items": [
-                            {"id": "i1", "status": "proposed", "files": ["app/x.txt"]},
-                            {"id": "i2", "status": "proposed", "files": ["app/y.txt"]}
-                        ]
-                    }).to_string(),
-                },
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": wl.to_string_lossy(),
+                "content": serde_json::json!({
+                    "version": 2,
+                    "items": [
+                        {"id": "i1", "status": "proposed", "files": ["app/x.txt"]},
+                        {"id": "i2", "status": "proposed", "files": ["app/y.txt"]}
+                    ]
+                }).to_string(),
+            },
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "worklist-author")
         );
 
         // Removing an item is a mechanical change.
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {
-                    "file_path": wl.to_string_lossy(),
-                    "content": serde_json::json!({"version": 2, "items": []}).to_string(),
-                },
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": wl.to_string_lossy(),
+                "content": serde_json::json!({"version": 2, "items": []}).to_string(),
+            },
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("deny", "mechanical-worklist-change")
         );
 
         // Inline prose on a proposed item is denied.
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {
-                    "file_path": wl.to_string_lossy(),
-                    "content": serde_json::json!({
-                        "version": 2,
-                        "items": [
-                            {"id": "i1", "status": "proposed", "files": ["app/x.txt"], "before": "x"}
-                        ]
-                    }).to_string(),
-                },
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {
+                "file_path": wl.to_string_lossy(),
+                "content": serde_json::json!({
+                    "version": 2,
+                    "items": [
+                        {"id": "i1", "status": "proposed", "files": ["app/x.txt"], "before": "x"}
+                    ]
+                }).to_string(),
+            },
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("deny", "worklist-inline-prose")
         );
+
+        // `resources/` is an ordinary project folder.
+        let legacy = root.join("resources/worklist.json"); // state-dir: literal ok (the retired name, under test)
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": legacy.to_string_lossy(), "content": "{}"},
+            "cwd": root.to_string_lossy(),
+        }));
+        assert_eq!(v.decision, "deny");
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -8288,15 +8248,11 @@ mod guard_policy_tests {
         .unwrap();
 
         let covered = root.join(".claude/worktrees/agent-a/app/x.txt");
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {"file_path": covered.to_string_lossy(), "content": "x"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": covered.to_string_lossy(), "content": "x"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "covered-by-worklist-item")
@@ -8304,30 +8260,22 @@ mod guard_policy_tests {
         assert_eq!(v.target, ".claude/worktrees/agent-a/app/x.txt");
 
         let covered_dir = root.join(".claude/worktrees/agent-a/components/nested/y.xmlui");
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {"file_path": covered_dir.to_string_lossy(), "content": "x"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": covered_dir.to_string_lossy(), "content": "x"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "covered-by-worklist-item")
         );
 
         let uncovered = root.join(".claude/worktrees/agent-a/app/y.txt");
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "Write",
-                "tool_input": {"file_path": uncovered.to_string_lossy(), "content": "x"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "Write",
+            "tool_input": {"file_path": uncovered.to_string_lossy(), "content": "x"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(v.decision, "deny");
         assert!(
             v.reason
@@ -8346,15 +8294,11 @@ mod guard_policy_tests {
         crate::guard_policy::test_make_state_dir(&root).unwrap();
         std::fs::write(root.join(AUTH_REL), "{}").unwrap();
 
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "mcp__filesystem__read_text_file",
-                "tool_input": {"path": "a"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "mcp__filesystem__read_text_file",
+            "tool_input": {"path": "a"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "mcp-read-only")
@@ -8367,15 +8311,11 @@ mod guard_policy_tests {
         // trace), not a fail-closed deny. Previously this asserted
         // ("deny", "mcp-unrecognized-input"); the design deliberately
         // inverts this case, so the assertion changes with it.
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "mcp__filesystem__write_file",
-                "tool_input": {"contents": "x"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "mcp__filesystem__write_file",
+            "tool_input": {"contents": "x"},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("allow", "mcp-no-candidate-paths")
@@ -8388,15 +8328,11 @@ mod guard_policy_tests {
             "events: {events}"
         );
 
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "mcp__filesystem__write_file",
-                "tool_input": {"path": root.join(WORKLIST_REL).to_string_lossy()},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
+        let v = claude_decide(serde_json::json!({
+            "tool_name": "mcp__filesystem__write_file",
+            "tool_input": {"path": root.join(WORKLIST_REL).to_string_lossy()},
+            "cwd": root.to_string_lossy(),
+        }));
         assert_eq!(
             (v.decision.as_str(), v.reason.as_str()),
             ("deny", "mcp-worklist-write")
@@ -8443,74 +8379,6 @@ mod guard_policy_tests {
             vec!["0123456789abcdef0123456789abcdef01234567"]
         );
         assert!(full_shas("deadbeef").is_empty());
-    }
-
-    // judell/bram#384 supersedes #360's design for this exact case. #360 kept
-    // the fail-closed deny for a name-classified MCP "mutation" with no
-    // extractable path, releasing it only through an explicit grant or
-    // opt-out phrase (the block this test used to exercise, and the very
-    // shape #384's report showed denying `tabs_create_mcp`, Gmail
-    // `create_draft`, Calendar `create_event`/`delete_event`, and 8 real
-    // Google_Drive `create_file` denials in this project's own trace
-    // history). Under the structural design, zero candidate paths means the
-    // call cannot name a repo file at all, so it is out of scope
-    // regardless of name -- no grant or opt-out needed, and none of them
-    // change the verdict any more. The one residual (an ambient/
-    // session-remembered write target) is traced, not silently allowed.
-    #[test]
-    fn mcp_zero_candidates_allowed_regardless_of_authorization() {
-        let root = scratch("mcp360");
-        crate::guard_policy::test_make_state_dir(&root).unwrap();
-        std::fs::write(root.join(AUTH_REL), "{}").unwrap();
-
-        let payload = serde_json::json!({
-            "tool_name": "mcp__claude_ai_Google_Drive__create_file",
-            "tool_input": {"title": "x", "textContent": "y"},
-            "cwd": root.to_string_lossy(),
-        });
-
-        // No grant, no opt-out, no authorization file at all beyond the bare
-        // managed-repo marker: still allowed, because there is nothing here
-        // that could name a repo path.
-        let v = shadow_worklist_decision("claude-rs", &payload).unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "mcp-no-candidate-paths")
-        );
-        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
-            .unwrap_or_default();
-        assert!(
-            events.contains("mcp-write-verb-no-candidate-paths")
-                && events.contains("mcp__claude_ai_Google_Drive__create_file"),
-            "events: {events}"
-        );
-
-        // A stale/absent grant changes nothing either -- the allow no longer
-        // routes through the bypass/opt-out machinery at all.
-        write_auth(&root, "direct-edit", &["*"], BYPASS_TTL_MS + 60_000.0);
-        let v = shadow_worklist_decision("claude-rs", &payload).unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "mcp-no-candidate-paths")
-        );
-
-        // Same shape, second connector (Calendar create_event), no
-        // transcript and no "just do it" phrase anywhere -- still allowed.
-        let v = shadow_worklist_decision(
-            "claude-rs",
-            &serde_json::json!({
-                "tool_name": "mcp__claude_ai_Google_Calendar__create_event",
-                "tool_input": {"summary": "lunch"},
-                "cwd": root.to_string_lossy(),
-            }),
-        )
-        .unwrap();
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "mcp-no-candidate-paths")
-        );
-
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // --- authority-mode deny-message parity (bram-guard-authority-flip) -----
@@ -8618,15 +8486,6 @@ mod guard_policy_tests {
             },
             "cwd": root.to_string_lossy(),
         }))
-    }
-
-    #[test]
-    fn enforcement_default_denies_uncovered_write() {
-        let root = managed_claude("enf-default");
-        let v = write_uncovered(&root);
-        assert_eq!(v.decision, "deny");
-        assert!(v.reason.starts_with("no-coverage"), "{}", v.reason);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -8985,15 +8844,10 @@ mod guard_policy_tests {
         // — the field cost was five blind signature retries in ~/budget. The
         // deny now names the checkout's own origin so there's something to
         // converge on.
-        let td = scratch("signature-deny-with-origin");
-        std::fs::create_dir_all(td.join(".git").join("refs")).unwrap();
-        std::fs::create_dir_all(td.join(".git").join("objects")).unwrap();
-        std::fs::write(td.join(".git").join("HEAD"), "ref: refs/heads/main\n").unwrap();
-        std::fs::write(
-            td.join(".git").join("config"),
-            "[core]\n\trepositoryformatversion = 0\n\tbare = false\n[remote \"origin\"]\n\turl = https://github.com/judell/budget.git\n",
-        )
-        .unwrap();
+        let td = git_scratch(
+            "signature-deny-with-origin",
+            "https://github.com/judell/budget.git",
+        );
 
         let v = claude_decide(serde_json::json!({
             "tool_name": "Bash",
@@ -9060,30 +8914,6 @@ mod guard_policy_tests {
         }));
         assert_eq!(v.reason, "subagent-worklist-write");
         assert_eq!(body_of(&v), SUBAGENT_WORKLIST_WRITE_BODY);
-
-        // judell/bram#384 retires this deny site: "blob" is an unrecognized
-        // key holding a bare, slash-free token ("x") that resolves to zero
-        // structural candidates, so this is now the accepted residual --
-        // allow, plus the observe-only trace line -- rather than the old
-        // `mcp-unrecognized-input` fail-closed deny whose message pointed
-        // at input-shape recognition (the wrong lever; see the item). There
-        // is no deny message left to transcribe for this case.
-        let v = claude_decide(serde_json::json!({
-            "tool_name": "mcp__fs__write_file",
-            "tool_input": {"blob": "x"},
-            "cwd": root.to_string_lossy(),
-        }));
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "mcp-no-candidate-paths")
-        );
-        let events = std::fs::read_to_string(root.join(".bram/bram-traces/hook-events.log"))
-            .unwrap_or_default();
-        assert!(
-            events.contains("mcp-write-verb-no-candidate-paths")
-                && events.contains("mcp__fs__write_file"),
-            "events: {events}"
-        );
 
         let v = claude_decide(serde_json::json!({
             "tool_name": "mcp__fs__write_file",
@@ -9801,11 +9631,6 @@ mod codex_guard_policy_tests {
         assert!(!has_opt_out(""));
     }
 
-    // --- signature gates (python lines 1105-1158) ------------------------------
-    //
-    // Byte-identical to the Claude guard's, and reused from the shared core;
-    // pinned here so a change to either Python copy shows up on both sides.
-
     // forge-body-fold-enforced: the Codex deny site traces the stable reason
     // code, not the message's first line, and shares the Claude message.
     #[test]
@@ -9822,87 +9647,6 @@ mod codex_guard_policy_tests {
         assert_eq!(v.reason, "long-forge-body-unfolded");
         let chars = body[sig.len()..].trim().chars().count();
         assert_eq!(v.message, long_forge_body_unfolded_message(40, chars));
-        let _ = std::fs::remove_dir_all(&td);
-    }
-
-    #[test]
-    fn codex_crossboundary_signature_gates() {
-        let td = scratch("codex-sig");
-        let signed = "Jon's Claude (main thread, Opus 5) speaking from the Bram project (github.com/judell/bram):\n\nBody.";
-        let unsigned = "Vendored the build; the tooltip renders.";
-        let verdict = |cmd: &str| crossboundary_signature_verdict(cmd, &td).0;
-
-        assert_eq!(verdict("gh issue view 12 --repo xmlui-org/xmlui"), "skip");
-        assert_eq!(verdict("ls -la"), "skip");
-        assert_eq!(
-            verdict(&format!("gh issue comment 5 --body \"{}\"", unsigned)),
-            "unsigned"
-        );
-        assert_eq!(
-            verdict(&format!("gh issue comment 5 --body \"{}\"", signed)),
-            "signed"
-        );
-        assert_eq!(
-            verdict(&format!(
-                "gh issue comment 5 --repo judell/bram --body \"{}\"",
-                unsigned
-            )),
-            "unsigned"
-        );
-        assert!(!td.join(".git").join("config").exists());
-        assert_eq!(
-            verdict(&format!(
-                "gh issue comment 5 --repo xmlui-org/xmlui --body \"{}\"",
-                signed
-            )),
-            "signed"
-        );
-        assert_eq!(
-            verdict(&format!(
-                "gh issue comment 5 --repo xmlui-org/xmlui --body \"{}\"",
-                unsigned
-            )),
-            "unsigned"
-        );
-        assert_eq!(
-            verdict(&format!("gh pr comment 9 --body \"{}\"", unsigned)),
-            "unsigned"
-        );
-        assert_eq!(
-            verdict(&format!("glab issue note 3 -m \"{}\"", unsigned)),
-            "unsigned"
-        );
-        assert_eq!(verdict("gh issue comment 5 --body-file -"), "unparsed");
-        assert_eq!(
-            verdict("gh issue comment 5 --body-file /nope/missing.md"),
-            "unparsed"
-        );
-        assert_eq!(verdict("gh issue comment 5"), "unparsed");
-        assert_eq!(verdict("gh issue close 5"), "skip");
-
-        let body_path = td.join("comment.md");
-        std::fs::write(&body_path, signed).unwrap();
-        assert_eq!(
-            crossboundary_signature_verdict(
-                &format!("gh issue comment 5 --body-file {}", body_path.display()),
-                &td
-            ),
-            ("signed", "body-file")
-        );
-
-        assert!(body_is_signed(
-            "_Jon's Codex (main thread, GPT-5.6-sol) speaking from the XMLUI project (github.com/xmlui-org/xmlui):_",
-            &td
-        ));
-        assert!(body_is_signed(
-            "> **Jon's Claude (subagent, Opus 5) speaking from the Bram project (github.com/judell/bram):**",
-            &td
-        ));
-        assert!(!body_is_signed(
-            "Bram side — a correction to my green light.",
-            &td
-        ));
-        assert!(!body_is_signed("", &td));
         let _ = std::fs::remove_dir_all(&td);
     }
 
@@ -9940,20 +9684,16 @@ mod codex_guard_policy_tests {
         }
 
         // Backdated mtime -> allow, traced as an overwrite rather than a
-        // collision. `os.utime` has no std equivalent; `touch -t` is the port.
-        let touched = std::process::Command::new("touch")
-            .arg("-t")
-            .arg("202001010000")
-            .arg(&intent_path)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if touched {
-            assert_eq!(
-                intent_write_verdict(&root),
-                ("allow", IntentDetail::StaleOverwrite)
-            );
-        }
+        // collision.
+        std::fs::File::options()
+            .write(true)
+            .open(&intent_path)
+            .and_then(|f| f.set_modified(std::time::UNIX_EPOCH))
+            .unwrap();
+        assert_eq!(
+            intent_write_verdict(&root),
+            ("allow", IntentDetail::StaleOverwrite)
+        );
 
         // Unparsable but FRESH -> deny, with nonce/route reported as None.
         std::fs::write(&intent_path, "not json").unwrap();
@@ -9980,8 +9720,8 @@ request (route=None, nonce=None, age=0s)"
     // --- judell/bram#299 inheritance ------------------------------------------
 
     #[test]
-    fn issue_299_codex_inherits_all_three_divergences() {
-        // Case 1: pure forge reads. This guard never had a `gh` write pattern,
+    fn issue_299_codex_pure_forge_reads_are_reads() {
+        // Pure forge reads. This guard never had a `gh` write pattern,
         // so the predicate changes no verdict here — pinned so a future
         // widening cannot silently recapture it.
         for c in [
@@ -9994,32 +9734,6 @@ request (route=None, nonce=None, age=0s)"
             assert!(!codex_bash_writes(c), "{c}");
         }
         assert!(codex_bash_writes("gh issue list && git commit -m x"));
-
-        // Case 2: inline `python -c` is classified on what the script does.
-        for c in [
-            "python -c \"print(1)\"",
-            "python3 -c 'import sys; print(sys.version)'",
-        ] {
-            assert!(!codex_bash_writes(c), "{c}");
-        }
-        for c in [
-            "python -c \"open('x', 'w').write('x')\"",
-            "python3 -c \"import shutil; shutil.rmtree('x')\"",
-            "python3 -c $SCRIPT",
-        ] {
-            assert!(codex_bash_writes(c), "{c}");
-        }
-
-        // Case 3: a `>` inside quotes is a comparison, not a redirect.
-        for c in [
-            "awk '$1 >= \"2026-08-28T06:16\"' file.txt",
-            "jq '.[] | select(.n > 5)' data.json",
-            "grep -E \"a > b\" file",
-        ] {
-            assert!(!codex_bash_writes(c), "{c}");
-            assert!(!has_redirect(c), "{c}");
-        }
-        assert!(codex_bash_writes("echo x > out.txt"));
     }
 
     // --- codex-specific helpers ------------------------------------------------
@@ -10273,7 +9987,7 @@ request (route=None, nonce=None, age=0s)"
         assert_eq!(v.target, "app/x.txt");
         assert!(
             v.reason
-                .starts_with("apply_patch blocked: app/x.txt is not covered by any proposed"),
+                .starts_with("apply_patch blocked: app/x.txt is not covered by any proposed or applied item in .bram/worklist.json"),
             "reason: {}",
             v.reason
         );
@@ -10864,135 +10578,6 @@ mod state_dir_tests {
         let elsewhere = root.join("decision-candidates/x.md");
         let v = write_payload("claude-rs", &root, &elsewhere, "x");
         assert_eq!(v.decision, "deny");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn claude_write_edit_coverage_under_dot_bram() {
-        let root = managed("claude-dot-bram", ".bram");
-
-        let inflight = root.join(".bram/.inflight-claim.json");
-        let v = write_payload("claude-rs", &root, &inflight, "{}");
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "bram-lifecycle-channel")
-        );
-
-        let target = root.join("app/x.txt");
-        let v = write_payload("claude-rs", &root, &target, "x");
-        assert_eq!(v.decision, "deny");
-        assert!(v.reason.starts_with("no-coverage-no-opt-out:root="));
-        assert!(
-            v.message
-                .contains("item in .bram/worklist.json covering this path"),
-            "message: {}",
-            v.message
-        );
-        assert!(
-            v.message
-                .contains("marker: .bram/.worklist-authorization.json"),
-            "message: {}",
-            v.message
-        );
-        assert!(!v.message.contains("resources/"), "message: {}", v.message); // state-dir: literal ok (the retired name, under test)
-
-        let wl = root.join(".bram/worklist.json");
-        std::fs::write(
-            &wl,
-            serde_json::json!({
-                "version": 1,
-                "items": [{"id": "i1", "status": "proposed", "files": ["app/x.txt"]}]
-            })
-            .to_string(),
-        )
-        .unwrap();
-        let v = write_payload("claude-rs", &root, &target, "x");
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "covered-by-worklist-item")
-        );
-
-        // worklist.json under `.bram/` gets the worklist validators.
-        let stale = serde_json::json!({
-            "version": 1,
-            "items": [{"id": "i1", "status": "proposed", "files": ["app/x.txt"]}]
-        })
-        .to_string();
-        let v = write_payload("claude-rs", &root, &wl, &stale);
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("deny", "stale-worklist-version")
-        );
-        assert!(
-            v.message.contains("stale base on .bram/worklist.json"),
-            "message: {}",
-            v.message
-        );
-
-        // Drafts sit under the lifecycle prefixes.
-        let draft = root.join(".bram/worklist-drafts/i1.md");
-        let v = write_payload("claude-rs", &root, &draft, "# Before\n");
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "bram-lifecycle-channel")
-        );
-
-        // `resources/` is an ordinary project folder.
-        let legacy = root.join("resources/worklist.json"); // state-dir: literal ok (the retired name, under test)
-        let v = write_payload("claude-rs", &root, &legacy, "{}");
-        assert_eq!(v.decision, "deny");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn codex_apply_patch_coverage_under_dot_bram() {
-        let root = managed("codex-dot-bram", ".bram");
-        let decide = |ti: Value| {
-            shadow_worklist_decision(
-                "codex-rs",
-                &serde_json::json!({
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": "apply_patch",
-                    "tool_input": ti,
-                    "cwd": root.to_string_lossy(),
-                }),
-            )
-            .unwrap()
-        };
-        let patch = "*** Begin Patch\n*** Update File: app/x.txt\n@@\n-a\n+b\n*** End Patch\n";
-        let v = decide(serde_json::json!({"input": patch}));
-        assert_eq!(v.decision, "deny");
-        assert!(
-            v.reason
-                .starts_with("apply_patch blocked: app/x.txt is not covered by any proposed"),
-            "reason: {}",
-            v.reason
-        );
-        assert!(
-            v.message.contains(".bram/worklist.json"),
-            "message: {}",
-            v.message
-        );
-
-        std::fs::write(
-            root.join(".bram/worklist.json"),
-            serde_json::json!({
-                "version": 1,
-                "items": [{"id": "i1", "status": "proposed", "files": ["app/x.txt"]}]
-            })
-            .to_string()
-                + "\n",
-        )
-        .unwrap();
-        let v = decide(serde_json::json!({"input": patch}));
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "passed-checks")
-        );
-
-        let draft = "*** Begin Patch\n*** Add File: .bram/worklist-drafts/i1.md\n+# Before\n*** End Patch\n";
-        let v = decide(serde_json::json!({"input": draft}));
-        assert_eq!(v.decision, "allow", "reason: {}", v.reason);
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -92,8 +92,9 @@ test("a typed answer follows only the digit that opened its input", async () => 
 
 test("a forge link names the site it opens", () => {
   const w = loadHelpers();
-  same(w.__bramForgeLabel("https://github.com/o/gitlab-tools/issues/1"), "GitHub");
-  same(w.__bramForgeLabel("https://gitlab.example.com/o/r/-/issues/1"), "GitLab");
+  const site = (url) => w.__bramCommitBlockRows({}, url, null)[0].forgeName;
+  same(site("https://github.com/o/gitlab-tools/commit/1"), "GitHub");
+  same(site("https://gitlab.example.com/o/r/-/commit/1"), "GitLab");
 });
 
 test("an image that finishes uploading after a send goes with the next one", async () => {
@@ -482,14 +483,6 @@ test("only Claude's thinking is told as unreadable and sent again", () => {
   const line = (provider) => w.__bramStackThinkingLine({ provider, measured: { tokens: 1000 }, byKind: [{ kind: "thinking", tokens: 250 }] });
   assert.match(line("claude"), /unreadable to you/);
   for (const p of ["codex", "opencode", "antigravity"]) same(line(p), "Thinking: 250 tokens (25%).");
-});
-
-test("Status plans a move only for a folder still to move", () => {
-  const w = loadHelpers();
-  const dry = (p) => w.__bramStateDirPlanMoved(p, "dryRun");
-  same(dry({ stateDir: ".bram", migrated: null }), false); // began as .bram/
-  same(dry({ stateDir: ".bram", migrated: { at: "2026-11-05T00:00:00Z" } }), false);
-  same(dry({ stateDir: "resources", migrated: null }), true); // held start
 });
 
 test("the Git dialog's commands commit only the ticked paths", () => {

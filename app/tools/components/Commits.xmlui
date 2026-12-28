@@ -196,8 +196,8 @@
       <Button label="✕" variant="ghost" size="xs" tooltip="Dismiss" onClick="pullWarningDismissed = true" />
     </HStack>
     <!-- The same outcome of a Push that had to rebase first. -->
-    <HStack when="{pushNotice}" backgroundColor="$color-warning-100" padding="$space-2" gap="$space-2" verticalAlignment="start">
-      <Text fontSize="$fontSize-sm" color="$color-warning-800" width="*" value="{pushNotice}" />
+    <HStack when="{pushNotice}" backgroundColor="$color-warn-100" padding="$space-2" gap="$space-2" verticalAlignment="start">
+      <Text fontSize="$fontSize-sm" color="$color-warn-800" width="*" value="{pushNotice}" />
       <Button label="✕" variant="ghost" size="xs" tooltip="Dismiss" onClick="pushNotice = null" />
     </HStack>
     <!-- issue-383: pushError can now be genuinely multi-line (stdout+stderr,

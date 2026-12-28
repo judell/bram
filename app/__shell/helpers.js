@@ -15745,7 +15745,6 @@ window.__bramSearchTerms = function (query) {
   return out;
 };
 
-
 // Step an occurrence count by `dir` (+1 / -1) with wraparound. Returns 0 when
 // there are no matches, so callers never address an empty result set.
 window.__bramFindCursorStep = function (total, cur, dir) {
@@ -15777,13 +15776,7 @@ window.__bramCountOccurrences = function (text, needle) {
 // feeds to FindableList as `data` (undecorated — __bramFindPlan owns the search
 // decoration). Head block (message + stats) then one per file diff. Stable `id`
 // keys the inner List in the no-search pass-through.
-// The site a commit's or issue's link opens. A github.com repo is GitHub's even
-// with "gitlab" in its name.
-window.__bramForgeLabel = function (url) {
-  var u = String(url || "").toLowerCase();
-  return u.indexOf("https://github.com/") !== 0 && u.indexOf("gitlab") >= 0 ? "GitLab" : "GitHub";
-};
-
+//
 // commit-detail-forge-link-opens: the forge URL rides on the head row, as
 // IssueDetail's does, because the row template's click handler can't reach
 // CommitDetail's $props.
@@ -15813,10 +15806,12 @@ window.__bramCommitMarkedText = function (row) {
   return row.kind === "file" ? (row.patch || "") : (row.message || "");
 };
 // "GitHub" or "GitLab", from /__repo/origin's `forge`: a self-hosted
-// GitLab's address needn't say so. The address decides until it answers.
+// GitLab's address needn't say so. The address decides until it answers, and
+// a github.com repo is GitHub's even with "gitlab" in its name.
 var __bramForgeName = function (origin, url) {
-  var forge = (origin && origin.forge) || (/gitlab/.test(url || "") ? "gitlab" : "github");
-  return forge === "gitlab" ? "GitLab" : "GitHub";
+  if (origin && origin.forge) return origin.forge === "gitlab" ? "GitLab" : "GitHub";
+  var u = String(url || "").toLowerCase();
+  return u.indexOf("https://github.com/") !== 0 && u.indexOf("gitlab") >= 0 ? "GitLab" : "GitHub";
 };
 // findable-list-udc IssueDetail: flat typed rows for FindableList. Body row
 // (block 0) bakes the header fields, the forge's name among them, so the row

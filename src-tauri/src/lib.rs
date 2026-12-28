@@ -8005,33 +8005,6 @@ impl TerminalAttentionTracker {
     // decide.
     // tail_fn returns the tail and the live provider (lazy: read only on the
     // one evaluation per silence episode).
-    #[cfg(test)]
-    fn step<F: FnOnce() -> (String, Option<SessionProvider>)>(
-        &mut self,
-        authoritative_open: bool,
-        bytes: usize,
-        tail_fn: F,
-    ) -> Vec<TerminalAttentionTransition> {
-        self.step_with_permission_block(authoritative_open, bytes, false, tail_fn)
-    }
-
-    #[cfg(test)]
-    fn step_with_permission_block<F: FnOnce() -> (String, Option<SessionProvider>)>(
-        &mut self,
-        authoritative_open: bool,
-        bytes: usize,
-        permission_blocked: bool,
-        tail_fn: F,
-    ) -> Vec<TerminalAttentionTransition> {
-        self.step_with_permission_block_shape(
-            authoritative_open,
-            false,
-            bytes,
-            permission_blocked.then_some("codex-permission"),
-            tail_fn,
-        )
-    }
-
     fn step_with_permission_block_shape<F: FnOnce() -> (String, Option<SessionProvider>)>(
         &mut self,
         authoritative_open: bool,
@@ -8150,9 +8123,13 @@ mod terminal_attention_permission_tests {
     #[test]
     fn unhandled_permission_fires_during_open_turn_and_clears_without_activity() {
         let mut tracker = TerminalAttentionTracker::new();
-        let transitions = tracker.step_with_permission_block(true, 100, true, || {
-            panic!("explicit marker needs no guessed prompt text")
-        });
+        let transitions = tracker.step_with_permission_block_shape(
+            true,
+            false,
+            100,
+            Some("codex-permission"),
+            || panic!("explicit marker needs no guessed prompt text"),
+        );
         assert_eq!(
             transitions,
             vec![TerminalAttentionTransition::Fire {
@@ -8160,12 +8137,17 @@ mod terminal_attention_permission_tests {
             }]
         );
         assert!(tracker
-            .step_with_permission_block(true, 100, true, || panic!(
-                "redraw must not clear the block"
-            ))
+            .step_with_permission_block_shape(
+                true,
+                false,
+                100,
+                Some("codex-permission"),
+                || panic!("redraw must not clear the block")
+            )
             .is_empty());
         assert_eq!(
-            tracker.step_with_permission_block(true, 0, false, || panic!("still working")),
+            tracker
+                .step_with_permission_block_shape(true, false, 0, None, || panic!("still working")),
             vec![TerminalAttentionTransition::Clear {
                 reason: "permission-unblocked"
             }]
@@ -8177,7 +8159,9 @@ mod terminal_attention_permission_tests {
         let mut tracker = TerminalAttentionTracker::new();
         for _ in 0..100 {
             assert!(tracker
-                .step(true, 0, || panic!("working turn must not inspect prose"))
+                .step_with_permission_block_shape(true, false, 0, None, || panic!(
+                    "working turn must not inspect prose"
+                ))
                 .is_empty());
         }
     }

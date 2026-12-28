@@ -1,8 +1,10 @@
 $ErrorActionPreference = "Stop"
 
 $repoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe   = Join-Path $repoRoot "src-tauri\target\x86_64-pc-windows-msvc\debug\bram.exe"
-$guard = Join-Path $repoRoot "src-tauri\target\x86_64-pc-windows-msvc\debug\bram-guard.exe"
+# The same target folder scripts\build.ps1 builds into.
+$targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "src-tauri\target" }
+$exe   = Join-Path $targetDir "x86_64-pc-windows-msvc\debug\bram.exe"
+$guard = Join-Path $targetDir "x86_64-pc-windows-msvc\debug\bram-guard.exe"
 
 # Note the target-triple subdirectory: build.ps1 passes
 # --target x86_64-pc-windows-msvc, so cargo writes there, NOT to target\debug\.

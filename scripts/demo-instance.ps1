@@ -6,7 +6,9 @@ $engine = Join-Path $scriptDir "demo_instance.py"
 $launching = @($args) -contains "launch"
 
 if ($launching) {
-  $defaultExe = Join-Path $repoRoot "src-tauri\target\x86_64-pc-windows-msvc\debug\bram.exe"
+  # The same target folder scripts\build.ps1 builds into.
+  $targetDir = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $repoRoot "src-tauri\target" }
+  $defaultExe = Join-Path $targetDir "x86_64-pc-windows-msvc\debug\bram.exe"
   $exe = if ($env:BRAM_BIN) { $env:BRAM_BIN } else { $defaultExe }
   $guard = Join-Path (Split-Path -Parent $exe) "bram-guard.exe"
   if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) {

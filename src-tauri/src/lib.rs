@@ -21479,67 +21479,79 @@ fn cap_patch(path: &str, raw: String) -> String {
     }
 }
 
+struct CommitFile {
+    name: String,
+    added: u64,
+    deleted: u64,
+    patch: String,
+}
+
+struct CommitFiles {
+    added: u64,
+    deleted: u64,
+    files: Vec<CommitFile>,
+}
+
+// Each file a commit changed, with its counts and patch; a renamed file goes
+// by its new name. One `git show` for the counts and one for every patch,
+// joined by name.
+fn commit_files(
+    sha: &str,
+    git: impl Fn(&[&str]) -> Result<String, String>,
+) -> Result<CommitFiles, String> {
+    // -z: raw names, and a rename as "a\td\t\0old\0new\0" instead of the
+    // `dir/{old => new}` form no patch header matches.
+    let numstat = git(&["show", "--format=", "--numstat", "-z", sha])?;
+    let patch_all = git(&["show", "--format=", "-p", sha])?;
+    let mut patches: std::collections::HashMap<String, String> =
+        split_diff_by_file(&patch_all).into_iter().collect();
+    let mut out = CommitFiles {
+        added: 0,
+        deleted: 0,
+        files: Vec::new(),
+    };
+    let mut fields = numstat.split('\0');
+    while let Some(field) = fields.next() {
+        let parts: Vec<&str> = field.splitn(3, '\t').collect();
+        if parts.len() != 3 {
+            continue;
+        }
+        let name = if parts[2].is_empty() {
+            fields.nth(1).unwrap_or_default()
+        } else {
+            parts[2]
+        };
+        let added: u64 = parts[0].parse().unwrap_or(0);
+        let deleted: u64 = parts[1].parse().unwrap_or(0);
+        out.added += added;
+        out.deleted += deleted;
+        out.files.push(CommitFile {
+            name: name.to_string(),
+            added,
+            deleted,
+            patch: patches.remove(name).unwrap_or_default(),
+        });
+    }
+    Ok(out)
+}
+
 fn git_commit_detail<R: tauri::Runtime>(app: &AppHandle<R>, sha: &str) -> Result<Vec<u8>, String> {
     if sha.is_empty() || !sha.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err("invalid sha".to_string());
     }
-    // numstat first, then patch — git lets us combine in one call.
-    let numstat = git_run(app, &["show", "--format=", "--numstat", sha])?;
-    let mut total_add: u64 = 0;
-    let mut total_del: u64 = 0;
-    let mut files: Vec<(String, u64, u64)> = Vec::new();
-    for line in numstat.lines() {
-        let parts: Vec<&str> = line.splitn(3, '\t').collect();
-        if parts.len() != 3 {
-            continue;
-        }
-        let a: u64 = parts[0].parse().unwrap_or(0);
-        let d: u64 = parts[1].parse().unwrap_or(0);
-        total_add += a;
-        total_del += d;
-        files.push((parts[2].to_string(), a, d));
-    }
-
-    // Per-file patch via `git show -p --format= -- <file>` would be cleanest,
-    // but that's N git invocations. Use one show and split on `diff --git`.
-    let patch_all = git_run(app, &["show", "--format=", "-p", sha])?;
-    let mut patches: std::collections::HashMap<String, String> = std::collections::HashMap::new();
-    let mut current_file = String::new();
-    let mut current_buf = String::new();
-    for line in patch_all.lines() {
-        if line.starts_with("diff --git ") {
-            if !current_file.is_empty() {
-                patches.insert(current_file.clone(), current_buf.clone());
-            }
-            current_buf.clear();
-            current_buf.push_str(line);
-            current_buf.push('\n');
-            // Extract filename from "diff --git a/<path> b/<path>"
-            // Use the b/ side for renames.
-            if let Some(rest) = line.strip_prefix("diff --git ") {
-                if let Some(b_idx) = rest.find(" b/") {
-                    current_file = rest[b_idx + 3..].to_string();
-                } else {
-                    current_file.clear();
-                }
-            }
-        } else {
-            current_buf.push_str(line);
-            current_buf.push('\n');
-        }
-    }
-    if !current_file.is_empty() {
-        patches.insert(current_file, current_buf);
-    }
-
+    let CommitFiles {
+        added,
+        deleted,
+        files,
+    } = commit_files(sha, |args| git_run(app, args))?;
     let files_json: Vec<serde_json::Value> = files
-        .iter()
-        .map(|(name, a, d)| {
+        .into_iter()
+        .map(|f| {
             serde_json::json!({
-                "filename": name,
-                "additions": a,
-                "deletions": d,
-                "patch": cap_patch(name, patches.get(name).cloned().unwrap_or_default()),
+                "filename": f.name,
+                "additions": f.added,
+                "deletions": f.deleted,
+                "patch": cap_patch(&f.name, f.patch),
             })
         })
         .collect();
@@ -21552,7 +21564,7 @@ fn git_commit_detail<R: tauri::Runtime>(app: &AppHandle<R>, sha: &str) -> Result
         .to_string();
     let mut detail = serde_json::json!({
         "sha": sha,
-        "stats": { "additions": total_add, "deletions": total_del },
+        "stats": { "additions": added, "deletions": deleted },
         "files": files_json,
         "message": message,
     });
@@ -108093,6 +108105,29 @@ mod quoted_path_tests {
             assert!(idx.diff_by_path[&n].contains("+two"), "{n}");
         }
         assert_eq!(idx.status_by_path.get("né.txt"), Some(&"new"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn commit_detail_pairs_every_file_with_its_diff() {
+        let (root, _) = repo("detail");
+        let g = |args: &[&str]| git_in(&root, None, args);
+        std::fs::create_dir_all(root.join("docs/old")).unwrap();
+        std::fs::write(root.join("docs/plan.md"), "1\n2\n3\n4\n5\n6\n").unwrap();
+        g(&["add", "-A"]).unwrap();
+        g(&["commit", "-qm", "all"]).unwrap();
+        g(&["mv", "docs/plan.md", "docs/old/plan.md"]).unwrap();
+        std::fs::write(root.join("docs/old/plan.md"), "1\n2\n3\n4\n5\n6\n7\n").unwrap();
+        std::fs::write(root.join("café.txt"), "one\ntwo\nthree\n").unwrap();
+        g(&["add", "-A"]).unwrap();
+        g(&["commit", "-qm", "move"]).unwrap();
+        let got = commit_files("HEAD", g).unwrap();
+        assert_eq!((got.added, got.deleted), (2, 0));
+        let names: Vec<&str> = got.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["café.txt", "docs/old/plan.md"]);
+        assert!(got.files[0].patch.contains("+three"));
+        assert!(got.files[1].patch.contains("rename from docs/plan.md"));
+        assert!(got.files[1].patch.contains("+7"));
         let _ = std::fs::remove_dir_all(&root);
     }
 

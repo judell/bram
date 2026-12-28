@@ -2640,7 +2640,7 @@ pub fn agy_model_selections_in(data_dir: &Path) -> Vec<ModelSelection> {
 }
 
 fn agy_model_selections() -> Vec<ModelSelection> {
-    antigravity_data_dir_here()
+    crate::antigravity_data_dir()
         .map(|d| agy_model_selections_in(&d))
         .unwrap_or_default()
 }
@@ -2655,10 +2655,6 @@ pub fn agy_model_at(selections: &[ModelSelection], at_ms: i64) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-fn antigravity_data_dir_here() -> Option<PathBuf> {
-    Some(crate::home_dir()?.join(".gemini").join("antigravity-cli"))
-}
-
 /// An agy conversation of this project; `parent` set for a subagent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct AgyConversation {
@@ -2666,28 +2662,11 @@ pub struct AgyConversation {
     pub parent: Option<String>,
 }
 
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// A `file://` URI as a path string.
 fn file_uri_path(uri: &str) -> Option<String> {
     let rest = uri.trim().strip_prefix("file://")?;
-    let mut path = percent_decode(rest);
+    // The crate's decoder reads `+` as a space, for query strings.
+    let mut path = crate::percent_decode(&rest.replace('+', "%2B"));
     let b = path.as_bytes();
     if b.len() > 2 && b[0] == b'/' && b[2] == b':' && b[1].is_ascii_alphabetic() {
         path.remove(0);
@@ -2735,26 +2714,6 @@ pub fn agy_conversations(conn: &rusqlite::Connection, root: &Path) -> Vec<AgyCon
         .collect()
 }
 
-/// agy keeps the database in WAL mode, so a plain read-only open sees the
-/// newest rows; the immutable URI is the fallback when that cannot open.
-fn open_agy_summaries(data_dir: &Path) -> Option<rusqlite::Connection> {
-    use rusqlite::OpenFlags;
-    let db = data_dir.join("conversation_summaries.db");
-    if !db.is_file() {
-        return None;
-    }
-    rusqlite::Connection::open_with_flags(&db, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .ok()
-        .or_else(|| {
-            let uri = format!("file:{}?mode=ro&immutable=1", db.to_string_lossy());
-            rusqlite::Connection::open_with_flags(
-                uri,
-                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
-            )
-            .ok()
-        })
-}
-
 /// The transcript files of one conversation: the main file, else its chunks.
 fn agy_transcript_files(data_dir: &Path, id: &str) -> Vec<PathBuf> {
     let logs = data_dir
@@ -2779,7 +2738,8 @@ fn agy_transcript_files(data_dir: &Path, id: &str) -> Vec<PathBuf> {
 }
 
 pub fn antigravity_sources_in(data_dir: &Path, root: &Path) -> Vec<Source> {
-    let Some(conn) = open_agy_summaries(data_dir) else {
+    let db = data_dir.join("conversation_summaries.db");
+    let Some(conn) = crate::open_antigravity_summaries_db(&db) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -2796,14 +2756,15 @@ pub fn antigravity_sources_in(data_dir: &Path, root: &Path) -> Vec<Source> {
 }
 
 fn antigravity_sources(root: &Path) -> Vec<Source> {
-    antigravity_data_dir_here()
+    crate::antigravity_data_dir()
         .map(|d| antigravity_sources_in(&d, root))
         .unwrap_or_default()
 }
 
-fn agy_ident(id: &str, parent: Option<&str>) -> Ident {
+/// A session with a parent is a subagent of that parent.
+fn child_ident(provider: Provider, id: &str, parent: Option<&str>) -> Ident {
     Ident {
-        provider: Provider::Antigravity,
+        provider,
         session: parent.unwrap_or(id).to_string(),
         thread: if parent.is_some() {
             Thread::Subagent
@@ -2844,7 +2805,7 @@ fn fetch_antigravity(
     Fetched {
         key: String::new(),
         path: None,
-        ident: agy_ident(id, parent),
+        ident: child_ident(Provider::Antigravity, id, parent),
         size: 0,
         mtime_ms: 0,
         inode: 0,
@@ -3485,28 +3446,7 @@ pub fn discover(root: &Path) -> Vec<Source> {
             if path.extension().and_then(|s| s.to_str()) != Some("jsonl") {
                 continue;
             }
-            let id = path
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or("")
-                .to_string();
-            let subdir = lookup.chosen.join(&id).join("subagents");
-            if let Ok(subs) = std::fs::read_dir(&subdir) {
-                for sub in subs.flatten() {
-                    let sp = sub.path();
-                    let stem = sp.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-                    if sp.extension().and_then(|s| s.to_str()) == Some("jsonl")
-                        && stem.starts_with("agent-")
-                    {
-                        out.push(Source::ClaudeSubagent {
-                            id: id.clone(),
-                            agent: stem.trim_start_matches("agent-").to_string(),
-                            path: sp,
-                        });
-                    }
-                }
-            }
-            out.push(Source::ClaudeMain { id, path });
+            out.extend(session_sources("claude", &path));
         }
     }
     let cwd = crate::canonical_path_string(root);
@@ -4746,30 +4686,14 @@ pub fn build_report(
         }
         let lo = calls.iter().map(|c| c.at_ms).min().unwrap_or(0);
         let hi = calls.iter().map(|c| c.at_ms).max().unwrap_or(0);
-        widen(
-            &mut provider_ranges
-                .entry(pf.provider.to_string())
-                .or_default()
-                .calls,
-            lo,
-        );
-        widen(
-            &mut provider_ranges
-                .entry(pf.provider.to_string())
-                .or_default()
-                .calls,
-            hi,
-        );
-        range = Some(match range {
-            Some(r) => CallRange {
-                from_ms: r.from_ms.min(lo),
-                to_ms: r.to_ms.max(hi),
-            },
-            None => CallRange {
-                from_ms: lo,
-                to_ms: hi,
-            },
-        });
+        let provider_range = &mut provider_ranges
+            .entry(pf.provider.to_string())
+            .or_default()
+            .calls;
+        for t in [lo, hi] {
+            widen(provider_range, t);
+            widen(&mut range, t);
+        }
         let st = statuses.entry(pf.provider.to_string()).or_default();
         st.0 += 1;
         st.1 += calls.len();
@@ -4791,8 +4715,8 @@ pub fn build_report(
             cache_read: 0,
             cache_creation: 0,
             output: 0,
-            first_ms: calls.iter().map(|c| c.at_ms).min().unwrap_or(0),
-            last_ms: calls.iter().map(|c| c.at_ms).max().unwrap_or(0),
+            first_ms: lo,
+            last_ms: hi,
             items: Vec::new(),
             chat: BucketRow::default(),
             quota: pf.quota.clone(),
@@ -5601,7 +5525,7 @@ fn finish_models(
                     p50: nearest_rank(&a.outputs, 50.0),
                 },
                 item_starts: item_starts_of(&a.item_starts),
-                item_calls: item_calls_of(&a.item_calls),
+                item_calls: spread_of(a.item_calls.values().copied().collect()),
             }
         })
         .collect();
@@ -6160,7 +6084,7 @@ impl Ledger {
     ) -> IngestStats {
         let _guard = INGEST_LOCK.lock();
         let started = std::time::Instant::now();
-        let now_ms = now_epoch_ms();
+        let now_ms = crate::unix_now_ms();
         let mut stats = IngestStats::default();
         let mut agy_models: Option<Vec<ModelSelection>> = None;
         for src in sources {
@@ -6260,7 +6184,7 @@ impl Ledger {
     ) -> IngestStats {
         let _guard = INGEST_LOCK.lock();
         let started = std::time::Instant::now();
-        let now_ms = now_epoch_ms();
+        let now_ms = crate::unix_now_ms();
         let mut stats = IngestStats::default();
         for (sid, parent) in opencode_sessions(conn, root) {
             if only.is_some_and(|o| o != sid && Some(o) != parent.as_deref()) {
@@ -6315,17 +6239,7 @@ impl Ledger {
             }
             stamp_attribution(&mut calls, windows_conn, now_ms);
             stats.sources += 1;
-            let ident = Ident {
-                provider: Provider::OpenCode,
-                session: parent.clone().unwrap_or_else(|| sid.clone()),
-                thread: if parent.is_some() {
-                    Thread::Subagent
-                } else {
-                    Thread::Main
-                },
-                agent_id: parent.as_ref().map(|_| sid.clone()),
-                label: None,
-            };
+            let ident = child_ident(Provider::OpenCode, &sid, parent.as_deref());
             self.store(
                 Fetched {
                     key,
@@ -6565,7 +6479,7 @@ impl Ledger {
     pub fn stamp_pending(&mut self, windows_conn: Option<&rusqlite::Connection>) {
         let Some(wc) = windows_conn else { return };
         let _guard = INGEST_LOCK.lock();
-        let Some(cutoff) = stamp_cutoff(wc, now_epoch_ms()) else {
+        let Some(cutoff) = stamp_cutoff(wc, crate::unix_now_ms()) else {
             return;
         };
         let rows: Vec<(i64, i64)> = {
@@ -6787,13 +6701,6 @@ fn key_path(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
-fn now_epoch_ms() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
-}
-
 /// The latest call time that may be stamped now: `ATTRIBUTION_SETTLE_MS` ago,
 /// and before the start of the oldest claim still open. An open claim reads as
 /// 1 ms wide (`claims_overlapping`), so a call inside it would be stamped
@@ -6951,6 +6858,52 @@ fn open_state_db_read_only(root: &Path) -> Option<rusqlite::Connection> {
     Some(conn)
 }
 
+/// The project's calls: every changed source taken into the ledger, then read
+/// back from it. Without a ledger, the files themselves, unfiltered.
+fn load_files(
+    root: &Path,
+    session_filter: Option<&(String, String)>,
+    windows_conn: Option<&rusqlite::Connection>,
+    ledger_path: Option<&Path>,
+) -> (
+    Vec<Arc<ParsedFile>>,
+    Option<IngestStats>,
+    Option<LedgerFallback>,
+) {
+    let sources = discover(root);
+    let opencode = crate::opencode_open_db();
+    let mut stats = None;
+    let mut fallback = None;
+    let ledger = match ledger_path.map(Ledger::open_checked) {
+        Some(Ok(l)) => Some(l),
+        Some(Err(why)) => {
+            fallback = Some(why);
+            None
+        }
+        None => None,
+    };
+    let files: Vec<Arc<ParsedFile>> = match ledger {
+        Some(mut l) => {
+            let mut st = l.ingest_sources(&sources, windows_conn);
+            if let Some(conn) = &opencode {
+                st.merge(&l.ingest_opencode(conn, root, None, windows_conn));
+            }
+            l.stamp_pending(windows_conn);
+            stats = Some(st);
+            l.load(session_filter)
+        }
+        None => {
+            // No ledger (no data dir, or a newer one): read the files, as before.
+            let mut files: Vec<Arc<ParsedFile>> = sources.iter().filter_map(parse_source).collect();
+            if let Some(conn) = &opencode {
+                files.extend(opencode_parse(conn, root).into_iter().map(Arc::new));
+            }
+            files
+        }
+    };
+    (files, stats, fallback)
+}
+
 /// Everything the report needs from disk, then the report. `windows_conn` is
 /// the claim ledger when the caller has one open.
 pub fn run(
@@ -6962,37 +6915,8 @@ pub fn run(
     ledger_path: Option<&Path>,
 ) -> (Report, usize, Option<IngestStats>, Option<LedgerFallback>) {
     let started = std::time::Instant::now();
-    let sources = discover(root);
-    let opencode = crate::opencode_open_db();
-    let mut stats = None;
-    let mut fallback = None;
-    let mut ledger = match ledger_path.map(Ledger::open_checked) {
-        Some(Ok(l)) => Some(l),
-        Some(Err(why)) => {
-            fallback = Some(why);
-            None
-        }
-        None => None,
-    };
-    let files: Vec<Arc<ParsedFile>> = match ledger.as_mut() {
-        Some(l) => {
-            let mut st = l.ingest_sources(&sources, windows_conn);
-            if let Some(conn) = &opencode {
-                st.merge(&l.ingest_opencode(conn, root, None, windows_conn));
-            }
-            l.stamp_pending(windows_conn);
-            stats = Some(st);
-            l.load(session_filter.as_ref())
-        }
-        None => {
-            // No ledger (no data dir, or a newer one): read the files, as before.
-            let mut files: Vec<Arc<ParsedFile>> = sources.iter().filter_map(parse_source).collect();
-            if let Some(conn) = &opencode {
-                files.extend(opencode_parse(conn, root).into_iter().map(Arc::new));
-            }
-            files
-        }
-    };
+    let (files, stats, fallback) =
+        load_files(root, session_filter.as_ref(), windows_conn, ledger_path);
     let (from, to) = files
         .iter()
         .flat_map(|f| f.calls.iter().map(|c| c.at_ms))
@@ -7217,29 +7141,7 @@ pub fn session_reads_route<R: tauri::Runtime>(app: &tauri::AppHandle<R>, query: 
     };
     let conn = crate::worklist_state_open(app);
     let ledger_path = ledger_path_for_app(app, &root);
-    let sources = discover(&root);
-    let opencode = crate::opencode_open_db();
-    let ledger = match ledger_path.as_deref().map(Ledger::open_checked) {
-        Some(Ok(l)) => Some(l),
-        _ => None,
-    };
-    let files: Vec<Arc<ParsedFile>> = match ledger {
-        Some(mut l) => {
-            l.ingest_sources(&sources, conn.as_ref());
-            if let Some(c) = &opencode {
-                l.ingest_opencode(c, &root, None, conn.as_ref());
-            }
-            l.stamp_pending(conn.as_ref());
-            l.load(Some(&filter))
-        }
-        None => {
-            let mut files: Vec<Arc<ParsedFile>> = sources.iter().filter_map(parse_source).collect();
-            if let Some(c) = &opencode {
-                files.extend(opencode_parse(c, &root).into_iter().map(Arc::new));
-            }
-            files
-        }
-    };
+    let (files, _, _) = load_files(&root, Some(&filter), conn.as_ref(), ledger_path.as_deref());
     let root_s = root.to_string_lossy().into_owned();
     let home = crate::home_dir().map(|h| h.to_string_lossy().into_owned());
     let session = format!("{}:{}", filter.0, filter.1);
@@ -7839,16 +7741,7 @@ pub fn live_provider(label: &str) -> Option<&'static LiveProvider> {
 /// the provider isn't in the table, the locator is the wrong kind, or the
 /// session has nothing readable.
 pub fn live_calls(label: &str, at: &LiveAt) -> Option<LiveCalls> {
-    let p = live_provider(label)?;
-    let kind = match at {
-        LiveAt::File(_) => LiveLocate::File,
-        LiveAt::SessionId(_) => LiveLocate::SessionId,
-        LiveAt::Project(_) => LiveLocate::Project,
-    };
-    if kind != p.locate {
-        return None;
-    }
-    (p.read)(at)
+    (live_provider(label)?.read)(at)
 }
 
 fn read_file_live(at: &LiveAt, fresh: fn() -> LiveParser) -> Option<LiveCalls> {
@@ -8120,30 +8013,20 @@ pub fn stretches(calls: &[&RawCall], windows: &[ClaimWindow]) -> Vec<Stretch> {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemStarts {
-    pub items: usize,
-    pub p25: u64,
-    pub p50: u64,
-    pub p75: u64,
-    pub p90: u64,
-    pub max: u64,
+    #[serde(flatten)]
+    pub spread: ItemCalls,
     pub above300k: usize,
     pub above400k: usize,
     pub above500k: usize,
 }
 
 fn item_starts_of(starts: &HashMap<String, (i64, u64)>) -> ItemStarts {
-    let mut v: Vec<u64> = starts.values().map(|s| s.1).collect();
-    v.sort_unstable();
+    let above = |limit: u64| starts.values().filter(|s| s.1 > limit).count();
     ItemStarts {
-        items: v.len(),
-        p25: nearest_rank(&v, 25.0),
-        p50: nearest_rank(&v, 50.0),
-        p75: nearest_rank(&v, 75.0),
-        p90: nearest_rank(&v, 90.0),
-        max: v.last().copied().unwrap_or(0),
-        above300k: v.iter().filter(|c| **c > 300_000).count(),
-        above400k: v.iter().filter(|c| **c > 400_000).count(),
-        above500k: v.iter().filter(|c| **c > 500_000).count(),
+        spread: spread_of(starts.values().map(|s| s.1).collect()),
+        above300k: above(300_000),
+        above400k: above(400_000),
+        above500k: above(500_000),
     }
 }
 
@@ -8160,8 +8043,7 @@ pub struct ItemCalls {
     pub max: u64,
 }
 
-fn item_calls_of(calls: &HashMap<String, u64>) -> ItemCalls {
-    let mut v: Vec<u64> = calls.values().copied().collect();
+fn spread_of(mut v: Vec<u64>) -> ItemCalls {
     v.sort_unstable();
     ItemCalls {
         items: v.len(),
@@ -8285,22 +8167,14 @@ fn sample_live(path: &Path, provider: &str) -> Vec<Sample> {
 /// Subagent calls recorded since the turn began, for a Claude session at
 /// `path` (`<id>.jsonl`; subagents in `<id>/subagents/agent-*.jsonl`).
 fn claude_subagent_sample(path: &Path, session: &str, since_ms: i64) -> Option<Sample> {
-    let dir = path.with_extension("").join("subagents");
     let mut agents = 0;
     let (mut n, mut out_tokens, mut cache_read, mut last_ctx, mut last_at) =
         (0, 0u64, 0u64, 0u64, i64::MIN);
     let mut model = String::new();
-    for entry in std::fs::read_dir(&dir).ok()?.flatten() {
-        let p = entry.path();
-        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
-        if p.extension().and_then(|s| s.to_str()) != Some("jsonl") || !stem.starts_with("agent-") {
+    for src in session_sources("claude", path) {
+        if !matches!(src, Source::ClaudeSubagent { .. }) {
             continue;
         }
-        let src = Source::ClaudeSubagent {
-            id: session.to_string(),
-            agent: stem.trim_start_matches("agent-").to_string(),
-            path: p,
-        };
         let Some(pf) = parse_source(&src) else {
             continue;
         };
@@ -8394,16 +8268,41 @@ fn ledger_session_turn_end<R: tauri::Runtime>(
     let Some(root) = crate::project_root(Some(app)) else {
         return;
     };
-    let Some(mut ledger) = ledger_path_for_app(app, &root)
+    ingest_turn_end(app, &root, |ledger, wc| {
+        ledger.ingest_sources(&session_sources(provider, path), wc)
+    });
+}
+
+/// Run one ingest on the project's ledger, when it has one, and trace it.
+fn ingest_turn_end<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    root: &Path,
+    ingest: impl FnOnce(&mut Ledger, Option<&rusqlite::Connection>) -> IngestStats,
+) {
+    let Some(mut ledger) = ledger_path_for_app(app, root)
         .as_deref()
         .and_then(Ledger::open)
     else {
         return;
     };
-    let conn = crate::worklist_state_open(app);
-    let stats = ledger.ingest_sources(&session_sources(provider, path), conn.as_ref());
+    let wc = crate::worklist_state_open(app);
+    let stats = ingest(&mut ledger, wc.as_ref());
     if let (true, Some(line)) = (crate::bram_trace_enabled(), stats.trace_line()) {
         crate::append_bram_trace_line(app, "token-accounting", &line);
+    }
+}
+
+/// Trace the last turn of the session at `at`, as `[session-context]`.
+fn trace_live_sample<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    label: &'static str,
+    at: LiveAt,
+) {
+    if !crate::bram_trace_enabled() {
+        return;
+    }
+    if let Some(s) = live_calls(label, &at).and_then(|lc| main_sample(label, &lc)) {
+        crate::append_bram_trace_line(app, "session-context", &format_sample(&s));
     }
 }
 
@@ -8455,26 +8354,11 @@ pub fn sample_opencode_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>, si
         return;
     };
     if let Some(root) = crate::project_root(Some(app)) {
-        if let Some(mut ledger) = ledger_path_for_app(app, &root)
-            .as_deref()
-            .and_then(Ledger::open)
-        {
-            let wc = crate::worklist_state_open(app);
-            let stats = ledger.ingest_opencode(&conn, &root, Some(sid), wc.as_ref());
-            if let (true, Some(line)) = (crate::bram_trace_enabled(), stats.trace_line()) {
-                crate::append_bram_trace_line(app, "token-accounting", &line);
-            }
-        }
+        ingest_turn_end(app, &root, |ledger, wc| {
+            ledger.ingest_opencode(&conn, &root, Some(sid), wc)
+        });
     }
-    if !crate::bram_trace_enabled() {
-        return;
-    }
-    let Some(lc) = live_calls("opencode", &LiveAt::SessionId(sid.to_string())) else {
-        return;
-    };
-    if let Some(s) = main_sample("opencode", &lc) {
-        crate::append_bram_trace_line(app, "session-context", &format_sample(&s));
-    }
+    trace_live_sample(app, "opencode", LiveAt::SessionId(sid.to_string()));
 }
 
 /// Antigravity's turn end. The finished cue names no conversation, so this
@@ -8490,23 +8374,6 @@ pub fn sample_antigravity_turn_end<R: tauri::Runtime>(app: &tauri::AppHandle<R>)
     if sources.is_empty() {
         return;
     }
-    if let Some(mut ledger) = ledger_path_for_app(app, &root)
-        .as_deref()
-        .and_then(Ledger::open)
-    {
-        let wc = crate::worklist_state_open(app);
-        let stats = ledger.ingest_sources(&sources, wc.as_ref());
-        if let (true, Some(line)) = (crate::bram_trace_enabled(), stats.trace_line()) {
-            crate::append_bram_trace_line(app, "token-accounting", &line);
-        }
-    }
-    if !crate::bram_trace_enabled() {
-        return;
-    }
-    let Some(lc) = live_calls("antigravity", &LiveAt::Project(root.clone())) else {
-        return;
-    };
-    if let Some(s) = main_sample("antigravity", &lc) {
-        crate::append_bram_trace_line(app, "session-context", &format_sample(&s));
-    }
+    ingest_turn_end(app, &root, |ledger, wc| ledger.ingest_sources(&sources, wc));
+    trace_live_sample(app, "antigravity", LiveAt::Project(root));
 }

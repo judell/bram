@@ -1243,7 +1243,7 @@ fn a_codex_rollout_read_in_two_passes_matches_one_pass() {
 fn old_calls_are_stamped_from_the_claims_and_young_ones_are_left_to_report_time() {
     let dir = ledger_dir("stamp");
     let src = claude_source(&dir);
-    let now = now_epoch_ms();
+    let now = crate::unix_now_ms();
     let old = chrono_like(now - 3_600_000);
     let young = chrono_like(now - 1_000);
     append(
@@ -1310,7 +1310,7 @@ fn attribution_of(ledger: &Ledger, key: &str) -> Option<Attribution> {
 fn a_call_inside_an_open_claim_stays_unstamped_until_the_claim_clears() {
     let dir = ledger_dir("openclaim");
     let src = claude_source(&dir);
-    let now = now_epoch_ms();
+    let now = crate::unix_now_ms();
     let before = chrono_like(now - 5_000_000);
     let inside = chrono_like(now - 3_600_000);
     append(
@@ -1352,7 +1352,7 @@ fn a_call_inside_an_open_claim_stays_unstamped_until_the_claim_clears() {
 fn stamp_pending_stamps_old_unstamped_calls_and_skips_young_ones() {
     let dir = ledger_dir("pending");
     let src = claude_source(&dir);
-    let now = now_epoch_ms();
+    let now = crate::unix_now_ms();
     append(
         src.path(),
         &[

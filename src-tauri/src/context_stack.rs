@@ -1105,7 +1105,7 @@ fn antigravity_stack(text: &str, session_id: &str) -> Stack {
     if stack.model.is_empty() && last_at_ms > 0 {
         // Older transcripts name no model; agy's own selection log does, as
         // token accounting reads it.
-        if let Some(dir) = crate::home_dir().map(|h| h.join(".gemini").join("antigravity-cli")) {
+        if let Some(dir) = crate::antigravity_data_dir() {
             let selections = crate::token_accounting::agy_model_selections_in(&dir);
             stack.model = crate::token_accounting::agy_model_at(&selections, last_at_ms);
         }

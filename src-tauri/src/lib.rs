@@ -34356,7 +34356,7 @@ fn whisper_start(
             whisper_child_path(&path_env, ffmpeg.as_deref()),
         )
     };
-    let mut cmd = std::process::Command::new(&label);
+    let mut cmd = hidden_command(&label);
     cmd.arg("-m").arg(&model);
     if convert {
         cmd.arg("--convert");

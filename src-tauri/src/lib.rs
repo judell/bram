@@ -34633,6 +34633,7 @@ fn start_git_head_watch<R: tauri::Runtime>(app_handle: AppHandle<R>) {
                     refs_pending_since = None;
                     // The queue-empty guard lives in the flush itself, so an
                     // ordinary fetch costs one file read.
+                    flush_pending_worklist_push_mirrors(&app_handle);
                     flush_pending_issue_closes(&app_handle, "refs-watch");
                 }
             }
@@ -93906,6 +93907,14 @@ fn enqueue_pending_worklist_push_mirror_path(
     Ok(())
 }
 
+// One lock for both writers of the push-comment queue, as
+// issue_close_queue_lock is for the close queue: the flush reads the file,
+// asks the forge, then writes it back, and a record added in between was lost.
+fn push_mirror_queue_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
 fn enqueue_pending_worklist_push_mirror<R: tauri::Runtime>(
     app: &AppHandle<R>,
     item_id: &str,
@@ -93923,6 +93932,9 @@ fn enqueue_pending_worklist_push_mirror<R: tauri::Runtime>(
         changelog: changelog.to_string(),
         created_at_ms: unix_now_ms(),
     };
+    let _guard = push_mirror_queue_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Err(e) = enqueue_pending_worklist_push_mirror_path(&path, record) {
         eprintln!("[worklist-push-mirror] enqueue failed: {}", e);
         append_bram_trace_line(
@@ -93944,6 +93956,9 @@ fn worklist_pushed_lifecycle_comment_body(
     worklist_lifecycle_comment_body(signature, item_id, "pushed", None, Some(commit_sha))
 }
 
+// Runs where the close flush does (the Push button, a moved ref, startup), so
+// a push made outside Bram posts too. Not on the issues poll: that one exists
+// for a merge on the forge, and "was pushed" doesn't wait for a merge.
 fn flush_pending_worklist_push_mirrors<R: tauri::Runtime>(app: &AppHandle<R>) {
     if !worklist_lifecycle_mirror_enabled(app) {
         return;
@@ -93951,17 +93966,37 @@ fn flush_pending_worklist_push_mirrors<R: tauri::Runtime>(app: &AppHandle<R>) {
     let Some(path) = worklist_push_mirror_file(app) else {
         return;
     };
+    let _guard = push_mirror_queue_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let records: Vec<PendingWorklistPushMirror> = read_json_list(&path);
-    if records.is_empty() {
+    if records.is_empty() || forge_html_base(app).is_none() {
         return;
     }
-    let Some(repo_slug) = repo_owner_name(app) else {
-        return;
-    };
+    // GitHub only; the GitLab check asks git and ignores it.
+    let repo_slug = repo_owner_name(app).unwrap_or_default();
     let signature = worklist_mirror_signature(app);
     let mut remaining: Vec<PendingWorklistPushMirror> = Vec::new();
-    for record in records {
-        match gh_commit_visible(app, &repo_slug, &record.commit_sha) {
+    for mut record in records {
+        let mut visible = gh_commit_visible(app, &repo_slug, &record.commit_sha);
+        if visible == Ok(false) {
+            // The Push button's auto-rebase may have rewritten the commit.
+            let patch_id = project_root(Some(app))
+                .and_then(|root| git_commit_patch_id(&root, &record.commit_sha));
+            if let Some(new_sha) = patch_id.and_then(|pid| rebased_twin_on_origin(app, &pid)) {
+                append_bram_trace_line(
+                    app,
+                    "worklist-push-mirror",
+                    &format!(
+                        "op=re-anchored issue={} old={} new={}",
+                        record.issue, record.commit_sha, new_sha
+                    ),
+                );
+                record.commit_sha = new_sha;
+                visible = Ok(true);
+            }
+        }
+        match visible {
             Ok(true) => {
                 let body = worklist_pushed_lifecycle_comment_body(
                     &signature,
@@ -94102,6 +94137,13 @@ fn find_origin_commit_by_patch_id(
         }
     }
     None
+}
+
+// The commit on origin's copy of the current branch that carries `patch_id`.
+fn rebased_twin_on_origin<R: tauri::Runtime>(app: &AppHandle<R>, patch_id: &str) -> Option<String> {
+    let root = project_root(Some(app))?;
+    let branch = git_current_branch(app).ok()?;
+    find_origin_commit_by_patch_id(&root, &branch, patch_id, 50)
 }
 
 // A JSON array file as a list; a missing or unreadable one is empty. Only for
@@ -94860,11 +94902,10 @@ fn flush_pending_issue_closes<R: tauri::Runtime>(app: &AppHandle<R>, trigger: &s
             ));
         }
         if !visible && !deferred_unmerged {
-            let reanchored = record.patch_id.as_deref().and_then(|pid| {
-                let root = project_root(Some(app))?;
-                let branch = git_current_branch(app).ok()?;
-                find_origin_commit_by_patch_id(&root, &branch, pid, 50)
-            });
+            let reanchored = record
+                .patch_id
+                .as_deref()
+                .and_then(|pid| rebased_twin_on_origin(app, pid));
             match reanchored {
                 Some(new_sha) if new_sha != record.commit_sha => {
                     note(&format!(
@@ -121153,6 +121194,7 @@ pub fn run() {
             // forge calls.
             let close_flush_handle = app_handle.clone();
             std::thread::spawn(move || {
+                flush_pending_worklist_push_mirrors(&close_flush_handle);
                 flush_pending_issue_closes(&close_flush_handle, "startup");
             });
             std::thread::spawn(move || {

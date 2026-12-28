@@ -75,9 +75,10 @@ strand, and it will strand silently, because the successful part of the action
 (the push) reports success.
 
 That predictor found a bug: `flush_pending_worklist_push_mirrors` sits on the
-same call site as the reported close bug and has the identical defect. Nobody
+same call site as the reported close bug and had the identical defect. Nobody
 had reported it — the mirror setting is off by default — and it surfaced only
-because someone enumerated the row rather than fixing the ticket.
+because someone enumerated the row rather than fixing the ticket. It now runs
+on a moved ref and at startup too.
 
 ## What this is not
 

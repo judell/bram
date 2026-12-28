@@ -270,7 +270,7 @@
       <Text fontSize="$fontSize-sm" width="*"
         value="{window.__bramOrientOfferText(orientStatus.value)}" />
       <Button label="Orient me" size="sm" enabled="{!orientClicked}"
-        onClick="orientClicked = true; window.__bramSetProjectMark('bram.orientSent'); emitEvent('openWorklist'); toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md')" />
+        onClick="orientClicked = true; window.__bramSetProjectMark('bram.orientSent'); emitEvent('openWorklist', 'orient'); toTurn('Orient in this repo: read and follow .claude/bram-reference/orientation.md')" />
       <!-- orient-me-dismiss-x: hide without orienting; remembered per project
            like the click above. -->
       <Button label="✕" variant="ghost" size="sm"
@@ -295,7 +295,7 @@
       <Button label="Set up my app" size="sm" enabled="{!appSetupClicked}"
         when="{window.__bramAppSetupOfferHasButton(appSetupRp.value)}"
         tooltip="{window.__bramAppSetupPendingTooltip(appSetupClicked, orientStatus.value)}"
-        onClick="appSetupClicked = true; window.__bramSetProjectMark('bram.appSetupSent'); emitEvent('openWorklist'); toTurn(window.__bramAppSetupTurn(appSetupRp.value))" />
+        onClick="appSetupClicked = true; window.__bramSetProjectMark('bram.appSetupSent'); emitEvent('openWorklist', 'app-setup'); toTurn(window.__bramAppSetupTurn(appSetupRp.value))" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="appSetupSent = true; window.__bramSetProjectMark('bram.appSetupSent')" />
@@ -331,7 +331,7 @@
       <Text fontSize="$fontSize-sm" width="*"
         value="This repo has no commits yet. Make the first one through the Worklist: the agent proposes it as an item, you read what it will commit, and you click Start &amp; commit." />
       <Button label="First commit" size="sm" enabled="{!firstCommitClicked}"
-        onClick="firstCommitClicked = true; emitEvent('openWorklist'); toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.')" />
+        onClick="firstCommitClicked = true; emitEvent('openWorklist', 'first-commit'); toTurn('Propose the first commit of this new repo as one Worklist item covering the files I have added to the folder. In the draft, say what each file is and why it belongs in the repo. List the files Setup wrote (CLAUDE.md, AGENTS.md, .claude/) separately and say whether they belong in the repo, so I can decide. Do not commit until I click Start and commit.')" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing is sent"
         onClick="firstCommitSent = true" />

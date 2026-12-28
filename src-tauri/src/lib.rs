@@ -85554,7 +85554,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
     } else {
         "none"
     };
-    let port_state = if port_mismatch || meta_mismatch {
+    let port_state = if file_port.is_some() && (port_mismatch || meta_mismatch) {
         "stale"
     } else {
         match file_port_probe {

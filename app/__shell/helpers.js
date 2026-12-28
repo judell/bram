@@ -2505,8 +2505,9 @@ window.__bramSetProjectMark = function (base) {
 // Turns on "Show the app inside Bram" for this computer, the setting the
 // Settings switch writes; the parent window shows the app on the
 // settings-changed event (decision 2026-12-05-app-setup-defaults-inside-bram).
-window.__bramShowMyApp = function () {
-  window.__bramSetProjectMark("bram.appShowSent");
+// The offer is used up only once the setting is saved; a failure says so, and
+// the next reload offers it again.
+window.__bramShowMyApp = function (toastApi) {
   window.__bramIframeTrace("offer-row", { op: "click", key: "appShow" });
   return window
     .fetch("/__settings", {
@@ -2514,7 +2515,15 @@ window.__bramShowMyApp = function () {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ ui: { showTargetApp: true } }),
     })
-    .catch(function () {});
+    .then(function (r) { return r.ok ? null : window.__bramHttpError(r); })
+    .then(function () { window.__bramSetProjectMark("bram.appShowSent"); })
+    .catch(function (e) {
+      var why = String((e && e.message) || e);
+      window.__bramIframeTrace("offer-row", { op: "failed", key: "appShow", error: why });
+      if (toastApi && typeof toastApi.error === "function") {
+        toastApi.error("Your app isn't shown, because the setting couldn't be saved: " + why + ". Turn on Show the app inside Bram in Settings to try again.");
+      }
+    });
 };
 // The host forgot a stale record this run (a fresh clone, or .bram/ deleted):
 // forget this project's marks once per value, so a pane reload doesn't clear

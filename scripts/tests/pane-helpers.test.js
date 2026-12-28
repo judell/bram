@@ -374,6 +374,19 @@ test("what Setup wrote is shown from the project's root, the home config in full
   same(shown("C:\\code\\app", ["C:\\code\\app\\.claude\\settings.json"]), [".claude/settings.json"]);
 });
 
+test("Show my app is used up only when the setting is saved", async () => {
+  const click = async (ok) => {
+    const marks = [];
+    const said = [];
+    const w = loadHelpers({ globals: { fetch: async () => ({ ok, status: ok ? 200 : 500, text: async () => "settings.json: bad", json: async () => ({}) }) } });
+    w.__bramSetProjectMark = (k) => marks.push(k);
+    await w.__bramShowMyApp({ error: (m) => said.push(m) });
+    return [marks, said.length];
+  };
+  same(await click(true), [["bram.appShowSent"], 0]);
+  same(await click(false), [[], 1]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

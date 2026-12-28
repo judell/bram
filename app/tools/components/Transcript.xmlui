@@ -310,7 +310,7 @@
       <Text fontSize="$fontSize-sm" width="*"
         value="This repo has an app. Bram can show it beside this pane, now and whenever you open this repo. Settings can turn that off." />
       <Button label="Show my app" size="sm"
-        onClick="appShowSent = true; window.__bramShowMyApp()" />
+        onClick="appShowSent = true; window.__bramShowMyApp(toast)" />
       <Button label="✕" variant="ghost" size="sm"
         tooltip="Hide this; nothing changes"
         onClick="appShowSent = true; window.__bramSetProjectMark('bram.appShowSent')" />

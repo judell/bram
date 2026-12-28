@@ -1136,8 +1136,8 @@ file it hasn't created yet, another declaring a new file an ignore rule
 hides; both once failed every membership compute, so the gate refused all
 commits as "no membership answer"), and `foreign-dot-bram` (judell/bram#469:
 a `.bram/` holding another tool's files, with no Bram marker, beside a live
-board in `resources/`; Bram must keep `resources/` and write nothing into
-`.bram/`. It's left out of `--from all`, since it forces the old layout).
+board in `resources/`; Bram must hold the start and write nothing into either
+folder. It's left out of `--from all`, since it forces the old layout).
 For example, a focused board is:
 
 ```sh
@@ -1240,8 +1240,8 @@ decision note, not as new items, unless one blocks a release.
 ### Membership starter checks
 
 `scripts/membership-starter-check.py` turns the starters into a regression
-check for line ownership. It hydrates one board with every starter (or the
-ones named with `--starter`), launches the locally built Bram on it, waits for
+check for line ownership. It hydrates one board with every starter that
+doesn't hold the start (or the ones named with `--starter`), launches the locally built Bram on it, waits for
 a fresh membership compute, and checks `/__worklist` against
 `EXPECTATIONS` in `scripts/demo_instance.py`: each path's owners and its
 single, joint and unowned line counts, paths that must have no entry, and

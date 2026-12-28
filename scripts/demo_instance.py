@@ -111,7 +111,8 @@ STARTERS = (
     "unmarked-bram",
 )
 
-# What membership should answer for each starter, checked by
+# What membership should answer for each starter but the HELD_STARTERS (a held
+# start has no membership), checked by
 # scripts/membership-starter-check.py against a live demo's /__worklist.
 # Paths are relative to the repo with "{p}" for the starter's prefix. Per path:
 # `owners` (the sorted owner ids), and the (added, removed) line counts in
@@ -216,15 +217,6 @@ EXPECTATIONS: dict[str, dict[str, Any]] = {
         },
         "will_commit": {"{p}-top": (1, 1), "{p}-bottom": (1, 1)},
     },
-    # #469: a `.bram/` that isn't Bram's (index files, no marker) sits beside
-    # the live board in resources/. Membership must read resources/.
-    "foreign-dot-bram": {
-        "paths": {"demo/{p}.txt": {"owners": ["{p}-board"], "single": (1, 1)}},
-        "will_commit": {"{p}-board": (1, 1)},
-    },
-    # #522: Bram's own `.bram/` without its marker holds the start, so there is
-    # no membership answer to check.
-    "unmarked-bram": {},
     # #437: a declared file not yet created and an ignored declared file must
     # not stop the compute; the planner owns its edit.
     "membership-unanswerable": {
@@ -933,8 +925,8 @@ class StarterBuilder:
         # judell/bram#469 (Andrew's CodeExam): a `.bram/` that holds another
         # tool's index files and none of Bram's markers (no `.gitignore` of
         # `*`, no `.migrated-from`), beside a live board in resources/. Bram
-        # must keep resources/, write nothing into `.bram/`, and trace
-        # `[state-migrate] op=skipped reason=foreign-dot-bram`. The hydrate
+        # must hold the start (0.8.7) as `obstacle=foreign-dot-bram` and write
+        # nothing into `.bram/` or resources/. The hydrate
         # leaves the board in resources/ while a foreign `.bram/` is there
         # (_settle_state_folder), whichever layout was asked for.
         # Written before the first boundary so every claim tree holds them.

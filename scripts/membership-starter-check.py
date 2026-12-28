@@ -7,7 +7,8 @@ claim records and refs, and the board serve. That is where judell/bram#437
 lived (a scratch-index seed that failed on two ordinary board shapes, found in
 the field after five refusals).
 
-It hydrates one demo board with the chosen starters (all by default), launches
+It hydrates one demo board with the chosen starters (by default every one but
+those that hold the start, demo_instance.HELD_STARTERS), launches
 the locally built Bram on it, waits for a fresh membership compute, reads
 /__worklist over the loopback port, and checks each starter's entry in
 demo_instance.EXPECTATIONS. It also fails on any membership give-up
@@ -15,7 +16,7 @@ demo_instance.EXPECTATIONS. It also fails on any membership give-up
 traced. Exit status is the number of failed checks. On failure the demo is
 left running on the failing board so it can be looked at.
 
-    python3 -I scripts/membership-starter-check.py              # every starter
+    python3 -I scripts/membership-starter-check.py              # every starter that starts
     python3 -I scripts/membership-starter-check.py --starter dependency
     python3 -I scripts/membership-starter-check.py --keep       # leave it running
 
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import time
 import urllib.request
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parent
@@ -52,6 +54,8 @@ if os.name == "nt":
     ]
 else:
     LAUNCHER = [str(SCRIPTS / "demo-instance.sh")]
+# A starter that holds the start gives no membership answer to check.
+STARTERS = [s for s in demo_instance.STARTERS if s not in demo_instance.HELD_STARTERS]
 KEEP_BOARDS = 3  # passing check-* boards kept after a run
 FRESH = re.compile(r"\[claim-interval\] op=membership paths=\d+ .*cached=false fresh=true")
 # A compute that gave up: `paths=0 … cached=false fresh=false`, with a
@@ -81,15 +85,21 @@ def trace_lines(repo: Path) -> list[str]:
         return []
 
 
-def wait_for_fresh(repo: Path, start: int, timeout: float) -> list[str]:
+def lines_since(repo: Path, launched_at: str) -> list[str]:
+    """This launch's lines. By time, not by position: a launch moves the
+    previous run's log aside and starts a new one, but not at once."""
+    return [l for l in trace_lines(repo) if l[:1] == "[" and l[1:24] >= launched_at]
+
+
+def wait_for_fresh(repo: Path, launched_at: str, timeout: float) -> list[str]:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        lines = trace_lines(repo)[start:]
+        lines = lines_since(repo, launched_at)
         if any(FRESH.search(l) for l in lines):
             time.sleep(2)  # let the serve after the compute land too
-            return trace_lines(repo)[start:]
+            return lines_since(repo, launched_at)
         time.sleep(1)
-    last = [l for l in trace_lines(repo)[start:] if MEMBERSHIP.search(l)][-3:]
+    last = [l for l in lines_since(repo, launched_at) if MEMBERSHIP.search(l)][-3:]
     print(f"FAIL  no fresh membership compute within {timeout:.0f}s. Last membership lines:")
     for l in last or ["(none)"]:
         print(f"      {l}")
@@ -152,20 +162,20 @@ def check(starters: list[str], data: dict, failures: list[str]) -> dict[str, lis
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--repo", default=str(SCRIPTS.parent.parent / "bram-demo-instance"))
-    ap.add_argument("--starter", action="append", choices=demo_instance.STARTERS)
+    ap.add_argument("--starter", action="append", choices=STARTERS)
     ap.add_argument("--timeout", type=float, default=90)
     ap.add_argument("--keep", action="store_true", help="leave the demo running even on success")
     args = ap.parse_args()
     repo = Path(args.repo).resolve()
-    starters = args.starter or list(demo_instance.STARTERS)
+    starters = args.starter or STARTERS
 
     name = "check-" + time.strftime("%Y%m%d-%H%M%S")
     run(repo, "stop", tolerate="no recorded demo process")
     froms =[a for s in starters for a in ("--from", s)]
     run(repo, "new", name, *froms)
-    start = len(trace_lines(repo))
+    launched_at = datetime.now(timezone.utc).isoformat(timespec="milliseconds")[:23]
     run(repo, "launch")
-    lines = wait_for_fresh(repo, start, args.timeout)
+    lines = wait_for_fresh(repo, launched_at, args.timeout)
     data = board(repo)
 
     failures: list[str] = []

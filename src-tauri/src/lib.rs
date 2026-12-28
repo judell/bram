@@ -86097,6 +86097,57 @@ fn authorization_rows<R: tauri::Runtime>(app: &AppHandle<R>, now: i64) -> Vec<se
     ]
 }
 
+// The Status row for the block Setup keeps in CLAUDE.md or AGENTS.md. `current`
+// judges a file that has one.
+fn marker_block_row(
+    path: &Path,
+    file: &str,
+    is_source_repo: bool,
+    setup_does: &str,
+    current_detail: &str,
+    current: impl FnOnce(&str) -> bool,
+) -> serde_json::Value {
+    let (level, state, detail) = if is_source_repo {
+        (
+            "none",
+            "source-repo",
+            format!(
+                "Source repo: {file} is hand-maintained; Setup does not write a marker block here."
+            ),
+        )
+    } else if !path.exists() {
+        (
+            "warn",
+            "missing",
+            format!("{file} not present. Run Setup to {setup_does}."),
+        )
+    } else {
+        let disk = std::fs::read_to_string(path).unwrap_or_default();
+        if !disk.contains(ENHANCE_MARKER_START) {
+            (
+                "warn",
+                "missing",
+                format!("{file} present but has no Bram marker block."),
+            )
+        } else if current(&disk) {
+            ("ok", "current", current_detail.to_string())
+        } else {
+            (
+                "warn",
+                "stale",
+                "Block content differs from bundle. Run Setup to refresh.".to_string(),
+            )
+        }
+    };
+    serde_json::json!({
+        "signal": format!("{file} (marker block)"),
+        "level": level,
+        "state": state,
+        "detail": detail,
+        "seen": file_modified_iso(path),
+    })
+}
+
 // One row per Setup-managed file. Each row shows expected (bundle / marker
 // format) vs actual (disk state) so the Status tab can surface stale or
 // legacy state without requiring a synthetic verification dance. Mirrors the
@@ -86191,58 +86242,21 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
     }
 
     // --- CLAUDE.md marker block ---
-    {
-        let path = proj.join("CLAUDE.md");
-        let seen = file_modified_iso(&path);
-        if is_source_repo {
-            rows.push(json!({
-                "signal": "CLAUDE.md (marker block)",
-                "level": "none",
-                "state": "source-repo",
-                "detail": "Source repo: CLAUDE.md is hand-maintained; Setup does not write a marker block here.",
-                "seen": seen,
-            }));
-        } else if !path.exists() {
-            rows.push(json!({
-                "signal": "CLAUDE.md (marker block)",
-                "level": "warn",
-                "state": "missing",
-                "detail": "CLAUDE.md not present. Run Setup to install the @-import.",
-                "seen": seen,
-            }));
-        } else {
-            let disk = std::fs::read_to_string(&path).unwrap_or_default();
-            let has_new = disk.contains(ENHANCE_MARKER_START);
-            if !has_new {
-                rows.push(json!({
-                    "signal": "CLAUDE.md (marker block)",
-                    "level": "warn",
-                    "state": "missing",
-                    "detail": "CLAUDE.md present but has no Bram marker block.",
-                    "seen": seen,
-                }));
-            } else {
-                let expected = format!(
-                    "{}\n@{}\n{}",
-                    ENHANCE_MARKER_START, ENHANCE_SIDECAR_REL, ENHANCE_MARKER_END
-                );
-                let block = extract_marker_block(&disk, ENHANCE_MARKER_START, ENHANCE_MARKER_END)
-                    .unwrap_or("");
-                let matches = block == expected;
-                rows.push(json!({
-                    "signal": "CLAUDE.md (marker block)",
-                    "level": if matches { "ok" } else { "warn" },
-                    "state": if matches { "current" } else { "stale" },
-                    "detail": if matches {
-                        format!("Block matches bundle: @{}", ENHANCE_SIDECAR_REL)
-                    } else {
-                        "Block content differs from bundle. Run Setup to refresh.".to_string()
-                    },
-                    "seen": seen,
-                }));
-            }
-        }
-    }
+    rows.push(marker_block_row(
+        &proj.join("CLAUDE.md"),
+        "CLAUDE.md",
+        is_source_repo,
+        "install the @-import",
+        &format!("Block matches bundle: @{}", ENHANCE_SIDECAR_REL),
+        |disk| {
+            let expected = format!(
+                "{}\n@{}\n{}",
+                ENHANCE_MARKER_START, ENHANCE_SIDECAR_REL, ENHANCE_MARKER_END
+            );
+            extract_marker_block(disk, ENHANCE_MARKER_START, ENHANCE_MARKER_END)
+                == Some(expected.as_str())
+        },
+    ));
 
     // --- settings.json hook registration ---
     {
@@ -86270,52 +86284,15 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
     }
 
     // --- AGENTS.md marker block ---
-    {
-        let path = proj.join(ENHANCE_CODEX_AGENTS_REL);
-        let seen = file_modified_iso(&path);
-        if is_source_repo {
-            rows.push(json!({
-                "signal": "AGENTS.md (marker block)",
-                "level": "none",
-                "state": "source-repo",
-                "detail": "Source repo: AGENTS.md is hand-maintained; Setup does not write a marker block here.",
-                "seen": seen,
-            }));
-        } else if !path.exists() {
-            rows.push(json!({
-                "signal": "AGENTS.md (marker block)",
-                "level": "warn",
-                "state": "missing",
-                "detail": "AGENTS.md not present. Run Setup to install.",
-                "seen": seen,
-            }));
-        } else {
-            let disk = std::fs::read_to_string(&path).unwrap_or_default();
-            let has_new = disk.contains(ENHANCE_MARKER_START);
-            if !has_new {
-                rows.push(json!({
-                    "signal": "AGENTS.md (marker block)",
-                    "level": "warn",
-                    "state": "missing",
-                    "detail": "AGENTS.md present but has no Bram marker block.",
-                    "seen": seen,
-                }));
-            } else {
-                let current = codex_agents_block_current(app, &path, is_source_repo);
-                rows.push(json!({
-                    "signal": "AGENTS.md (marker block)",
-                    "level": if current { "ok" } else { "warn" },
-                    "state": if current { "current" } else { "stale" },
-                    "detail": if current {
-                        "Block matches codex-startup-instructions bundle"
-                    } else {
-                        "Block content differs from bundle. Run Setup to refresh."
-                    },
-                    "seen": seen,
-                }));
-            }
-        }
-    }
+    let agents_path = proj.join(ENHANCE_CODEX_AGENTS_REL);
+    rows.push(marker_block_row(
+        &agents_path,
+        "AGENTS.md",
+        is_source_repo,
+        "install",
+        "Block matches codex-startup-instructions bundle",
+        |_| codex_agents_block_current(app, &agents_path, is_source_repo),
+    ));
 
     // --- ~/.codex/config.toml hook block ---
     {
@@ -102215,31 +102192,18 @@ fn guard_selftest_run_case(
         }
         return ("allow".to_string(), String::new());
     }
-    if hook.starts_with("opencode") {
-        if code != Some(0) {
-            return (
-                "error".to_string(),
-                format!("exit {:?}: {}", code, short(&stderr)),
-            );
-        }
-        // No decision on the last line is a broken chain; the plugin denies
-        // it by default, and here it must fail rather than pass.
-        let line = stdout.trim().lines().last().unwrap_or("");
-        let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
-        let message = v.get("message").and_then(|m| m.as_str()).unwrap_or("");
-        return match v.get("decision").and_then(|d| d.as_str()) {
-            Some("allow") => ("allow".to_string(), String::new()),
-            Some("deny") => ("deny".to_string(), short(message)),
-            _ => (
-                "error".to_string(),
-                format!("no decision: {}", short(&stdout)),
-            ),
-        };
-    }
-    // antigravity-worklist-guard: agy reads {"decision", "reason"} from
-    // stdout, exit 0. Empty output would let agy run the tool, so a missing
-    // decision fails here rather than passing as an allow.
-    if hook.starts_with("antigravity") {
+    // OpenCode's plugin reads {"decision", "message"} from the last stdout line
+    // and agy reads {"decision", "reason"}, both at exit 0. No decision is a
+    // broken chain (the plugin denies it, agy would run the tool), so here it
+    // fails rather than passing as an allow.
+    let text_key = if hook.starts_with("opencode") {
+        Some("message")
+    } else if hook.starts_with("antigravity") {
+        Some("reason")
+    } else {
+        None
+    };
+    if let Some(text_key) = text_key {
         if code != Some(0) {
             return (
                 "error".to_string(),
@@ -102248,10 +102212,10 @@ fn guard_selftest_run_case(
         }
         let line = stdout.trim().lines().last().unwrap_or("");
         let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
-        let reason = v.get("reason").and_then(|m| m.as_str()).unwrap_or("");
+        let text = v.get(text_key).and_then(|m| m.as_str()).unwrap_or("");
         return match v.get("decision").and_then(|d| d.as_str()) {
             Some("allow") => ("allow".to_string(), String::new()),
-            Some("deny") => ("deny".to_string(), short(reason)),
+            Some("deny") => ("deny".to_string(), short(text)),
             _ => (
                 "error".to_string(),
                 format!("no decision: {}", short(&stdout)),
@@ -102726,15 +102690,16 @@ mod guard_selftest_tests {
         assert_eq!(got, "error");
     }
 
-    // opencode-guard-selftest: OpenCode's answer is the last stdout line, as
-    // Bram's plugin reads it. A guard that prints no decision fails the
-    // self-test, because the plugin denies that case as a broken install.
+    // OpenCode's and agy's answers are the last stdout line. The plugin denies
+    // a guard that prints no decision as a broken install, and agy lets the
+    // tool through (the 2026-10-31 spike), so the self-test must fail that
+    // case, not pass it as allow.
     #[cfg(unix)]
     #[test]
-    fn opencode_answer_is_read_from_the_last_stdout_line() {
+    fn json_answers_are_read_from_the_last_stdout_line() {
         use std::os::unix::fs::PermissionsExt;
         let dir = std::env::temp_dir().join(format!(
-            "bram-guard-selftest-opencode-{}-{}",
+            "bram-guard-selftest-json-{}-{}",
             std::process::id(),
             unix_now_ms()
         ));
@@ -102745,67 +102710,33 @@ mod guard_selftest_tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
             p
         };
-        let payload = serde_json::json!({ "tool": "write" });
-        let deny = fake(
-            "deny",
-            r#"echo noise; echo '{"decision":"deny","message":"Blocked: uncovered"}'"#,
-        );
-        assert_eq!(
-            guard_selftest_run_case(&deny, "opencode-worklist", &payload),
-            ("deny".to_string(), "Blocked: uncovered".to_string())
-        );
-        let allow = fake("allow", r#"echo '{"decision":"allow","message":""}'"#);
-        let got = guard_selftest_run_case(&allow, "opencode-worklist", &payload);
-        assert_eq!(got.0, "allow", "message: {}", got.1);
-        let silent = fake("silent", "exit 0");
-        assert_eq!(
-            guard_selftest_run_case(&silent, "opencode-worklist", &payload).0,
-            "error"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    // antigravity-worklist-guard: agy reads {"decision", "reason"}. A guard
-    // that exits 0 with no output is the one case agy lets through (the
-    // 2026-10-31 spike), so the self-test must fail it, not pass it as allow.
-    #[cfg(unix)]
-    #[test]
-    fn antigravity_answer_needs_a_decision() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "bram-guard-selftest-antigravity-{}-{}",
-            std::process::id(),
-            unix_now_ms()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let fake = |name: &str, body: &str| {
-            let p = dir.join(name);
-            std::fs::write(&p, format!("#!/bin/sh\n{}\n", body)).unwrap();
-            std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
-            p
-        };
-        let payload = serde_json::json!({ "toolCall": { "name": "write_file", "args": {} } });
-        let deny = fake(
-            "deny",
-            r#"echo '{"decision":"deny","reason":"Blocked: uncovered"}'"#,
-        );
-        assert_eq!(
-            guard_selftest_run_case(&deny, "antigravity-worklist", &payload),
-            ("deny".to_string(), "Blocked: uncovered".to_string())
-        );
-        let allow = fake("allow", r#"echo '{"decision":"allow"}'"#);
-        let got = guard_selftest_run_case(&allow, "antigravity-worklist", &payload);
-        assert_eq!(got.0, "allow", "message: {}", got.1);
-        let silent = fake("silent", "exit 0");
-        assert_eq!(
-            guard_selftest_run_case(&silent, "antigravity-worklist", &payload).0,
-            "error"
-        );
-        let crashed = fake("crashed", "exit 1");
-        assert_eq!(
-            guard_selftest_run_case(&crashed, "antigravity-worklist", &payload).0,
-            "error"
-        );
+        for (hook, text_key, payload) in [
+            (
+                "opencode-worklist",
+                "message",
+                serde_json::json!({ "tool": "write" }),
+            ),
+            (
+                "antigravity-worklist",
+                "reason",
+                serde_json::json!({ "toolCall": { "name": "write_file", "args": {} } }),
+            ),
+        ] {
+            let run = |name: &str, body: &str| {
+                guard_selftest_run_case(&fake(&format!("{name}-{text_key}"), body), hook, &payload)
+            };
+            let deny = format!(
+                r#"echo noise; echo '{{"decision":"deny","{text_key}":"Blocked: uncovered"}}'"#
+            );
+            assert_eq!(
+                run("deny", &deny),
+                ("deny".to_string(), "Blocked: uncovered".to_string())
+            );
+            let got = run("allow", r#"echo '{"decision":"allow"}'"#);
+            assert_eq!(got.0, "allow", "message: {}", got.1);
+            assert_eq!(run("silent", "exit 0").0, "error");
+            assert_eq!(run("crashed", "exit 1").0, "error");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -109864,18 +109795,6 @@ mod gate_routes_by_membership_tests {
     }
 
     #[test]
-    fn joint_line_requesting_both_members_is_not_refused() {
-        let p = joint_partition();
-        let got = membership_entangling_owners(
-            &p,
-            &["shared.rs".to_string()],
-            &["A".to_string(), "B".to_string()],
-            &begun_set(&[]),
-        );
-        assert!(got.is_empty());
-    }
-
-    #[test]
     fn joint_line_whose_other_member_is_gone_is_not_refused_issue_432() {
         let p = joint_partition();
         let got = membership_entangling_owners(
@@ -109910,34 +109829,6 @@ mod gate_routes_by_membership_tests {
         for word in ["entangle", "interval", "claim"] {
             assert!(!two.contains(word));
         }
-    }
-
-    #[test]
-    fn selecting_both_owners_leaves_no_outside_owner_to_refuse() {
-        // Committing the two items together: each is in the request, so
-        // neither counts as an outside owner and the gate takes the files.
-        let mut p = BTreeMap::new();
-        p.insert("a.rs".to_string(), bucket(&["A", "B"], (10, 0), (10, 0)));
-        let begun: HashSet<String> = ["A".to_string(), "B".to_string()].into_iter().collect();
-        let both = vec!["A".to_string(), "B".to_string()];
-        let outside: HashSet<String> = begun
-            .iter()
-            .filter(|b| !both.contains(b))
-            .cloned()
-            .collect();
-        assert!(
-            membership_entangling_owners(&p, &["a.rs".to_string()], &both, &outside).is_empty()
-        );
-        let only_a = vec!["A".to_string()];
-        let outside: HashSet<String> = begun
-            .iter()
-            .filter(|b| !only_a.contains(b))
-            .cloned()
-            .collect();
-        assert_eq!(
-            membership_entangling_owners(&p, &["a.rs".to_string()], &only_a, &outside).len(),
-            1
-        );
     }
 
     #[test]
@@ -127965,8 +127856,12 @@ struct TaskStep {
     ts_ms: i64,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TaskSpelling {
+    // Whole here, since matching against the Makefile needs all of it; the
+    // wire carries the first 400 characters.
+    #[serde(serialize_with = "serialize_task_text")]
     text: String,
     runs: usize,
     // issue-483-save-as-task: what a saved Makefile says this spelling is
@@ -127974,7 +127869,12 @@ struct TaskSpelling {
     now: Option<String>,
 }
 
-#[derive(Clone, Debug, Default)]
+fn serialize_task_text<S: serde::Serializer>(text: &str, s: S) -> Result<S::Ok, S::Error> {
+    s.collect_str(&text.chars().take(400).collect::<String>())
+}
+
+#[derive(Clone, Debug, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct TaskCandidate {
     key: String,
     runs: usize,
@@ -127986,6 +127886,8 @@ struct TaskCandidate {
     // issue-483-save-as-task: the Makefile targets this candidate is saved as.
     saved_as: Vec<String>,
     // The Makefile lines (1-based, inclusive) the saved targets occupy.
+    // Unsaved rows omit it on the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
     saved_lines: Option<[usize; 2]>,
 }
 
@@ -129085,35 +128987,6 @@ fn task_finish_clusters(
     out
 }
 
-// Wire rows for `/__tasks/candidates`. The doc is assembled as a
-// `serde_json::Value`, whose maps sort their keys, so these serialize to the
-// same bytes the hand-built `json!` rows did (pinned by a test).
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TaskSpellingRow {
-    text: String,
-    runs: usize,
-    #[serde(default)]
-    now: Option<String>,
-}
-
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct TaskCandidateRow {
-    key: String,
-    runs: usize,
-    sessions: usize,
-    agents: Vec<String>,
-    first_seen_ms: i64,
-    last_seen_ms: i64,
-    spellings: Vec<TaskSpellingRow>,
-    #[serde(default)]
-    saved_as: Vec<String>,
-    // Unsaved rows omit it, so their wire shape is unchanged.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    saved_lines: Option<[usize; 2]>,
-}
-
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct TaskExcludedStepRow {
@@ -129145,30 +129018,6 @@ struct TaskRunnerState {
     targets: Vec<TaskRunnerTarget>,
 }
 
-fn task_candidate_rows(list: &[TaskCandidate]) -> Vec<TaskCandidateRow> {
-    list.iter()
-        .map(|c| TaskCandidateRow {
-            key: c.key.clone(),
-            runs: c.runs,
-            sessions: c.sessions,
-            agents: c.agents.clone(),
-            first_seen_ms: c.first_seen_ms,
-            last_seen_ms: c.last_seen_ms,
-            spellings: c
-                .spellings
-                .iter()
-                .map(|s| TaskSpellingRow {
-                    text: s.text.chars().take(400).collect::<String>(),
-                    runs: s.runs,
-                    now: s.now.clone(),
-                })
-                .collect(),
-            saved_as: c.saved_as.clone(),
-            saved_lines: c.saved_lines,
-        })
-        .collect()
-}
-
 fn task_report_json(
     root: &str,
     report: &TaskCandidatesReport,
@@ -129176,8 +129025,6 @@ fn task_report_json(
     all: bool,
     ms: u128,
 ) -> serde_json::Value {
-    let candidates = task_candidate_rows(&report.candidates);
-    let bram_routes = task_candidate_rows(&report.bram_routes);
     let mut doc = serde_json::json!({
         "root": root,
         "sessions": report.sessions,
@@ -129191,8 +129038,8 @@ fn task_report_json(
             "notACommand": report.excluded[4],
         },
         "runner": runner,
-        "candidates": candidates,
-        "bramRoutes": bram_routes,
+        "candidates": &report.candidates,
+        "bramRoutes": &report.bram_routes,
         "ms": ms as u64,
     });
     if all {

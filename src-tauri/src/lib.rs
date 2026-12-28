@@ -64555,11 +64555,19 @@ fn repo_grep_hits(out: &str, q: &str, cap: usize) -> (Vec<serde_json::Value>, us
             continue;
         }
         let chars: Vec<char> = text.chars().collect();
-        let lower: String = text.to_lowercase();
-        // Char index of the match (lowercasing can change byte lengths).
-        let at = lower
+        // Char index of the match in the line as written: lowercasing can
+        // change byte lengths and add characters.
+        let at = text
+            .to_lowercase()
             .find(&needle)
-            .map(|b| lower[..b].chars().count())
+            .and_then(|b| {
+                let mut low = 0;
+                chars.iter().position(|c| {
+                    let here = low >= b;
+                    low += c.to_lowercase().map(char::len_utf8).sum::<usize>();
+                    here
+                })
+            })
             .unwrap_or(0);
         let from = at.saturating_sub(REPO_GREP_WINDOW);
         let to = (at + needle.chars().count() + REPO_GREP_WINDOW).min(chars.len());
@@ -64705,6 +64713,16 @@ mod repo_files_tests {
         assert!(rows[0]["parentId"].is_null());
         assert_eq!(rows[3]["name"], "x.rs");
         assert_eq!(rows[0]["isDir"], true);
+    }
+
+    // `İ` lowercases to two characters, so the match's place is found in the
+    // line as written.
+    #[test]
+    fn grep_hits_place_the_match_when_lowercasing_adds_characters() {
+        let line = format!("{}needle here", "\u{130}".repeat(100));
+        let (hits, _) = repo_grep_hits(&format!("x\u{0}1\u{0}{line}\n"), "needle", 200);
+        let want = format!("\u{2026}{}needle here", "\u{130}".repeat(60));
+        assert_eq!(hits[0]["text"], want);
     }
 
     #[test]

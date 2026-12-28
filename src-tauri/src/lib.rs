@@ -5509,9 +5509,9 @@ fn emit_talk_session_changed_for_provider<R: tauri::Runtime>(
         // recorded it here (20:21:32.797) and autostart resumed it. The record
         // now advances only on evidence the session is Bram's: a resume,
         // switch or New session Bram ran (resync, OpenCode and Antigravity
-        // resumes) and the token-checked /__agent/session report from the agent
-        // in Bram's terminal (Claude, Codex, Antigravity), which also covers an
-        // id change such as Claude's /clear. What this inference would have
+        // resumes) and the token-checked report from the agent in Bram's
+        // terminal (/__agent/session, or OpenCode's events), which also covers
+        // an id change such as Claude's /clear. What this inference would have
         // written is traced, so a case only it covered shows up here rather
         // than as a wrong resume.
         if current_provider(app) == Some(provider) && bram_trace_enabled() {
@@ -119772,6 +119772,7 @@ fn handle_opencode_event<R: tauri::Runtime>(
         }
         return (200, JSON, b"{\"ok\":true,\"handled\":false}".to_vec());
     }
+    let from_this_terminal = authed.is_some();
     let v = authed.unwrap_or(parsed);
     // Ids and event names are token-shaped; anything else is dropped from the
     // trace rather than written into it.
@@ -119872,6 +119873,11 @@ fn handle_opencode_event<R: tauri::Runtime>(
         .lock()
         .ok()
         .and_then(|mut live| live.replace(sid.clone()));
+    // As handle_agent_session does for the other three. An event without the
+    // token may be another terminal's OpenCode, so it isn't evidence.
+    if from_this_terminal {
+        remember_last_active_session(app, SessionProvider::Opencode, &sid);
+    }
     if previous.as_deref() != Some(sid.as_str()) && bram_trace_enabled() {
         append_bram_trace_line(
             app,

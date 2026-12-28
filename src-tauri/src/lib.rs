@@ -9183,7 +9183,8 @@ mod antigravity_prompt_specimen_tests {
 //
 //   * PROGRESS is a PTY fact. "Compacting conversation" is a live spinner
 //     line (Codex's full line is "Compacting conversation…"; Claude's spinner
-//     carries the same substring), and no ordinary prose merely *discussing*
+//     and Antigravity's label carry the same substring; OpenCode sends events
+//     instead, opencode_set_compacting), and no ordinary prose merely *discussing*
 //     compaction matches it -- the test is case-sensitive, not the bare word
 //     "compaction". While Bram can see that shape the hidden-terminal banner
 //     should be up. Sampling is lossy by nature: a 500 ms ticker against a
@@ -116890,6 +116891,15 @@ fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms
     );
 }
 
+// The compaction banner's OpenCode source: its own events, where the other
+// three are read off the screen (compaction_progress_shape).
+fn opencode_set_compacting<R: tauri::Runtime>(app: &AppHandle<R>, active: bool, at_ms: i64) {
+    static ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if ON.swap(active, std::sync::atomic::Ordering::SeqCst) != active {
+        emit_compaction(app, active, "opencode", at_ms);
+    }
+}
+
 fn opencode_input_delivered(sid: &str, at_ms: i64) {
     if let Ok(mut g) = opencode_turn_cell().lock() {
         match g.as_mut() {
@@ -117032,6 +117042,7 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
         .filter(|(s, _, _)| s == sid)
         .map(|(_, _, input)| input);
     set_retry_substate(app, "opencode", None);
+    opencode_set_compacting(app, false, at_ms);
     agent_status_emit_finished(app, "opencode", None, None, "opencode-event");
     emit_agent_turn_end(app);
     token_accounting::sample_opencode_turn_end(app, sid);
@@ -120675,6 +120686,14 @@ fn handle_opencode_event<R: tauri::Runtime>(
                 Some(opencode_retry_substate(attempt, error_type)),
             );
             return (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec());
+        }
+        "session.compaction.started" => {
+            opencode_set_compacting(app, true, at_ms);
+            return (200, JSON, b"{\"ok\":true,\"handled\":true}".to_vec());
+        }
+        // The compaction is a new export line, so fall through to the refresh.
+        "session.compaction.ended" | "session.compaction.failed" => {
+            opencode_set_compacting(app, false, at_ms)
         }
         "session.step.started" => {
             set_retry_substate(app, "opencode", None);

@@ -4,7 +4,8 @@
        terminal show/hide) redraw the banner, not the whole pane.
        Banner unchanged from compaction-in-progress-banner: fires when the
        host's CompactionTracker sees the live PTY tail CONTAINS the
-       provider's "Compacting conversation" progress line AND the terminal
+       provider's "Compacting conversation" progress line (for OpenCode, its
+       compaction events say so) AND the terminal
        pane is hidden (derived in the bramSubscribeCompaction bridge,
        helpers.js). A text-PRESENCE detector, not terminal_attention's
        byte-silence one, so it auto-clears when the tail no longer shows that

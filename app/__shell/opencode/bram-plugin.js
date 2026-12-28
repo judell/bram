@@ -255,6 +255,10 @@ const FORWARDED = new Set([
   // through; the banner shows the one and clears on the other.
   "session.retry.scheduled",
   "session.step.started",
+  // The compaction banner: OpenCode's screen isn't read for it.
+  "session.compaction.started",
+  "session.compaction.ended",
+  "session.compaction.failed",
   // opencode-permission-menu: the request (sent whole, as Bram builds the
   // pane's menu from it) and its answer, which clears that menu.
   "permission.asked",

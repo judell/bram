@@ -22671,7 +22671,7 @@ window.__bramStoryTell = (function () {
       else why = "I can't trace back to a message (often a background task waking it)";
       var on = ids.length ? " on " + names(ids) : (n && n !== "0" ? " on " + n + " item(s)" : "");
       var verb = (t1 - t0) / 1000 > 900 ? "took a long turn" : "took a turn";
-      var s = "Claude " + verb + " " + why + on + " and finished in " + dur((t1 - t0) / 1000) + ".";
+      var s = agentName(ep.ctx.agent) + " " + verb + " " + why + on + " and finished in " + dur((t1 - t0) / 1000) + ".";
       if (ep.d.pauses.length) {
         var k = ep.d.pauses.length, seen = {};
         ep.d.pauses.forEach(function (p) { seen[p] = 1; });
@@ -22766,7 +22766,7 @@ window.__bramStoryTell = (function () {
       if (tg === null) {
         if (!d.recorded) return;
         s = "A Start or Commit for " + who + " was recorded in the authorization file, but I saw no click on Start, Commit or Drop for it" +
-          (d.handed ? "; the turn was handed to Claude" : "") + ".";
+          (d.handed ? "; the turn was handed to " + agentName(ep.ctx.agent) : "") + ".";
       } else if (tg === "drop") {
         s = "You clicked Drop on " + who + ".";
       } else {
@@ -22909,13 +22909,13 @@ window.__bramStoryTell = (function () {
       var d = ep.d, at = d.target && d.target !== "-" ? " " + d.target : "";
       var i = d.reason.indexOf(":"), base = i < 0 ? d.reason : d.reason.slice(0, i), arg = i < 0 ? "" : d.reason.slice(i + 1);
       var works = " That's the rule working.", s, surprising = false;
-      if (base === "stale-worklist-version") s = "I refused Claude's " + d.tool + " of" + at + ": it was written against an old worklist version. It has to re-read and retry." + works;
-      else if (base === "no-coverage-no-opt-out") s = "I refused Claude's " + d.tool + at + ": no started item covers it and you hadn't said 'just do it'." + works;
+      if (base === "stale-worklist-version") s = "I refused " + agentName(ep.ctx.agent) + "'s " + d.tool + " of" + at + ": it was written against an old worklist version. It has to re-read and retry." + works;
+      else if (base === "no-coverage-no-opt-out") s = "I refused " + agentName(ep.ctx.agent) + "'s " + d.tool + at + ": no started item covers it and you hadn't said 'just do it'." + works;
       else if (base === "crossboundary-unsigned") s = "I refused a forge post because it lacked the agent signature line." + works;
       else if (base === "crossboundary-stale-version") s = "I refused a forge post: its signature named Bram " + arg + ", which isn't the running version." + works;
       else if (base === "crossboundary-unparsed") s = "I refused a forge post because I couldn't check it (" + (arg || "unparsed") + ")." + works;
       else if (base === "subagent-lifecycle-call") s = "I refused a worklist lifecycle call that came from a subagent." + works;
-      else { s = "I refused Claude's " + d.tool + at + " with reason '" + d.reason + "'. I have no standard sentence for that one, so it may be new."; }
+      else { s = "I refused " + agentName(ep.ctx.agent) + "'s " + d.tool + at + " with reason '" + d.reason + "'. I have no standard sentence for that one, so it may be new."; }
       if (d.n > 1) s += " (It happened " + d.n + " times in a row.)";
       say(ep, "refusal", s, surprising);
     }
@@ -22934,7 +22934,7 @@ window.__bramStoryTell = (function () {
       var what = ep.d.mode === "iterate" ? "queued feedback" :
         ep.d.mode && ep.d.mode !== "message" ? "a queued " + ep.d.mode : "a queued message";
       var q = snd && snd.quote ? ' ("' + snd.quote + '")' : "";
-      say(ep, "queue", "You sent " + what + q + ", and I handed it to Claude.", false);
+      say(ep, "queue", "You sent " + what + q + ", and I handed it to " + agentName(ep.ctx.agent) + ".", false);
     }
 
     // -- switch (log-tells-session-switches): told when the session actually

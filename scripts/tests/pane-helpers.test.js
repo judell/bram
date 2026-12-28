@@ -454,10 +454,10 @@ test("the Files caption follows reads outside the repo and compactions", () => {
 });
 
 // Trace lines as the host returns them, `at` seconds in.
-const story = (w, lines) => {
+const story = (w, lines, kind = "gate") => {
   const t0 = Date.parse("2026-12-01T10:00:00");
   const out = w.__bramStoryTell({ lines: lines.map(([at, cat, text]) => ({ ts: new Date(t0 + at * 1000).toISOString(), cat, text })) });
-  return out.filter((r) => r.kind === "gate").map((r) => r.text).reverse();
+  return out.filter((r) => r.kind === kind).map((r) => r.text).reverse();
 };
 const click = (at, fields) => [at, "iframe", "subkind=click " + JSON.stringify(fields)];
 
@@ -472,6 +472,17 @@ test("a queued Commit is told once, when it is delivered", () => {
   ]);
   same(told.length, 1);
   assert.match(told[0], /^You clicked Commit on .*committed/);
+});
+
+test("the Log names the agent a queued message went to", () => {
+  const w = loadHelpers();
+  const told = (first) => story(w, first.concat([
+    [1, "iframe", 'subkind=queue {"op":"send","mode":"message","id":"q1"}'],
+    [300, "iframe", "subkind=other {}"],
+  ]), "queue")[0];
+  assert.match(told([[0, "turn-state", "op=set provider=codex phase=working"]]), /handed it to Codex\.$/);
+  assert.match(told([[0, "turn-state", "op=set provider=opencode phase=working"]]), /handed it to OpenCode\.$/);
+  assert.match(told([]), /handed it to the agent\.$/);
 });
 
 test("a plan with commits and starts is told as the click it was", () => {

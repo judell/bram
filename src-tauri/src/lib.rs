@@ -18209,36 +18209,6 @@ mod single_esc_soft_end_tests {
     }
 }
 
-// Hex+ASCII dump of bytes — for the /__pty-tail debug endpoint.
-fn hex_dump(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 4);
-    for (i, chunk) in bytes.chunks(16).enumerate() {
-        out.push_str(&format!("{:08x}  ", i * 16));
-        for (j, b) in chunk.iter().enumerate() {
-            out.push_str(&format!("{:02x} ", b));
-            if j == 7 {
-                out.push(' ');
-            }
-        }
-        for _ in chunk.len()..16 {
-            out.push_str("   ");
-        }
-        if chunk.len() <= 8 {
-            out.push(' ');
-        }
-        out.push_str(" |");
-        for b in chunk {
-            if (0x20..0x7f).contains(b) {
-                out.push(*b as char);
-            } else {
-                out.push('.');
-            }
-        }
-        out.push_str("|\n");
-    }
-    out
-}
-
 fn compare_versions(current: &str, latest: &str) -> bool {
     let parse =
         |s: &str| -> Vec<u32> { s.split('.').filter_map(|x| x.parse::<u32>().ok()).collect() };
@@ -101053,22 +101023,6 @@ fn route_request<R: tauri::Runtime>(
             }
         };
     }
-    // PTY rolling-buffer hex dump — for debugging menu detection.
-    // Returns the last 2KB of PTY_TAIL as a hexdump (offsets, hex bytes,
-    // ASCII gutter). Use to inspect what claude actually wrote when a
-    // menu fails to render in the agent pane.
-    if path == "__pty-tail" {
-        let dump = match pty_tail_cell().lock() {
-            Ok(tail) => {
-                let n = tail.len();
-                let start = n.saturating_sub(2048);
-                hex_dump(&tail[start..])
-            }
-            Err(_) => String::from("(could not lock PTY_TAIL)\n"),
-        };
-        return (200, "text/plain; charset=utf-8", dump.into_bytes());
-    }
-
     // strip_ansi'd view of PTY_TAIL — for inspecting exactly what the menu
     // detector matches against. Plain UTF-8 (lossy) so a human can read it.
     if path == "__pty-stripped" {

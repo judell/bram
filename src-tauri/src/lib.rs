@@ -21864,6 +21864,48 @@ fn cap_patch(path: &str, raw: String) -> String {
     }
 }
 
+// A file's uncommitted change, staged or not. Before the first commit there
+// is no HEAD, and `--cached` shows what is staged.
+fn diff_against_head(path: &str, git: impl Fn(&[&str]) -> Result<String, String>) -> String {
+    git(&["diff", "HEAD", "--", path])
+        .or_else(|_| git(&["diff", "--cached", "--", path]))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod diff_against_head_tests {
+    use super::*;
+
+    #[test]
+    fn a_staged_change_shows_before_and_after_the_first_commit() {
+        let root = test_scratch("diff-against-head");
+        let git = |args: &[&str]| -> Result<String, String> {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+                .args(args)
+                .output()
+                .unwrap();
+            let text = |b: &[u8]| String::from_utf8_lossy(b).into_owned();
+            match out.status.success() {
+                true => Ok(text(&out.stdout)),
+                false => Err(text(&out.stderr)),
+            }
+        };
+        git(&["init", "-q"]).unwrap();
+        std::fs::write(root.join("f.txt"), "one\n").unwrap();
+        git(&["add", "f.txt"]).unwrap();
+        assert!(diff_against_head("f.txt", git).contains("+one"));
+        git(&["commit", "-q", "--no-gpg-sign", "-m", "first"]).unwrap();
+        std::fs::write(root.join("f.txt"), "one\ntwo\n").unwrap();
+        git(&["add", "f.txt"]).unwrap();
+        std::fs::write(root.join("f.txt"), "one\ntwo\nthree\n").unwrap();
+        let diff = diff_against_head("f.txt", git);
+        assert!(diff.contains("+two") && diff.contains("+three"), "{diff}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 struct CommitFile {
     name: String,
     added: u64,
@@ -100447,12 +100489,12 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", body.into_bytes());
     }
 
-    // /__git-diff?path=<file> — plain text `git diff -- <path>` output.
+    // /__git-diff?path=<file> — plain text: the file against HEAD.
     if path == "__git-diff" {
         let file_path = query_param(query, "path").unwrap_or_default();
         let diff = cap_patch(
             &file_path,
-            git_run(app, &["diff", "--", &file_path]).unwrap_or_default(),
+            diff_against_head(&file_path, |args| git_run(app, args)),
         );
         return (200, "text/plain; charset=utf-8", diff.into_bytes());
     }

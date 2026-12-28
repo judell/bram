@@ -40,7 +40,7 @@
     listenTo="{gitInitAct.value &amp;&amp; gitInitAct.value.tick}"
     onDidChange="() => { const a = gitInitAct.value; if (a &amp;&amp; !a.busy) { if (a.ok) { initError = ''; worktree.refetch(); enhanceMode.refetch(); } else { initError = a.error; } } }" />
 
-  <!-- The diff dialog's data: a tracked file's `git diff`, or an untracked
+  <!-- The diff dialog's data: a tracked file's diff against HEAD, or an untracked
        file's content (shown as all additions through the Worklist's
        __bramIgnoredFilePatch). DiffView annotates its own text, as
        CommitDetail uses it. -->

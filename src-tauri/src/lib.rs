@@ -14152,7 +14152,7 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
         Err(_) => None,
     };
     let Some(stats) = stats else { return };
-    claude_clear_api_error_for_new_turn(app, stats.user_ts_ms);
+    agent_clear_api_error_for_new_turn(app, "claude", stats.user_ts_ms);
     let cleared_at = last_cleared_at_cell().lock().map(|g| *g).unwrap_or(0);
     let since_clear = unix_now_ms() - cleared_at;
     // Suppress only during the brief race window after a clear-to-idle
@@ -81362,7 +81362,7 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
                             limits::claude_api_error_record(app, &entry);
                         }
                         if let Some((text, turn_ts_ms)) = claude_api_error_ending(&content) {
-                            claude_note_api_error(app, &text, turn_ts_ms);
+                            agent_note_api_error(app, "claude", &text, turn_ts_ms);
                         }
                     }
                     kill_current_claude_turn_with_finished(app, verb, elapsed);
@@ -115700,26 +115700,24 @@ mod opencode_turn_tests {
     }
 }
 
-fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
-    agent_clear_api_error_for_new_turn(app, "opencode", at_ms);
-    opencode_set_retry(app, None);
-    if let Ok(mut g) = opencode_turn_cell().lock() {
-        // Delivery and start can arrive in either order; keep the later input.
-        let input = g
-            .as_ref()
-            .filter(|(s, _, _)| s == sid)
-            .map_or(at_ms, |(_, _, input)| (*input).max(at_ms));
-        *g = Some((sid.to_string(), at_ms, input));
-    }
+// What OpenCode's and Antigravity's turn starts share: the working status, the
+// turn state, and the claim.
+fn agent_turn_working<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    provider: &str,
+    source: &str,
+    reason: &str,
+    at_ms: i64,
+) {
     let next = AgentStatus {
-        provider: Some("opencode".to_string()),
+        provider: Some(provider.to_string()),
         state: "working".to_string(),
         verb: Some("working".to_string()),
         elapsed_text: None,
         substate: None,
         output_tokens_text: None,
         updated_at_ms: unix_now_ms(),
-        source: Some("opencode-event".to_string()),
+        source: Some(source.to_string()),
         running: None,
     };
     let mut emit_payload: Option<AgentStatus> = None;
@@ -115732,8 +115730,8 @@ fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms
     if let Some(payload) = emit_payload {
         maybe_emit_agent_status(app, &payload);
     }
-    update_turn_state(app, "opencode-event", "execution-started", |s| {
-        s.provider = Some("opencode".to_string());
+    update_turn_state(app, source, reason, |s| {
+        s.provider = Some(provider.to_string());
         s.turn_stamp = Some(at_ms.to_string());
         if s.pending_menu.is_none() {
             s.phase = "working".to_string();
@@ -115744,6 +115742,74 @@ fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms
     if inflight_claim_ids_and_claimed_at(app).is_none() {
         rearm_claim_for_live_authorization(app);
     }
+}
+
+// The claim's fate when an OpenCode or Antigravity turn ends. `times` is the
+// skip line's own timestamps.
+fn retire_claim_at_turn_end<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    source: &str,
+    clear_reason: &str,
+    last_input: Option<i64>,
+    ended_at: i64,
+    times: &str,
+) {
+    let Some((claimed_ids, claimed_at)) = inflight_claim_ids_and_claimed_at(app) else {
+        return;
+    };
+    if claimed_ids.is_empty() {
+        return;
+    }
+    let ids_json = serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string());
+    match opencode_end_retires_claim(claimed_at, last_input, ended_at, unix_now_ms()) {
+        Ok(()) => {
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "inflight-sentinel",
+                    &format!(
+                        "op=clear-at-turn-end source={} kind={} ids={}",
+                        source,
+                        inflight_claim_kind(app).as_deref().unwrap_or(""),
+                        ids_json
+                    ),
+                );
+            }
+            clear_inflight_claim_sentinel(app, &claimed_ids, clear_reason);
+        }
+        Err(reason) => {
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "inflight-sentinel",
+                    &format!(
+                        "op=skip-clear source={} reason={} claimed={} {} ids={}",
+                        source, reason, claimed_at, times, ids_json
+                    ),
+                );
+            }
+        }
+    }
+}
+
+fn opencode_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: i64) {
+    agent_clear_api_error_for_new_turn(app, "opencode", at_ms);
+    opencode_set_retry(app, None);
+    if let Ok(mut g) = opencode_turn_cell().lock() {
+        // Delivery and start can arrive in either order; keep the later input.
+        let input = g
+            .as_ref()
+            .filter(|(s, _, _)| s == sid)
+            .map_or(at_ms, |(_, _, input)| (*input).max(at_ms));
+        *g = Some((sid.to_string(), at_ms, input));
+    }
+    agent_turn_working(
+        app,
+        "opencode",
+        "opencode-event",
+        "execution-started",
+        at_ms,
+    );
 }
 
 fn opencode_input_delivered(sid: &str, at_ms: i64) {
@@ -115891,41 +115957,14 @@ fn opencode_turn_ended<R: tauri::Runtime>(app: &AppHandle<R>, sid: &str, at_ms: 
     search_index_request(IndexBucket::Sessions);
     clear_proposing_flag(app, "turn-finished");
     end_turn_context_unless_fresh(app, "opencode-turn-end");
-    let Some((claimed_ids, claimed_at)) = inflight_claim_ids_and_claimed_at(app) else {
-        return;
-    };
-    if claimed_ids.is_empty() {
-        return;
-    }
-    let ids_json = serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string());
-    match opencode_end_retires_claim(claimed_at, last_input, at_ms, unix_now_ms()) {
-        Ok(()) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "inflight-sentinel",
-                    &format!(
-                        "op=clear-at-turn-end source=opencode-event kind={} ids={}",
-                        inflight_claim_kind(app).as_deref().unwrap_or(""),
-                        ids_json
-                    ),
-                );
-            }
-            clear_inflight_claim_sentinel(app, &claimed_ids, "opencode-turn-end");
-        }
-        Err(reason) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "inflight-sentinel",
-                    &format!(
-                        "op=skip-clear source=opencode-event reason={} claimed={} ended={} ids={}",
-                        reason, claimed_at, at_ms, ids_json
-                    ),
-                );
-            }
-        }
-    }
+    retire_claim_at_turn_end(
+        app,
+        "opencode-event",
+        "opencode-turn-end",
+        last_input,
+        at_ms,
+        &format!("ended={}", at_ms),
+    );
 }
 
 // --- antigravity-turn-lifecycle ---------------------------------------------
@@ -116102,13 +116141,6 @@ fn antigravity_clear_error() {
     }
 }
 
-// issue-519: Claude's turn ended on the API-error record `text`. Fills the
-// shared error cell once per turn (the transcript scan runs many times) and
-// tells the pane.
-fn claude_note_api_error<R: tauri::Runtime>(app: &AppHandle<R>, text: &str, turn_ts_ms: i64) {
-    agent_note_api_error(app, "claude", text, turn_ts_ms);
-}
-
 // A provider's turn ended on an API failure described by `text`. Fills the
 // shared error cell once per turn (a transcript scan runs many times) and
 // tells the pane.
@@ -116151,12 +116183,8 @@ fn agent_note_api_error<R: tauri::Runtime>(
     emit_replayable_signal(app, "send-ledger-changed");
 }
 
-// issue-519: a user prompt newer than the turn that ended on an API error
-// starts the next turn, which retires Claude's notice.
-fn claude_clear_api_error_for_new_turn<R: tauri::Runtime>(app: &AppHandle<R>, user_ts_ms: i64) {
-    agent_clear_api_error_for_new_turn(app, "claude", user_ts_ms);
-}
-
+// A user prompt newer than the turn that ended on an API error starts the next
+// turn, which retires the notice.
 fn agent_clear_api_error_for_new_turn<R: tauri::Runtime>(
     app: &AppHandle<R>,
     provider: &'static str,
@@ -118402,16 +118430,8 @@ impl AntigravityLiveRefreshGate {
 static ANTIGRAVITY_TURN_WATCH_GEN: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
 
-fn antigravity_turn_watch_stop_cell() -> &'static Mutex<Option<std::sync::mpsc::Sender<()>>> {
-    static CELL: OnceLock<Mutex<Option<std::sync::mpsc::Sender<()>>>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(None))
-}
-
 fn stop_antigravity_turn_watch() {
     ANTIGRAVITY_TURN_WATCH_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut guard) = antigravity_turn_watch_stop_cell().lock() {
-        *guard = None;
-    }
 }
 
 fn current_antigravity_session_id<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<String> {
@@ -118473,15 +118493,11 @@ fn start_antigravity_turn_watch<R: tauri::Runtime>(app: &AppHandle<R>) {
     let gen = ANTIGRAVITY_TURN_WATCH_GEN
         .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
         .wrapping_add(1);
-    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
-    if let Ok(mut guard) = antigravity_turn_watch_stop_cell().lock() {
-        *guard = Some(stop_tx);
-    }
     let app = app.clone();
     std::thread::spawn(move || {
         use notify::{recommended_watcher, Event, RecursiveMode, Watcher};
         use std::sync::atomic::Ordering;
-        use std::sync::mpsc::{channel, RecvTimeoutError, TryRecvError};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
         use std::time::{Duration, Instant};
 
         if ANTIGRAVITY_TURN_WATCH_GEN.load(Ordering::SeqCst) != gen {
@@ -118552,10 +118568,6 @@ fn start_antigravity_turn_watch<R: tauri::Runtime>(app: &AppHandle<R>) {
             if ANTIGRAVITY_TURN_WATCH_GEN.load(Ordering::SeqCst) != gen {
                 break;
             }
-            match stop_rx.try_recv() {
-                Ok(()) | Err(TryRecvError::Disconnected) => break,
-                Err(TryRecvError::Empty) => {}
-            }
             if current_provider(&app) != Some(SessionProvider::Antigravity) {
                 break;
             }
@@ -118589,39 +118601,7 @@ fn start_antigravity_turn_watch<R: tauri::Runtime>(app: &AppHandle<R>) {
 }
 
 fn antigravity_turn_started<R: tauri::Runtime>(app: &AppHandle<R>, at_ms: i64) {
-    let next = AgentStatus {
-        provider: Some("antigravity".to_string()),
-        state: "working".to_string(),
-        verb: Some("working".to_string()),
-        elapsed_text: None,
-        substate: None,
-        output_tokens_text: None,
-        updated_at_ms: unix_now_ms(),
-        source: Some("osc7501".to_string()),
-        running: None,
-    };
-    let mut emit_payload: Option<AgentStatus> = None;
-    if let Ok(mut cur) = agent_status_cell().lock() {
-        if cur.state != next.state || cur.provider != next.provider || cur.verb != next.verb {
-            *cur = next.clone();
-            emit_payload = Some(next);
-        }
-    }
-    if let Some(payload) = emit_payload {
-        maybe_emit_agent_status(app, &payload);
-    }
-    update_turn_state(app, "osc7501", "antigravity-working", |s| {
-        s.provider = Some("antigravity".to_string());
-        s.turn_stamp = Some(at_ms.to_string());
-        if s.pending_menu.is_none() {
-            s.phase = "working".to_string();
-        }
-    });
-    // A later turn of a multi-turn apply: the first turn's end retired the
-    // claim and the authorization is still live (no-op otherwise).
-    if inflight_claim_ids_and_claimed_at(app).is_none() {
-        rearm_claim_for_live_authorization(app);
-    }
+    agent_turn_working(app, "antigravity", "osc7501", "antigravity-working", at_ms);
     start_antigravity_turn_watch(app);
     if bram_trace_enabled() {
         append_bram_trace_line(
@@ -118678,44 +118658,17 @@ fn antigravity_turn_ended<R: tauri::Runtime>(
             ),
         );
     }
-    let Some((claimed_ids, claimed_at)) = inflight_claim_ids_and_claimed_at(app) else {
-        return;
-    };
-    if claimed_ids.is_empty() {
-        return;
-    }
-    let ids_json = serde_json::to_string(&claimed_ids).unwrap_or_else(|_| "[]".to_string());
     // The turn's last working input is compared against the claim: a turn
     // whose working timestamp predates the claim belongs to earlier work,
     // and the claim waits for its own turn's end.
-    match opencode_end_retires_claim(claimed_at, Some(last_working_at), at_ms, unix_now_ms()) {
-        Ok(()) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "inflight-sentinel",
-                    &format!(
-                        "op=clear-at-turn-end source=osc7501 provider=antigravity kind={} ids={}",
-                        inflight_claim_kind(app).as_deref().unwrap_or(""),
-                        ids_json
-                    ),
-                );
-            }
-            clear_inflight_claim_sentinel(app, &claimed_ids, "antigravity-turn-end");
-        }
-        Err(reason) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "inflight-sentinel",
-                    &format!(
-                        "op=skip-clear source=osc7501 provider=antigravity reason={} claimed={} started={} last_working={} ids={}",
-                        reason, claimed_at, started_at, last_working_at, ids_json
-                    ),
-                );
-            }
-        }
-    }
+    retire_claim_at_turn_end(
+        app,
+        "osc7501 provider=antigravity",
+        "antigravity-turn-end",
+        Some(last_working_at),
+        at_ms,
+        &format!("started={} last_working={}", started_at, last_working_at),
+    );
 }
 
 #[cfg(test)]
@@ -118957,11 +118910,9 @@ mod antigravity_turn_tests {
     #[test]
     fn live_refresh_gate_coalesces_bursts_and_caps_sustained_streams() {
         use super::{
-            antigravity_turn_watch_stop_cell, stop_antigravity_turn_watch,
-            AntigravityLiveRefreshGate, ANTIGRAVITY_TURN_WATCH_GEN,
+            stop_antigravity_turn_watch, AntigravityLiveRefreshGate, ANTIGRAVITY_TURN_WATCH_GEN,
         };
         use std::sync::atomic::Ordering;
-        use std::sync::mpsc::TryRecvError;
 
         // Seeded fresh state emits nothing until byte length grows.
         let mut gate = AntigravityLiveRefreshGate::seeded(Some(100));
@@ -118994,13 +118945,10 @@ mod antigravity_turn_tests {
         }
         assert_eq!(fired_at, vec![2600, 4400]);
 
-        // Stopping a turn watch advances generation and disconnects its stop channel.
-        let (tx, rx) = std::sync::mpsc::channel::<()>();
-        *antigravity_turn_watch_stop_cell().lock().unwrap() = Some(tx);
+        // Stopping a turn watch advances the generation its loop checks.
         let before = ANTIGRAVITY_TURN_WATCH_GEN.load(Ordering::SeqCst);
         stop_antigravity_turn_watch();
         assert!(ANTIGRAVITY_TURN_WATCH_GEN.load(Ordering::SeqCst) > before);
-        assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
     }
 
     #[test]

@@ -4297,7 +4297,9 @@ fn archive_bram_trace_logs(
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if !name.starts_with("bram-trace-") || !name.ends_with(".log") {
+            // create_bram_trace_temp's name: a copy cut short by a quit.
+            let unfinished = name.starts_with(".bram-trace-") && name.contains(".log.gz.tmp-");
+            if !unfinished && (!name.starts_with("bram-trace-") || !name.ends_with(".log")) {
                 continue;
             }
             let Ok(metadata) = std::fs::symlink_metadata(&path) else {
@@ -4306,11 +4308,16 @@ fn archive_bram_trace_logs(
             if !metadata.file_type().is_file() {
                 continue;
             }
-            let modified_ms = metadata
-                .modified()
-                .ok()
-                .and_then(system_time_ms)
-                .unwrap_or(0);
+            let modified = metadata.modified().ok().and_then(system_time_ms);
+            if unfinished {
+                // A day old: another Bram on this folder may be writing a
+                // newer one now. The raw log is still there to redo.
+                if modified.is_some_and(|m| now_ms.saturating_sub(m) > 24 * 60 * 60 * 1000) {
+                    let _ = std::fs::remove_file(&path);
+                }
+                continue;
+            }
+            let modified_ms = modified.unwrap_or(0);
             archives.push(BramTraceArchiveMeta { path, modified_ms });
         }
     }
@@ -5119,6 +5126,20 @@ mod secret_observability_tests {
         assert_eq!(second.archived_files, 0);
         assert_eq!(second.failures, 0);
         assert_eq!(second.skipped_existing, 0);
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_pass_deletes_copies_a_quit_cut_short() {
+        let dir = temp_trace_dir("leftover");
+        let left = dir.join(".bram-trace-2026-01-01.log.gz.tmp-98055-0");
+        std::fs::write(&left, b"partial").unwrap();
+
+        archive_bram_trace_logs(&dir, super::unix_now_ms(), 1);
+        assert!(left.exists(), "a recent one may still be being written");
+        archive_bram_trace_logs(&dir, 4_000_000_000_000, 1);
+        assert!(!left.exists());
 
         std::fs::remove_dir_all(dir).unwrap();
     }

@@ -10503,8 +10503,10 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     if (value && value.shape === "antigravity-login") {
       return "Antigravity is asking you to sign in. Open the terminal to sign in.";
     }
-    if (value && value.shape === "antigravity-folder-trust") {
-      return "Antigravity is asking you to trust this folder. Open the terminal to review it.";
+    // Claude's and Codex's prompts share "folder-trust", and Claude's can be
+    // about the project's settings, so this names neither agent nor object.
+    if (value && (value.shape === "folder-trust" || value.shape === "antigravity-folder-trust")) {
+      return "The agent is asking you to trust this folder or its settings. Open the terminal to review it.";
     }
     if (value && value.shape === "antigravity-resume-picker") {
       return "Antigravity has its conversation picker open. Open the terminal to choose a conversation.";
@@ -12036,13 +12038,12 @@ window.onProjectedTurnsChange = function (fn) {
   };
 };
 
-// Codex only: no other agent's captured records hold a question asked without
-// blocking the turn (an AgentMessage with delivery "async").
 // The async request is a conversation item. The next user message or a new
-// request supersedes it. A task_complete record leaves it open. Only Codex
-// writes such a request (item_completed, delivery=async).
+// request supersedes it. A task_complete record leaves it open. Only Codex has
+// a question that doesn't block its turn (item_completed, delivery=async), so
+// only its reader in the host sets `asyncQuestion`; the others' are menu cards.
 function bramLatestAsyncQuestion(projection) {
-  if (!projection || projection.provider !== "codex" || !projection.sid) return null;
+  if (!projection || !projection.sid) return null;
   var seen = new Set();
   var latest = null;
   for (var turn of projection.turns || []) {
@@ -16902,19 +16903,19 @@ function __bramAgentErrorToShow(payload) {
   return err;
 }
 
-// The notice's words for the agent's error, per provider. For agy, a quota
-// refusal gets its own line, since the remedy is outside Bram; anything else is
-// reported as agy said it.
+// The notice's words for the agent's error, per provider. agy's error has no
+// code to sort it by, so its text is shown, with what to do next.
 window.__bramAgentErrorNotice = function (err) {
   var text = String((err && err.text) || "").replace(/\s+/g, " ").trim();
   if (!text) return "";
   if (err.provider === "claude") return window.__bramClaudeApiErrorNotice(text);
   if (err.provider === "opencode") return window.__bramOpencodeApiErrorNotice(text);
   if (err.provider === "codex") return window.__bramCodexApiErrorNotice(text);
+  var said = text.replace(/[.\s]+$/, "");
   if (/quota/i.test(text)) {
-    return "Antigravity reports its quota is used up; its reply didn’t start: " + text;
+    return "Antigravity reports its quota is used up; its reply didn’t start: " + said + ". Send your message again once the quota resets.";
   }
-  return "Antigravity reported an error: " + text;
+  return "Antigravity reported an error: " + said + ". Send your message again.";
 };
 
 // issue-519: the notice for the synthetic record Claude Code writes when it

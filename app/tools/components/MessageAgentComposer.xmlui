@@ -98,6 +98,7 @@
     onDidChange="() => window.__bramApplyDoorwaySay(doorwaySay.value, composerBox)" />
 
   <PushSource id="asyncQuestion" initial="{null}" subscribe="{window.bramSubscribeQuestionCard}" />
+  <!-- The provider test hides a Codex card left over from before a switch. -->
   <VStack when="{asyncQuestion.value &amp;&amp; $props.activeProvider === 'codex'}"
     var.card="{asyncQuestion.value}" gap="$space-1" width="100%">
     <Items data="{card.questions}">

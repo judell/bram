@@ -715,6 +715,16 @@ test("a question row shows the answer from any provider's result", () => {
   assert.equal(w.__bramQuestionAnswer({ name: "Bash", menuAnswer: "Yes" }), "");
 });
 
+test("trust prompts and Antigravity's errors say what to do", () => {
+  const w = loadHelpers();
+  for (const shape of ["folder-trust", "antigravity-folder-trust"]) {
+    assert.match(w.__bramTerminalAttentionText({ shape }), /trust this folder or its settings. Open the terminal/);
+  }
+  const notice = (text) => w.__bramAgentErrorNotice({ provider: "antigravity", text });
+  assert.equal(notice("Internal error."), "Antigravity reported an error: Internal error. Send your message again.");
+  assert.match(notice("Quota reached. Resets in 125h7m40s."), /7m40s\. Send your message again once the quota resets\.$/);
+});
+
 test("a History link finds an item past the tab's rows", () => {
   const w = loadHelpers();
   const id = (...a) => (w.__bramHistoryEntry(...a) || {}).id;

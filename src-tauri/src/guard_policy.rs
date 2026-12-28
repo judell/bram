@@ -5160,23 +5160,44 @@ fn removed_block_text(patch: &str) -> String {
         .join("\n")
 }
 
-/// Codex `_worklist_content_after_apply_patch`: a best-effort interpreter for
-/// `*** Update File: .bram/worklist.json` hunks. None means "too unusual to
-/// apply confidently", which routes the caller to the patch-text heuristics.
+/// worklist.json as a patch would leave it, whichever way its header spells the
+/// path (Codex sends absolute ones): hunks applied, an added file's lines, or
+/// nothing after a delete. None means "too unusual to apply confidently", which
+/// routes the caller to the patch-text heuristics.
 fn worklist_content_after_apply_patch(cwd: &Path, patch: &str) -> Option<String> {
-    let old_content = current_worklist_text(cwd);
-    if old_content.is_empty() {
-        return None;
-    }
     let lines = py_splitlines(patch);
-    let header = format!("*** Update File: {}", state_rel(cwd, WORKLIST_LEAF));
-    let mut content = old_content;
+    let names_board = |line: &str, head: &str| {
+        line.strip_prefix(head)
+            .and_then(|path| codex_normalize_target(cwd, path.trim_end()))
+            .is_some_and(|rel| is_worklist_rel(cwd, &rel))
+    };
+    let mut content = current_worklist_text(cwd);
     let mut saw_worklist_update = false;
     let mut i = 0usize;
     while i < lines.len() {
-        if lines[i] != header {
+        if names_board(lines[i], "*** Delete File: ") {
+            saw_worklist_update = true;
+            content.clear();
             i += 1;
             continue;
+        }
+        if names_board(lines[i], "*** Add File: ") {
+            saw_worklist_update = true;
+            i += 1;
+            let added: Vec<&str> = lines[i..]
+                .iter()
+                .map_while(|l| l.strip_prefix('+'))
+                .collect();
+            i += added.len();
+            content = added.join("\n");
+            continue;
+        }
+        if !names_board(lines[i], "*** Update File: ") {
+            i += 1;
+            continue;
+        }
+        if content.is_empty() {
+            return None;
         }
         saw_worklist_update = true;
         i += 1;
@@ -10537,5 +10558,94 @@ mod user_mode_record_tests {
 
         std::env::remove_var("BRAM_USER_STATE_DIR");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// --- calls that used to slip past, or were refused wrongly ---------------------
+#[cfg(test)]
+mod guard_gap_tests {
+    use super::*;
+    use serde_json::json;
+
+    // A managed project whose board has one proposed item covering `app/a.txt`.
+    fn project(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("bram-gap-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("app")).unwrap();
+        test_make_state_dir(&root).unwrap();
+        std::fs::create_dir_all(root.join(".bram/worklist-drafts")).unwrap();
+        std::fs::write(root.join(AUTH_REL), "{}").unwrap();
+        std::fs::write(root.join("app/a.txt"), "a\n").unwrap();
+        board(
+            &root,
+            json!([{"id": "i1", "status": "proposed", "files": ["app/a.txt"]}]),
+        );
+        root
+    }
+
+    fn board(root: &Path, items: Value) {
+        let doc = json!({"version": 1, "items": items}).to_string() + "\n";
+        std::fs::write(root.join(WORKLIST_REL), doc).unwrap();
+    }
+
+    // One call as `provider`'s guard judges it (guard.rs picks the policy).
+    fn decide(provider: &str, root: &Path, tool: &str, input: Value) -> ShadowVerdict {
+        let policy = match provider {
+            "codex-rs" => "codex-rs",
+            "opencode-rs" if tool == "apply_patch" => "codex-rs",
+            _ => "claude-rs",
+        };
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": tool,
+            "tool_input": input,
+            "cwd": root.to_string_lossy(),
+        });
+        shadow_worklist_decision_for(policy, provider, &payload).unwrap()
+    }
+
+    fn patch(provider: &str, root: &Path, body: &str) -> ShadowVerdict {
+        let text = format!("*** Begin Patch\n{}\n*** End Patch\n", body);
+        decide(provider, root, "apply_patch", json!({ "input": text }))
+    }
+
+    #[test]
+    fn a_patch_that_deletes_or_replaces_the_board_is_judged_like_an_edit() {
+        let root = project("board-patch");
+        let abs = root.join(WORKLIST_REL).to_string_lossy().into_owned();
+        let old = std::fs::read_to_string(root.join(WORKLIST_REL)).unwrap();
+        let old = old.trim_end();
+        let applied = old
+            .replace("proposed", "applied")
+            .replace("\"version\":1", "\"version\":2");
+        for provider in ["codex-rs", "opencode-rs"] {
+            for header in [WORKLIST_REL, abs.as_str(), "./.bram/worklist.json"] {
+                let update = |new: &str| {
+                    let body = format!("*** Update File: {header}\n@@\n-{old}\n+{new}");
+                    patch(provider, &root, &body)
+                };
+                for body in [
+                    format!("*** Delete File: {header}"),
+                    format!("*** Add File: {header}\n+{{\"version\":2,\"items\":[]}}"),
+                ] {
+                    let v = patch(provider, &root, &body);
+                    assert_eq!(v.decision, "deny", "{provider} {body}");
+                    assert!(v.message.contains("\"i1\" (status=proposed)"), "{body}");
+                }
+                let v = update(&applied);
+                assert!(v.message.contains("\"i1\" (proposed->applied)"), "{header}");
+                let grown = old.replace("app/a.txt", "app/b.txt");
+                assert!(update(&grown).message.contains("stale base"), "{header}");
+                // The ordinary edit: same items, next version.
+                let good = grown.replace("\"version\":1", "\"version\":2");
+                assert_eq!(update(&good).decision, "allow", "{provider} {header}");
+            }
+        }
+        // The first board is still an Add.
+        std::fs::remove_file(root.join(WORKLIST_REL)).unwrap();
+        let first = r#"{"version":1,"items":[{"id":"n","status":"proposed","files":["x"]}]}"#;
+        let v = patch("codex-rs", &root, &format!("*** Add File: {abs}\n+{first}"));
+        assert_eq!(v.decision, "allow", "{}", v.message);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -6057,6 +6057,15 @@ function __bramPerItemFor(entry, id) {
   });
   return { own: own, joint: joint };
 }
+// A commit takes whole files, and the gate refuses one that would take another
+// started item's lines without that item.
+function __bramSharedCommitAdvice(entry, item, others) {
+  var who = others.join(", ");
+  if (((entry && entry.owners) || []).indexOf(item && item.id) === -1) {
+    return "Commit " + who + " first.";
+  }
+  return "A commit takes the whole file, so this item commits only together with " + who + ".";
+}
 window.__bramFileChangesExplain = function (rec, item, items, claim) {
   var path = (rec && rec.path) || "";
   var id = (item && item.id) || "";
@@ -6093,10 +6102,8 @@ window.__bramFileChangesExplain = function (rec, item, items, claim) {
   }
   lines.push("Who changed these lines:\n\n" + who.join("\n"));
   var others = ((entry && entry.owners) || []).filter(function (x) { return x !== id; });
-  if (window.__bramItemLinesAllRewritten(item)) {
-    lines.push("Commit " + others.join(", ") + " first.");
-  } else if (others.length) {
-    lines.push("Bram commits whole files, so commit this item together with " + others.join(", ") + ".");
+  if (others.length) {
+    lines.push(__bramSharedCommitAdvice(entry, item, others));
   } else {
     lines.push("Committing this item commits the whole file, **" + __bramPm(rec) + "**" + (__bramNonzero(entry && entry.unowned) ? ", including the lines outside any item." : "."));
   }
@@ -6124,11 +6131,7 @@ window.__bramFileSharedExplain = function (rec, item, items, claim) {
     return { title: title, body: "No other item has changes in **" + path + "**, so it doesn't tie " + id + "'s commit to any other item's." };
   }
   var body = ["Other items changing **" + path + "**:", rows.join("\n")];
-  if (window.__bramItemLinesAllRewritten(item)) {
-    body.push("Commit " + withLines.join(", ") + " first.");
-  } else {
-    body.push("Bram commits whole files, so commit this item together with " + withLines.join(", ") + ".");
-  }
+  body.push(__bramSharedCommitAdvice(entry, item, withLines));
   return { title: title, body: body.join("\n\n") };
 };
 
@@ -6629,7 +6632,7 @@ window.__bramOwnedPhrase = function (list, code, full) {
   var name = q(l[0].path);
   var more = l.length > 1 ? " and " + (l.length - 1) + " more" : "";
   var tail = full
-    ? ". Commit " + who + " first to keep the commits separate, or start this one and commit them together."
+    ? ". Commit or Drop " + who + " first, or send this change as feedback on it."
     : " · commit " + who + " first";
   return who + " is also changing " + name + more + tail;
 };

@@ -309,6 +309,20 @@ test("dismissing the Setup banner lets Show my app through, and only that", () =
   same(now(true, 15), ""); // an earlier run's dismissal
 });
 
+test("a file shared with a started item promises no commit or start the host refuses", () => {
+  const w = loadHelpers();
+  const line = (id) => ({ members: [id], counts: { added: 1, removed: 0 } });
+  w.__bramWlAccepted = { membership: { byPath: { "f.js": { owners: ["a", "b"], perItem: [line("a"), line("b")] } } } };
+  const rec = { path: "f.js", added: 2, removed: 0, takeAdded: 2, takeRemoved: 0, sharedWith: ["b"] };
+  const says = (id) => [w.__bramFileChangesExplain, w.__bramFileSharedExplain]
+    .map((f) => f(rec, { id, changedFiles: [rec] }, [], null).body.split("\n\n").pop());
+  const together = "A commit takes the whole file, so this item commits only together with b.";
+  same(says("a"), [together, together]);
+  same(says("new"), ["Commit a, b first.", "Commit b first."]);
+  same(w.__bramOwnedPhrase([{ path: "f.js", owners: ["b"] }], false, true),
+    "b is also changing f.js. Commit or Drop b first, or send this change as feedback on it.");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

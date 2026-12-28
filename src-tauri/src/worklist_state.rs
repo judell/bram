@@ -59,11 +59,9 @@ pub fn open(path: &str) -> Result<Connection> {
     // WAL lets a future reader (e.g. a diagnostic route) run alongside the
     // mirror's writes. No-op on :memory:, so the result is ignored.
     let _ = conn.pragma_update(None, "journal_mode", "WAL");
-    // mirror-busy-timeout-and-vocab: without a busy_timeout, a reader
-    // (Status route, the checker) overlapping a write fails the write
-    // instantly with `database is locked` (wave 3's one mirror error,
-    // judell/bram#291). 250ms of patience retires that class; the
-    // layered re-syncs behind it remain the correctness backstop.
+    // rusqlite waits up to 5 s for a lock by default. 250 ms caps how long a
+    // request can stall on one; past it the write fails, and only items are
+    // re-synced afterwards.
     let _ = conn.pragma_update(None, "busy_timeout", 250);
     ensure_schema(&conn)?;
     Ok(conn)
@@ -125,27 +123,9 @@ fn ensure_schema(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Serialize a string slice the same way `serde_json::to_string` would for a
-/// JSON array, without pulling `serde_json` into this module's public
-/// surface — kept local since every mirror fn needs it for `ids`.
-fn ids_json(ids: &[String]) -> String {
-    let mut out = String::from("[");
-    for (i, id) in ids.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push('"');
-        for c in id.chars() {
-            match c {
-                '"' => out.push_str("\\\""),
-                '\\' => out.push_str("\\\\"),
-                _ => out.push(c),
-            }
-        }
-        out.push('"');
-    }
-    out.push(']');
-    out
+/// `value` as JSON text: an id list, or one string with its quotes.
+fn json_text<T: serde::Serialize + ?Sized>(value: &T) -> String {
+    serde_json::to_string(value).unwrap_or_default()
 }
 
 fn append_transition(
@@ -345,27 +325,19 @@ impl GroupSnapshot {
     pub fn groups(&self) -> Vec<SessionGroup> {
         let mut ids: Vec<&String> = self.groups.keys().collect();
         ids.sort();
-        ids.into_iter()
-            .filter_map(|gid| {
-                let g = &self.groups[gid];
-                (g.members.len() >= 2).then(|| SessionGroup {
-                    id: gid.clone(),
-                    members: g.members.values().cloned().collect(),
-                    origin: g.origin.clone(),
-                })
-            })
-            .collect()
+        ids.into_iter().filter_map(|gid| self.group(gid)).collect()
     }
 
     /// The group (of at least two) that (`provider`, `id`) is in.
     pub fn group_of(&self, provider: &str, id: &str) -> Option<SessionGroup> {
-        let gid = self.of.get(&(provider.to_string(), id.to_string()))?;
+        self.group(self.of.get(&(provider.to_string(), id.to_string()))?)
+    }
+
+    /// The group `gid`, unless its second member hasn't joined.
+    fn group(&self, gid: &str) -> Option<SessionGroup> {
         let g = self.groups.get(gid)?;
-        if g.members.len() < 2 {
-            return None;
-        }
-        Some(SessionGroup {
-            id: gid.clone(),
+        (g.members.len() >= 2).then(|| SessionGroup {
+            id: gid.to_string(),
             members: g.members.values().cloned().collect(),
             origin: g.origin.clone(),
         })
@@ -623,7 +595,7 @@ pub fn mirror_auth_record(
     now_ms: i64,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let ids_s = ids_json(ids);
+    let ids_s = json_text(ids);
     tx.execute(
         "INSERT INTO auth_records(issued_at_ms, kind, ids, commit_too, updated_at_ms) \
          VALUES (?1, ?2, ?3, ?4, ?5) \
@@ -660,7 +632,7 @@ pub fn mirror_auth_consume(
     source: &str,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let ids_s = ids_json(ids);
+    let ids_s = json_text(ids);
     tx.execute(
         "UPDATE auth_records SET ids = ?2, consumed_at_ms = ?3, updated_at_ms = ?3 \
          WHERE issued_at_ms = ?1",
@@ -691,7 +663,7 @@ pub fn mirror_auth_consume_shrink(
     source: &str,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let remaining_s = ids_json(remaining_ids);
+    let remaining_s = json_text(remaining_ids);
     tx.execute(
         "UPDATE auth_records SET ids = ?2, updated_at_ms = ?3 WHERE issued_at_ms = ?1",
         params![issued_at_ms, remaining_s, at_ms],
@@ -704,7 +676,7 @@ pub fn mirror_auth_consume_shrink(
         &format!(
             "{{\"kind\":\"{}\",\"resolved\":{},\"remaining\":{}}}",
             kind,
-            ids_json(resolved_ids),
+            json_text(resolved_ids),
             remaining_s
         ),
         source,
@@ -732,7 +704,7 @@ pub fn mirror_claim_write(
          WHERE cleared_at_ms IS NULL",
         params![written_at_ms],
     )?;
-    let ids_s = ids_json(ids);
+    let ids_s = json_text(ids);
     tx.execute(
         "INSERT INTO claims(written_at_ms, kind, ids, updated_at_ms) VALUES (?1, ?2, ?3, ?1) \
          ON CONFLICT(written_at_ms) DO UPDATE SET \
@@ -761,7 +733,7 @@ pub fn mirror_claim_shrink(
     source: &str,
 ) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
-    let remaining_s = ids_json(remaining_ids);
+    let remaining_s = json_text(remaining_ids);
     tx.execute(
         "UPDATE claims SET ids = ?1, updated_at_ms = ?2 WHERE cleared_at_ms IS NULL",
         params![remaining_s, at_ms],
@@ -773,7 +745,7 @@ pub fn mirror_claim_shrink(
         "claim-shrink",
         &format!(
             "{{\"resolved\":{},\"remaining\":{}}}",
-            ids_json(resolved_ids),
+            json_text(resolved_ids),
             remaining_s
         ),
         source,
@@ -801,7 +773,7 @@ pub fn mirror_claim_clear(
         at_ms,
         None,
         "claim-clear",
-        &format!("{{\"ids\":{}}}", ids_json(ids)),
+        &format!("{{\"ids\":{}}}", json_text(ids)),
         source,
     )?;
     tx.commit()
@@ -856,27 +828,9 @@ pub fn claims_overlapping(conn: &Connection, from_ms: i64, to_ms: i64) -> Result
 // also reaches by delegation), and a reconcile-on-read backstop for a
 // request that lands before either has run.
 
-/// Escape a string for embedding in the hand-built JSON `detail` blobs
-/// below — same rule set as `ids_json`'s per-character escape, factored out
-/// since `mirror_items_sync` needs it standalone (not always inside a JSON
-/// array).
-fn json_escape(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            _ => out.push(c),
-        }
-    }
-    out
-}
-
 /// Plain-data snapshot of one worklist.json item, passed into
 /// `mirror_items_sync`. `files_json` and `closes_issues_json` are already
-/// serialized (the caller's job — this module takes no `serde_json`
-/// dependency, per the module's existing convention of plain data over the
-/// FFI-ish boundary between lib.rs's host types and this store).
+/// serialized, which is the caller's job.
 pub struct WorklistItemSnapshot<'a> {
     pub id: &'a str,
     pub status: &'a str,
@@ -959,8 +913,8 @@ pub fn mirror_items_sync(
                     Some(item.id),
                     "item-seen",
                     &format!(
-                        "{{\"status\":\"{}\",\"files\":{}}}",
-                        json_escape(item.status),
+                        "{{\"status\":{},\"files\":{}}}",
+                        json_text(item.status),
                         item.files_json
                     ),
                     source,
@@ -1002,9 +956,9 @@ pub fn mirror_items_sync(
                             Some(item.id),
                             "item-status",
                             &format!(
-                                "{{\"old\":\"{}\",\"new\":\"{}\"}}",
-                                json_escape(&old_status),
-                                json_escape(item.status)
+                                "{{\"old\":{},\"new\":{}}}",
+                                json_text(&old_status),
+                                json_text(item.status)
                             ),
                             source,
                         )?;
@@ -1062,7 +1016,7 @@ pub fn mirror_items_sync(
             now_ms,
             Some(id.as_str()),
             "item-pruned",
-            &format!("{{\"status\":\"{}\"}}", json_escape(&status)),
+            &format!("{{\"status\":{}}}", json_text(&status)),
             source,
         )?;
         counts.tombstones += 1;
@@ -1208,20 +1162,13 @@ pub fn compare_divergence(
     }
 
     // --- claim ---
-    let db_claim: Option<(String, String)> = conn
-        .query_row(
-            "SELECT kind, ids FROM claims WHERE cleared_at_ms IS NULL \
-             ORDER BY written_at_ms DESC LIMIT 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let db_claim = live_claim(conn)?.map(|(kind, ids, _)| (kind, ids));
     match (&snapshot.claim, &db_claim) {
         (None, None) => {}
         (Some(f), None) => out.push(Divergence {
             field: "claim",
             item: None,
-            detail: format!("file={{kind:{},ids:{}}} db=none", f.kind, ids_json(f.ids)),
+            detail: format!("file={{kind:{},ids:{}}} db=none", f.kind, json_text(f.ids)),
         }),
         (None, Some((db_kind, db_ids))) => out.push(Divergence {
             field: "claim",
@@ -1229,14 +1176,14 @@ pub fn compare_divergence(
             detail: format!("file=none db={{kind:{},ids:{}}}", db_kind, db_ids),
         }),
         (Some(f), Some((db_kind, db_ids))) => {
-            if f.kind != db_kind || &ids_json(f.ids) != db_ids {
+            if f.kind != db_kind || &json_text(f.ids) != db_ids {
                 out.push(Divergence {
                     field: "claim",
                     item: None,
                     detail: format!(
                         "file={{kind:{},ids:{}}} db={{kind:{},ids:{}}}",
                         f.kind,
-                        ids_json(f.ids),
+                        json_text(f.ids),
                         db_kind,
                         db_ids
                     ),
@@ -1261,21 +1208,21 @@ pub fn compare_divergence(
                 detail: format!(
                     "file={{kind:{},ids:{},consumed:{}}} db=absent issued_at_ms={}",
                     f.kind,
-                    ids_json(f.ids),
+                    json_text(f.ids),
                     f.consumed,
                     f.issued_at_ms
                 ),
             }),
             Some((db_kind, db_ids, db_consumed_at_ms)) => {
                 let db_consumed = db_consumed_at_ms.is_some();
-                if f.kind != db_kind || ids_json(f.ids) != db_ids || f.consumed != db_consumed {
+                if f.kind != db_kind || json_text(f.ids) != db_ids || f.consumed != db_consumed {
                     out.push(Divergence {
                         field: "auth",
                         item: None,
                         detail: format!(
                             "file={{kind:{},ids:{},consumed:{}}} db={{kind:{},ids:{},consumed:{}}}",
                             f.kind,
-                            ids_json(f.ids),
+                            json_text(f.ids),
                             f.consumed,
                             db_kind,
                             db_ids,

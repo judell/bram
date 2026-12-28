@@ -101,12 +101,6 @@ decide what to do next. The `shared with` column is one line of counts, such as
 `2 with lines · 1 listed`: items that own lines in the file, and items that only
 list it. The ⓘ dialog names each one.
 
-Below the action bar, a board-wide **Shared files** table
-(`__bramWorklistOverlapRows`) lists one row per path that more than one begun
-item claims: the path, what is on disk (`+added −removed`, or `nothing yet`),
-and the claiming items' badges. It is a plain fact panel, not a dismissible
-banner — dismissing it once used to suppress it for every later selection.
-
 Historical: a selection-scoped `RadioGroup` once chose between **one commit** for
 a shared file's claimants and **a commit each** (the agent separating the shared
 changes first), and `__bramWithShareMode` appended a matching

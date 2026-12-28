@@ -5716,9 +5716,8 @@ window.__bramDelegatedReleaseKept = function (sel) {
 // hunk. But EXCLUSIVITY is: a changed path no other begun item claims cannot
 // be anyone else's, so its numbers are safely this item's. That is the half
 // worth reporting, and the rest is reported as shared rather than as owned.
-// Un-begun sharers are ignored on the same reasoning __bramWorklistOverlapGroups
-// uses: an item that has never been approved has not run, so it cannot have
-// contributed.
+// Un-begun sharers are ignored: an item that has never been approved has not
+// run, so it cannot have contributed.
 //
 // issue-273-pane-reads-membership: when the board carries the host's
 // line-level membership partition (`membership`, served beside the items
@@ -5751,7 +5750,7 @@ window.__bramItemChangedSplit = function (item, items, claim, coSelected) {
 // Ownership from membership. Same output shape as the declared split, so
 // every caller (strip, tooltip, committable predicate, gate notes) follows.
 window.__bramItemChangedSplitMembership = function (item, items, claim, coSelected, m) {
-  var out = { exclusive: [], shared: [], sharedDeclared: [], added: 0, removed: 0, sharedAdded: 0, sharedRemoved: 0, unowned: [] };
+  var out = { exclusive: [], shared: [] };
   var id = item && item.id;
   var files = (item && item.changedFiles) || [];
   var byId = {};
@@ -5766,12 +5765,6 @@ window.__bramItemChangedSplitMembership = function (item, items, claim, coSelect
   for (var j = 0; j < files.length; j++) {
     var f = files[j];
     if (!f) continue;
-    // Declared-shared stays a fact about DECLARATIONS (the stage tooltip's
-    // "what this item shares"), independent of who wrote what.
-    var sharers = f.sharedWith || [];
-    for (var k = 0; k < sharers.length; k++) {
-      if (outsideBegun(sharers[k])) { out.sharedDeclared.push(f.path); break; }
-    }
     if ((f.added || 0) <= 0 && (f.removed || 0) <= 0) continue;
     var bp = m.byPath[f.path];
     if (!bp) {
@@ -5783,8 +5776,6 @@ window.__bramItemChangedSplitMembership = function (item, items, claim, coSelect
         var one = window.__bramItemChangedSplitDeclared(Object.assign({}, item, { changedFiles: [f] }), items, claim, coSelected);
         out.exclusive = out.exclusive.concat(one.exclusive);
         out.shared = out.shared.concat(one.shared);
-        out.added += one.added; out.removed += one.removed;
-        out.sharedAdded += one.sharedAdded; out.sharedRemoved += one.sharedRemoved;
       }
       continue;
     }
@@ -5805,16 +5796,8 @@ window.__bramItemChangedSplitMembership = function (item, items, claim, coSelect
     }
     if (entangled) {
       out.shared.push(f.path);
-      out.sharedAdded += mineA;
-      out.sharedRemoved += mineR;
     } else {
       out.exclusive.push(f.path);
-      out.added += mineA;
-      out.removed += mineR;
-    }
-    var un = bp.unowned || {};
-    if ((Number(un.added) || 0) + (Number(un.removed) || 0) > 0) {
-      out.unowned.push({ path: f.path, added: Number(un.added) || 0, removed: Number(un.removed) || 0 });
     }
   }
   return out;
@@ -5822,7 +5805,7 @@ window.__bramItemChangedSplitMembership = function (item, items, claim, coSelect
 // The declared-path exclusivity reading: the fallback when the board has no
 // membership partition, and the per-path fallback on a stale one.
 window.__bramItemChangedSplitDeclared = function (item, items, claim, coSelected) {
-  var out = { exclusive: [], shared: [], sharedDeclared: [], added: 0, removed: 0, sharedAdded: 0, sharedRemoved: 0, unowned: [] };
+  var out = { exclusive: [], shared: [] };
   var files = (item && item.changedFiles) || [];
   var byId = {};
   var list = items || [];
@@ -5845,19 +5828,11 @@ window.__bramItemChangedSplitDeclared = function (item, items, claim, coSelected
       var other = byId[sharers[k]];
       if (other && window.__bramWorklist2Begun(other, claim)) begunSharer = true;
     }
-    // Declared-shared is independent of whether anything changed there: the
-    // stage tooltip reports what an item SHARES, a standing fact, while the
-    // strip reports what CHANGED.
-    if (begunSharer) out.sharedDeclared.push(f.path);
     if ((f.added || 0) <= 0 && (f.removed || 0) <= 0) continue;
     if (begunSharer) {
       out.shared.push(f.path);
-      out.sharedAdded += f.added || 0;
-      out.sharedRemoved += f.removed || 0;
     } else {
       out.exclusive.push(f.path);
-      out.added += f.added || 0;
-      out.removed += f.removed || 0;
     }
   }
   return out;
@@ -8028,7 +8003,7 @@ window.__bramStartConsequence = function (items, sel, claim) {
   // All begun. gate-note-planned-overlap-is-not-a-change: the one thing
   // worth saying first is "nothing to commit", for begun items with no
   // changes at all. A path another begun item merely DECLARES is a plan,
-  // not a change -- counting split.sharedDeclared here sent route A
+  // not a change -- counting declared overlap here sent route A
   // (2026-09-24: two items whose work lived in worktrees, clean checkout)
   // into "entangled in a shared file ... ask the agent to separate their
   // edits".
@@ -19418,195 +19393,6 @@ window.__bramDismissUpdateBanner = function (version) {
     sessionStorage.setItem("bram.updateBannerDismissedVersion", v);
   } catch (e) {}
   return v;
-};
-
-// worklist-shared-file-split-hint: the Worklist already shows WHICH other item
-// touches a file (the "shared with" column, fed by the host's sharedWith on
-// changedFiles). It does not say what to do about it, and the commit gate
-// stages whole files -- so approving one entangled item alone carries the
-// other's changes into that commit. From the pane the only inferable options
-// are "commit together" or "give up on separate commits"; separating the
-// overlapping changes first is a third, and it was invisible.
-//
-// The dismiss is keyed on the OVERLAP, not on a version (the tool-desc idiom)
-// and not on time. Dismiss silences this overlap; a later, different overlap
-// raises a fresh banner. Same reasoning as the compaction banner's
-// episode-keyed dismiss: a situational warning that never returns is worse
-// than one that never appeared, because absence stops meaning anything.
-// "A", "A and B", "A, B and C"
-window.__bramJoinNames = function (names) {
-  var n = names || [];
-  if (!n.length) return "";
-  if (n.length === 1) return n[0];
-  if (n.length === 2) return n[0] + " and " + n[1];
-  return n.slice(0, -1).join(", ") + " and " + n[n.length - 1];
-};
-
-// Entanglements worth reporting, grouped by path: [{ path, ids, tier }],
-// changed tier first.
-//
-// MATERIALITY GATE. Begun-ness is the gate; having-changed-it is the TIER.
-// The first version of this banner fired on declared overlap between items
-// with no work behind them, and told the user that "committing either one on
-// its own would include the other's changes" while both sat at +0 -0 on the
-// shared path: a consequence with no changes behind it, stated as present
-// fact. A warning the reader cannot verify is how a banner earns being
-// ignored.
-//
-// The fix for that was to require two BEGUN items -- items the user approved
-// to do exactly this work. Requiring changes ON TOP of that was one step too
-// far, and it suppressed the case where the warning is worth most (live
-// 2026-08-22: two begun items both listing Worklist.xmlui at +0 -0, banner
-// silent). Once both have written to a path, the mixing already happened and
-// the remedy is manual separation. Before either writes, the remedy is free --
-// commit the first, then start the second. So an unchanged path is not a
-// non-entanglement; it is the same entanglement while it is still cheap, and
-// it gets its own sentence saying so.
-//
-// A plain `proposed` item still triggers nothing, which is what the original
-// rationale was actually protecting: two intentions, either free to revise
-// its `files` list before any work happens.
-window.__bramWorklistOverlapGroups = function (items, claim) {
-  var list = items || [];
-  var byPath = {};
-  var i, j;
-  for (i = 0; i < list.length; i++) {
-    var item = list[i];
-    var files = (item && item.changedFiles) || [];
-    // BEGUN is the attribution proxy, and it is a proxy because Bram records
-    // no per-item hunk attribution anywhere. `changedFiles` counts are
-    // per-PATH disk truth: every item declaring a path reports that path's
-    // total uncommitted change, so two items declaring the same file both
-    // show the same numbers even when only one of them did the work (live
-    // case 2026-08-22: parallel-begin-single-claimant and history-file-links
-    // both reported +70 on lib.rs; all 70 were the latter's).
-    //
-    // So "which items changed this path" is not answerable. "Which items
-    // could have" is: an item that has never been approved has not run, and
-    // cannot have contributed. Same host facts __bramWorklist2Begun uses --
-    // status, a live claim, an approved authorization -- never agent-state
-    // inference.
-    if (!window.__bramWorklist2Begun(item, claim)) continue;
-    for (j = 0; j < files.length; j++) {
-      var f = files[j];
-      if (!f) continue;
-      if (!byPath[f.path]) byPath[f.path] = { ids: {}, added: 0, removed: 0 };
-      byPath[f.path].ids[item.id] = true;
-      // Per-PATH totals, so every sharer reports the same numbers. Taking the
-      // max rather than summing is the point: these are the same disk facts
-      // seen twice, not two contributions to add up.
-      byPath[f.path].added = Math.max(byPath[f.path].added, f.added || 0);
-      byPath[f.path].removed = Math.max(byPath[f.path].removed, f.removed || 0);
-    }
-  }
-  var out = [];
-  var paths = Object.keys(byPath).sort();
-  for (i = 0; i < paths.length; i++) {
-    var entry = byPath[paths[i]];
-    var ids = Object.keys(entry.ids).sort();
-    // TWO or more begun items on the path. One begun item alongside another's
-    // un-started intention is not an entanglement: committing the first
-    // sweeps in nothing, because the second has not run.
-    if (ids.length < 2) continue;
-    out.push({
-      path: paths[i],
-      ids: ids,
-      added: entry.added,
-      removed: entry.removed,
-      tier: entry.added > 0 || entry.removed > 0 ? "changed" : "planned",
-    });
-  }
-  // Changed first: an entanglement that already exists outranks one that
-  // has not happened yet.
-  out.sort(function (a, b) {
-    if (a.tier !== b.tier) return a.tier === "changed" ? -1 : 1;
-    return a.path < b.path ? -1 : a.path > b.path ? 1 : 0;
-  });
-  return out;
-};
-
-window.__bramSelectionHasBegunShared = function (items, sel, claim) {
-  var list = items || [];
-  var chosen = sel || [];
-  return list.some(function (item) {
-    return item && chosen.indexOf(item.id) !== -1 &&
-      window.__bramItemChangedSplit(item, list, claim).sharedDeclared.length > 0;
-  });
-};
-
-// One ROW per entangled path, for the banner's table: { path, disk,
-// claimantIds, tier }.
-//
-// This replaced one prose sentence per path. Two things were wrong with the
-// sentences, and only the second is about reading.
-//
-// ACCURACY. They asserted attribution -- "committing X will also carry changes
-// from Y" -- which Bram cannot know. `changedFiles` counts are per-PATH, and
-// no per-item record of who wrote what exists anywhere. Live 2026-08-22:
-// helpers.js sat at +68 -21, ALL of it one item's work, while its co-claimant
-// had written nothing; the banner named that bystander as a contributor.
-// Begun-ness was the proxy for "could have contributed" and it is far too
-// weak -- an approved item that has done nothing looks identical to one that
-// did everything.
-//
-// So the rows assert QUANTITIES, never causes. "+68 -21" and "one commit takes
-// all of it" are true whoever wrote them, and check against the number already
-// on the row. Attribution is the user's half: they asked for the work, so they
-// know whose it is. Guessing at their half and getting it wrong is worse than
-// leaving it to them.
-//
-// READING. Prose grew a paragraph per PAIR and restructured itself on every
-// selection tick, so it had to be re-parsed rather than re-scanned. Rows grow
-// one line per FILE and are selection-independent -- which the accuracy fix
-// makes correct as well as calmer, since without an attribution claim the
-// consequence no longer varies with what is ticked: anything claiming this
-// path takes all of it.
-//
-// The banner keeps this job rather than the row's "shared with" column,
-// because that column lives inside the per-row expanded file table. With rows
-// collapsed it is invisible, and entanglement is a relation BETWEEN rows --
-// the banner is the only surface that sees them all at once.
-window.__bramWorklistOverlapRows = function (items, claim) {
-  var groups = window.__bramWorklistOverlapGroups(items, claim);
-  var rows = [];
-  for (var i = 0; i < groups.length; i++) {
-    var g = groups[i];
-    var changed = g.tier === "changed";
-    rows.push({
-      path: g.path,
-      tier: g.tier,
-      disk: changed ? "+" + g.added + " \u2212" + g.removed : "nothing yet",
-      // The ids themselves, not a joined string: each is rendered separately
-      // so it can carry its item's colour (__bramItemColor).
-      claimantIds: g.ids,
-    });
-  }
-  return rows;
-};
-
-// Should the one-commit / commit-each choice be offered at all?
-//
-// Only when BOTH hold: this selection could commit, and that commit would
-// sweep a path another begun item claims. Without a committable item the
-// question is premature -- nothing is about to be committed. Without a shared
-// path there is nothing to split.
-//
-// It was previously shown whenever the Shared files table was, which is a
-// scope mismatch: the table is BOARD-wide (every overlap, whatever is ticked)
-// while this is SELECTION-scoped (what happens when this commits). Stacking a
-// selection-scoped control under a board-wide table is what made it hard to
-// predict when it should appear.
-window.__bramSelectionCommitSweepsShared = function (items, sel, claim) {
-  if ((sel || []).length < 2) return false;
-  if (!window.__bramSelectionAllCommittable(items, sel, claim)) return false;
-  var chosen = sel || [];
-  var list = items || [];
-  return list.some(function (i) {
-    return (
-      chosen.indexOf(i.id) !== -1 &&
-      window.__bramItemChangedSplit(i, list, claim).shared.length > 0
-    );
-  });
 };
 
 // issue-329: the Commits tab's phase-2 close banner ("close queued …

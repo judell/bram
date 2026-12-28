@@ -11,8 +11,8 @@ const BLOCK = 4096;
 const block = (amp) => new Float32Array(BLOCK).fill(amp);
 
 // A stub engine endpoint: live windows get the next text from `windows`,
-// segment repairs get the next from `repairs`. `gate`, when set, holds a
-// repair open until released.
+// segment repairs get the next from `repairs`. An entry that isn't a string is
+// the whole reply. `gate`, when set, holds a repair open until released.
 function stubEngine(windows, repairs) {
   const calls = { live: 0, segment: 0 };
   let gate = null;
@@ -25,6 +25,7 @@ function stubEngine(windows, repairs) {
     } else {
       text = windows[calls.live++];
     }
+    if (text && typeof text === "object") return text;
     return { ok: true, status: 200, json: async () => ({ text }) };
   };
   const hold = () => {
@@ -94,6 +95,29 @@ function harness(windows, repairs, opts) {
 
 const tests = [];
 const test = (name, fn) => tests.push({ name, fn });
+
+// whisper-server has answered both ways when ffmpeg was missing.
+const refused = { ok: false, status: 500, json: async () => ({ error: "FFmpeg conversion failed." }) };
+const errorBody = { ok: true, status: 200, json: async () => ({ error: "FFmpeg conversion failed." }) };
+
+for (const [what, reply] of [["an HTTP error", refused], ["an error body", errorBody]]) {
+  test("a final window answered with " + what + " keeps its audio and counts", async () => {
+    const h = harness([reply, "Kept."], []);
+    await h.sentence();
+    h.speak(1);
+    const { result } = await h.finish();
+    assert.strictEqual(result.text, "Kept.");
+    assert.strictEqual(result.errors, 1);
+  });
+}
+
+test("a dictation whose every window fails reports errors, so the recording is used", async () => {
+  const h = harness([refused, refused], []);
+  await h.sentence();
+  const { result } = await h.finish();
+  assert.strictEqual(result.text, "");
+  assert.ok(result.errors > 0);
+});
 
 test("pauses are repaired into one sentence when nothing is edited", async () => {
   const h = harness(["One.", "Two."], ["One two."]);

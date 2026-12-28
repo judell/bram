@@ -54,7 +54,9 @@
         if (opts && typeof opts.prompt === "string") fd.append("prompt", opts.prompt);
         return fd;
       },
+      // whisper-server can report a failure in a 200 body; that isn't silence.
       text(json) {
+        if (json && json.error && !json.text) throw new Error(String(json.error));
         return (json && json.text) || "";
       },
     },
@@ -314,6 +316,13 @@
       }
     };
 
+    // A reply's text. An error reply throws, so callers treat it like a
+    // failed request, not like silence.
+    const replyText = async (res) => {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return liveClean(engine.text(await res.json()));
+    };
+
     // Transcribe the current segment again as one request. Its text goes in
     // the segment's first part and the rest go empty; their seq numbers stay.
     // The field's edit tracking lines up only while no segment spans an
@@ -354,7 +363,7 @@
       try {
         const res = await doFetch(engine.url, { method: "POST", body: fd, signal: abort.signal });
         status = res.status;
-        const text = res.ok ? liveClean(engine.text(await res.json())) : "";
+        const text = await replyText(res);
         if (L.dead) return;
         silencePhrase = liveIsSilencePhrase(text);
         // An edit adopted while this request was out: drop the result.
@@ -409,7 +418,7 @@
       try {
         const res = await doFetch(engine.url, { method: "POST", body: fd, signal: abort.signal });
         status = res.status;
-        const text = res.ok ? liveClean(engine.text(await res.json())) : "";
+        const text = await replyText(res);
         if (L.dead) return;
         L.latencies.push(Date.now() - t0);
         if (final) {

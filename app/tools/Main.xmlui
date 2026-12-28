@@ -252,7 +252,7 @@
        Setup's files go missing or stale later. -->
   <ChangeListener
     listenTo="{enhanceStatus.value &amp;&amp; enhanceStatus.value.providerNeedsSetup}"
-    onDidChange="(c) => { if (c.newValue) { if ($pathname !== '/') navigate('/'); window.scrollAllToTop(); } else { setupCompleteProvider = ''; } }" />
+    onDidChange="(c) => { if (c.newValue) { if ($pathname !== '/transcript') navigate('/transcript'); window.scrollAllToTop(); } else { setupCompleteProvider = ''; } }" />
   <!-- And until a status read after that Setup arrives (it carries the run's
        stamp): what it says about needing Setup is the outcome, so a run that
        answered ok but left something missing brings the banner back. -->

@@ -12748,9 +12748,10 @@ window.__bramWorklistPaneOnPlan = function (board, open) {
   if (open) return open;
   return window.__bramSetWorklistPaneOpen(true, "plan");
 };
-// The Worklist routes show the full page, so no bar there.
+// The Worklist routes show the full page, so no bar there. "/" is the
+// Transcript's.
 window.__bramIsWorklistRoute = function (pathname) {
-  return pathname === "/worklist2" || pathname === "/worklist" || pathname === "/";
+  return pathname === "/worklist2" || pathname === "/worklist";
 };
 // Arriving on the Worklist page closes the pane, so any other tab comes
 // back with the bar alone (Jon: "switching to any other tab switches back

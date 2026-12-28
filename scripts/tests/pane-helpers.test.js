@@ -507,6 +507,11 @@ test("an issue or commit link names the project's forge, not the address's guess
   same(names(undefined, "https://gitlab.com/g/p/-/issues/5"), ["GitLab", "GitLab"]);
 });
 
+test('"/" is the Transcript, so it has the Worklist bar', () => {
+  const w = loadHelpers();
+  same(["/", "/transcript", "/worklist", "/worklist2"].map(w.__bramIsWorklistRoute), [false, false, true, true]);
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

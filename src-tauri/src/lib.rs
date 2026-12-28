@@ -28624,7 +28624,12 @@ fn antigravity_composer_ready(tail: &str) -> bool {
     let Some(prompt) = squashed[..footer].rfind('>') else {
         return false;
     };
-    squashed[..prompt].ends_with('─') && squashed[prompt + 1..footer].contains('─')
+    let below = &squashed[prompt + 1..footer];
+    // After a turn agy repaints only the prompt, the rule under it and the
+    // footer; the rule above is not written again, so an empty prompt over a
+    // bare rule counts too.
+    (squashed[..prompt].ends_with('─') && below.contains('─'))
+        || (!below.is_empty() && below.chars().all(|c| c == '─'))
 }
 
 #[cfg(test)]
@@ -28637,6 +28642,9 @@ mod antigravity_composer_ready_tests {
             include_bytes!("../../docs/agent-specimens/antigravity/idle-composer.raw").as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/tool-idle.raw").as_slice(),
             include_bytes!("../../docs/agent-specimens/antigravity/resume-by-id.raw").as_slice(),
+            // A finished turn: "DIGIT-7731", then the prompt.
+            include_bytes!("../../docs/agent-specimens/antigravity/permission-digit.raw")
+                .as_slice(),
         ] {
             assert!(antigravity_composer_ready(&collapse_tail(raw, 1200)));
         }

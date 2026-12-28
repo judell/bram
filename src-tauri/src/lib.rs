@@ -126907,7 +126907,17 @@ struct TaskSpelling {
 }
 
 fn serialize_task_text<S: serde::Serializer>(text: &str, s: S) -> Result<S::Ok, S::Error> {
-    s.collect_str(&text.chars().take(400).collect::<String>())
+    s.collect_str(&task_wire_text(text))
+}
+
+fn task_wire_text(text: &str) -> String {
+    text.chars().take(400).collect()
+}
+
+// A spelling as the agent copied it into the Makefile: what the wire carried,
+// with the backticks __bramSaveTaskTurn turned into apostrophes.
+fn task_saved_spelling(text: &str, root: &str) -> String {
+    task_normalize_step(&task_wire_text(text).replace('`', "'"), root)
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -128533,12 +128543,15 @@ fn task_apply_makefile(
     {
         let mut saved: Vec<String> = Vec::new();
         for sp in c.spellings.iter_mut() {
-            if let Some((invocation, targets)) = replaces.get(&sp.text) {
+            let copied = task_saved_spelling(&sp.text, root);
+            if let Some((invocation, targets)) =
+                replaces.get(&sp.text).or_else(|| replaces.get(&copied))
+            {
                 sp.now = Some(invocation.clone());
                 for t in targets {
                     task_push_unique(&mut saved, t);
                 }
-            } else if not_tasks.contains(&sp.text) {
+            } else if not_tasks.contains(&sp.text) || not_tasks.contains(&copied) {
                 sp.now = Some("not a task".to_string());
             }
         }
@@ -128583,7 +128596,11 @@ fn task_apply_makefile(
         c.saved_lines = if tgt.is_empty() {
             None
         } else {
-            let spells: HashSet<&String> = c.spellings.iter().map(|sp| &sp.text).collect();
+            let spells: HashSet<String> = c
+                .spellings
+                .iter()
+                .flat_map(|sp| [sp.text.clone(), task_saved_spelling(&sp.text, root)])
+                .collect();
             let block_line = mk
                 .blocks
                 .iter()
@@ -129669,6 +129686,31 @@ build:
             .unwrap();
         assert_eq!((m.runs, m.sessions), (Some(3), Some(3)));
         assert!(r.candidates.iter().all(|c| !c.key.starts_with("make")));
+    }
+
+    // The report cuts a spelling to 400 characters, and the save turn swaps its
+    // backticks: the Makefile holds that text, not the one that ran.
+    #[test]
+    fn a_long_spelling_matches_the_copy_the_agent_was_sent() {
+        let ran = format!("cargo test `x` {}", "--skip aaaa ".repeat(50));
+        let ran = ran.trim();
+        let mut r = task_candidates_core("/r", &[step(ran, "s"), step(ran, "t"), step(ran, "u")]);
+        let sent = serde_json::to_value(&r.candidates[0].spellings[0]).unwrap()["text"]
+            .as_str()
+            .unwrap()
+            .replace('`', "'");
+        let mk = ParsedMakefile {
+            blocks: vec![MakeSavedBlock {
+                replaces: vec![(sent, "make test".to_string())],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        task_apply_makefile(&mut r, &mk, "/r");
+        assert_eq!(
+            r.candidates[0].spellings[0].now.as_deref(),
+            Some("make test")
+        );
     }
 
     #[test]

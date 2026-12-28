@@ -94620,7 +94620,8 @@ fn worklist_history_changelog_items(
             }
         }
     }
-    if items.is_empty() {
+    // A change to the board's description alone moved no item.
+    if items.is_empty() && !changelog.contains("## Description changed") {
         if let Some(doc_items) = doc.get("items").and_then(|v| v.as_array()) {
             for item in doc_items {
                 if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
@@ -96921,6 +96922,13 @@ mod worklist_history_tests {
         assert_eq!(items[0].kind, "committed");
         assert_eq!(items[1].id, "two");
         assert_eq!(items[1].kind, "committed");
+    }
+
+    #[test]
+    fn a_description_change_moves_no_item() {
+        let doc = json!({"items": [{"id": "one", "status": "applied"}]});
+        let items = worklist_history_changelog_items("## Description changed\n\nnew words\n", &doc);
+        assert!(items.is_empty());
     }
 
     #[test]

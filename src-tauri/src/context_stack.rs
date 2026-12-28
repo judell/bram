@@ -1461,7 +1461,7 @@ fn reminder_blocks(
     out
 }
 
-fn tool_result_text(item: &Value) -> (String, usize) {
+pub(crate) fn tool_result_text(item: &Value) -> (String, usize) {
     let mut text = String::new();
     let mut images = 0;
     match item.get("content") {

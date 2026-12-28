@@ -1616,6 +1616,108 @@ fn an_unreadable_opencode_row_does_not_force_a_rewrite_every_pass() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn oc_row(conn: &rusqlite::Connection, id: &str, kind: &str, seq: i64, data: serde_json::Value) {
+    conn.execute(
+        "INSERT INTO session_message VALUES (?1, 'ses_1', ?2, ?3, ?4, ?5, ?5)",
+        rusqlite::params![id, kind, seq, data.to_string(), seq * 100],
+    )
+    .unwrap();
+}
+
+/// An assistant message as 2.4.3 stores a tool step: the call and its result
+/// in one `tool` block.
+fn oc_tool(name: &str, input: serde_json::Value, state: serde_json::Value) -> serde_json::Value {
+    let mut state = state;
+    state["input"] = input;
+    serde_json::json!({
+        "time": {"created": 1}, "model": {"id": "m"},
+        "tokens": {"input": 4, "output": 5, "cache": {"read": 10, "write": 0}},
+        "content": [{"type": "tool", "id": format!("call_{name}"), "name": name,
+            "state": state, "time": {"created": 1, "completed": 7}}],
+    })
+}
+
+fn done(text: &str) -> serde_json::Value {
+    serde_json::json!({"status": "completed", "content": [{"type": "text", "text": text}]})
+}
+
+fn activity(f: &ParsedFile) -> (Vec<(&str, u64, bool)>, Vec<&str>, Vec<&str>) {
+    (
+        f.reads
+            .iter()
+            .map(|r| (r.path.as_str(), r.bytes, r.via_shell))
+            .collect(),
+        f.writes.iter().map(|w| w.path.as_str()).collect(),
+        f.searches.iter().map(|s| s.kind.as_str()).collect(),
+    )
+}
+
+#[test]
+fn an_opencode_session_records_what_it_read_wrote_and_searched() {
+    let oc = opencode_db();
+    oc_row(&oc, "u1", "user", 1, serde_json::json!({"text": "go"}));
+    let rows = [
+        oc_tool(
+            "read",
+            serde_json::json!({"path": "/r/a.md"}),
+            done("12345"),
+        ),
+        oc_tool(
+            "shell",
+            serde_json::json!({"command": "cat b.md", "workdir": "/r/docs"}),
+            done("123"),
+        ),
+        oc_tool(
+            "grep",
+            serde_json::json!({"pattern": "x"}),
+            done("Found 1 matches\n/r/c.rs:\n  Line 3: x\n"),
+        ),
+        oc_tool("edit", serde_json::json!({"path": "/r/d.rs"}), done("ok")),
+        oc_tool(
+            "write",
+            serde_json::json!({"path": "/r/refused.rs"}),
+            serde_json::json!({"status": "error", "error": {"message": "[worklist-guard] no"}}),
+        ),
+        oc_tool(
+            "patch",
+            serde_json::json!({"patchText": "*** Begin Patch\n*** Update File: e.rs\n*** End Patch"}),
+            done("Success."),
+        ),
+    ];
+    for (i, row) in rows.into_iter().enumerate() {
+        oc_row(&oc, &format!("m{i}"), "assistant", i as i64 + 2, row);
+    }
+    let compaction =
+        |reason: &str| serde_json::json!({"status": "completed", "reason": reason, "summary": "s"});
+    oc_row(&oc, "k1", "compaction", 20, compaction("auto"));
+
+    let dir = ledger_dir("oc-activity");
+    let mut ledger = Ledger::open(&dir.join("l.db")).unwrap();
+    ledger.ingest_opencode(&oc, Path::new("/r"), None, None);
+    let again = ledger.ingest_opencode(&oc, Path::new("/r"), None, None);
+    assert_eq!((again.unchanged, again.inserted()), (1, 0));
+
+    let direct = opencode_parse(&oc, Path::new("/r"));
+    for f in [&direct[0], ledger.load(None)[0].as_ref()] {
+        assert_eq!(
+            activity(f),
+            (
+                vec![
+                    ("/r/a.md", 5, false),
+                    ("b.md", 3, true),
+                    ("/r/c.rs", 21, false)
+                ],
+                vec!["/r/d.rs", "e.rs"],
+                vec!["grep"],
+            )
+        );
+        assert_eq!(f.reads[1].cwd.as_deref(), Some("/r/docs"));
+        assert_eq!((f.calls.len(), f.turns.len(), f.compactions), (6, 1, 1));
+    }
+    assert_eq!(direct[0].compaction_points[0].before, 14);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn the_ledger_fallback_names_why_it_was_needed() {
     let dir = ledger_dir("fallback");
@@ -1761,6 +1863,109 @@ fn agy_step_takes_the_last_selection_at_or_before_it() {
     let named = text.replacen('{', r#"{"model":"gemini-4-hydrogen-tiered-high","#, 1);
     let pf = parse_antigravity_text(&named, "c1", None, &sels);
     assert_eq!(pf.calls[0].model, "gemini-4-hydrogen-tiered-high");
+}
+
+#[test]
+fn an_antigravity_transcript_records_what_it_read_wrote_and_where_it_compacted() {
+    let rec = |step: u64, kind: &str, more: serde_json::Value| {
+        let mut r = serde_json::json!({"step_index": step, "type": kind, "status": "DONE",
+            "created_at": format!("2026-12-15T20:34:{step:02}Z")});
+        for (k, v) in more.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        r.to_string()
+    };
+    let reply = |step, read: u64, calls: serde_json::Value| {
+        rec(
+            step,
+            "PLANNER_RESPONSE",
+            serde_json::json!({"model": "g", "input_tokens": 1, "cache_read_tokens": read,
+                "output_tokens": 1, "tool_calls": calls}),
+        )
+    };
+    let result = |step, text: &str| rec(step, "GENERIC", serde_json::json!({"content": text}));
+    let lines = vec![
+        rec(0, "USER_INPUT", serde_json::json!({"content": "go"})),
+        reply(
+            1,
+            100,
+            serde_json::json!([
+                {"name": "update_steps", "args": {"steps": []}},
+                {"name": "read_file", "args": {"Path": "/r/a.md"}},
+                {"name": "edit_file", "args": {"Path": "/r/refused.md"}},
+            ]),
+        ),
+        result(2, "noted"),
+        result(3, "12345"),
+        rec(
+            4,
+            "GENERIC",
+            serde_json::json!({"status": "ERROR", "content": "denied"}),
+        ),
+        reply(
+            5,
+            500,
+            serde_json::json!([
+                {"name": "write_file", "args": {"Path": "/r/b.md"}},
+                {"name": "run_command", "args": {"CommandLine": "cat /r/c.md"}},
+            ]),
+        ),
+        result(6, "ok"),
+        result(7, "123"),
+        rec(
+            8,
+            "CHECKPOINT",
+            serde_json::json!({"content": "# Resuming from a compaction"}),
+        ),
+        reply(9, 20, serde_json::json!([])),
+    ];
+    let check = |f: &ParsedFile| {
+        assert_eq!(
+            activity(f),
+            (
+                vec![("/r/a.md", 5, false), ("/r/c.md", 3, true)],
+                vec!["/r/b.md"],
+                vec![],
+            )
+        );
+        assert_eq!((f.calls.len(), f.turns.len(), f.compactions), (3, 1, 1));
+    };
+    let whole = parse_antigravity_text(&lines.join("\n"), "c1", None, &[]);
+    check(&whole);
+    assert_eq!(whole.compaction_points[0].before, 501);
+    // The ledger's passes can end between a call and its result.
+    let dir = ledger_dir("agy-activity");
+    let path = dir.join("transcript_full.jsonl");
+    let source = Source::Antigravity {
+        id: "c1".into(),
+        parent: None,
+        path: path.clone(),
+    };
+    let mut ledger = Ledger::open(&dir.join("l.db")).unwrap();
+    append(&path, &lines[..3]);
+    ledger.ingest_sources(std::slice::from_ref(&source), None);
+    append(&path, &lines[3..]);
+    ledger.ingest_sources(std::slice::from_ref(&source), None);
+    check(&ledger.load(None)[0]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_reread_that_cannot_name_a_model_keeps_the_stored_one() {
+    let dir = ledger_dir("agy-model");
+    let mut ledger = Ledger::open(&dir.join("l.db")).unwrap();
+    let text = r#"{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-12T21:47:00Z","input_tokens":5}"#;
+    let sel = ModelSelection {
+        at_ms: 0,
+        label: "A".into(),
+    };
+    for models in [vec![sel], vec![]] {
+        let (mut f, _) = fetch_antigravity(text, &SourceState::default(), "c1", None, &models);
+        f.key = "c1".into();
+        ledger.store(f, 0, &mut IngestStats::default());
+    }
+    assert_eq!(ledger.load(None)[0].calls[0].model, "A");
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
@@ -2222,7 +2427,7 @@ fn the_files_row_sums_the_resolved_reads_and_names_the_elsewhere_count() {
 }
 
 #[test]
-fn a_v4_ledger_reads_every_transcript_again_and_leaves_opencode_alone() {
+fn an_older_ledger_reads_every_session_again() {
     let dir = ledger_dir("v4to5");
     let db = dir.join("l.db");
     {
@@ -2252,7 +2457,6 @@ fn a_v4_ledger_reads_every_transcript_again_and_leaves_opencode_alone() {
         )
         .unwrap();
     assert_eq!(a, (0, -1));
-    // OpenCode is not a transcript file: left as it was.
     let oc: i64 = ledger
         .conn
         .query_row(
@@ -2261,7 +2465,7 @@ fn a_v4_ledger_reads_every_transcript_again_and_leaves_opencode_alone() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(oc, 77);
+    assert_eq!(oc, 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

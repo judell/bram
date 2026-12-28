@@ -200,8 +200,9 @@ pub struct ReadEvent {
 }
 
 /// A file the agent wrote (handoff-recovery-instrument): a Claude Edit, Write,
-/// MultiEdit or NotebookEdit whose result was not an error, a shell command
-/// that writes a named file, or one file line of a Codex `apply_patch`. The
+/// MultiEdit or NotebookEdit whose result was not an error (OpenCode's and
+/// Antigravity's edit tools, too), a shell command
+/// that writes a named file, or one file line of an `apply_patch`. The
 /// ledger stores every write; whether it counts as an edit of the project is
 /// decided at report time, from the resolved path.
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -229,7 +230,8 @@ pub struct SearchEvent {
 /// A turn the user sent (handoff-recovery-instrument): a Claude `user` record
 /// with text and no tool result, less what the agent did not hand back
 /// (`isCompactSummary`, `isMeta`, an interruption, a task notification, a
-/// bare system reminder); a Codex `task_started` event.
+/// bare system reminder); a Codex `task_started` event; an OpenCode `user`
+/// row; an Antigravity `USER_INPUT` record.
 #[derive(Clone, Debug, PartialEq, Default)]
 pub struct TurnEvent {
     /// Unique within its source; the ledger's key.
@@ -385,6 +387,9 @@ struct ToolInput {
     /// NotebookEdit names its file here.
     #[serde(default)]
     notebook_path: Option<String>,
+    /// The folder an OpenCode shell call runs in.
+    #[serde(default)]
+    workdir: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1078,12 +1083,85 @@ fn shell_pending(
     })
 }
 
+/// The call a tool result will credit, from the tool's name and input in
+/// Claude's vocabulary (what `opencode_tool_as_claude` and
+/// `antigravity_translate_tool_call` give). None for a tool that reads,
+/// writes and searches nothing.
+fn pending_for(name: &str, input: &ToolInput, cwd: Option<&str>) -> Option<PendingTool> {
+    match name {
+        "Read" => input
+            .file_path
+            .clone()
+            .map(|path| PendingTool::Read { path }),
+        "Grep" => {
+            let path = input.path.clone();
+            // No path, or the session's own folder: the whole tree.
+            let search = match &path {
+                None => true,
+                Some(p) => {
+                    let p = p.trim_end_matches('/');
+                    p == "." || Some(p) == cwd.map(|c| c.trim_end_matches('/'))
+                }
+            };
+            Some(match input.output_mode.as_deref() {
+                Some("content") => PendingTool::GrepContent {
+                    default_path: path,
+                    search,
+                },
+                _ => PendingTool::GrepFiles { search },
+            })
+        }
+        "Bash" => {
+            let cmd = input.command.as_deref()?;
+            shell_pending(
+                shell_named_files(cmd),
+                vec![cmd.to_string()],
+                input.workdir.clone(),
+                cmd,
+            )
+        }
+        "Edit" | "Write" | "MultiEdit" => input
+            .file_path
+            .clone()
+            .map(|path| PendingTool::Edit { path }),
+        "NotebookEdit" => input
+            .notebook_path
+            .clone()
+            .map(|path| PendingTool::Edit { path }),
+        _ => None,
+    }
+}
+
+/// An `apply_patch` call that is its own tool: its text is the patch.
+fn patch_pending(patch: &str) -> Option<PendingTool> {
+    let writes = patch_paths(patch);
+    (!writes.is_empty()).then(|| PendingTool::Shell {
+        files: Vec::new(),
+        cmds: Vec::new(),
+        dir: None,
+        writes,
+        search: None,
+    })
+}
+
 /// What one tool result produced, besides reads.
 #[derive(Default)]
 struct Credited {
     reads: Vec<ReadEvent>,
     writes: Vec<WriteEvent>,
     searches: Vec<SearchEvent>,
+}
+
+impl Credited {
+    fn is_empty(&self) -> bool {
+        self.reads.is_empty() && self.writes.is_empty() && self.searches.is_empty()
+    }
+
+    fn append(&mut self, more: Credited) {
+        self.reads.extend(more.reads);
+        self.writes.extend(more.writes);
+        self.searches.extend(more.searches);
+    }
 }
 
 /// Key the events of one tool result `<id>#<n>`, `<id>#w<n>`, `<id>#s`.
@@ -1722,6 +1800,9 @@ pub struct SourceState {
     model: String,
     line_no: u64,
     cwd: Option<String>,
+    /// agy's tool calls still waiting for their results, in order; None for
+    /// one that credits nothing.
+    agy_pending: std::collections::VecDeque<Option<PendingTool>>,
 }
 
 // --- Claude reader --------------------------------------------------------
@@ -1870,40 +1951,9 @@ impl ClaudeParser {
         let (Some(id), Some(name)) = (&b.id, &b.name) else {
             return;
         };
-        let input = b.input.as_ref();
-        let pending = match name.as_str() {
-            "Read" => input
-                .and_then(|i| i.file_path.clone())
-                .map(|path| PendingTool::Read { path }),
-            "Grep" => {
-                let path = input.and_then(|i| i.path.clone());
-                // No path, or the session's own folder: the whole tree.
-                let search = match &path {
-                    None => true,
-                    Some(p) => {
-                        let p = p.trim_end_matches('/');
-                        p == "." || Some(p) == self.cwd.as_deref().map(|c| c.trim_end_matches('/'))
-                    }
-                };
-                match input.and_then(|i| i.output_mode.as_deref()) {
-                    Some("content") => Some(PendingTool::GrepContent {
-                        default_path: path,
-                        search,
-                    }),
-                    _ => Some(PendingTool::GrepFiles { search }),
-                }
-            }
-            "Bash" => input.and_then(|i| i.command.as_deref()).and_then(|cmd| {
-                shell_pending(shell_named_files(cmd), vec![cmd.to_string()], None, cmd)
-            }),
-            "Edit" | "Write" | "MultiEdit" => input
-                .and_then(|i| i.file_path.clone())
-                .map(|path| PendingTool::Edit { path }),
-            "NotebookEdit" => input
-                .and_then(|i| i.notebook_path.clone())
-                .map(|path| PendingTool::Edit { path }),
-            _ => None,
-        };
+        let none = ToolInput::default();
+        let input = b.input.as_ref().unwrap_or(&none);
+        let pending = pending_for(name, input, self.cwd.as_deref());
         if let Some(p) = pending {
             self.pending.insert(id.clone(), p);
         }
@@ -2244,18 +2294,8 @@ impl CodexParser {
                     .unwrap_or_default();
                 // `apply_patch` as its own tool: its text is the patch.
                 if name == "apply_patch" {
-                    let writes = patch_paths(&text);
-                    if !writes.is_empty() {
-                        self.pending.insert(
-                            id,
-                            PendingTool::Shell {
-                                files: Vec::new(),
-                                cmds: Vec::new(),
-                                dir: None,
-                                writes,
-                                search: None,
-                            },
-                        );
+                    if let Some(pend) = patch_pending(&text) {
+                        self.pending.insert(id, pend);
                     }
                     return;
                 }
@@ -2328,6 +2368,7 @@ impl CodexParser {
             model: self.model.clone(),
             line_no: self.line_no,
             cwd: self.cwd.clone(),
+            ..Default::default()
         }
     }
 
@@ -2417,43 +2458,200 @@ fn opencode_sessions(conn: &rusqlite::Connection, root: &Path) -> Vec<(String, O
     rows.flatten().collect()
 }
 
-/// This project's OpenCode sessions (children as subagents of their parent).
-pub fn opencode_parse(conn: &rusqlite::Connection, root: &Path) -> Vec<ParsedFile> {
-    let sessions = opencode_sessions(conn, root);
-    let mut out = Vec::new();
-    for (sid, parent) in sessions {
-        let Ok(mut stmt) = conn.prepare(
-            "SELECT data, time_created FROM session_message \
-             WHERE session_id = ?1 AND type = 'assistant' ORDER BY seq",
-        ) else {
-            return out;
-        };
-        let Ok(rows) = stmt.query_map(rusqlite::params![sid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        }) else {
-            continue;
-        };
-        let mut pf = ParsedFile {
-            provider: "opencode",
-            session_id: parent.clone().unwrap_or_else(|| sid.clone()),
-            thread: Some(if parent.is_some() {
-                Thread::Subagent
-            } else {
-                Thread::Main
+/// What an OpenCode `grep` returned from each file: a `path:` line, then its
+/// indented matches.
+fn opencode_grep_reads(text: &str, at_ms: i64, cwd: &str) -> Vec<ReadEvent> {
+    let mut out: Vec<ReadEvent> = Vec::new();
+    for line in text.lines() {
+        match line.strip_suffix(':').filter(|l| !l.starts_with(' ')) {
+            Some(path) => out.push(ReadEvent {
+                path: path.to_string(),
+                bytes: (line.len() + 1) as u64,
+                at_ms,
+                cwd: Some(cwd.to_string()),
+                ..Default::default()
             }),
-            agent_id: parent.as_ref().map(|_| sid.clone()),
-            ..Default::default()
-        };
-        for (data, created) in rows.flatten() {
-            match opencode_call(&data, created) {
-                Ok(Some(c)) => pf.calls.push(c),
-                Ok(None) => {}
-                Err(()) => pf.unreadable += 1,
+            None => {
+                if let Some(r) = out.last_mut() {
+                    r.bytes += (line.len() + 1) as u64;
+                }
             }
         }
-        if !pf.calls.is_empty() || pf.unreadable > 0 {
-            out.push(pf);
+    }
+    out
+}
+
+/// What the finished tool calls of one OpenCode message read, wrote and
+/// searched: its `tool` blocks hold the call and its result together.
+fn opencode_activity(d: &serde_json::Value, at_ms: i64, cwd: &str) -> Credited {
+    let mut out = Credited::default();
+    for p in d["content"].as_array().into_iter().flatten() {
+        let (Some("tool"), Some(id), Some(name)) =
+            (p["type"].as_str(), p["id"].as_str(), p["name"].as_str())
+        else {
+            continue;
+        };
+        let state = &p["state"];
+        let failed = match state["status"].as_str() {
+            Some("completed") => false,
+            Some("error") => true,
+            _ => continue,
+        };
+        let raw = &state["input"];
+        let pending = if name == "patch" {
+            patch_pending(raw["patchText"].as_str().unwrap_or(""))
+        } else {
+            let (shown, input) = crate::opencode_tool_as_claude(name, raw);
+            let mut input: ToolInput = serde_json::from_value(input).unwrap_or_default();
+            input.workdir = raw["workdir"].as_str().map(str::to_string);
+            pending_for(&shown, &input, Some(cwd))
+        };
+        let Some(pending) = pending else {
+            continue;
+        };
+        let text = if failed {
+            let message = state.pointer("/error/message").and_then(|m| m.as_str());
+            message.unwrap_or("").to_string()
+        } else {
+            crate::context_stack::tool_result_text(state).0
+        };
+        let done = p.pointer("/time/completed").and_then(|t| t.as_i64());
+        let done = done.unwrap_or(at_ms);
+        let mut c = credit_result(&pending, &text, done, Some(cwd), failed);
+        if name == "grep" {
+            c.reads = opencode_grep_reads(&text, done, cwd);
         }
+        key_credited(&mut c, id);
+        out.append(c);
+    }
+    out
+}
+
+/// One OpenCode session's rows, read from `after` (an assistant row's
+/// `time_updated`) on.
+#[derive(Default)]
+struct OpenCodeRead {
+    calls: Vec<RawCall>,
+    activity: Credited,
+    turns: Vec<TurnEvent>,
+    unreadable: usize,
+    /// Every completed compaction of the session, whatever `after` is.
+    compactions: usize,
+    compaction_points: Vec<CompactionPoint>,
+    /// The last assistant row's `time_updated`; the next pass's `after`.
+    last: i64,
+}
+
+/// `>=`: a second row or revision in the saved millisecond would be skipped
+/// by `>`. The upsert makes the re-read harmless, and rows in that millisecond
+/// that `stored` says are already stored as they are now are dropped here, so
+/// a quiet pass writes nothing.
+fn opencode_read(
+    conn: &rusqlite::Connection,
+    sid: &str,
+    root: &Path,
+    after: i64,
+    stored: impl Fn(&RawCall) -> bool,
+) -> Option<OpenCodeRead> {
+    let cwd = root.to_string_lossy();
+    let mut stmt = conn
+        .prepare(
+            "SELECT id, type, data, time_created, time_updated FROM session_message \
+             WHERE session_id = ?1 AND (type = 'compaction' \
+               OR (type IN ('assistant', 'user') AND time_updated >= ?2)) ORDER BY seq",
+        )
+        .ok()?;
+    let rows = stmt
+        .query_map(rusqlite::params![sid, after], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })
+        .ok()?;
+    let mut out = OpenCodeRead {
+        last: after,
+        ..Default::default()
+    };
+    let mut parts = None;
+    for (id, kind, data, created, updated) in rows.flatten() {
+        if kind == "user" {
+            out.turns.push(TurnEvent {
+                key: id,
+                at_ms: created,
+            });
+            continue;
+        }
+        if kind == "compaction" {
+            let d: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+            if d["status"].as_str() != Some("completed") {
+                continue;
+            }
+            out.compactions += 1;
+            // OpenCode says which compactions it began on its own.
+            if let (Some("auto"), Some(c)) = (d["reason"].as_str(), out.calls.last()) {
+                out.compaction_points.push(CompactionPoint {
+                    at_ms: created,
+                    before: c.context,
+                    model: c.model.clone(),
+                });
+            }
+            continue;
+        }
+        out.last = out.last.max(updated);
+        match opencode_call(&data, created) {
+            Ok(Some(mut c)) => {
+                c.key = id.clone();
+                if updated == after && stored(&c) {
+                    continue;
+                }
+                out.calls.push(c);
+            }
+            Ok(None) if updated > after => {}
+            // Seen last pass already when it sits on the boundary.
+            Ok(None) => continue,
+            Err(()) => {
+                out.unreadable += usize::from(updated > after);
+                continue;
+            }
+        }
+        let mut d: serde_json::Value = serde_json::from_str(&data).unwrap_or_default();
+        let parts = parts.get_or_insert_with(|| crate::opencode_session_parts(conn, sid).0);
+        crate::opencode_fill_content(&mut d, &id, parts);
+        out.activity.append(opencode_activity(&d, created, &cwd));
+    }
+    Some(out)
+}
+
+/// This project's OpenCode sessions (children as subagents of their parent).
+pub fn opencode_parse(conn: &rusqlite::Connection, root: &Path) -> Vec<ParsedFile> {
+    let mut out = Vec::new();
+    for (sid, parent) in opencode_sessions(conn, root) {
+        let Some(read) = opencode_read(conn, &sid, root, -1, |_| false) else {
+            continue;
+        };
+        if read.calls.is_empty() && read.unreadable == 0 {
+            continue;
+        }
+        let ident = child_ident(Provider::OpenCode, &sid, parent.as_deref());
+        out.push(ParsedFile {
+            provider: "opencode",
+            session_id: ident.session,
+            thread: Some(ident.thread),
+            agent_id: ident.agent_id,
+            calls: read.calls,
+            reads: read.activity.reads,
+            writes: read.activity.writes,
+            searches: read.activity.searches,
+            turns: read.turns,
+            unreadable: read.unreadable,
+            compactions: read.compactions,
+            compaction_points: read.compaction_points,
+            ..Default::default()
+        });
     }
     out
 }
@@ -2480,6 +2678,8 @@ impl AgyNum {
 }
 
 /// One `transcript_full.jsonl` record; only `PLANNER_RESPONSE` ones are calls.
+/// `status`, `content` and `tool_calls` are read as whatever they are, so an
+/// odd one can't cost the record its token counts.
 #[derive(Debug, Default, Deserialize)]
 struct AgyRecord {
     #[serde(default)]
@@ -2496,6 +2696,12 @@ struct AgyRecord {
     cache_read_tokens: Option<AgyNum>,
     #[serde(default)]
     output_tokens: Option<AgyNum>,
+    #[serde(default)]
+    status: serde_json::Value,
+    #[serde(default)]
+    content: serde_json::Value,
+    #[serde(default)]
+    tool_calls: serde_json::Value,
 }
 
 /// One model call from a transcript line, or None for any other record.
@@ -2507,28 +2713,30 @@ pub fn agy_call(line: &str) -> Result<Option<RawCall>, ()> {
     if r.kind.as_deref() != Some("PLANNER_RESPONSE") {
         return Ok(None);
     }
-    let Some(step) = r.step_index else {
-        return Err(());
-    };
-    let input = r.input_tokens.map(|n| n.get()).unwrap_or(0);
-    let cache_read = r.cache_read_tokens.map(|n| n.get()).unwrap_or(0);
+    agy_record_call(&r).map(Some)
+}
+
+fn agy_record_call(r: &AgyRecord) -> Result<RawCall, ()> {
+    let step = r.step_index.as_ref().ok_or(())?;
+    let input = r.input_tokens.as_ref().map(|n| n.get()).unwrap_or(0);
+    let cache_read = r.cache_read_tokens.as_ref().map(|n| n.get()).unwrap_or(0);
     let at_ms = r
         .created_at
         .as_deref()
         .and_then(crate::parse_iso_to_epoch_ms)
         .ok_or(())?;
-    Ok(Some(RawCall {
+    Ok(RawCall {
         key: step.get().to_string(),
         at_ms,
-        model: r.model.unwrap_or_default(),
+        model: r.model.clone().unwrap_or_default(),
         context: input + cache_read,
         input,
         cache_read,
         cache_creation: 0,
-        output: r.output_tokens.map(|n| n.get()).unwrap_or(0),
+        output: r.output_tokens.as_ref().map(|n| n.get()).unwrap_or(0),
         reasoning: None,
         attribution: None,
-    }))
+    })
 }
 
 /// A model chosen in agy, as its own log records it.
@@ -2787,21 +2995,53 @@ fn child_ident(provider: Provider, id: &str, parent: Option<&str>) -> Ident {
     }
 }
 
+/// A pass over agy's records, and where it compacted. A response's tool calls
+/// are answered by the `GENERIC` records after it, in order and without ids.
 fn fetch_antigravity(
     chunk: &str,
     state: &SourceState,
     id: &str,
     parent: Option<&str>,
     models: &[ModelSelection],
-) -> Fetched {
+) -> (Fetched, Vec<CompactionPoint>) {
     let mut st = state.clone();
     let mut calls: Vec<RawCall> = Vec::new();
+    let mut done = Credited::default();
+    let mut turns: Vec<TurnEvent> = Vec::new();
+    let mut points: Vec<CompactionPoint> = Vec::new();
     feed_lines(chunk, 0, |line, _| {
         if line.trim().is_empty() {
             return;
         }
-        match agy_call(line) {
-            Ok(Some(mut c)) => {
+        let Ok(r) = serde_json::from_str::<AgyRecord>(line) else {
+            st.unreadable += 1;
+            return;
+        };
+        let step = r.step_index.as_ref().map(|n| n.get());
+        let at_ms = r
+            .created_at
+            .as_deref()
+            .and_then(crate::parse_iso_to_epoch_ms)
+            .unwrap_or(0);
+        match r.kind.as_deref() {
+            Some("PLANNER_RESPONSE") => {
+                st.agy_pending = r
+                    .tool_calls
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .map(|c| {
+                        let name = c["name"].as_str().unwrap_or("");
+                        let (shown, input) =
+                            crate::antigravity_translate_tool_call(name, &c["args"]);
+                        let input: ToolInput = serde_json::from_value(input).unwrap_or_default();
+                        pending_for(&shown, &input, None)
+                    })
+                    .collect();
+                let Ok(mut c) = agy_record_call(&r) else {
+                    st.unreadable += 1;
+                    return;
+                };
                 if c.model.is_empty() {
                     c.model = agy_model_at(models, c.at_ms);
                 }
@@ -2811,11 +3051,40 @@ fn fetch_antigravity(
                     None => calls.push(c),
                 }
             }
-            Ok(None) => {}
-            Err(()) => st.unreadable += 1,
+            Some("GENERIC") => {
+                let pending = st.agy_pending.pop_front().flatten();
+                if let (Some(p), Some(step)) = (pending, step) {
+                    let text = r.content.as_str().unwrap_or("");
+                    let failed = r.status.as_str() == Some("ERROR");
+                    let mut c = credit_result(&p, text, at_ms, None, failed);
+                    key_credited(&mut c, &step.to_string());
+                    done.append(c);
+                }
+            }
+            Some("USER_INPUT") => {
+                st.agy_pending.clear();
+                if let Some(step) = step {
+                    turns.push(TurnEvent {
+                        key: format!("t{step}"),
+                        at_ms,
+                    });
+                }
+            }
+            Some("CHECKPOINT") => {
+                st.agy_pending.clear();
+                st.compactions += 1;
+                if let Some(c) = calls.last() {
+                    points.push(CompactionPoint {
+                        at_ms,
+                        before: c.context,
+                        model: c.model.clone(),
+                    });
+                }
+            }
+            _ => {}
         }
     });
-    Fetched {
+    let fetched = Fetched {
         key: String::new(),
         path: None,
         ident: child_ident(Provider::Antigravity, id, parent),
@@ -2826,11 +3095,12 @@ fn fetch_antigravity(
         state: st,
         quota: None,
         calls,
-        reads: Vec::new(),
-        writes: Vec::new(),
-        searches: Vec::new(),
-        turns: Vec::new(),
-    }
+        reads: done.reads,
+        writes: done.writes,
+        searches: done.searches,
+        turns,
+    };
+    (fetched, points)
 }
 
 pub fn parse_antigravity_text(
@@ -2839,14 +3109,20 @@ pub fn parse_antigravity_text(
     parent: Option<&str>,
     models: &[ModelSelection],
 ) -> ParsedFile {
-    let f = fetch_antigravity(text, &SourceState::default(), id, parent, models);
+    let (f, points) = fetch_antigravity(text, &SourceState::default(), id, parent, models);
     ParsedFile {
         provider: "antigravity",
         session_id: f.ident.session,
         thread: Some(f.ident.thread),
         agent_id: f.ident.agent_id,
         calls: f.calls,
+        reads: f.reads,
+        writes: f.writes,
+        searches: f.searches,
+        turns: f.turns,
         unreadable: f.state.unreadable,
+        compactions: f.state.compactions,
+        compaction_points: points,
         ..Default::default()
     }
 }
@@ -3929,7 +4205,8 @@ pub struct Elsewhere {
 pub struct ProviderRange {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub calls: Option<CallRange>,
-    /// The Read and Grep tools (Claude only).
+    /// Reads made with a read or grep tool. Codex has neither: it reads through
+    /// the shell.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_tool: Option<CallRange>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -5758,8 +6035,9 @@ pub fn conventions_bytes(root: &Path) -> BTreeMap<String, u64> {
 /// 4: the first version a release shipped (v0.8.8).
 /// 5: `writes`, `searches` and `turns` tables (handoff-recovery-instrument);
 /// `open` re-reads every Claude and Codex transcript once so the back
-/// catalogue fills in.
-pub const LEDGER_VERSION: i64 = 5;
+/// catalogue fills in. v6: the same three tables, reads and compactions for
+/// OpenCode and Antigravity, whose sessions are read again once.
+pub const LEDGER_VERSION: i64 = 6;
 const ATTRIBUTION_SETTLE_MS: i64 = 10 * 60 * 1000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6063,6 +6341,14 @@ impl Ledger {
                     [],
                 );
             }
+            // v6 reads what the OpenCode and Antigravity records say besides
+            // their calls. The counters stay on the row for a session that is
+            // gone, and are recounted for one that isn't.
+            let _ = conn.execute(
+                "UPDATE sources SET read_to = 0, mtime_ms = -1, state = NULL \
+                 WHERE provider IN ('opencode', 'antigravity')",
+                [],
+            );
             let _ = conn.pragma_update(None, "user_version", LEDGER_VERSION);
         }
         Ok(Ledger { conn })
@@ -6166,7 +6452,7 @@ impl Ledger {
                 Source::Codex { id, .. } => fetch_codex(&chunk, offset, &state, id),
                 Source::Antigravity { id, parent, .. } => {
                     let models = agy_models.get_or_insert_with(agy_model_selections);
-                    fetch_antigravity(&chunk, &state, id, parent.as_deref(), models)
+                    fetch_antigravity(&chunk, &state, id, parent.as_deref(), models).0
                 }
             };
             fetched.key = key;
@@ -6207,49 +6493,24 @@ impl Ledger {
             let stored = self.stored_source(&key);
             let after = stored.as_ref().map(|s| s.read_to).unwrap_or(0);
             let mut state = stored.map(|s| s.state).unwrap_or_default();
-            let Ok(mut stmt) = conn.prepare(
-                "SELECT id, data, time_created, time_updated FROM session_message \
-                 WHERE session_id = ?1 AND type = 'assistant' AND time_updated >= ?2 ORDER BY seq",
-            ) else {
+            let Some(read) =
+                opencode_read(conn, &sid, root, after, |c| self.call_is_stored(&key, c))
+            else {
                 continue;
             };
-            let Ok(rows) = stmt.query_map(rusqlite::params![sid, after], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                ))
-            }) else {
-                continue;
-            };
-            // `>=`: a second row or revision in the saved millisecond would be
-            // skipped by `>`. The upsert makes the re-read harmless, and rows
-            // in that millisecond that are already stored as they are now are
-            // dropped here, so a quiet pass writes nothing.
-            let prev_unreadable = state.unreadable;
-            let mut calls = Vec::new();
-            let mut last = after;
-            for (id, data, created, updated) in rows.flatten() {
-                last = last.max(updated);
-                match opencode_call(&data, created) {
-                    Ok(Some(mut c)) => {
-                        c.key = id;
-                        if updated == after && self.call_is_stored(&key, &c) {
-                            continue;
-                        }
-                        calls.push(c);
-                    }
-                    Ok(None) => {}
-                    // Seen last pass already when it sits on the boundary.
-                    Err(()) if updated > after => state.unreadable += 1,
-                    Err(()) => {}
-                }
-            }
-            if calls.is_empty() && state.unreadable == prev_unreadable {
+            // A user row alone waits for its answer: `after` moves only with
+            // the assistant's rows, so the next pass reads it again.
+            if read.calls.is_empty()
+                && read.activity.is_empty()
+                && read.unreadable == 0
+                && read.compactions == state.compactions
+            {
                 stats.unchanged += 1;
                 continue;
             }
+            state.unreadable += read.unreadable;
+            state.compactions = read.compactions;
+            let mut calls = read.calls;
             stamp_attribution(&mut calls, windows_conn, now_ms);
             stats.sources += 1;
             let ident = child_ident(Provider::OpenCode, &sid, parent.as_deref());
@@ -6261,14 +6522,14 @@ impl Ledger {
                     size: 0,
                     mtime_ms: 0,
                     inode: 0,
-                    read_to: last,
+                    read_to: read.last,
                     quota: None,
                     state,
                     calls,
-                    reads: Vec::new(),
-                    writes: Vec::new(),
-                    searches: Vec::new(),
-                    turns: Vec::new(),
+                    reads: read.activity.reads,
+                    writes: read.activity.writes,
+                    searches: read.activity.searches,
+                    turns: read.turns,
                 },
                 now_ms,
                 &mut stats,
@@ -6341,11 +6602,13 @@ impl Ledger {
                    model, at_ms, context, input, cache_read, cache_creation, output, reasoning, \
                    attribution) \
                  VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15) \
-                 ON CONFLICT(source_key, call_key) DO UPDATE SET model=excluded.model, \
+                 ON CONFLICT(source_key, call_key) DO UPDATE SET \
+                   model=CASE excluded.model WHEN 'unknown' THEN calls.model ELSE excluded.model END, \
                    context=excluded.context, input=excluded.input, cache_read=excluded.cache_read, \
                    cache_creation=excluded.cache_creation, output=excluded.output, \
                    reasoning=excluded.reasoning \
-                 WHERE calls.model IS NOT excluded.model OR calls.context IS NOT excluded.context \
+                 WHERE (calls.model IS NOT excluded.model AND excluded.model <> 'unknown') \
+                   OR calls.context IS NOT excluded.context \
                    OR calls.input IS NOT excluded.input OR calls.cache_read IS NOT excluded.cache_read \
                    OR calls.cache_creation IS NOT excluded.cache_creation \
                    OR calls.output IS NOT excluded.output OR calls.reasoning IS NOT excluded.reasoning",

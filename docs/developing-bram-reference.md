@@ -579,6 +579,11 @@ an error; a shell command that writes a named file; each file line of a Codex
 `task_started`; a Claude user record with text, less compaction summaries,
 `isMeta` records, interruptions, task notifications and bare system
 reminders). The migration re-reads every Claude and Codex transcript once.
+Schema 6 fills the same tables, and `reads`, for OpenCode (each message's
+`tool` blocks, `user` rows) and Antigravity (each response's tool calls paired
+in order with the `GENERIC` records after it, `USER_INPUT` records), whose
+tool names go through the translators the Transcript uses; it reads their
+sessions again once.
 From them, each `sessions[].items[]` row on a main thread carries a
 `handoff` block: how the session stood when the item's work began *in that
 session* (`fresh`, `resumed` from an earlier session, or `continued` after

@@ -325,6 +325,36 @@ function diffViewRows(apiResult, fallbackText) {
   });
 }
 
+// The New session form (Sessions.xmlui). Global because that tab unmounts when
+// the user leaves it, and an offer must last until it is answered.
+var newSessionOpen = false;
+var newSessionDraft = '';
+var newSessionNext = '';
+var newSessionMine = '';
+var newSessionSuggested = false;
+var newSessionSuggestedName = '';
+var newSessionSuggestedNext = '';
+var newSessionDecisions = [];
+var newSessionDecisionTicks = [];
+var newSessionDecisionOpen = [];
+var newSessionDecisionsPending = false;
+var newSessionDecisionsSearched = false;
+var newSessionCause = 'new';
+
+function clearNewSessionForm() {
+  newSessionOpen = false;
+  newSessionDraft = '';
+  newSessionNext = '';
+  newSessionMine = '';
+  newSessionSuggested = false;
+  newSessionDecisions = [];
+  newSessionDecisionTicks = [];
+  newSessionDecisionOpen = [];
+  newSessionDecisionsPending = false;
+  newSessionDecisionsSearched = false;
+  newSessionCause = 'new';
+}
+
 var worklistVoiceTarget = '';
 var worklistVoiceProcessing = false;
 var worklistVoiceProcessingTarget = '';

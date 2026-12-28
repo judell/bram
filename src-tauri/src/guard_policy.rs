@@ -1563,7 +1563,7 @@ fn gh_body_at_match(command: &str) -> Option<String> {
 // command UNCHANGED — ambiguity degrades to today's over-denying, never to
 // under-screening. The Bash write classifier's view is deliberately
 // untouched: a heredoc that writes a file still classifies as that write.
-fn mask_heredoc_bodies(command: &str) -> String {
+pub(crate) fn mask_heredoc_bodies(command: &str) -> String {
     if !command.contains("<<") {
         return command.to_string();
     }

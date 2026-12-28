@@ -275,6 +275,18 @@ fn a_real_user_message_starts_the_turn() {
 }
 
 #[test]
+fn heredoc_text_is_not_a_file_written() {
+    assert_eq!(
+        shell_write_targets("git commit -F - <<'EOF'\nrm docs/old.md\na > b.length\nEOF"),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        shell_write_targets("cat > notes.md <<EOF\nmv a.rs b.rs\nEOF\nrm c.md"),
+        ["c.md", "notes.md"]
+    );
+}
+
+#[test]
 fn an_injected_record_does_not_restart_the_turn() {
     let user = |extra: &str, text: &str| {
         format!(

@@ -691,6 +691,8 @@ fn is_size_word(w: &str) -> bool {
 /// `sed -i` and `tee` files, `cp`/`mv` destinations, `rm` targets. A command
 /// may both read and write; this reads nothing about the reads.
 pub fn shell_write_targets(cmd: &str) -> Vec<String> {
+    // A heredoc's body is text, not commands.
+    let cmd = &crate::guard_policy::mask_heredoc_bodies(cmd);
     let mut out: Vec<String> = Vec::new();
     let mut push = |w: &str| {
         let w = w.trim_matches(|c| c == '"' || c == '\'' || c == ',');

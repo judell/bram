@@ -20,7 +20,8 @@ folder (``is_bram_state_dir`` in ``src-tauri/src/guard_policy.rs``: the
 ``.gitignore`` is exactly ``*``, or ``.migrated-from`` exists).  Without it Bram
 holds the launch as "another tool's folder".  ``new --bare`` on an existing
 folder refuses unless ``--replace``, which deletes only a bare fixture or an
-empty folder, with Claude's sessions for the path.
+empty folder, with Claude's sessions for the path. Other agents' sessions for
+the path stay (``OTHER_SESSIONS_STAY``).
 """
 
 from __future__ import annotations
@@ -1528,6 +1529,17 @@ def _holds_other_sessions(folder: Path, repo: Path) -> bool:
     return False
 
 
+# Only Claude keeps a folder of sessions per path, so only it can be counted and
+# deleted by path. Codex files every project's rollouts by date
+# (~/.codex/sessions/<y>/<m>/<d>/), OpenCode keeps them all in one database
+# (opencode.db), and Antigravity keeps one <id>.db each in a shared folder
+# (conversations/).
+OTHER_SESSIONS_STAY = (
+    "Codex, OpenCode and Antigravity sessions for this path, if any, are not "
+    "counted or deleted: each keeps every project's sessions in one place"
+)
+
+
 def _claude_session_count(repo: Path) -> int | None:
     folder = _claude_project_dir(repo)
     return len(list(folder.glob("*.jsonl"))) if folder.is_dir() else None
@@ -1570,7 +1582,8 @@ def _describe_existing(repo: Path) -> str:
 
 
 def _replace_bare_folder(repo: Path) -> None:
-    """Delete the folder and Claude's project folder for it, nothing else."""
+    """Delete the folder and Claude's project folder for it, nothing else
+    (OTHER_SESSIONS_STAY says why)."""
     _refuse_running(repo)
     claude = _claude_project_dir(repo)
     shared = claude.is_dir() and _holds_other_sessions(claude, repo)
@@ -1581,6 +1594,7 @@ def _replace_bare_folder(repo: Path) -> None:
     elif claude.is_dir():
         shutil.rmtree(claude)
         print(f"deleted Claude project folder {claude}")
+    print(OTHER_SESSIONS_STAY)
 
 
 def new_bare(
@@ -1593,8 +1607,9 @@ def new_bare(
             raise DemoError(
                 f"{repo} already exists ({_describe_existing(repo)}). "
                 "Reusing it inherits its .bram/ state, the mode Bram recorded for the "
-                "folder and Claude's sessions for the path; "
-                "pass --replace to delete the folder and the Claude project folder first"
+                "folder and every agent's sessions for the path; "
+                "pass --replace to delete the folder and the Claude project folder first. "
+                f"{OTHER_SESSIONS_STAY}"
             )
         marker = _marker_of(repo)
         if not marker:
@@ -2120,7 +2135,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--replace",
         action="store_true",
         help="with --bare: if the folder exists, delete it and Claude's project folder "
-        "for its path first (Bram's per-folder mode record is not touched)",
+        "for its path first (Bram's per-folder mode record and other agents' "
+        "sessions are not touched)",
     )
     _layout_flag(new, "hydrate into resources/, the 0.8.3 layout (default: .bram/)")
 
@@ -2235,6 +2251,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     mode = value["recordedMode"]
                     print(f"mode recorded for this folder ({_user_state_dir()}): {mode or 'none'}")
                     print(f"Claude sessions for this path: {value['claudeSessions']}")
+                    print(OTHER_SESSIONS_STAY)
         elif args.command == "prune":
             removed, skipped = prune_scenarios(
                 args.repo, args.match or ["check-*"], args.keep, args.dry_run, args.gc

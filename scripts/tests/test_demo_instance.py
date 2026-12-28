@@ -619,6 +619,11 @@ class BareReplaceTests(unittest.TestCase):
         self.assertTrue(value["git"])
         self.assertEqual(demo._folder_mode_key("C:\\Users\\a\\x"), "C:/Users/a/x")
 
+    def test_the_refusal_names_the_sessions_replace_leaves(self) -> None:
+        demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0])
+        with self.assertRaisesRegex(demo.DemoError, "Codex, OpenCode and Antigravity"):
+            demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0])
+
     def test_a_bare_fixture_is_replaced(self) -> None:
         demo.new_bare(self.repo, "x", demo.BARE_STARTERS[0])
         stray = self.repo / demo.BARE_STATE_DIR / "stray"

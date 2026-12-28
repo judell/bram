@@ -33,10 +33,11 @@ happens, and use Bram's history to ask what an earlier session decided.
   ```
 
   Reusing a fixture folder name inherits its recorded mode (the folder's
-  entry in `~/.bram/folders.json`), its `.bram/` state and Claude's sessions
-  for that path. `new` on an existing folder refuses and says what it found;
+  entry in `~/.bram/folders.json`), its `.bram/` state and every agent's
+  sessions for that path. `new` on an existing folder refuses and says what it found;
   `new --replace` deletes the folder and Claude's sessions for it, and refuses
-  a folder that isn't a bare fixture. The mode
+  a folder that isn't a bare fixture. Codex, OpenCode and Antigravity sessions
+  for the path stay, since each keeps every project's in one place. The mode
   record is yours to clear: remove the folder's entry from `folders.json`
   (the script does not edit it).
 

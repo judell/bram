@@ -102,8 +102,9 @@ echo "  the locked-up state."
 echo
 read -r -p "Press Enter once the xs-trace is in ~/Downloads (or skip with Ctrl-D): " || true
 
-# Pick up newest xs-trace
-LATEST=$(ls -t ~/Downloads/xs-trace-*.json 2>/dev/null | head -1)
+# Pick up newest xs-trace. `|| true`: with none there, ls fails, and set -e
+# would end the script before it writes the zip.
+LATEST=$(ls -t ~/Downloads/xs-trace-*.json 2>/dev/null | head -1 || true)
 if [[ -z "$LATEST" ]]; then
   echo "  - no xs-trace-*.json found in ~/Downloads (continuing)"
 else

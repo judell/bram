@@ -48,7 +48,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::worklist_state::{claims_overlapping, ClaimWindow};
+use crate::{
+    query_param,
+    worklist_state::{claims_overlapping, ClaimWindow},
+};
 
 #[cfg(test)]
 #[path = "token_accounting_tests.rs"]
@@ -6985,13 +6988,6 @@ fn ledger_path_for_app<R: tauri::Runtime>(
     use tauri::Manager;
     let data = app.path().app_local_data_dir().ok()?;
     Some(ledger_db_path_in(&data, root))
-}
-
-fn query_param(query: &str, key: &str) -> Option<String> {
-    query
-        .split('&')
-        .find_map(|p| p.strip_prefix(&format!("{key}=")))
-        .map(crate::percent_decode)
 }
 
 /// `GET /__token-accounting?since=&session=<provider>:<id>&calls=1`.

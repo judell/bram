@@ -36692,12 +36692,7 @@ fn handle_paste_image(query: &str, body: &[u8]) -> (u16, &'static str, Vec<u8>) 
             b"empty image body".to_vec(),
         );
     }
-    let mut mime = String::new();
-    for pair in query.split('&') {
-        if let Some(enc) = pair.strip_prefix("type=") {
-            mime = percent_decode(enc);
-        }
-    }
+    let mime = query_param(query, "type").unwrap_or_default();
     let ext = match mime.as_str() {
         "image/png" => "png",
         "image/jpeg" | "image/jpg" => "jpg",
@@ -98833,6 +98828,24 @@ fn handle_worklist_will_commit<R: tauri::Runtime>(
     (200, "application/json; charset=utf-8", body)
 }
 
+/// The first `key=` value in a query string, percent-decoded.
+fn query_param(query: &str, key: &str) -> Option<String> {
+    query
+        .split('&')
+        .find_map(|p| p.strip_prefix(&format!("{key}=")))
+        .map(percent_decode)
+}
+
+/// A comma-separated query value, trimmed, without its empty entries.
+fn query_list_param(query: &str, key: &str) -> Vec<String> {
+    query_param(query, key)
+        .unwrap_or_default()
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn route_request<R: tauri::Runtime>(
     app: &AppHandle<R>,
     path: &str,
@@ -98843,21 +98856,16 @@ fn route_request<R: tauri::Runtime>(
     // with i=N is one block's exact text. The session resolves as /__turns
     // resolves it.
     if path == "__context-stack" || path == "__context-stack/block" {
-        let mut provider: Option<SessionProvider> = None;
-        let mut session_id = String::new();
-        let mut block: Option<usize> = None;
-        let mut record_key = None;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("provider=") {
-                provider = SessionProvider::from_str(&percent_decode(v));
-            } else if let Some(v) = pair.strip_prefix("id=") {
-                session_id = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("i=") {
-                block = percent_decode(v).parse::<usize>().ok();
-            } else if let Some(v) = pair.strip_prefix("key=") {
-                record_key = (!v.is_empty()).then_some(v);
-            }
-        }
+        let provider = query_param(query, "provider")
+            .as_deref()
+            .and_then(SessionProvider::from_str);
+        let session_id = query_param(query, "id").unwrap_or_default();
+        let block = query_param(query, "i").and_then(|v| v.parse::<usize>().ok());
+        // The record key goes through undecoded.
+        let record_key = query
+            .split('&')
+            .find_map(|p| p.strip_prefix("key="))
+            .filter(|v| !v.is_empty());
         if path == "__context-stack/block" && block.is_none() {
             return (400, "text/plain; charset=utf-8", b"i required".to_vec());
         }
@@ -98871,13 +98879,9 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__context/list" {
-        let mut provider: Option<SessionProvider> = None;
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("provider=") {
-                provider = SessionProvider::from_str(&percent_decode(enc));
-                break;
-            }
-        }
+        let provider = query_param(query, "provider")
+            .as_deref()
+            .and_then(SessionProvider::from_str);
         let body = serde_json::to_vec(&context_list(app, provider)).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
     }
@@ -98886,12 +98890,7 @@ fn route_request<R: tauri::Runtime>(
     // (the `file` column). Backs commit/issue/history expansion; sessions use
     // /__turns instead.
     if path == "__search/doc" {
-        let mut key = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("key=") {
-                key = percent_decode(v);
-            }
-        }
+        let key = query_param(query, "key").unwrap_or_default();
         return handle_search_doc(app, &key);
     }
 
@@ -98936,27 +98935,12 @@ fn route_request<R: tauri::Runtime>(
 
     // issue-230 unified search: query route over the FTS5 index.
     if path == "__search" {
-        let mut q = String::new();
-        let mut limit = 50usize;
-        let mut types: Vec<String> = Vec::new();
-        let mut mode = String::from("and");
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("q=") {
-                q = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("limit=") {
-                if let Ok(n) = percent_decode(v).parse::<usize>() {
-                    limit = n.clamp(1, 500);
-                }
-            } else if let Some(v) = pair.strip_prefix("types=") {
-                types = percent_decode(v)
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            } else if let Some(v) = pair.strip_prefix("mode=") {
-                mode = percent_decode(v);
-            }
-        }
+        let q = query_param(query, "q").unwrap_or_default();
+        let limit = query_param(query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(50, |n| n.clamp(1, 500));
+        let types = query_list_param(query, "types");
+        let mode = query_param(query, "mode").unwrap_or_else(|| "and".to_string());
         return handle_search_query(app, &q, limit, &types, &mode);
     }
 
@@ -98967,14 +98951,9 @@ fn route_request<R: tauri::Runtime>(
     // `extra`, so the expander needs no re-fetch. Freshness lags the live file
     // by up to one indexer pass — fine for a browse.
     if path == "__history-index" {
-        let mut limit = 200usize;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("limit=") {
-                if let Ok(n) = percent_decode(v).parse::<usize>() {
-                    limit = n.clamp(1, 2000);
-                }
-            }
-        }
+        let limit = query_param(query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(200, |n| n.clamp(1, 2000));
         let hits = search_index_db_path(app)
             .and_then(|db| search_index::open(&db.to_string_lossy()).ok())
             .map(|conn| {
@@ -99014,13 +98993,7 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__context/file" {
-        let mut file_path = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("path=") {
-                file_path = percent_decode(enc);
-                break;
-            }
-        }
+        let file_path = query_param(query, "path").unwrap_or_default();
         // Allowlist (security C3): /__context/file serves the files
         // /__context/list names, which live outside the project root, so root
         // containment doesn't fit. Require the requested path to be one of
@@ -99137,12 +99110,7 @@ fn route_request<R: tauri::Runtime>(
     // folders beneath them; anything else is a 403, so this can't become a
     // general directory browser.
     if path == "__repo/tree/dir" {
-        let mut dir = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("path=") {
-                dir = percent_decode(enc);
-            }
-        }
+        let dir = query_param(query, "path").unwrap_or_default();
         let dir = dir.trim_end_matches('/').to_string();
         let Some(root) = project_root(Some(app)) else {
             return (
@@ -99188,12 +99156,7 @@ fn route_request<R: tauri::Runtime>(
     // files, at most REPO_GREP_PER_FILE hits per file and REPO_GREP_CAP rows,
     // each line windowed around its match (vendored bundles are one-line).
     if path == "__repo/grep" {
-        let mut q = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("q=") {
-                q = percent_decode(enc);
-            }
-        }
+        let q = query_param(query, "q").unwrap_or_default();
         let q = q.trim().to_string();
         let body = if q.is_empty() {
             serde_json::json!({ "hits": [], "total": 0, "capped": false })
@@ -99261,23 +99224,12 @@ fn route_request<R: tauri::Runtime>(
         // bigger budget via maxBytes; every other caller keeps the 200 KB
         // default. The ceiling bounds a hostile or mistaken request.
         const MAX_PREVIEW_CEILING: u64 = 8_000_000;
-        let mut file_path = String::new();
-        let mut line: Option<u64> = None;
-        let mut sha = String::new();
-        let mut max_bytes = MAX_PREVIEW_BYTES;
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("path=") {
-                file_path = percent_decode(enc);
-            } else if let Some(enc) = pair.strip_prefix("line=") {
-                line = percent_decode(enc).parse::<u64>().ok();
-            } else if let Some(enc) = pair.strip_prefix("sha=") {
-                sha = percent_decode(enc);
-            } else if let Some(enc) = pair.strip_prefix("maxBytes=") {
-                if let Ok(n) = percent_decode(enc).parse::<u64>() {
-                    max_bytes = n.clamp(1, MAX_PREVIEW_CEILING);
-                }
-            }
-        }
+        let file_path = query_param(query, "path").unwrap_or_default();
+        let line = query_param(query, "line").and_then(|v| v.parse::<u64>().ok());
+        let sha = query_param(query, "sha").unwrap_or_default();
+        let max_bytes = query_param(query, "maxBytes")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(MAX_PREVIEW_BYTES, |n| n.clamp(1, MAX_PREVIEW_CEILING));
         // history-file-links-local-at-commit: with a sha, serve the file as
         // THAT COMMIT had it rather than the working tree. A history entry
         // records what happened, so the working copy answers a different
@@ -99418,13 +99370,7 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__event/latest" {
-        let mut name = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("name=") {
-                name = percent_decode(enc);
-                break;
-            }
-        }
+        let name = query_param(query, "name").unwrap_or_default();
         if name.is_empty() {
             return (
                 400,
@@ -99437,13 +99383,7 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__startup-ready" {
-        let mut event = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("event=") {
-                event = percent_decode(enc);
-                break;
-            }
-        }
+        let event = query_param(query, "event").unwrap_or_default();
         if event.is_empty() {
             return (
                 400,
@@ -99695,13 +99635,7 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__error" {
-        let mut reason = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("reason=") {
-                reason = percent_decode(v);
-                break;
-            }
-        }
+        let reason = query_param(query, "reason").unwrap_or_default();
         let escape = |s: &str| -> String {
             s.replace('&', "&amp;")
                 .replace('<', "&lt;")
@@ -99762,12 +99696,7 @@ fn route_request<R: tauri::Runtime>(
     // draft; `{ "missing": true }` when neither exists (an older message).
     // Read-only: it never recreates a queue entry.
     if path == "__queue/draft" {
-        let mut id = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("id=") {
-                id = percent_decode(enc);
-            }
-        }
+        let id = query_param(query, "id").unwrap_or_default();
         let Some(qpath) = project_resource_path(app, ".bram-queue.json") else {
             return (
                 500,
@@ -99847,15 +99776,11 @@ fn route_request<R: tauri::Runtime>(
     // from the cached issues:list row (no forge call), which
     // refresh_issue_now updates at once for closes Bram makes.
     if path == "__issues/status" {
-        let mut numbers: Vec<u64> = Vec::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("numbers=") {
-                numbers = percent_decode(v)
-                    .split(',')
-                    .filter_map(|s| s.trim().trim_start_matches('#').parse().ok())
-                    .collect();
-            }
-        }
+        let numbers: Vec<u64> = query_param(query, "numbers")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|s| s.trim().trim_start_matches('#').parse().ok())
+            .collect();
         return match gh_issues_list(app, project_search_issue_limit(app), false) {
             Ok(bytes) => (
                 200,
@@ -99871,16 +99796,10 @@ fn route_request<R: tauri::Runtime>(
 
     if path == "__issues" {
         let issue_limit = project_search_issue_limit(app);
-        let mut limit = issue_limit;
-        let mut fresh = false;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("limit=") {
-                let parsed = percent_decode(v).parse::<usize>().unwrap_or(issue_limit);
-                limit = parsed.clamp(1, issue_limit);
-            } else if pair == "fresh=1" {
-                fresh = true;
-            }
-        }
+        let limit = query_param(query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map_or(issue_limit, |n| n.clamp(1, issue_limit));
+        let fresh = query.split('&').any(|p| p == "fresh=1");
         return match gh_issues_list(app, limit, fresh) {
             // issues-page-bram-lifecycle-column: the second column's data.
             // issues-status-lightweight: strip raw comments first, so the
@@ -99898,13 +99817,9 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__issue" {
-        let mut number: u64 = 0;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("number=") {
-                number = percent_decode(v).parse().unwrap_or(0);
-                break;
-            }
-        }
+        let number: u64 = query_param(query, "number")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
         if number == 0 {
             return (400, "text/plain; charset=utf-8", b"missing number".to_vec());
         }
@@ -99918,15 +99833,10 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__issue/comment" {
-        let mut number: u64 = 0;
-        let mut body = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("number=") {
-                number = percent_decode(v).parse().unwrap_or(0);
-            } else if let Some(v) = pair.strip_prefix("body=") {
-                body = percent_decode(v);
-            }
-        }
+        let number: u64 = query_param(query, "number")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let body = query_param(query, "body").unwrap_or_default();
         if number == 0 {
             return (400, "text/plain; charset=utf-8", b"missing number".to_vec());
         }
@@ -99984,13 +99894,7 @@ fn route_request<R: tauri::Runtime>(
     }
 
     if path == "__commit" {
-        let mut sha = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("sha=") {
-                sha = percent_decode(v);
-                break;
-            }
-        }
+        let sha = query_param(query, "sha").unwrap_or_default();
         return match git_commit_detail(app, &sha) {
             Ok(bytes) => (200, "application/json; charset=utf-8", bytes),
             Err(e) => {
@@ -100004,13 +99908,7 @@ fn route_request<R: tauri::Runtime>(
     // token-gated browser route is /__open-file, answered earlier in
     // handle_http; never give it this name (open-file-route-stops-shadowing-file).
     if path == "__file" {
-        let mut file_path = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("path=") {
-                file_path = percent_decode(enc);
-                break;
-            }
-        }
+        let file_path = query_param(query, "path").unwrap_or_default();
         // Containment (security C2): `/__file` serves pasted images
         // (`~/.cache/bram/paste/`) and captured screenshots (the app cache dir)
         // by absolute path, so it legitimately reads outside the project — but
@@ -100092,21 +99990,14 @@ fn route_request<R: tauri::Runtime>(
     // legacy resolution done host-side. Transcript, Sessions, and any
     // future turn-display surface consume THIS route, never raw JSONL.
     if path == "__turns" {
-        let mut provider: Option<SessionProvider> = None;
-        let mut session_id = String::new();
-        let mut agent_id = String::new();
-        let mut latest: Option<usize> = None;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("provider=") {
-                provider = SessionProvider::from_str(&percent_decode(v));
-            } else if let Some(v) = pair.strip_prefix("id=") {
-                session_id = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("agent=") {
-                agent_id = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("latest=") {
-                latest = percent_decode(v).parse::<usize>().ok().filter(|n| *n > 0);
-            }
-        }
+        let provider = query_param(query, "provider")
+            .as_deref()
+            .and_then(SessionProvider::from_str);
+        let session_id = query_param(query, "id").unwrap_or_default();
+        let agent_id = query_param(query, "agent").unwrap_or_default();
+        let latest = query_param(query, "latest")
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0);
         // agent=<agentId>: project that subagent's transcript under the
         // active session instead of the main conversation.
         if !agent_id.is_empty() {
@@ -100143,21 +100034,14 @@ fn route_request<R: tauri::Runtime>(
     // {input, result} or null.
 
     if let Some(rest) = path.strip_prefix("__sessions/") {
-        let mut provider: Option<SessionProvider> = None;
-        let mut session_id = String::new();
-        let mut title = String::new();
-        let mut limit: Option<usize> = None;
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("provider=") {
-                provider = SessionProvider::from_str(&percent_decode(v));
-            } else if let Some(v) = pair.strip_prefix("id=") {
-                session_id = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("title=") {
-                title = percent_decode(v);
-            } else if let Some(v) = pair.strip_prefix("limit=") {
-                limit = percent_decode(v).parse::<usize>().ok().map(|n| n.max(1));
-            }
-        }
+        let provider = query_param(query, "provider")
+            .as_deref()
+            .and_then(SessionProvider::from_str);
+        let session_id = query_param(query, "id").unwrap_or_default();
+        let title = query_param(query, "title").unwrap_or_default();
+        let limit = query_param(query, "limit")
+            .and_then(|v| v.parse::<usize>().ok())
+            .map(|n| n.max(1));
 
         let (content_type, result): (&'static str, Result<Vec<u8>, String>) = if rest == "meta" {
             (
@@ -100256,13 +100140,7 @@ fn route_request<R: tauri::Runtime>(
         };
     }
     if path == "__enhance/run" {
-        let mut force = false;
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("force=") {
-                force = matches!(percent_decode(enc).as_str(), "true" | "1");
-                break;
-            }
-        }
+        let force = matches!(query_param(query, "force").as_deref(), Some("true" | "1"));
         return match run_enhance(app, force) {
             Ok(bytes) => {
                 eprintln!(
@@ -100364,16 +100242,7 @@ fn route_request<R: tauri::Runtime>(
     // alone; a selection can route differently (both owners of a file
     // selected leaves no outside owner, so the gate takes the whole file).
     if path == "__worklist/will-commit" {
-        let mut ids: Vec<String> = Vec::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("ids=") {
-                ids = percent_decode(v)
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-            }
-        }
+        let ids = query_list_param(query, "ids");
         return handle_worklist_will_commit(app, &ids);
     }
 
@@ -101142,21 +101011,7 @@ fn route_request<R: tauri::Runtime>(
     //     must NOT treat this as authorization. Returned for any consumed
     //     record regardless of original kind.
     if path == "__worklist/resolve" {
-        let mut id_filter: Option<Vec<String>> = None;
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("ids=") {
-                let decoded = percent_decode(enc);
-                let parsed: Vec<String> = decoded
-                    .split(',')
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !parsed.is_empty() {
-                    id_filter = Some(parsed);
-                }
-                break;
-            }
-        }
+        let id_filter = Some(query_list_param(query, "ids")).filter(|ids| !ids.is_empty());
         return handle_worklist_resolve(app, id_filter);
     }
 
@@ -101293,22 +101148,10 @@ fn route_request<R: tauri::Runtime>(
     // only selects; the pane does the telling, so wording changes are a pane
     // reload, not a rebuild.
     if path == "__story/lines" {
-        let mut since = String::new();
-        let mut kinds: Vec<String> = Vec::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("since=") {
-                since = percent_decode(enc);
-            }
-            // log-reads-across-trace-rotation: the kinds the Log shows;
-            // without it, every selected line (the CLI's view).
-            if let Some(enc) = pair.strip_prefix("kinds=") {
-                kinds = percent_decode(enc)
-                    .split(',')
-                    .map(|k| k.trim().to_string())
-                    .filter(|k| !k.is_empty())
-                    .collect();
-            }
-        }
+        let since = query_param(query, "since").unwrap_or_default();
+        // log-reads-across-trace-rotation: the kinds the Log shows;
+        // without it, every selected line (the CLI's view).
+        let kinds = query_list_param(query, "kinds");
         return (
             200,
             "application/json; charset=utf-8",
@@ -101447,13 +101290,7 @@ fn route_request<R: tauri::Runtime>(
 
     // /__git-diff?path=<file> — plain text `git diff -- <path>` output.
     if path == "__git-diff" {
-        let mut file_path = String::new();
-        for pair in query.split('&') {
-            if let Some(enc) = pair.strip_prefix("path=") {
-                file_path = percent_decode(enc);
-                break;
-            }
-        }
+        let file_path = query_param(query, "path").unwrap_or_default();
         let diff = cap_patch(
             &file_path,
             git_run(app, &["diff", "--", &file_path]).unwrap_or_default(),
@@ -101463,13 +101300,7 @@ fn route_request<R: tauri::Runtime>(
 
     // /__worklist-history/changelog?ts=<unix_ms> — raw .md body
     if path == "__worklist-history/changelog" {
-        let mut ts = String::new();
-        for pair in query.split('&') {
-            if let Some(v) = pair.strip_prefix("ts=") {
-                ts = percent_decode(v);
-                break;
-            }
-        }
+        let ts = query_param(query, "ts").unwrap_or_default();
         let Some(dir) = worklist_history_dir(app) else {
             return (404, "text/plain; charset=utf-8", Vec::new());
         };

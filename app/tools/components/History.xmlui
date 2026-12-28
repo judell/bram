@@ -52,12 +52,12 @@
   <ChangeListener
     listenTo="{historyIndexedEvt.value &amp;&amp; historyIndexedEvt.value.tick}"
     onDidChange="() => historyList.refetch()" />
-  <!-- issue-67: same shape as ResultList's own combined listenTo key
-       (data length + query) — one composite string so either historyList
-       finishing its load OR $queryParams.entry changing (a second Open
-       while already mounted) re-derives deepLinkedGroup. -->
+  <!-- issue-67: one composite string so either historyList finishing its
+       first load OR $queryParams.entry changing (a second Open while already
+       mounted) re-derives deepLinkedGroup. Not the list's length: a new item
+       would reopen a modal the user closed. -->
   <ChangeListener
-    listenTo="{($queryParams.entry || '') + '|' + (historyList.value ? historyList.value.length : 0)}"
+    listenTo="{($queryParams.entry || '') + '|' + (historyList.value ? 1 : 0)}"
     onDidChange="deepLinkedGroup = ($queryParams.entry ? (((historyList.value || []).find(h => h.id === $queryParams.entry)) || null) : null)" />
   <!-- The needle/filter/rows chain lives in ROOT var. attributes: element-
        declared <variable>s went stale against the root searchQuery (the

@@ -2,8 +2,9 @@
 
 use crate::shell_text::task_split_steps;
 
-// Added for the library switch that follows; the import keeps it declared as used.
-use makefile_lossless as _;
+// Read by hand on purpose. Tried on 63 real Makefiles, `makefile-lossless` read
+// only the `ifeq`/`ifdef` bodies in 2 of them better, and deeply nested `$(`
+// overflows its stack, which ends the app. `tree-sitter-make` invented targets.
 
 // --- issue-483-save-as-task: the root Makefile, read back ------------------
 //

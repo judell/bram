@@ -50,8 +50,6 @@ tree-sitter-bash = "0.25"
 # parser-own-files: libraries tried on real input, for the parser files that
 # follow-up items rewrite. Codex's `exec` scripts (codex_script.rs).
 tree-sitter-javascript = "0.25"
-# Makefile targets and recipes (makefile.rs).
-makefile-lossless = "0.4"
 # git's quoted paths (git_diff_text.rs).
 gix-quote = "0.10"
 # URL escapes and base64 (text_codecs.rs). Both already in Cargo.lock.

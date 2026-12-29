@@ -366,9 +366,8 @@
             size="sm"
             onClick="window.__bramPaneAction('restartServer', '/__restart-server')" />
         </HStack>
-        <Text when="{restartServerAct.value &amp;&amp; restartServerAct.value.error}" fontSize="$fontSize-sm">
-          Not restarted: {restartServerAct.value.error}
-        </Text>
+        <Text when="{window.__bramRestartServerMessage(restartServerAct.value)}" fontSize="$fontSize-sm"
+          value="{window.__bramRestartServerMessage(restartServerAct.value)}" />
         <Text when="{rpInfo.value.serverOwned === false}" fontSize="$fontSize-sm" marginTop="$space-1">
           Bram found this server already running and is using it. Restart it where it runs.
         </Text>
@@ -1245,7 +1244,10 @@
     padding="$space-2"
     gap="$space-3"
     verticalAlignment="center">
-    <Text fontSize="$fontSize-sm" width="*" overflowMode="flow" preserveLinebreaks="true">{window.__bramSetupNotices(enhanceStatus.value, setupNoticesDismissedAt)}</Text>
+    <!-- A note per line: `value`, since a child's linebreaks become spaces
+         (https://www.xmlui.org/docs/reference/components/Text#preservelinebreaks),
+         and no overflowMode="flow", whose white-space rule undoes them. -->
+    <Text fontSize="$fontSize-sm" width="*" preserveLinebreaks="true" value="{window.__bramSetupNotices(enhanceStatus.value, setupNoticesDismissedAt)}" />
     <Button
       when="{enhanceStatus.value &amp;&amp; !enhanceStatus.value.providerNeedsSetup}"
       label="Run Setup again"

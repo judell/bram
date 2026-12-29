@@ -179,7 +179,7 @@
            dialog teaches the git it does (Jon, 2026-11-23: "show the git
            command"). -->
       <Markdown
-        content="{window.__bramFenceMarkdown(window.__bramGitCommitCommands(selected, commitMessage.value), '')}"
+        content="{window.__bramFenceMarkdown(window.__bramGitCommitCommands(selected, commitMessage.value, worktree.value), '')}"
         interpolateBindings="false" allowHtml="false" />
       <Text when="{commitError}" color="$color-danger-600" value="{commitError}" />
       <HStack gap="$space-2">

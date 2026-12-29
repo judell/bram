@@ -621,6 +621,49 @@ test("the Git dialog's commands commit only the ticked paths", () => {
     "$ git add -- a.txt 'my notes.md'\n$ git commit -m 'it'\\''s in' -- a.txt 'my notes.md'");
 });
 
+test("the Git dialog's commands do what Commit does for a rename and a staged deletion", () => {
+  const w = loadHelpers();
+  const wt = { entries: [
+    { path: "new name.txt", state: "renamed", staged: true, renamedFrom: "it's old.txt" },
+    { path: "gone.txt", state: "deleted", staged: true },
+    { path: "rm.txt", state: "deleted", staged: false },
+    { path: "kept.txt", state: "deleted", staged: true },
+    { path: "kept.txt", state: "untracked", staged: false },
+  ] };
+  same(w.__bramGitCommitCommands(["new name.txt", "gone.txt", "rm.txt", "kept.txt"], "m", wt),
+    "$ git add -- 'new name.txt' rm.txt kept.txt\n" +
+    "$ git commit -m 'm' -- 'new name.txt' 'it'\\''s old.txt' gone.txt rm.txt kept.txt");
+  same(w.__bramGitCommitCommands(["gone.txt"], "m", wt), "$ git commit -m 'm' -- gone.txt");
+});
+
+test("a restart that didn't take says so", () => {
+  const w = loadHelpers();
+  const says = w.__bramRestartServerMessage;
+  assert.match(says({ busy: false, data: { ok: true, port_up: false } }), /didn't answer .* Settings\./);
+  same(says({ busy: false, data: { ok: true, port_up: true } }), "");
+  same(says({ busy: false, error: "Port 1 is still in use", data: {} }), "Not restarted: Port 1 is still in use");
+  same([says(null), says({ busy: true })], ["", ""]);
+});
+
+test("History says a commit's id when there is nothing to link to", () => {
+  const w = loadHelpers();
+  const header = (g) => w.__bramHistoryBlockRows(g)[0];
+  const sha = "1a2b3c4d5e6f";
+  const local = { commitContextLabel: "Committed solo", commitSha: sha, phases: [{ summary: "1 committed", commitUrl: "`" + sha + "`" }] };
+  same([header(local).commitContextLabel, header(local).commitUrl], ["Committed solo · commit 1a2b3c4", ""]);
+  const pushed = { commitContextLabel: "Committed solo", commitSha: sha, phases: [{ summary: "1 committed", commitUrl: "https://h/o/r/commit/" + sha }] };
+  same(header(pushed).commitContextLabel, "Committed solo");
+  same(header({ phases: [] }).commitContextLabel, "");
+});
+
+test("a Workflow choice with no agent named yet promises no button", () => {
+  const w = loadHelpers();
+  const status = { agentLaunchedAtMs: 1, lastSetup: { atMs: 2, source: "mode", wrote: [] } };
+  same(w.__bramSetupBannerOffersNewSession(status), false);
+  same(w.__bramSetupPendingMessage(status, 0),
+    "Setup complete. A button to start a new session appears once the agent has started.");
+});
+
 test("an issue or commit link names the project's forge, not the address's guess", () => {
   const w = loadHelpers();
   const url = "https://git.example.org/g/p/-/issues/5";

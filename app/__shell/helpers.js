@@ -7877,6 +7877,9 @@ window.__bramSetupCompleteMessage = function (provider, result) {
   var restart = fromMode
     ? "Setup complete. Start a new session to load the instructions."
     : "Setup complete. Restart Bram to load the updated instructions.";
+  // "setup" stands for an agent the launch hasn't named yet, and the button
+  // waits for the name (__bramSetupBannerOffersNewSession).
+  if (fromMode && provider === "setup") return "Setup complete. A button to start a new session appears once the agent has started.";
   if (fromMode && provider !== "codex") return restart;
   if (!wrote) return fallback;
   var paths = wrote.map(function (p) { return String(p).replace(/\\/g, "/").toLowerCase(); });
@@ -16024,7 +16027,9 @@ window.__bramHistoryBlockRows = function (g, openPath, openPreview) {
     dateRange: window.__bramHistoryDateRangeLine(g),
     phasePath: window.__bramHistoryPhasePath(g),
     filesCount: files.length,
-    commitContextLabel: g.commitContextLabel,
+    // With nothing to link to, the commit's id is said as text.
+    commitContextLabel: [g.commitContextLabel, !commitUrl && g.commitSha ? "commit " + String(g.commitSha).slice(0, 7) : ""]
+      .filter(Boolean).join(" · "),
     detailsRestoredLabel: g.detailsRestoredLabel,
     commitUrl: commitUrl,
   }];
@@ -17772,12 +17777,40 @@ window.__bramGitStatusTranscript = function (raw) {
 };
 // The commands the commit route runs, as the user would type them. The
 // message, and a path that needs it, is single-quoted with any single quote
-// closed and reopened, the shell's own spelling. Reads only its arguments.
-window.__bramGitCommitCommands = function (selected, message) {
+// closed and reopened, the shell's own spelling. `wt` is the worktree answer:
+// a rename commits its old name too, and a path whose deletion is already
+// staged isn't added, since `git add` finds nothing there and refuses the whole
+// line. Reads only its arguments.
+window.__bramGitCommitCommands = function (selected, message, wt) {
   var quote = function (s) { return "'" + String(s == null ? "" : s).replace(/'/g, "'\\''") + "'"; };
-  var paths = (selected || []).map(function (p) { return /^[\w.\/@%+=:,-]+$/.test(p) ? p : quote(p); }).join(" ");
+  var list = function (ps) {
+    return ps.map(function (p) { return /^[\w.\/@%+=:,-]+$/.test(p) ? p : quote(p); }).join(" ");
+  };
+  var ticked = selected || [];
+  var entries = (wt && wt.entries) || [];
+  var added = [];
+  var committed = [];
+  ticked.forEach(function (p) {
+    var here = entries.filter(function (e) { return e.path === p; });
+    committed.push(p);
+    here.forEach(function (e) {
+      if (e.renamedFrom && ticked.indexOf(e.renamedFrom) < 0) committed.push(e.renamedFrom);
+    });
+    var gone = here.length && here.every(function (e) { return e.state === "deleted" && e.staged; });
+    if (!gone) added.push(p);
+  });
   // The paths again on the commit: it takes only these, whatever else is staged.
-  return "$ git add -- " + paths + "\n$ git commit -m " + quote(message) + " -- " + paths;
+  return (added.length ? "$ git add -- " + list(added) + "\n" : "") +
+    "$ git commit -m " + quote(message) + " -- " + list(committed);
+};
+// What the Target app info dialog says after Restart project server, or "".
+// `port_up` is false when nothing answered on the port within the host's wait.
+// Reads only its argument.
+window.__bramRestartServerMessage = function (act) {
+  if (!act || act.busy) return "";
+  if (act.error) return "Not restarted: " + act.error;
+  if (!act.data || act.data.port_up !== false) return "";
+  return "The project's server didn't answer within 5 seconds. Check its command in Settings.";
 };
 // The tracked-files fold: its title with the count, and `git ls-files` as a
 // transcript. Both read only their argument.

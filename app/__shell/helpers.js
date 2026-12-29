@@ -11567,9 +11567,39 @@ function __bramPreviewInlineHtml(text) {
     });
   }).join("");
 }
+// Which lines of Markdown are in a fenced code block, delimiters included: one
+// boolean per line, by CommonMark's rule. (XMLUI's bundle exports only its
+// Markdown component, no parser.) A fence may sit up to 3 spaces past the list
+// item it's in, so a nested one at 6 counts and one at 4 outside a list
+// doesn't; the item ending ends the fence.
+function __bramFencedLines(lines) {
+  var item = 0, open = ""; // item: the column the list item's text starts at
+  return lines.map(function (line) {
+    // indent, list marker, fence (a backtick one has no later backtick), rest
+    var m = /^([ \t]*)((?:[-*+]|\d{1,9}[.)])[ \t]{1,4})?(?:(`{3,})(?=[^`]*$)|(~{3,}))?(.*)/.exec(line);
+    var indent = m[1].replace(/\t/g, "    ").length;
+    var fence = m[3] || m[4] || "";
+    var blank = !line.trim();
+    if (open) {
+      if (blank || indent >= item) {
+        // The closer starts with the opener: same character, at least as long.
+        if (!m[2] && fence.indexOf(open) === 0 && indent <= item + 3 && !m[5].trim()) open = "";
+        return true;
+      }
+      open = "";
+    }
+    if (!blank) {
+      if (m[2] && indent <= item + 3) item = indent + m[2].length;
+      else if (indent < item) item = indent;
+    }
+    if (!fence || indent > item + 3) return false;
+    open = fence;
+    return true;
+  });
+}
 function __bramStripMarkdownComments(text) {
-  var out = [], inFence = false, fence = "";
-  var lines = String(text).split("\n");
+  var out = [];
+  var lines = String(text).split("\n"), code = __bramFencedLines(lines);
   var buf = [];
   var flush = function () {
     if (buf.length) {
@@ -11578,14 +11608,7 @@ function __bramStripMarkdownComments(text) {
     buf = [];
   };
   for (var i = 0; i < lines.length; i++) {
-    var m = lines[i].match(/^\s*(`{3,}|~{3,})/);
-    if (!inFence && m) { flush(); inFence = true; fence = m[1].charAt(0); out.push(lines[i]); continue; }
-    if (inFence) {
-      out.push(lines[i]);
-      if (m && m[1].charAt(0) === fence) inFence = false;
-      continue;
-    }
-    buf.push(lines[i]);
+    if (code[i]) { flush(); out.push(lines[i]); } else buf.push(lines[i]);
   }
   flush();
   return out.join("\n");
@@ -15664,22 +15687,10 @@ window.__bramSearchQuery = function (query, mode) {
 // Fenced code is left alone.
 window.__bramLinkTargetsForRender = function (text) {
   if (typeof text !== "string" || text.indexOf("](") < 0) return text;
-  var lines = text.split("\n");
-  var fence = null; // {ch, len} while inside a fenced code block
+  var lines = text.split("\n"), code = __bramFencedLines(lines);
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i];
-    var m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      if (m && m[1].charAt(0) === fence.ch && m[1].length >= fence.len &&
-          /^\s*$/.test(line.slice(m[0].length))) {
-        fence = null;
-      }
-      continue;
-    }
-    if (m) {
-      fence = { ch: m[1].charAt(0), len: m[1].length };
-      continue;
-    }
+    if (code[i]) continue;
     // Backslashes too: the renderer percent-encodes them (`%5C`) and the
     // route then sees a path that doesn't exist. `C:/` is a Windows path.
     lines[i] = line.replace(/\]\(([A-Za-z]:[\\/][^)\s]*)\)/g, function (_, target) {
@@ -15703,21 +15714,10 @@ window.__bramHardBreaks = function (text) {
   if (typeof text !== "string" || text.indexOf("\n") < 0) return text;
   if (/^\s*voice:/.test(text)) return text;
   var lines = text.replace(/\r\n?/g, "\n").split("\n");
-  var fence = null; // {ch, len} while inside a fenced code block
+  var code = __bramFencedLines(lines);
   for (var i = 0; i < lines.length - 1; i++) {
     var line = lines[i];
-    var m = /^ {0,3}(`{3,}|~{3,})/.exec(line);
-    if (fence) {
-      if (m && m[1].charAt(0) === fence.ch && m[1].length >= fence.len &&
-          /^\s*$/.test(line.slice(m[0].length))) {
-        fence = null;
-      }
-      continue;
-    }
-    if (m) {
-      fence = { ch: m[1].charAt(0), len: m[1].length };
-      continue;
-    }
+    if (code[i]) continue;
     if (/^\s*$/.test(line) || /^\s*$/.test(lines[i + 1])) continue;
     if (/ {2,}$/.test(line) || /\\$/.test(line)) continue;
     lines[i] = line + "  ";
@@ -15859,15 +15859,9 @@ window.__bramIssueBlockRows = function (issue, _pendingTick, origin) {
 // GitHub's pasted screenshots arrive as <img … src="…" />, which prints as
 // text with HTML off: turn each into a Markdown image, outside fenced code.
 function __bramImgTagsToMarkdown(text) {
-  var inFence = false, fch = "";
-  return String(text || "").split("\n").map(function (l) {
-    var fm = l.match(/^\s*(`{3,}|~{3,})/);
-    if (fm) {
-      if (!inFence) { inFence = true; fch = fm[1].charAt(0); }
-      else if (fm[1].charAt(0) === fch) inFence = false;
-      return l;
-    }
-    if (inFence) return l;
+  var lines = String(text || "").split("\n"), code = __bramFencedLines(lines);
+  return lines.map(function (l, i) {
+    if (code[i]) return l;
     return l.replace(/<img\b[^>]*>/gi, function (tag) {
       var src = /\bsrc\s*=\s*"([^"]*)"/i.exec(tag) || /\bsrc\s*=\s*'([^']*)'/i.exec(tag);
       if (!src) return "";
@@ -15908,7 +15902,7 @@ window.__bramDetailsToMarkdown = function (text, open) {
   var src = String(text == null ? "" : text);
   if (!/<details\b/i.test(src)) return src;
   // Pass 1: outside fences, put each details/summary tag on its own line.
-  var lines = src.split("\n"), segs = [], buf = [], fenced = [], inFence = false, fch = "";
+  var lines = src.split("\n"), segs = [], buf = [], code = __bramFencedLines(lines);
   var flushText = function () {
     if (!buf.length) return;
     var t = buf.join("\n")
@@ -15921,14 +15915,7 @@ window.__bramDetailsToMarkdown = function (text, open) {
     buf = [];
   };
   for (var i = 0; i < lines.length; i++) {
-    var fm = lines[i].match(/^\s*(`{3,}|~{3,})/);
-    if (!inFence && fm) { flushText(); inFence = true; fch = fm[1].charAt(0); segs.push({ line: lines[i], code: true }); continue; }
-    if (inFence) {
-      segs.push({ line: lines[i], code: true });
-      if (fm && fm[1].charAt(0) === fch) inFence = false;
-      continue;
-    }
-    buf.push(lines[i]);
+    if (code[i]) { flushText(); segs.push({ line: lines[i], code: true }); } else buf.push(lines[i]);
   }
   flushText();
   // Pass 2: walk, tracking depth.
@@ -25061,15 +25048,9 @@ window.__bramStackMdLooksMarkdown = function (text) {
 // A tool description's own headings go under the tool's name: three levels
 // down, outside fenced code.
 window.__bramStackMdDemote = function (text) {
-  var fence = "";
-  return String(text || "").split("\n").map(function (line) {
-    var m = line.match(/^\s*(`{3,}|~{3,})/);
-    if (m) {
-      if (!fence) fence = m[1].charAt(0);
-      else if (m[1].charAt(0) === fence) fence = "";
-      return line;
-    }
-    var h = fence ? null : line.match(/^(#{1,6})( \S.*)$/);
+  var lines = String(text || "").split("\n"), code = __bramFencedLines(lines);
+  return lines.map(function (line, i) {
+    var h = code[i] ? null : line.match(/^(#{1,6})( \S.*)$/);
     return h ? "######".slice(0, Math.min(6, h[1].length + 3)) + h[2] : line;
   }).join("\n");
 };

@@ -759,6 +759,41 @@ test("voice setup gives each platform its own commands", () => {
   assert.match(text(view("linux", all)), /apt install -y ffmpeg/);
 });
 
+// The six that leave fenced code alone, each with a line it rewrites outside it.
+const fenceReaders = {
+  __bramStripMarkdownComments: "a <!-- c --> b",
+  __bramImgTagsToMarkdown: '<img src="a.png">',
+  __bramDetailsToMarkdown: "<details><summary>S</summary></details>",
+  __bramLinkTargetsForRender: "[a](C:/x.md)",
+  __bramHardBreaks: "p",
+  __bramStackMdDemote: "# H",
+};
+for (const [name, p] of Object.entries(fenceReaders)) {
+  test(name + " rewrites only outside a code fence", () => {
+    const w = loadHelpers();
+    // How many of the probe lines came through untouched.
+    const kept = (...lines) => w[name]([...lines, "q"].join("\n")).split("\n").filter((l) => l === p).length;
+    assert.strictEqual(kept(p), 0, "outside any fence");
+    assert.strictEqual(kept("````", "```", p, "```", p, "````", p), 2, "a longer fence around a shorter one");
+    assert.strictEqual(kept("~~~", "```", p, "~~~", p), 1, "one kind of fence around the other");
+    assert.strictEqual(kept("```", p, "", p), 2, "an unclosed fence");
+    assert.strictEqual(kept("   ```", p, "   ```", p), 1, "an indented fence");
+    assert.strictEqual(kept("    ```", p), 0, "four spaces is not a fence");
+    assert.strictEqual(kept("```", p, "``` not a close", p), 2, "text after a closing fence");
+    assert.strictEqual(kept("``` a`b", p), 0, "a backtick in the info string");
+  });
+}
+
+test("a code fence in a list item is one, and ends with the item", () => {
+  const w = loadHelpers();
+  const code = (...lines) => w.__bramFencedLines(lines).map(Number).join("");
+  assert.strictEqual(code("- a", "  - b", "", "    ```", "    x", "    ```", "y"), "0001110");
+  assert.strictEqual(code("10. a", "", "    ```", "", "    x", "    ```"), "001111");
+  assert.strictEqual(code("- ```js", "  x", "  ```", "y"), "1110");
+  assert.strictEqual(code("1. a", "   ```", "   x", "y"), "0110");
+  assert.strictEqual(code("- a", "", "      ```", "x"), "0000");
+});
+
 (async () => {
   let failed = 0;
   for (const t of tests) {

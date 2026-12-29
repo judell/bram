@@ -2,18 +2,9 @@
 // (file-url-links-open-in-transcript).
 // Run: node scripts/tests/link-targets.test.js
 // Runs the REAL __bramLinkTargetsForRender and __bramLocalLinkRequestFromHref
-// from app/__shell/helpers.js. Both are pure, so they load on their own.
-const fs = require("node:fs");
-const path = require("node:path");
+// from app/__shell/helpers.js.
 const assert = require("node:assert");
-const src = fs.readFileSync(path.join(__dirname, "../../app/__shell/helpers.js"), "utf8");
-
-const window = {};
-for (const name of ["__bramLinkTargetsForRender", "__bramLocalLinkRequestFromHref"]) {
-  const start = src.indexOf("window." + name + " = function");
-  assert.ok(start >= 0, name + " not found in helpers.js");
-  new Function("window", src.slice(start, src.indexOf("\n};", start) + 3))(window);
-}
+const window = require("./helpers-window.js")();
 const render = window.__bramLinkTargetsForRender;
 
 // [target as written, target rendered, path opened, line]

@@ -103553,8 +103553,9 @@ fn worklist_plan_clicked<R: tauri::Runtime>(
     json_reply(200, serde_json::json!({ "ok": true, "pending": pending }))
 }
 
-/// A worklist-commit pruned these ids: note them on the pending phases. The
-/// delivery waits for the turn to end (worklist_plan_deliver_ready_phases).
+/// A worklist-commit pruned these ids, or clear-landed verified them as
+/// committed: note them on the pending phases. The delivery waits for the turn
+/// to end (worklist_plan_deliver_ready_phases).
 fn worklist_plan_on_committed<R: tauri::Runtime>(app: &AppHandle<R>, committed: &[String]) {
     let Some((path, plan)) = read_worklist_plan_file(app) else {
         return;
@@ -108755,6 +108756,13 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
     let mut cleared: Vec<(String, String)> = Vec::new();
     let mut refused: Vec<serde_json::Value> = Vec::new();
     let mut never_begun_cleared = 0usize;
+    // Clearing ends the approval, so a row a subagent still holds stays, as it
+    // does for commit and drop.
+    delegated_narrow_pending(app);
+    let held = read_delegated_bindings(app)
+        .refusal(&ids)
+        .map(|(ids, _)| ids)
+        .unwrap_or_default();
     for id in &ids {
         let item = items
             .iter()
@@ -108763,6 +108771,13 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
             refused.push(serde_json::json!({ "id": id, "reason": "not on the board" }));
             continue;
         };
+        if held.contains(id) {
+            refused.push(serde_json::json!({
+                "id": id,
+                "reason": "a subagent is still working on it; wait for it to finish or Release it from the row"
+            }));
+            continue;
+        }
         let paths = worklist_item_declared_paths(item);
         let begun = item.get("begunAtMs").is_some();
         let landed = if begun {
@@ -108836,6 +108851,15 @@ fn handle_worklist_clear_landed<R: tauri::Runtime>(
             never_begun_cleared
         ),
     );
+    // The cleared items are finished, as a commit's are: the claim, the
+    // approval and any plan step waiting on them. A commit always runs inside
+    // a turn, whose end sends the ready steps; a clear can come between turns.
+    shrink_inflight_claim_sentinel(app, &cleared_ids, "clear-landed");
+    retire_worklist_authorization_ids(app, &cleared_ids);
+    worklist_plan_on_committed(app, &cleared_ids);
+    if !main_turn_open() {
+        worklist_plan_deliver_ready_phases(app, "clear-landed");
+    }
     emit_replayable_signal(app, "worklist-changed");
     json_reply(
         200,

@@ -1446,18 +1446,24 @@ fn git_verb_segments(c: &[char]) -> Vec<(&'static str, Vec<String>)> {
             }
             let mut args = Vec::new();
             let mut p = k;
+            // Words part where the shell parts them, and at CRLF. Any other
+            // space (a no-break space, a lone CR) stays in its word: splitting
+            // there would read `x<NBSP>--list` as a listing. Each pass stops
+            // or takes a char.
+            let blank = |p: usize| matches!(c[p], ' ' | '\t');
+            let ends = |p: usize| {
+                matches!(c[p], ';' | '&' | '|' | '`' | '(' | ')' | '\n')
+                    || (c[p] == '\r' && c.get(p + 1).map_or(true, |&next| next == '\n'))
+            };
             loop {
-                while p < c.len() && matches!(c[p], ' ' | '\t') {
+                while p < c.len() && blank(p) {
                     p += 1;
                 }
-                if p >= c.len() || matches!(c[p], ';' | '&' | '|' | '`' | '(' | ')' | '\n') {
+                if p >= c.len() || ends(p) {
                     break;
                 }
                 let start = p;
-                while p < c.len()
-                    && !c[p].is_whitespace()
-                    && !matches!(c[p], ';' | '&' | '|' | '`' | '(' | ')')
-                {
+                while p < c.len() && !blank(p) && !ends(p) {
                     p += 1;
                 }
                 let tok: String = c[start..p].iter().collect();
@@ -10748,6 +10754,67 @@ mod guard_gap_tests {
     }
 
     const PROVIDERS: [&str; 4] = ["claude-rs", "codex-rs", "opencode-rs", "antigravity-rs"];
+
+    #[test]
+    fn odd_spaces_and_line_endings_answer_like_ordinary_ones() {
+        let empty = project("spaces-empty");
+        board(&empty, json!([]));
+        let covered = project("spaces-covered");
+        let item = json!({"id": "i1", "status": "proposed", "begunAtMs": 1,
+            "files": ["app/a.txt"]});
+        board(&covered, json!([item]));
+        let plain = [
+            "git add app/a.txt",
+            "git commit -m x",
+            "git push",
+            "git tag v1",
+            "git branch x",
+            "git stash",
+            "git branch",
+            "git branch -a",
+            "git tag --list",
+            "git stash list",
+            "git status\ngit add app/a.txt",
+            "git branch -a\necho ok",
+        ];
+        let odd = [
+            "\r", "\u{b}", "\u{c}", "\u{85}", "\u{a0}", "\u{2003}", "\u{2028}", "\u{3000}",
+        ];
+        for root in [&empty, &covered] {
+            for provider in PROVIDERS {
+                let answer = |command: &str| {
+                    decide(provider, root, "Bash", json!({ "command": command })).decision
+                };
+                for command in plain {
+                    let want = answer(command);
+                    let crlf = format!("{}\r\n", command.replace('\n', "\r\n"));
+                    assert_eq!(answer(&crlf), want, "{provider} {crlf:?}");
+                    for space in odd {
+                        // After the command, and in place of each space: never
+                        // looser.
+                        for variant in [format!("{command}{space}"), command.replace(' ', space)] {
+                            let got = answer(&variant);
+                            assert!(got == want || got == "deny", "{provider} {variant:?}");
+                        }
+                    }
+                }
+                // The shell keeps these in one word, so each creates a ref.
+                for space in odd {
+                    for command in [
+                        format!("git branch x{space}--list"),
+                        format!("git tag x{space}-l"),
+                        format!("git branch {space}y"),
+                    ] {
+                        if root == &empty {
+                            assert_eq!(answer(&command), "deny", "{provider} {command:?}");
+                        }
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&covered);
+    }
 
     #[test]
     fn no_mcp_tool_writes_the_board() {

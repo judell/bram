@@ -10476,6 +10476,13 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     if (value && value.shape === "claude-login") {
       return "Claude isn't logged in. Open the terminal and run /login there.";
     }
+    // send-gate-claude-first-run-screens.
+    if (value && value.shape === "claude-theme-picker") {
+      return "Claude is asking you to pick a color theme. Open the terminal to choose one.";
+    }
+    if (value && value.shape === "claude-login-menu") {
+      return "Claude is asking how you want to log in. Open the terminal to choose.";
+    }
     if (value && value.shape === "codex-login") {
       return "Codex is asking you to sign in. Open the terminal to sign in.";
     }

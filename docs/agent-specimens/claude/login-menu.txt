@@ -1,0 +1,39 @@
+WelcometoClaudeCodev2.1.358
+..........................................................
+
+*█████▓▓░
+*███▓░░░
+░░░░░░███▓░
+░░░░░░░░░░░░░███▓░
+░░░░░░░░░░░░░░░░░░░*██▓░░▓
+░▓▓███▓▓░
+ *░░░░
+ ░░░░░░░░
+ ░░░░░░░░░░░░░░░░
+ █████████*
+██▄█████▄██*
+ █████████*
+.......████..........................................
+
+Let'sgetstarted.
+
+Choosethetextstylethatlooksbestwithyourterminal
+Tochangethislater,run/theme
+
+❯✔Auto(matchterminal)
+Darkmode
+Lightmode
+Darkmode(colorblind-friendly)
+Lightmode(colorblind-friendly)
+Darkmode(ANSIcolorsonly)
+Lightmode(ANSIcolorsonly)
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ 1functiongreet(){
+ 2 -  console.log("Hello, World!");                                                                                 
+ 2 +  console.log("Hello, Claude!");                                                                                
+ 3}
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+↑/↓tonavigate·entertocontinue·ctrl+ttodisablehighlighting
+Claude Code can be used with your Claude subscription or billed based on API usage through your Console account.Select login method:❯1. Claude account with subscription · Individual, Team, or Enterprise 2. Anthropic Console account·API usage billing3. 3d-partyplatform·Bedrock, Microsoft Foundry, Google Vertex AI

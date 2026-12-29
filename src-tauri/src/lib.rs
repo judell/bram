@@ -7746,6 +7746,25 @@ fn terminal_attention_prompt_shape(stripped_tail: &str) -> Option<&'static str> 
     const CLAUDE_LOGIN_WINDOW: usize = 60;
     const CODEX_LOGIN_MARKERS: &[&str] = &["sign in with chatgpt", "provide your own api key"];
     const CODEX_LOGIN_FOOTER: &str = "press enter to continue";
+    // send-gate-claude-first-run-screens: Claude's two first-run menus, where
+    // a pasted message's Enter picks the highlighted choice. The theme picker:
+    // its title, or its diff preview's added line, since on a wide terminal
+    // the preview's two full-width rules push the title out of the tail (at
+    // 400 columns). Its footer is the hint that ends the screen: 2.1.358
+    // ("… enter to continue · ctrl+t to disable highlighting") or 2.1.312
+    // ("(ctrl+t to disable)", specimen first-run.raw). The login menu has no
+    // footer, so its heading plus its last option, which ends the screen
+    // (login-menu.raw, 2.1.358). A reply quoting either is followed by the
+    // composer's ──── borders, which pushes the quote out of FOOTER_WINDOW.
+    // Both captured from 40 to 400 columns.
+    const CLAUDE_THEME_MARKERS: &[&str] = &[
+        "choose the text style that looks best with your terminal",
+        // As collapse_tail leaves it: " becomes '.
+        "console.log('hello, claude!')",
+    ];
+    const CLAUDE_THEME_FOOTERS: &[&str] = &["ctrl+t to disable highlighting", "ctrl+t to disable)"];
+    const CLAUDE_LOGIN_MENU_TITLE: &str = "select login method:";
+    const CLAUDE_LOGIN_MENU_END: &str = "google vertex ai";
     // Antigravity CLI 1.4.12, captured in docs/agent-specimens/antigravity.
     // The login chooser has its own footer. Trust/resume and approval screens
     // need their captured menu footer to be almost the last thing drawn: in
@@ -7880,6 +7899,14 @@ fn terminal_attention_prompt_shape(stripped_tail: &str) -> Option<&'static str> 
     }
     if CODEX_LOGIN_MARKERS.iter().any(|m| has(m)) && ends_with_footer(CODEX_LOGIN_FOOTER) {
         return Some("codex-login");
+    }
+    if CLAUDE_THEME_MARKERS.iter().any(|m| has(m))
+        && CLAUDE_THEME_FOOTERS.iter().any(|f| ends_with_footer(f))
+    {
+        return Some("claude-theme-picker");
+    }
+    if has(CLAUDE_LOGIN_MENU_TITLE) && ends_with_footer(CLAUDE_LOGIN_MENU_END) {
+        return Some("claude-login-menu");
     }
     if has(AGY_LOGIN_MARKER) && ends_with_footer(AGY_LOGIN_FOOTER) {
         return Some("antigravity-login");
@@ -8692,6 +8719,59 @@ mod terminal_attention_login_tests {
             pane_input_blocking_prompt(AGY_LOGGED_OUT, Some(SessionProvider::Claude)),
             None
         );
+    }
+
+    // send-gate-claude-first-run-screens. login-menu.raw (2.1.358) also holds
+    // that version's theme picker, drawn before the Enter that opened the menu.
+    #[test]
+    fn claude_first_run_menus_hold_pane_sends() {
+        let collapsed =
+            |raw: &[u8]| super::collapse_tail(raw, super::TERMINAL_ATTENTION_TAIL_CHARS);
+        let old_picker = include_bytes!("../../docs/agent-specimens/claude/first-run.raw");
+        let menu_raw = include_bytes!("../../docs/agent-specimens/claude/login-menu.raw");
+        let footer = b"highlighting";
+        let picker_end = menu_raw
+            .windows(footer.len())
+            .position(|w| w == footer)
+            .expect("the picker's footer")
+            + footer.len();
+        let new_picker = collapsed(&menu_raw[..picker_end]);
+        // A terminal wide enough that the title has left the tail.
+        let untitled = new_picker
+            .split_once("Choose")
+            .and_then(|(_, rest)| rest.split_once("/theme"))
+            .expect("the picker's title")
+            .1
+            .to_string();
+        for (screen, shape) in [
+            (collapsed(old_picker), "claude-theme-picker"),
+            (new_picker, "claude-theme-picker"),
+            (untitled, "claude-theme-picker"),
+            (collapsed(menu_raw), "claude-login-menu"),
+        ] {
+            for provider in [Some(SessionProvider::Claude), None] {
+                assert_eq!(
+                    pane_input_blocking_prompt(&screen, provider),
+                    Some(shape),
+                    "{screen}"
+                );
+            }
+            for provider in [
+                SessionProvider::Codex,
+                SessionProvider::Opencode,
+                SessionProvider::Antigravity,
+            ] {
+                assert_eq!(pane_input_blocking_prompt(&screen, Some(provider)), None);
+            }
+            // The whole screen quoted in a reply, then the composer.
+            let quoting = format!(
+                "Claude's first run shows: {screen} \
+                 ──────────────────────────────────────── ❯ \
+                 ──────────────────────────────────────── \
+                 ⏵⏵ auto mode on (shift+tab to cycle) · ← for agents ◐ medium · /effort"
+            );
+            assert_eq!(terminal_attention_prompt_shape(&quoting), None, "{quoting}");
+        }
     }
 
     // terminal-attention-slash-panel-claude-only: Antigravity's footer after
@@ -24739,8 +24819,8 @@ fn drain_pty_intents<R: tauri::Runtime>(
             {
                 // Nobody asked for the greeting, so it needs evidence that a
                 // composer is there to read it: a launch confirms while the
-                // agent is still on a first-run screen no shape names (Claude's
-                // theme picker), and the Enter answers that screen.
+                // agent may still be on a first-run screen no shape names, and
+                // the Enter answers that screen.
                 let id = intent["id"].as_str().unwrap_or("intent").to_string();
                 if bram_trace_enabled() {
                     append_bram_trace_line(
@@ -62426,7 +62506,10 @@ fn prompt_shape_for_provider(
             provider == Some(SessionProvider::Antigravity)
         } else if *shape == "slash-panel" {
             provider == Some(SessionProvider::Claude)
-        } else if *shape == "claude-login" {
+        } else if matches!(
+            *shape,
+            "claude-login" | "claude-theme-picker" | "claude-login-menu"
+        ) {
             // Another agent's reply can end in a quote of it. Before any
             // agent is recorded, it still counts.
             provider.is_none_or(|p| p == SessionProvider::Claude)
@@ -62447,6 +62530,8 @@ fn pane_input_blocking_prompt(
             // Enter starts the ChatGPT sign-in; at a logged-out Claude a
             // message only draws "not logged in". Either way the message
             // stays in the box.
+            // send-gate-claude-first-run-screens: on Claude's theme picker
+            // and login menu an Enter picks the highlighted choice.
             // opencode-terminal-prompts: in an OpenCode dialog Enter runs a
             // command or switches model, agent or session; at its permission
             // prompt Enter confirms the highlighted choice.
@@ -62460,6 +62545,8 @@ fn pane_input_blocking_prompt(
                 | "codex-login"
                 | "codex-session-lock"
                 | "claude-login"
+                | "claude-theme-picker"
+                | "claude-login-menu"
                 | "opencode-dialog"
                 | "opencode-permission"
                 | "opencode-question"

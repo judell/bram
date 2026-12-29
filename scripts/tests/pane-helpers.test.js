@@ -415,7 +415,7 @@ test("a send refused at a screen names that screen", () => {
     return out[0];
   };
   const shapes = {
-    claude: ["claude-login"],
+    claude: ["claude-login", "claude-theme-picker", "claude-login-menu"],
     codex: ["codex-hooks-manage", "codex-update", "codex-login", "codex-session-lock"],
     opencode: ["opencode-dialog", "opencode-permission", "opencode-question"],
     antigravity: ["antigravity-login", "antigravity-resume-picker", "antigravity-permission", "antigravity-question"],

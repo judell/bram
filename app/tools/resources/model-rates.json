@@ -29,7 +29,9 @@
     "gemini-4-carbon-medium": "gemini-4-carbon",
     "gemini-4-hydrogen-high": "gemini-4-hydrogen",
     "gemini-4-hydrogen-medium": "gemini-4-hydrogen",
-    "gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen"
+    "gemini-4-hydrogen-tiered-high": "gemini-4-hydrogen",
+    "Gemini 3.8 Flash (High)": "gemini-3.8-flash",
+    "gemini-3.8-flash-high": "gemini-3.8-flash"
   },
   "models": {
     "claude-fable-5-2": { "provider": "anthropic", "source": "anthropic", "input": 8, "cacheRead": 0.2, "cacheWrite5m": 10, "cacheWrite1h": 16, "output": 40 },

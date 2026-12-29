@@ -308,6 +308,40 @@ test("a dated price applies to calls made on or after its day, and only those", 
   same(/\$2\.00 at list prices/.test(w.__bramSessionContextLead("context", ctx, rates)), true);
 });
 
+test("the dialog's cache writes are one-hour for Claude Code only", () => {
+  const w = loadHelpers();
+  const at = (provider) => {
+    const ctx = { session: provider + ":s", tokens: 300000, floor: 50000, calls: 3, model: "claude-opus-5" };
+    return [w.__bramContextSavingRows(ctx, rates).pop().usd,
+      /\$([\d.]+)\*\* the first time/.exec(w.__bramSessionContextLead("context", ctx, rates))[1]];
+  };
+  same(at("claude"), ["$0.50", "2.50"]);
+  same(at("opencode"), ["$0.31", "1.56"]);
+});
+
+test("a Claude id ending in a date is priced as the model, and no other name is", () => {
+  const w = loadHelpers();
+  const row = (model) => w.__bramModelRatesRow(rates, model, 0);
+  same(row("claude-haiku-4-5-20251001"), rates.models["claude-haiku-4-5"]);
+  same(row("claude-nothing-9-20251001"), null);
+  same(row("gpt-5.5-20260101"), null);
+  same(row("gemini-3.8-flash-20260101"), null);
+});
+
+test("Antigravity's recorded Gemini 3.8 names have a price", () => {
+  const w = loadHelpers();
+  for (const name of ["Gemini 3.8 Flash (High)", "gemini-3.8-flash-high"])
+    same(w.__bramModelRatesRow(rates, name, 0), rates.models["gemini-3.8-flash"]);
+});
+
+test("the Cost headline's verb agrees with the sessions it leaves out", () => {
+  const w = loadHelpers();
+  const s = (id) => ({ provider: "codex", id, calls: 1, models: ["unlisted"], firstMs: 1, lastMs: 1 });
+  const head = (...ids) => w.__bramCostHeadline({ sessions: ids.map(s) }, rates, "7d");
+  same(head("a").includes("(1 session has no listed price and is left out)"), true);
+  same(head("a", "b").includes("(2 sessions have no listed price and are left out)"), true);
+});
+
 test("the Cost table's When is the user's day", () => {
   const w = loadHelpers();
   const evening = new Date(2026, 11, 27, 23, 30).getTime();
@@ -352,12 +386,12 @@ test("a long prompt is priced at its tier, and a fresh call at its own", () => {
   same(w.__bramModelRatesRow(rates, m, 0, 100000).cacheRead, 0.01);
   same(w.__bramModelRatesRow(rates, m, 0, 100001).cacheRead, 0.05);
   // 600k at 0.05 less 50k at 0.01 = 0.0295; cold write 600k at 1 less 50k at 0.2 = 0.59
-  const lead = w.__bramSessionContextLead("context", { tokens: 600000, floor: 50000, calls: 3, model: m }, rates);
+  const lead = w.__bramSessionContextLead("context", { session: "claude:s", tokens: 600000, floor: 50000, calls: 3, model: m }, rates);
   same([/\$0\.03 at list/.test(lead), /\$0\.59\*\*/.test(lead)], [true, true]);
-  const saving = w.__bramContextSavingRows({ tokens: 600000, floor: 50000, model: m, pace: { callsPerTurn: 100 } }, rates);
+  const saving = w.__bramContextSavingRows({ session: "claude:s", tokens: 600000, floor: 50000, model: m, pace: { callsPerTurn: 100 } }, rates);
   same(saving.map((r) => r.usd), ["$0.03", "$2.95", "$0.01"]);
   // A model with one price reads as it did.
-  same(w.__bramContextSavingRows({ tokens: 300000, floor: 50000, model: "claude-opus-5" }, rates).map((r) => [r.usd, r.note]),
+  same(w.__bramContextSavingRows({ session: "claude:s", tokens: 300000, floor: 50000, model: "claude-opus-5" }, rates).map((r) => [r.usd, r.note]),
     [["$0.13", ""], ["$0.50", "repaid in 4 calls"]]);
   // A provider that charges no cache write still charges for the floor.
   same(w.__bramContextSavingRows({ tokens: 300000, floor: 50000, model: "gpt-6.2-astra" }, rates).map((r) => [r.usd, r.note]),

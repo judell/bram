@@ -21354,6 +21354,9 @@ window.__bramSessionContextInfoTitle = function (key) {
 window.__bramModelRatesRow = function (rates, model, atMs, promptTokens) {
   if (!rates || !rates.models || !model) return null;
   var id = (rates.aliases && rates.aliases[model]) || model;
+  // Claude's ids can end in a release date the table leaves off. Only Claude's:
+  // another provider's dated name may be a differently priced model.
+  if (!rates.models[id]) id = id.replace(/^(claude-.+)-20\d{6}$/, "$1");
   // The rates file's opencode-zen note: an id ending in -free costs nothing.
   var row = rates.models[id] || (/-free$/.test(id) ? { provider: "opencode", source: "opencode-zen", input: 0, cacheRead: 0, output: 0 } : null);
   if (!row || typeof row.cacheRead !== "number") return null;
@@ -21365,6 +21368,17 @@ window.__bramModelRatesRow = function (rates, model, atMs, promptTokens) {
     if (over && promptTokens > over[1] * 1000) row = Object.assign({}, row, row[k]);
   });
   return row;
+};
+// Claude Code's main thread writes the one-hour cache; its subagents, and
+// every other agent, are priced at the five-minute one.
+window.__bramWritesHourCache = function (provider, thread) {
+  return provider === "claude" && thread !== "subagent";
+};
+// The write price for a context block, which is always a main thread's and
+// names its agent in `session` ("<provider>:<id>"). 0 where none is charged.
+var __bramContextWriteRate = function (ctx, rate) {
+  var hour = window.__bramWritesHourCache(String(ctx.session || "").split(":")[0]);
+  return (hour && rate.cacheWrite1h) || rate.cacheWrite5m || 0;
 };
 // The modal's opening line, grounded in calls and the ratio to a fresh
 // call (Jon, 2026-11-23: "the headline fails to contextualize: not grounded
@@ -21391,10 +21405,9 @@ window.__bramSessionContextLead = function (key, ctx, rates, points) {
     // table-headers-explained: the re-read is cheap per call because it is
     // cached; the cold start after an idle hour re-writes it all at the
     // premium, and that is the figure a person coming back should know.
-    // Only Anthropic's rows have a write rate, and only its cache is known
-    // to last the hour, so other providers' models get no such figure.
-    var writeRate = function (r) { return r.cacheWrite1h || r.cacheWrite5m || 0; };
-    var c = (ctx.tokens * writeRate(row) - Math.min(floor, ctx.tokens) * writeRate(fresh)) / 1e6;
+    // Only Anthropic's rows have a write rate, so other providers' models
+    // get no such figure.
+    var c = (ctx.tokens * __bramContextWriteRate(ctx, row) - Math.min(floor, ctx.tokens) * __bramContextWriteRate(ctx, fresh)) / 1e6;
     if (c >= 0.01) cold = ", and about **$" + c.toFixed(2) + "** the first time you come back after an hour away, when the cache has gone cold";
   }
   if (key === "floor") {
@@ -21451,7 +21464,7 @@ window.__bramContextSavingRows = function (ctx, rates) {
   if (pace && pace.callsPerTurn > 0) out.push(mk("one turn at this session's pace", pace.callsPerTurn));
   if (pace && pace.callsPerActiveHour > 0) out.push(mk("one active hour at this session's pace", pace.callsPerActiveHour));
   // Where the provider charges no cache write, the floor costs its input rate.
-  var cacheWrite = fresh.cacheWrite1h || fresh.cacheWrite5m;
+  var cacheWrite = __bramContextWriteRate(ctx, fresh);
   var writeRate = cacheWrite || fresh.input;
   if (writeRate > 0) {
     var cost = (ctx.floor / 1e6) * writeRate;
@@ -23958,9 +23971,8 @@ window.__bramCostSessionFolds = function (report, rates) {
     f.context += c.total || 0;
     f.cacheRead += s.cacheRead || 0;
     f.input += s.input || 0;
-    // Claude Code's main thread writes the one-hour cache, its subagents the
-    // five-minute one; the report has only the total.
-    if (s.provider === "claude" && s.thread !== "subagent") f.cacheCreation1h += s.cacheCreation || 0;
+    // The report has only the total written, so the thread says which cache.
+    if (window.__bramWritesHourCache(s.provider, s.thread)) f.cacheCreation1h += s.cacheCreation || 0;
     else f.cacheCreation += s.cacheCreation || 0;
     f.output += s.output || 0;
     f.peak = Math.max(f.peak, c.peak || 0);
@@ -23991,7 +24003,7 @@ window.__bramCostHeadline = function (report, rates, period) {
   var K = window.__bramTokenInt;
   var out = "**" + label + ":** " + folds.length + (folds.length === 1 ? " session, " : " sessions, ") + K(calls) + " calls, " +
     window.__bramCostTokens(context) + " tokens sent (each call sends the whole conversation again), about **" + window.__bramTokenUsd(usd) + "** at list prices";
-  if (unpriced) out += " (" + unpriced + (unpriced === 1 ? " session has" : " sessions have") + " no listed price and is left out)";
+  if (unpriced) out += " (" + unpriced + (unpriced === 1 ? " session has no listed price and is" : " sessions have no listed price and are") + " left out)";
   out += ". On a subscription these dollars are usage against your plan, not a bill.";
   return out;
 };

@@ -40,6 +40,8 @@ Evidence and Alternatives are folded: the reader comes for the question, the dec
 
 ## Index
 
+- [2026-12-28 — Before writing a custom parser, research prior art and prove it is necessary](2026-12-28-prove-a-custom-parser.md)
+- [2026-12-28 — No agent writes the Worklist file through an MCP tool](2026-12-28-no-mcp-worklist-writes.md)
 - [2026-12-19 — Antigravity's questions are read from the screen, and only one single-choice question gets a card](2026-12-19-antigravity-questions-read-from-the-screen.md)
 - [2026-12-10 — A parallel run is a plan of items under one grant that lasts as long as the work](2026-12-10-plans-are-items-under-one-grant.md)
 - [2026-12-09 — Wrapping rows are `HStack wrapContent`; FlowLayout is never written in Bram's markup](2026-12-09-hstack-wrapcontent-not-flowlayout.md)

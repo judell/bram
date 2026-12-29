@@ -424,10 +424,10 @@ pub fn start_watcher<R: tauri::Runtime>(app: AppHandle<R>) {
 
 // ---- Codex ------------------------------------------------------------------
 
-/// The newest rollout's last `rate_limits`, cached by the file's identity so
-/// a refetch doesn't read it again.
+/// What each rollout last read said, cached by the file's identity so a
+/// refetch doesn't read it again.
 type CodexKey = (PathBuf, u64, Option<std::time::SystemTime>);
-static CODEX_CACHE: OnceLock<Mutex<Option<(CodexKey, ProviderLimits)>>> = OnceLock::new();
+static CODEX_CACHE: Mutex<Vec<(CodexKey, CodexScan)>> = Mutex::new(Vec::new());
 
 /// Bytes read from the end of a rollout before falling back to the whole
 /// file: token_count events are frequent, so the tail almost always holds one.
@@ -437,12 +437,26 @@ const CODEX_TAIL_BYTES: u64 = 512 * 1024;
 /// reading older than this many sessions is too stale to show.
 const CODEX_ROLLOUTS_SEARCHED: usize = 20;
 
-fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
-    // When the newest finished turn was refused for the account's usage limit.
-    let mut refused: Option<Option<i64>> = None;
+/// One rollout's newest account reading, and the newest turn that finished
+/// after it.
+#[derive(Clone, Default)]
+struct CodexScan {
+    reading: Option<ProviderLimits>,
+    turn: Option<CodexTurnEnd>,
+}
+
+#[derive(Clone, Copy)]
+struct CodexTurnEnd {
+    at_ms: i64,
+    /// The account's usage limit refused it.
+    refused: bool,
+}
+
+fn codex_scan_text(text: &str) -> CodexScan {
+    let mut scan = CodexScan::default();
     for line in text.lines().rev() {
-        if refused.is_none() && line.contains("\"task_complete\"") {
-            refused = codex_turn_refused_at(line);
+        if scan.turn.is_none() && line.contains("\"task_complete\"") {
+            scan.turn = codex_turn_end(line);
         }
         if !line.contains("\"rate_limits\"") {
             continue;
@@ -464,28 +478,43 @@ fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
         }
         // An empty `rate_limits` (no primary or secondary) says nothing
         // about the quota, so keep looking further back.
-        let mut reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));
+        let reading = codex_reading(limits, v.get("timestamp").and_then(|x| x.as_str()));
         if !reading.windows.is_empty() {
-            if let Some(at) = refused.flatten() {
-                reading.limited = codex_refused_window(&reading.windows, at);
-            }
-            return Some(reading);
+            scan.reading = Some(reading);
+            break;
         }
     }
-    None
+    scan
 }
 
-/// `Some` when the line ends a turn; inside, when, if the account's usage
-/// limit refused it. Codex's `rate_limit_reached_type` stays null then.
-fn codex_turn_refused_at(line: &str) -> Option<Option<i64>> {
+/// The account's reading across rollouts: the newest one, limited when the
+/// newest turn finished since then was refused. Sessions overlap, so both are
+/// picked by the events' own times, not by file.
+fn codex_join<'a>(scans: impl Iterator<Item = &'a CodexScan> + Clone) -> Option<ProviderLimits> {
+    let mut reading = scans
+        .clone()
+        .filter_map(|s| s.reading.as_ref())
+        .max_by_key(|r| r.as_of_ms)?
+        .clone();
+    let turn = scans.filter_map(|s| s.turn).max_by_key(|t| t.at_ms);
+    if let Some(t) = turn.filter(|t| t.refused && Some(t.at_ms) >= reading.as_of_ms) {
+        reading.limited = codex_refused_window(&reading.windows, t.at_ms);
+    }
+    Some(reading)
+}
+
+/// `Some` when the line ends a turn. Codex's `rate_limit_reached_type` stays
+/// null when the usage limit refuses one.
+fn codex_turn_end(line: &str) -> Option<CodexTurnEnd> {
     let v = serde_json::from_str::<serde_json::Value>(line).ok()?;
     let text = |at: &str| v.pointer(at).and_then(|x| x.as_str());
     if text("/payload/type") != Some("task_complete") {
         return None;
     }
-    let refused = text("/payload/error/codex_error_info") == Some("usage_limit_exceeded");
-    let at = text("/timestamp").and_then(crate::parse_iso_to_epoch_ms);
-    Some(at.filter(|_| refused))
+    Some(CodexTurnEnd {
+        at_ms: text("/timestamp").and_then(crate::parse_iso_to_epoch_ms)?,
+        refused: text("/payload/error/codex_error_info") == Some("usage_limit_exceeded"),
+    })
 }
 
 /// The window a refusal at `at` was for. The last reading before one is often
@@ -528,21 +557,51 @@ fn codex_reading(v: &serde_json::Value, timestamp: Option<&str>) -> ProviderLimi
     out
 }
 
-fn codex_reading_in(path: &Path) -> Option<ProviderLimits> {
+fn codex_scan_file(path: &Path) -> Option<CodexScan> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
     let start = len.saturating_sub(CODEX_TAIL_BYTES);
     f.seek(SeekFrom::Start(start)).ok()?;
     let mut bytes = Vec::new();
     f.read_to_end(&mut bytes).ok()?;
-    if let Some(r) = codex_reading_from_text(&String::from_utf8_lossy(&bytes)) {
-        return Some(r);
-    }
-    if start == 0 {
-        return None;
+    let tail = codex_scan_text(&String::from_utf8_lossy(&bytes));
+    if tail.reading.is_some() || start == 0 {
+        return Some(tail);
     }
     let whole = std::fs::read(path).ok()?;
-    codex_reading_from_text(&String::from_utf8_lossy(&whole))
+    Some(codex_scan_text(&String::from_utf8_lossy(&whole)))
+}
+
+/// Join the rollouts (newest first) that can still matter. A file holds nothing
+/// newer than its mtime, and only a turn finished after the newest reading
+/// counts, so the first file last written before that reading ends the walk:
+/// what is opened is the reading's file and those written since it.
+fn codex_reading_in_rollouts(
+    stamped: Vec<(Option<std::time::SystemTime>, u64, PathBuf)>,
+    cache: &mut Vec<(CodexKey, CodexScan)>,
+) -> Option<ProviderLimits> {
+    let mut scanned: Vec<(CodexKey, CodexScan)> = Vec::new();
+    let mut newest_reading: Option<i64> = None;
+    for (modified, len, path) in stamped.into_iter().take(CODEX_ROLLOUTS_SEARCHED) {
+        let written_ms = modified
+            .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_millis() as i64);
+        if written_ms.zip(newest_reading).is_some_and(|(w, r)| w < r) {
+            break;
+        }
+        let key: CodexKey = (path, len, modified);
+        let cached = cache
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| s.clone());
+        let Some(scan) = cached.or_else(|| codex_scan_file(&key.0)) else {
+            continue;
+        };
+        newest_reading = newest_reading.max(scan.reading.as_ref().and_then(|r| r.as_of_ms));
+        scanned.push((key, scan));
+    }
+    *cache = scanned;
+    codex_join(cache.iter().map(|(_, s)| s))
 }
 
 /// Codex's rollouts with their mtime and length, newest first.
@@ -566,29 +625,14 @@ fn codex_rollouts_newest_first() -> Vec<(Option<std::time::SystemTime>, u64, Pat
 }
 
 fn codex() -> ProviderLimits {
-    let stamped = codex_rollouts_newest_first();
-    let cache = CODEX_CACHE.get_or_init(|| Mutex::new(None));
-    for (modified, len, path) in stamped.into_iter().take(CODEX_ROLLOUTS_SEARCHED) {
-        let key: CodexKey = (path.clone(), len, modified);
-        if let Ok(g) = cache.lock() {
-            if let Some((k, r)) = g.as_ref() {
-                if *k == key {
-                    return r.clone();
-                }
-            }
+    let mut cache = CODEX_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    codex_reading_in_rollouts(codex_rollouts_newest_first(), &mut cache).unwrap_or_else(|| {
+        ProviderLimits {
+            provider: "codex".into(),
+            unavailable: Some("No Codex rate limit reading found in local rollouts".into()),
+            ..Default::default()
         }
-        if let Some(reading) = codex_reading_in(&path) {
-            if let Ok(mut g) = cache.lock() {
-                *g = Some((key, reading.clone()));
-            }
-            return reading;
-        }
-    }
-    ProviderLimits {
-        provider: "codex".into(),
-        unavailable: Some("No Codex rate limit reading found in local rollouts".into()),
-        ..Default::default()
-    }
+    })
 }
 
 /// A Codex turn ended in this window: store the fresh reading so every

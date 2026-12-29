@@ -1,5 +1,9 @@
 use super::*;
 
+fn codex_reading_from_text(text: &str) -> Option<ProviderLimits> {
+    codex_join([codex_scan_text(text)].iter())
+}
+
 #[test]
 fn codex_quota_windows_are_labeled_by_duration() {
     assert_eq!(crate::token_accounting::quota_window_label(300), "5h");
@@ -359,6 +363,116 @@ fn a_codex_refusal_limits_the_window_that_was_nearly_used_up() {
     assert!(limited(&format!("{refusal}\n{ran}")).is_none());
     assert!(limited(&refusal.replace("1797374940", "1797350000")).is_none());
     assert!(limited(&refusal.replace("99.0", "2.0")).is_none());
+}
+
+// Records of 2026-12-29 (seconds past 12:00) for two-session cases.
+fn rollout_reading(sec: u32, used: f64) -> String {
+    format!(
+        r#"{{"timestamp":"2026-12-29T12:00:{sec:02}Z","type":"event_msg","payload":{{"type":"token_count","rate_limits":{{"limit_id":"codex","primary":{{"used_percent":{used:.1},"window_minutes":300,"resets_at":1798560000}}}}}}}}"#
+    )
+}
+
+fn rollout_refused(sec: u32) -> String {
+    format!(
+        r#"{{"timestamp":"2026-12-29T12:00:{sec:02}Z","type":"event_msg","payload":{{"type":"task_complete","last_agent_message":null,"error":{{"message":"You've hit your usage limit.","codex_error_info":"usage_limit_exceeded"}}}}}}"#
+    )
+}
+
+fn rollout_ran(sec: u32) -> String {
+    format!(
+        r#"{{"timestamp":"2026-12-29T12:00:{sec:02}Z","type":"event_msg","payload":{{"type":"task_complete","last_agent_message":"ok"}}}}"#
+    )
+}
+
+/// The reading across rollout files, each given with the second it was last
+/// written, and how many of them were opened.
+fn read_rollouts(name: &str, files: &[(u32, &[String])]) -> (ProviderLimits, usize) {
+    let dir = std::env::temp_dir().join(format!("bram-limits-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let base = ms("2026-12-29T12:00:00Z") as u64;
+    let mut stamped = Vec::new();
+    for (i, (written, lines)) in files.iter().enumerate() {
+        let path = dir.join(format!("rollout-{i}.jsonl"));
+        std::fs::write(&path, lines.join("\n") + "\n").unwrap();
+        let at = std::time::UNIX_EPOCH
+            + std::time::Duration::from_millis(base + u64::from(*written) * 1000);
+        let f = std::fs::File::options().write(true).open(&path).unwrap();
+        f.set_modified(at).unwrap();
+        stamped.push((Some(at), f.metadata().unwrap().len(), path));
+    }
+    stamped.sort_by(|a, b| b.0.cmp(&a.0));
+    let mut cache = Vec::new();
+    let reading = codex_reading_in_rollouts(stamped.clone(), &mut cache).unwrap();
+    assert_eq!(
+        codex_reading_in_rollouts(stamped, &mut cache).as_ref(),
+        Some(&reading),
+        "the cached read differs"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    (reading, cache.len())
+}
+
+#[test]
+fn a_codex_refusal_in_a_newer_session_counts() {
+    let older = [rollout_reading(1, 99.0), rollout_ran(2)];
+    let newer = [rollout_refused(10)];
+    let (r, opened) = read_rollouts("newer", &[(2, &older), (10, &newer)]);
+    assert_eq!(r.windows[0].used_percent, 99.0);
+    let l = r.limited.unwrap();
+    assert_eq!(l.resets_at_ms, 1_798_560_000_000);
+    assert_eq!(l.message, "5-hour limit used up");
+    assert_eq!(opened, 2);
+}
+
+#[test]
+fn a_codex_success_after_a_refusal_clears_it_in_either_session() {
+    // In the refused session.
+    let older = [rollout_reading(1, 99.0)];
+    let newer = [rollout_refused(10), rollout_ran(20)];
+    let (r, _) = read_rollouts("clear-newer", &[(1, &older), (20, &newer)]);
+    assert!(r.limited.is_none());
+    // In the session holding the reading.
+    let older = [rollout_reading(1, 99.0), rollout_ran(20)];
+    let newer = [rollout_refused(10)];
+    let (r, _) = read_rollouts("clear-older", &[(20, &older), (10, &newer)]);
+    assert!(r.limited.is_none());
+}
+
+#[test]
+fn a_codex_refusal_in_a_newer_session_needs_a_live_nearly_used_up_window() {
+    let newer = [rollout_refused(10)];
+    // Reset since the reading, before the refusal.
+    let reset = [rollout_reading(1, 99.0).replace("1798560000", "1798545605")];
+    let (r, _) = read_rollouts("reset", &[(1, &reset), (10, &newer)]);
+    assert!(r.limited.is_none());
+    let low = [rollout_reading(1, 89.0)];
+    let (r, _) = read_rollouts("low", &[(1, &low), (10, &newer)]);
+    assert!(r.limited.is_none());
+}
+
+#[test]
+fn overlapping_codex_sessions_are_ordered_by_their_events_times() {
+    // The file written last holds the older reading and the older success.
+    let long = [rollout_reading(1, 40.0), rollout_ran(5), {
+        r#"{"timestamp":"2026-12-29T12:00:30Z","type":"response_item","payload":{"type":"message"}}"#
+            .to_string()
+    }];
+    let short = [rollout_reading(8, 99.0), rollout_refused(10)];
+    let (r, opened) = read_rollouts("overlap", &[(30, &long), (10, &short)]);
+    assert_eq!(r.windows[0].used_percent, 99.0);
+    assert!(r.limited.is_some());
+    assert_eq!(opened, 2);
+}
+
+#[test]
+fn a_codex_session_last_written_before_the_reading_is_not_opened() {
+    let older = [rollout_reading(1, 99.0), rollout_refused(2)];
+    let newer = [rollout_reading(10, 20.0)];
+    let (r, opened) = read_rollouts("bound", &[(2, &older), (10, &newer)]);
+    assert_eq!(r.windows[0].used_percent, 20.0);
+    assert!(r.limited.is_none());
+    assert_eq!(opened, 1);
 }
 
 #[test]

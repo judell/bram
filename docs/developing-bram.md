@@ -180,6 +180,12 @@ already pinned as a fixture (Jon, 2026-11-25). A passing unit test is not a
 substitute for seeing the change work, and a draft's verification plan says
 which demo steps show it.
 
+**Best practice: don't stop at running the scenario, show the proof** (Jon,
+2026-12-29: "this is a great method"). Fill a demo with the data the change
+needs, run the scenario on the old version and the new one, and capture
+annotated before and after screenshots of what differs. Say which parts were
+real and which were played in. How to present them is the next section.
+
 ### Show screenshots in the Transcript
 
 When you have screenshots of a change, show them in the reply itself, not
@@ -191,6 +197,9 @@ behind links (Jon, 2026-12-29: "here are screenshots -> show them here!").
   a scratch folder it shows nothing.
 - **Crop to what changed,** with before above after, each labeled. The
   Transcript limits a picture's height, so a whole window is too small to read.
+- **Annotate each picture:** a caption above the crops, in the image itself,
+  with a title, a line on what changed and a line on why. It stays with the
+  picture wherever the Transcript puts it.
 - **They don't replace Jon's look** at the change itself, on a demo or in the
   pane.
 

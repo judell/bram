@@ -202,6 +202,27 @@ Rules the item grew during its demo count too. The first case was
 live, made redundant by the Stop button added after it, was cut before
 commit.
 
+### Before writing a custom parser, prove it's necessary
+
+Research prior art first, and write a parser only when the evidence says
+nothing existing will do (Jon, 2026-12-28). This covers any code that reads
+a language or format someone else defines: shell, Markdown, HTML, TOML,
+dates, diffs. It covers a "small splitter" too.
+
+- **Look in three places:** this repo, the packages already in
+  `Cargo.lock`, and the published libraries.
+- **Test the candidates on real input,** such as past commands from the
+  session files, plus the awkward cases. Compare what they read, how they
+  fail, license, size and speed.
+- **Put the result in the item's draft before writing the parser:** what was
+  tried, and the input or constraint that rules each one out. "No helper in
+  this repo does it" isn't enough, and neither is avoiding a dependency.
+- **Tell a delegated subagent the same** when its item reads such a format.
+
+The case that prompted it: `guard-signature-body-arguments` grew a 90-line
+shell splitter. `tree-sitter-bash` read all 1,698 past commands it was then
+tested on.
+
 ### Peer-pattern check before designing
 
 Before introducing a new mechanism in the pane, grep 2–3 peer components for the same problem and run `xmlui_search_howto`. If peers share one pattern and the misbehaving component hand-rolls another, the outlier is where the bug lives: refit to the canonical pattern before adding instrumentation.

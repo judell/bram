@@ -1,8 +1,584 @@
 //! Readers for shell command lines: words, steps, stages, targets.
+//!
+//! `read_shell` is the one reader. The functions below it ask it for a line's
+//! commands and keep only their own choices.
 
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::ops::Range;
+use std::rc::Rc;
+
+use tree_sitter::Node;
+
+use crate::guard_policy::mask_heredoc_bodies;
 use crate::st_capped_markdown;
 use crate::token_accounting::plausible_write_target;
 use crate::windows_shell::unwrap_windows_shell_command;
+
+/// A shell line, read. Ranges are byte offsets into `text`.
+#[derive(Debug, Default)]
+pub(crate) struct ShellLine {
+    /// The line with LF endings and heredoc bodies blanked. Text without
+    /// newlines is unchanged.
+    pub(crate) text: String,
+    /// Every command, in line order, however deep in loops or `$(…)`.
+    pub(crate) commands: Vec<ShellCommand>,
+    /// Where each `;`, `;;`, `|`, `&&` and `||` outside quotes and `$(…)` ends.
+    pub(crate) operator_ends: Vec<usize>,
+    /// Each `for` loop's variable with a value it takes.
+    pub(crate) loop_values: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ShellCommand {
+    /// Name and arguments, without leading `VAR=value`s. A line that only
+    /// assigns keeps the assignment as its word; a redirect on a whole loop
+    /// or group is a command with no words.
+    pub(crate) words: Vec<ShellWord>,
+    pub(crate) redirects: Vec<ShellRedirect>,
+    pub(crate) range: Range<usize>,
+    pub(crate) link: Link,
+    pub(crate) place: Place,
+    /// Inside `( … )`, whose `cd` ends with it.
+    pub(crate) in_subshell: bool,
+}
+
+#[derive(Debug)]
+pub(crate) struct ShellWord {
+    /// Quotes and escapes resolved; `$x` and `$(…)` as written.
+    pub(crate) text: String,
+    pub(crate) range: Range<usize>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ShellRedirect {
+    /// As written, without the descriptor: `>`, `>>`, `&>`, `>&`, `<`, `<<`…
+    pub(crate) op: String,
+    /// The file, the descriptor, or the heredoc's tag.
+    pub(crate) target: ShellWord,
+}
+
+/// What joins a command to the one before it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Link {
+    /// `;`, `&&`, `&`, a new line, or the first command of a loop or group.
+    Start,
+    Or,
+    Pipe,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Place {
+    Line,
+    /// Inside the `$(…)` of a line that only assigns: `F=$(git log)`.
+    Assignment,
+    /// Inside any other `$(…)`, `` `…` `` or `<(…)`.
+    Substitution,
+}
+
+impl ShellCommand {
+    fn new(range: Range<usize>, link: Link, place: Place) -> Self {
+        ShellCommand {
+            words: Vec::new(),
+            redirects: Vec::new(),
+            range,
+            link,
+            place,
+            in_subshell: false,
+        }
+    }
+
+    fn args(&self) -> impl Iterator<Item = &str> {
+        self.words.iter().skip(1).map(|w| w.text.as_str())
+    }
+}
+
+impl ShellWord {
+    /// Two words with nothing between them are one: the grammar ends a word at
+    /// the second `$` of `$dir/$name.json`.
+    fn extend(&mut self, rest: ShellWord) {
+        self.text += &rest.text;
+        self.range.end = rest.range.end;
+    }
+}
+
+impl ShellRedirect {
+    /// `>&2` and `2>&1` name a descriptor, not a file.
+    fn writes_file(&self) -> bool {
+        self.op.contains('>') && !self.op.ends_with('&')
+    }
+}
+
+/// The commands on a shell line. A tree with any error in it isn't trusted:
+/// the grammar recovers by guessing, and a guess can take a word for a command.
+/// The whole line then goes to `read_unparsed`.
+///
+/// The last line read is kept, since a caller asks several questions of one.
+pub(crate) fn read_shell(command: &str) -> Rc<ShellLine> {
+    thread_local! {
+        static LAST: RefCell<Option<(String, Rc<ShellLine>)>> = const { RefCell::new(None) };
+    }
+    LAST.with_borrow_mut(|last| match last {
+        Some((text, line)) if text == command => line.clone(),
+        _ => {
+            let line = Rc::new(read_shell_uncached(command));
+            *last = Some((command.to_string(), line.clone()));
+            line
+        }
+    })
+}
+
+fn read_shell_uncached(command: &str) -> ShellLine {
+    // Blanked before parsing: tree-sitter-bash ends `<<'E'` at a body line
+    // that merely begins with `E`, and reads the rest of the body as commands
+    // without reporting an error.
+    let text = mask_heredoc_bodies(&unix_lines(command));
+    let tree = parse_bash(&text);
+    let line = ShellLine {
+        text,
+        ..Default::default()
+    };
+    let Some(tree) = tree else {
+        return read_unparsed(line);
+    };
+    let mut reader = TreeReader {
+        line,
+        last: 0,
+        subshells: 0,
+    };
+    reader.children(tree.root_node(), Link::Start, Place::Line);
+    reader.line
+}
+
+/// The tree is walked by recursion, and a stack overflow ends the whole app.
+/// The deepest of 85,000 recorded commands has 39 levels; a debug build
+/// overflows a 2 MB stack past 1,100. `a && b && …` adds a level each.
+const MAX_DEPTH: usize = 200;
+
+/// Recorded commands need 2 at most.
+const MAX_PARSES: usize = 5;
+
+/// The line's tree; None when any of it can't be read, or it's too deep.
+fn parse_bash(text: &str) -> Option<tree_sitter::Tree> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .ok()?;
+    let mut source = text.to_string();
+    for _ in 0..MAX_PARSES {
+        let tree = parser.parse(&source, None)?;
+        if tree.root_node().has_error() || too_deep(&tree) {
+            return None;
+        }
+        // The grammar can take two lines for one command (`ls | head -5`, then
+        // `echo x 2>&1`). A `;` means the same there and can't be misread.
+        let mut joins = Vec::new();
+        joined_lines(tree.root_node(), &source, &mut joins);
+        if joins.is_empty() {
+            return Some(tree);
+        }
+        for at in joins {
+            source.replace_range(at..at + 1, ";");
+        }
+    }
+    None
+}
+
+fn too_deep(tree: &tree_sitter::Tree) -> bool {
+    let mut cursor = tree.walk();
+    let mut depth = 0;
+    while depth <= MAX_DEPTH {
+        if cursor.goto_first_child() {
+            depth += 1;
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+    true
+}
+
+/// The unescaped line ends between the parts of one command.
+fn joined_lines(node: Node, source: &str, out: &mut Vec<usize>) {
+    let one_line = node.kind().ends_with("command")
+        || matches!(
+            node.kind(),
+            "file_redirect" | "redirected_statement" | "variable_assignments"
+        );
+    let mut end = node.start_byte();
+    for child in node.children(&mut node.walk()) {
+        let gap = &source[end..child.start_byte().max(end)];
+        let newline = gap.find('\n').filter(|at| !gap[..*at].ends_with('\\'));
+        out.extend(newline.filter(|_| one_line).map(|at| end + at));
+        end = child.end_byte();
+        joined_lines(child, source, out);
+    }
+}
+
+fn unix_lines(text: &str) -> Cow<'_, str> {
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n").into()
+    } else {
+        text.into()
+    }
+}
+
+struct TreeReader {
+    line: ShellLine,
+    /// The command a redirect after a pipeline or list belongs to.
+    last: usize,
+    subshells: usize,
+}
+
+impl TreeReader {
+    fn children(&mut self, node: Node, mut link: Link, place: Place) {
+        // In a test or a `for ((…))` these aren't operators.
+        let operators = !matches!(node.kind(), "binary_expression" | "c_style_for_statement");
+        let mut after_group = false;
+        for child in node.children(&mut node.walk()) {
+            if child.is_named() {
+                self.walk(child, link, place);
+                link = Link::Start;
+                after_group = is_group(child);
+                continue;
+            }
+            link = match child.kind() {
+                "|" if node.kind() == "case_item" => continue,
+                "||" => Link::Or,
+                // `done | sort`: the loop's last command isn't what's piped.
+                "|" | "|&" if !after_group => Link::Pipe,
+                "|" | "|&" | "&&" | ";" | ";;" => Link::Start,
+                _ => continue,
+            };
+            let ends_nothing = child.start_byte() == child.end_byte();
+            if operators && place == Place::Line && !ends_nothing {
+                self.line.operator_ends.push(child.end_byte());
+            }
+        }
+    }
+
+    fn walk(&mut self, node: Node, link: Link, place: Place) {
+        match node.kind() {
+            "command"
+            | "declaration_command"
+            | "unset_command"
+            | "test_command"
+            | "variable_assignment"
+            | "variable_assignments" => self.command(node, link, place),
+            "redirected_statement" => {
+                let body = node.child_by_field_name("body");
+                if let Some(body) = body {
+                    self.walk(body, link, place);
+                }
+                if body.is_none_or(is_group) {
+                    self.last = self.line.commands.len();
+                    self.line.commands.push(ShellCommand::new(
+                        node.end_byte()..node.end_byte(),
+                        Link::Start,
+                        place,
+                    ));
+                }
+                let at = self.last;
+                for redirect in node.children_by_field_name("redirect", &mut node.walk()) {
+                    self.redirect(redirect, at, place);
+                }
+            }
+            "for_statement" => {
+                if let Some(variable) = node.child_by_field_name("variable") {
+                    let name = self.shell_word(variable).text;
+                    for value in node.children_by_field_name("value", &mut node.walk()) {
+                        let value = self.shell_word(value).text;
+                        self.line.loop_values.push((name.clone(), value));
+                    }
+                }
+                self.children(node, link, place);
+            }
+            "command_substitution" | "process_substitution" => {
+                let place = match place {
+                    Place::Line => Place::Substitution,
+                    inner => inner,
+                };
+                self.children(node, Link::Start, place);
+            }
+            "subshell" => {
+                self.subshells += 1;
+                self.children(node, link, place);
+                self.subshells -= 1;
+            }
+            _ => self.children(node, link, place),
+        }
+    }
+
+    fn command(&mut self, node: Node, link: Link, place: Place) {
+        let at = self.line.commands.len();
+        let mut command = ShellCommand::new(node.byte_range(), link, place);
+        command.in_subshell = self.subshells > 0;
+        self.line.commands.push(command);
+        let assigns = node.kind().starts_with("variable_assignment");
+        // What a word's own `$(…)` holds.
+        let within = match place {
+            Place::Substitution => place,
+            _ if assigns => Place::Assignment,
+            _ => Place::Substitution,
+        };
+        if assigns {
+            self.word(node, at);
+            self.children(node, Link::Start, within);
+        }
+        let mut assigned = node.start_byte();
+        for child in node.children(&mut node.walk()).filter(|_| !assigns) {
+            // The rest of `f=$dir/$name.json`, which it ends at the second `$`.
+            let assignment_goes_on = assigned > node.start_byte() && child.start_byte() == assigned;
+            match child.kind() {
+                "file_redirect" | "heredoc_redirect" => self.redirect(child, at, place),
+                "herestring_redirect" => self.children(child, Link::Start, within),
+                // `time (…)`: the commands are the ones inside.
+                "subshell" => {
+                    self.line.commands[at].words.clear();
+                    self.walk(child, Link::Start, place);
+                }
+                kind if assignment_goes_on
+                    || (kind == "variable_assignment" && node.kind() == "command") =>
+                {
+                    assigned = child.end_byte();
+                    self.children(child, Link::Start, within)
+                }
+                _ => {
+                    self.word(child, at);
+                    self.children(child, Link::Start, within);
+                }
+            }
+        }
+        if self.line.commands[at].words.is_empty() && assigned > node.start_byte() {
+            let range = node.start_byte()..assigned;
+            let text = self.line.text[range.clone()].to_string();
+            self.line.commands[at].words.push(ShellWord { text, range });
+        }
+        self.last = at;
+    }
+
+    fn word(&mut self, node: Node, at: usize) {
+        let word = self.shell_word(node);
+        let command = &mut self.line.commands[at];
+        command.range.end = command.range.end.max(word.range.end);
+        match command.words.last_mut() {
+            Some(last) if last.range.end == word.range.start => last.extend(word),
+            _ => command.words.push(word),
+        }
+    }
+
+    fn shell_word(&self, node: Node) -> ShellWord {
+        ShellWord {
+            text: word_text(node, &self.line.text),
+            range: node.byte_range(),
+        }
+    }
+
+    fn redirect(&mut self, node: Node, at: usize, place: Place) {
+        let mut op = String::new();
+        let mut target: Option<ShellWord> = None;
+        for child in node.children(&mut node.walk()) {
+            match (child.kind(), &mut target) {
+                ("file_descriptor", _) => {}
+                (kind, None) if !child.is_named() => op = kind.to_string(),
+                (_, None) => target = Some(self.shell_word(child)),
+                (_, Some(_)) if node.kind() == "heredoc_redirect" => {}
+                (_, Some(file)) if file.range.end == child.start_byte() => {
+                    file.extend(self.shell_word(child))
+                }
+                // Words after a redirect are still arguments (`2>&1 --body x`),
+                // but the grammar keeps them with the redirect.
+                _ => self.word(child, at),
+            }
+        }
+        for argument in node.children_by_field_name("argument", &mut node.walk()) {
+            self.word(argument, at);
+        }
+        if let Some(target) = target {
+            let command = &mut self.line.commands[at];
+            command.range.start = command.range.start.min(node.start_byte());
+            command.range.end = command.range.end.max(target.range.end);
+            command.redirects.push(ShellRedirect { op, target });
+        }
+        for inner in node.children_by_field_name("redirect", &mut node.walk()) {
+            self.redirect(inner, at, place);
+        }
+        // The rest of a heredoc's opening line (`<<EOF | grep x`) sits inside
+        // the redirect too.
+        self.children(node, Link::Start, place);
+    }
+}
+
+/// A loop, branch, `{ … }` or `( … )`: commands of its own.
+fn is_group(node: Node) -> bool {
+    match node.kind() {
+        "redirected_statement" => node.child_by_field_name("body").is_none_or(is_group),
+        "subshell" => true,
+        "test_command" => false,
+        kind => kind.ends_with("_statement") || kind == "function_definition",
+    }
+}
+
+/// A word with its quotes and escapes resolved, `$…` left as written.
+fn word_text(node: Node, source: &str) -> String {
+    let raw = &source[node.byte_range()];
+    match node.kind() {
+        "raw_string" => raw[1..raw.len() - 1].to_string(),
+        "ansi_c_string" => raw[2..raw.len() - 1].to_string(),
+        "heredoc_start" => raw.trim_matches(['\'', '"', '\\']).to_string(),
+        "simple_expansion"
+        | "expansion"
+        | "arithmetic_expansion"
+        | "command_substitution"
+        | "process_substitution"
+        | "variable_assignment"
+        | "variable_assignments" => raw.to_string(),
+        "string" => {
+            let (mut out, mut at) = (String::new(), node.start_byte() + 1);
+            for child in node.children(&mut node.walk()) {
+                if child.is_named() && child.kind() != "string_content" {
+                    out += &unescape(&source[at..child.start_byte()], true);
+                    out += &source[child.byte_range()];
+                    at = child.end_byte();
+                }
+            }
+            out + &unescape(&source[at..node.end_byte() - 1], true)
+        }
+        _ if node.named_child_count() > 0 => node
+            .children(&mut node.walk())
+            .map(|child| word_text(child, source))
+            .collect(),
+        _ => unescape(raw, false),
+    }
+}
+
+fn unescape(raw: &str, quoted: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars();
+    while let Some(c) = chars.next() {
+        let next = chars.clone().next();
+        match (c, next) {
+            ('\\', Some('\n')) => _ = chars.next(),
+            // Unquoted, bash drops any backslash. One inside a word before a
+            // letter is kept, for `C:\x\a.md`: PowerShell reads as bash too.
+            ('\\', Some(n))
+                if (quoted && matches!(n, '"' | '\\' | '$' | '`'))
+                    || (!quoted && (out.is_empty() || !n.is_alphanumeric())) =>
+            {
+                out.push(n);
+                chars.next();
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// The fallback for text the grammar can't read: PowerShell, a quote left
+/// open, a tree too deep to walk, and some valid bash (`echo ==;`). Splits at operators outside quotes,
+/// then into words; loop keywords stay as words.
+fn read_unparsed(mut line: ShellLine) -> ShellLine {
+    let text = std::mem::take(&mut line.text);
+    let mut tags = HashSet::new();
+    let (mut start, mut link) = (0, Link::Start);
+    let mut quote = None;
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        let next = chars.peek().map(|(_, n)| *n);
+        let (skip, joins) = match c {
+            _ if quote == Some(c) => {
+                quote = None;
+                continue;
+            }
+            '\\' if quote != Some('\'') && next.is_some_and(|n| !n.is_alphanumeric()) => {
+                chars.next();
+                continue;
+            }
+            _ if quote.is_some() => continue,
+            '\'' | '"' => {
+                quote = Some(c);
+                continue;
+            }
+            '&' if next == Some('&') => (2, Link::Start),
+            '|' if next == Some('|') => (2, Link::Or),
+            '|' => (1, Link::Pipe),
+            // Not the `&` of `2>&1` or `&>`.
+            '&' if next != Some('>') && !text[..i].ends_with('>') => (1, Link::Start),
+            ';' | '\n' => (1, Link::Start),
+            _ => continue,
+        };
+        push_unparsed(&mut line, &mut tags, &text, start..i, link);
+        if skip == 2 {
+            chars.next();
+        }
+        if c != '\n' && c != '&' || skip == 2 {
+            line.operator_ends.push(i + skip);
+        }
+        // `cat f |` carries on to the next line.
+        if c != '\n' || !text[start..i].trim().is_empty() {
+            link = joins;
+        }
+        start = i + skip;
+    }
+    push_unparsed(&mut line, &mut tags, &text, start..text.len(), link);
+    line.text = text;
+    line
+}
+
+/// `tags`: the heredoc tags seen so far.
+fn push_unparsed(
+    line: &mut ShellLine,
+    tags: &mut HashSet<String>,
+    text: &str,
+    span: Range<usize>,
+    link: Link,
+) {
+    let mut words = word_ranges(&text[span.clone()], usize::MAX, true)
+        .into_iter()
+        .map(|(text, r)| ShellWord {
+            text,
+            range: span.start + r.start..span.start + r.end,
+        });
+    let mut command = ShellCommand::new(span.clone(), link, Place::Line);
+    while let Some(mut word) = words.next() {
+        command.range.end = word.range.end;
+        let raw = text[word.range.clone()].trim_start_matches(|c: char| c.is_ascii_digit());
+        let op_len = raw.len() - raw.trim_start_matches(['<', '>', '&']).len();
+        if op_len == 0 {
+            command.words.push(word);
+            continue;
+        }
+        let op = raw[..op_len].to_string();
+        if op_len == raw.len() {
+            let Some(next) = words.next() else { break };
+            command.range.end = next.range.end;
+            word = next;
+        } else {
+            let at = word.text.find(&op).unwrap_or(0) + op_len;
+            word.text.drain(..at);
+        }
+        command.redirects.push(ShellRedirect { op, target: word });
+    }
+    if let Some(first) = command.words.first() {
+        command.range.start = first.range.start;
+    }
+    // The line that ends a heredoc isn't a command.
+    let ends_heredoc = command
+        .words
+        .first()
+        .is_some_and(|w| tags.contains(&w.text));
+    if ends_heredoc || (command.words.is_empty() && command.redirects.is_empty()) {
+        return;
+    }
+    let heredocs = command.redirects.iter().filter(|r| r.op == "<<");
+    tags.extend(heredocs.map(|r| r.target.text.clone()));
+    line.commands.push(command);
+}
 
 pub(crate) fn split_shell_words_limited(input: &str, limit: usize) -> Vec<String> {
     split_words(input, limit, false)
@@ -11,45 +587,58 @@ pub(crate) fn split_shell_words_limited(input: &str, limit: usize) -> Vec<String
 // `windows`: a backslash is an ordinary character (a path's separator), except
 // before a double quote, which it escapes.
 pub(crate) fn split_words(input: &str, limit: usize, windows: bool) -> Vec<String> {
+    word_ranges(input, limit, windows)
+        .into_iter()
+        .map(|(word, _)| word)
+        .collect()
+}
+
+fn word_ranges(input: &str, limit: usize, windows: bool) -> Vec<(String, Range<usize>)> {
     let mut words = Vec::new();
     let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut single = false;
-    let mut double = false;
-    while let Some(ch) = chars.next() {
+    let mut start = 0;
+    let mut quote = None;
+    let mut chars = input.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
         match ch {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '\\' if !single && (!windows || chars.peek() == Some(&'"')) => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
+            c if quote == Some(c) => quote = None,
+            '\'' | '"' if quote.is_none() => quote = Some(ch),
+            '\\' if quote != Some('\'') && (!windows || matches!(chars.peek(), Some((_, '"')))) => {
+                current.extend(chars.next().map(|(_, next)| next));
             }
-            c if c.is_whitespace() && !single && !double => {
+            c if c.is_whitespace() && quote.is_none() => {
                 if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
+                    words.push((std::mem::take(&mut current), start..i));
                     if words.len() >= limit {
-                        break;
+                        return words;
                     }
                 }
+                start = i + c.len_utf8();
             }
             c => current.push(c),
         }
     }
     if words.len() < limit && !current.is_empty() {
-        words.push(current);
+        words.push((current, start..input.len()));
     }
     words
 }
 
-fn shell_basename(command: &str) -> &str {
-    command.rsplit('/').next().unwrap_or(command)
+fn basename(path: &str) -> &str {
+    path.rsplit('/').next().unwrap_or(path)
+}
+
+/// `NAME=…`
+fn is_assignment(word: &str) -> bool {
+    word.split_once('=').is_some_and(|(name, _)| {
+        !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    })
 }
 
 pub(crate) fn unwrap_codex_shell_command(command: &str) -> Option<String> {
     let words = split_shell_words_limited(command, 3);
     if words.len() >= 3 {
-        let shell = shell_basename(&words[0]);
+        let shell = basename(&words[0]);
         let flag = words[1].as_str();
         let is_shell = matches!(shell, "bash" | "sh" | "zsh");
         let is_command_flag = flag.starts_with('-') && flag.contains('c');
@@ -60,154 +649,64 @@ pub(crate) fn unwrap_codex_shell_command(command: &str) -> Option<String> {
     unwrap_windows_shell_command(command)
 }
 
-// Break a single-line shell command at top-level `;` `|` `||` `&&`
-// separators (quote- and escape-aware) so the Transcript expansion shows
-// one operation per line.
+// Break a single-line shell command after its top-level `;` `|` `||` `&&` so
+// the Transcript expansion shows one operation per line.
 pub(crate) fn st_line_oriented_command_display(command: &str) -> String {
-    let text = command.replace("\r\n", "\n").replace('\r', "\n");
+    let text = unix_lines(command);
     let text = text.trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    if text.contains('\n') {
+    if text.is_empty() || text.contains('\n') {
         return text.to_string();
     }
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        let next = chars.get(i + 1).copied().unwrap_or('\0');
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ';' || ch == '|' {
-            if ch == '|' && next == '|' {
-                out.push_str("||\n");
-                i += 1;
-            } else {
-                out.push(ch);
-                out.push('\n');
-            }
-            while chars.get(i + 1).copied() == Some(' ') {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '&' && next == '&' {
-            out.push_str("&&\n");
-            i += 1;
-            while chars.get(i + 1).copied() == Some(' ') {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        out.push(ch);
-        i += 1;
+    let mut at = 0;
+    for &end in &read_shell(text).operator_ends {
+        out += text[at..end].trim_start_matches(' ');
+        out.push('\n');
+        at = end;
     }
-    out
+    out + text[at..].trim_start_matches(' ')
 }
 
-// A shell heredoc is known to be Markdown when its opening command names a
+// A shell heredoc is known to be Markdown when its opening line names a
 // `.md` target. Split that body from the shell envelope so the Transcript can
 // render the payload as Markdown without treating the surrounding command as
 // prose. The display keeps an explicit placeholder between the delimiters.
 pub(crate) fn st_bash_markdown_heredoc(command: &str) -> Option<(String, String)> {
-    fn markdown_path_hint(line: &str) -> bool {
-        let lower = line.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        let mut from = 0usize;
-        while let Some(found) = lower[from..].find(".md") {
-            let after = from + found + 3;
-            if after == bytes.len()
-                || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_')
-            {
-                return true;
-            }
-            from = after;
-        }
-        false
+    fn names_markdown(line: &str) -> bool {
+        line.to_ascii_lowercase()
+            .split(".md")
+            .skip(1)
+            .any(|after| !after.starts_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
     }
-
-    fn delimiter(line: &str) -> Option<(String, bool)> {
-        let marker = line.find("<<")?;
-        let mut rest = &line[marker + 2..];
-        if rest.starts_with('<') {
-            return None;
-        }
-        let strip_tabs = rest.starts_with('-');
-        if strip_tabs {
-            rest = &rest[1..];
-        }
-        rest = rest.trim_start();
-        let first = rest.chars().next()?;
-        if first == '\'' || first == '"' {
-            let quoted = &rest[first.len_utf8()..];
-            let end = quoted.find(first)?;
-            let value = &quoted[..end];
-            return (!value.is_empty()).then(|| (value.to_string(), strip_tabs));
-        }
-        let value = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-            .collect::<String>();
-        (!value.is_empty()).then(|| (value, strip_tabs))
+    if !command.contains("<<") {
+        return None;
     }
-
-    let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    for start in 0..lines.len() {
-        if !markdown_path_hint(lines[start]) {
-            continue;
-        }
-        let Some((end_marker, strip_tabs)) = delimiter(lines[start]) else {
-            continue;
-        };
-        let Some(end) = ((start + 1)..lines.len()).find(|idx| {
-            let candidate = if strip_tabs {
-                lines[*idx].trim_start_matches('\t')
-            } else {
-                lines[*idx]
-            };
-            candidate == end_marker
-        }) else {
-            continue;
-        };
+    let source = unix_lines(command);
+    let lines: Vec<&str> = source.split('\n').collect();
+    let shell = read_shell(command);
+    let heredocs = shell.commands.iter().flat_map(|c| {
+        let files = c.redirects.iter().map(|r| &r.target);
+        let markdown = c.words.iter().chain(files).any(|w| names_markdown(&w.text));
+        c.redirects
+            .iter()
+            .filter(move |r| markdown && r.op.starts_with("<<"))
+    });
+    // Blanking the bodies kept every line in place.
+    let line_ends: Vec<usize> = shell.text.match_indices('\n').map(|(i, _)| i).collect();
+    for heredoc in heredocs {
+        let start = line_ends.partition_point(|&i| i < heredoc.target.range.start);
+        // One that never ends takes in the rest.
+        let end = (start + 1..lines.len()).find(|&i| {
+            let tabs = if heredoc.op == "<<-" { "\t" } else { "" };
+            lines[i].trim_start_matches(tabs) == heredoc.target.text
+        })?;
         let markdown = lines[start + 1..end].join("\n");
         if markdown.trim().is_empty() {
             continue;
         }
-        let mut display = Vec::with_capacity(lines.len() - (end - start) + 1);
-        display.extend(lines[..=start].iter().map(|line| (*line).to_string()));
-        display.push("# Markdown body rendered below".to_string());
-        display.extend(lines[end..].iter().map(|line| (*line).to_string()));
+        let mut display = lines[..=start].to_vec();
+        display.push("# Markdown body rendered below");
+        display.extend(&lines[end..]);
         return Some((
             display.join("\n"),
             st_capped_markdown(markdown.trim_matches('\n')),
@@ -216,480 +715,176 @@ pub(crate) fn st_bash_markdown_heredoc(command: &str) -> Option<(String, String)
     None
 }
 
-// promote-tool-descriptions-to-row: the distinct leading command words of
-// a Bash invocation ("cargo, jq, curl"), for the collapsed row's
-// Bash (…) detail. Heuristic, not a shell parser: split into segments on
-// newlines / && / || / ; / |, take each segment's first token after
-// skipping env assignments and wrapper prefixes, basename it, dedupe,
-// cap at 4. Heredoc bodies are skipped wholesale (a commit-message
-// heredoc's prose lines are not commands).
+// promote-tool-descriptions-to-row: the distinct command names of a Bash
+// invocation ("cargo, jq, curl"), for the collapsed row's Bash (…) detail.
+// Capped at 4.
 pub(crate) fn st_bash_command_words(cmd: &str) -> String {
     // Prefixes skipped to reach the real command word.
     const WRAPPERS: [&str; 8] = [
         "sudo", "env", "nohup", "time", "command", "do", "then", "else",
     ];
-    // Segment openers whose following tokens are variables/conditions,
-    // not commands — the whole segment is dropped.
-    const DROPPERS: [&str; 12] = [
+    // Shell plumbing (and, in text the grammar can't read, loop keywords).
+    const DROPPERS: [&str; 13] = [
         "cd", "export", "set", "exit", "for", "while", "until", "if", "fi", "done", "esac", "case",
+        "read",
     ];
-    // Quote-aware segmentation: split on | ; && || and newlines only
-    // OUTSIDE single/double quotes, so a pipe inside a grep pattern
-    // ("a\|b") can never start a phantom segment (the (grep,
-    // nameDetail", head, kind:) specimen, 2026-07-22).
-    let mut segments: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut heredoc_end: Option<String> = None;
-    for line in cmd.lines() {
-        if let Some(end) = &heredoc_end {
-            if line.trim() == end.as_str() {
-                heredoc_end = None;
-            }
+    let mut names: Vec<&str> = Vec::new();
+    let shell = read_shell(cmd);
+    for command in &shell.commands {
+        if command.place == Place::Substitution {
             continue;
         }
-        for ch in line.chars() {
-            if escaped {
-                cur.push(ch);
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' if !in_single => {
-                    escaped = true;
-                    cur.push(ch);
-                }
-                '\'' if !in_double => {
-                    in_single = !in_single;
-                    cur.push(ch);
-                }
-                '"' if !in_single => {
-                    in_double = !in_double;
-                    cur.push(ch);
-                }
-                '|' | ';' | '&' if !in_single && !in_double => {
-                    if !cur.trim().is_empty() {
-                        segments.push(cur.clone());
-                    }
-                    cur.clear();
-                }
-                _ => cur.push(ch),
-            }
-        }
-        // Line boundary ends a segment, unless a trailing backslash continues
-        // the line (outside quotes).
-        if escaped {
-            escaped = false;
-            cur.pop();
-            cur.push(' ');
-        } else if !in_single && !in_double {
-            if !cur.trim().is_empty() {
-                segments.push(cur.clone());
-            }
-            cur.clear();
-        }
-        if let Some(pos) = line.find("<<") {
-            let marker = line[pos + 2..]
-                .trim_start_matches(['-', ' '])
-                .trim()
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(['\'', '"'])
-                .to_string();
-            if !marker.is_empty()
-                && marker
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                heredoc_end = Some(marker);
-            }
-        }
-    }
-    if !cur.trim().is_empty() {
-        segments.push(cur);
-    }
-    let mut words: Vec<String> = Vec::new();
-    for segment in &segments {
-        let mut tokens = segment.split_whitespace().peekable();
-        if let Some(first) = tokens.peek() {
-            if DROPPERS.contains(&first.trim_start_matches(['(', '{']).trim_end_matches(';')) {
-                continue;
-            }
-        }
-        while let Some(tok) = tokens.peek() {
-            let t = tok.trim_start_matches(['(', '{', '$']);
-            if t.is_empty()
-                || WRAPPERS.contains(&t)
-                || (t.contains('=')
-                    && t.split('=').next().is_some_and(|k| {
-                        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    }))
-            {
-                tokens.next();
-                continue;
-            }
-            break;
-        }
-        let Some(first) = tokens.next() else { continue };
-        let word = first
-            .trim_start_matches(['(', '{'])
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches([')', '}'])
-            .to_string();
-        // Bare tool names only: alphabetic start, then [alnum . _ + -].
+        let mut words = command.words.iter().map(|w| w.text.as_str());
+        let Some(first) = words.find(|w| !WRAPPERS.contains(w) && !is_assignment(w)) else {
+            continue;
+        };
+        let name = basename(first);
         // Anything carrying quotes, colons, or pattern debris is not a
         // command word.
-        let bare = word.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && word
+        let bare = name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
-        if !bare || DROPPERS.contains(&word.as_str()) {
-            continue;
+        if bare && !DROPPERS.contains(&name) && !names.contains(&name) {
+            names.push(name);
         }
-        if !words.contains(&word) {
-            words.push(word);
-        }
-    }
-    words.truncate(4);
-    words.join(", ")
-}
-
-// The Transcript shows single-line commands broken after `|`; undo that so a
-// pipeline stays one step. Other newlines are step boundaries.
-fn task_join_pipe_continuations(command: &str) -> String {
-    let text = command.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::new();
-    for line in text.lines() {
-        // A trailing backslash continues the command on the next line.
-        if let Some(stripped) = line.strip_suffix('\\') {
-            out.push_str(stripped);
-            out.push(' ');
-            continue;
-        }
-        out.push_str(line);
-        // A heredoc body is data, not commands: stop at the line that opens it.
-        if line.contains("<<") {
-            out.push('\n');
+        if names.len() == 4 {
             break;
         }
-        if line.trim_end().ends_with('|') {
-            out.push(' ');
-        } else {
-            out.push('\n');
-        }
     }
-    out
+    names.join(", ")
 }
 
-// Quote-aware split on `&&`, `;` and newline. `|` and `||` are not split
-// points: a pipeline is one step.
+/// The commands as steps: a pipeline or an `||` chain is one. Loop and branch
+/// keywords, comments and heredoc bodies belong to none.
 pub(crate) fn task_split_steps(command: &str) -> Vec<String> {
-    let text = task_join_pipe_continuations(command);
-    let chars: Vec<char> = text.chars().collect();
-    let mut steps: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut i = 0usize;
-    let flush = |cur: &mut String, steps: &mut Vec<String>| {
-        let t = cur.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !t.is_empty() {
-            steps.push(t);
-        }
-        cur.clear();
-    };
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && quote != Some('\'') {
-            cur.push(ch);
-            if let Some(n) = chars.get(i + 1) {
-                cur.push(*n);
-            }
-            i += 2;
+    let shell = read_shell(command);
+    let mut steps: Vec<Range<usize>> = Vec::new();
+    for c in &shell.commands {
+        if c.place != Place::Line || c.words.is_empty() {
             continue;
         }
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
+        match steps.last_mut() {
+            Some(step) if matches!(c.link, Link::Pipe | Link::Or) => step.end = c.range.end,
+            _ => steps.push(c.range.clone()),
         }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ';' || ch == '\n' {
-            flush(&mut cur, &mut steps);
-            i += 1;
-            continue;
-        }
-        if ch == '&' && chars.get(i + 1) == Some(&'&') {
-            flush(&mut cur, &mut steps);
-            i += 2;
-            continue;
-        }
-        cur.push(ch);
-        i += 1;
     }
-    flush(&mut cur, &mut steps);
     steps
+        .into_iter()
+        .map(|step| {
+            let text = shell.text[step].replace("\\\n", " ");
+            text.split_whitespace().collect::<Vec<_>>().join(" ")
+        })
+        .collect()
 }
 
 pub(crate) fn task_tokens(step: &str) -> Vec<&str> {
-    let mut toks: Vec<&str> = step.split_whitespace().collect();
-    // Loop and branch keywords that lead a line of a multi-line script.
-    while let Some(t) = toks.first() {
-        if matches!(*t, "do" | "then" | "else" | "elif") && toks.len() > 1 {
-            toks.remove(0);
-        } else {
+    let shell = read_shell(step);
+    // `F=$(sqlite3 …)`: the command is inside the substitution.
+    let command = shell
+        .commands
+        .iter()
+        .filter(|c| c.place != Place::Substitution)
+        .find(|c| c.words.first().is_some_and(|w| !is_assignment(&w.text)))
+        .or(shell.commands.first());
+    let mut toks: Vec<&str> = command
+        .iter()
+        .flat_map(|c| &c.words)
+        .filter_map(|w| {
+            // `i<rs.length`: a redirect against the word marks a scrap of
+            // code, so it stays part of the token.
+            let rest = step.get(w.range.end..)?;
+            let glued = rest.starts_with(['<', '>']).then(|| rest.split(' ').next());
+            step.get(w.range.start..w.range.end + glued.flatten().map_or(0, str::len))
+        })
+        .collect();
+    // Wrappers are not the command: `env` with its `-u VAR` / VAR=value args,
+    // sudo, time, nice, caffeinate, nohup; and the loop and branch keywords
+    // and assignments left in text the grammar can't read.
+    while let Some(&first) = toks.first() {
+        let name = basename(first);
+        let wraps = matches!(
+            name,
+            "sudo" | "time" | "nice" | "caffeinate" | "nohup" | "env"
+        );
+        if !wraps && !is_assignment(first) && !matches!(first, "do" | "then" | "else" | "elif") {
             break;
         }
-    }
-    // Wrappers are not the command: leading VAR=value assignments, `env`
-    // with its `-u VAR` / VAR=value args, sudo, time, nice, caffeinate, nohup.
-    let is_assign = |t: &str| {
-        t.split_once('=')
-            .map(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(false)
-            && !t.starts_with('-')
-    };
-    loop {
-        let Some(t) = toks.first().copied() else {
-            break;
-        };
-        if toks.len() <= 1 {
-            break;
-        }
-        let tbase = t.rsplit('/').next().unwrap_or(t);
-        if is_assign(t) {
-            // `F=$(sqlite3 …)`: the command is inside the substitution.
-            let value = t.split_once('=').map(|(_, v)| v).unwrap_or("");
-            match value.strip_prefix("$(").or_else(|| value.strip_prefix('`')) {
-                Some(rest) if !rest.is_empty() => toks[0] = rest,
-                _ => {
-                    toks.remove(0);
-                }
-            }
-        } else if tbase == "env" {
-            toks.remove(0);
-            while let Some(a) = toks.first().copied() {
-                if toks.len() <= 1 {
-                    break;
-                }
-                if a == "-u" && toks.len() > 2 {
-                    toks.drain(0..2);
-                } else if a.starts_with('-') || is_assign(a) {
-                    toks.remove(0);
-                } else {
-                    break;
-                }
-            }
-        } else if matches!(tbase, "sudo" | "time" | "nice" | "caffeinate" | "nohup") {
-            toks.remove(0);
-            while let Some(a) = toks.first().copied() {
-                if toks.len() <= 1 || !a.starts_with('-') {
-                    break;
-                }
+        toks.remove(0);
+        while wraps
+            && toks
+                .first()
+                .is_some_and(|t| t.starts_with('-') || is_assignment(t))
+        {
+            let flag = toks.remove(0);
+            let takes_value = match flag {
+                "-u" => name == "env",
+                "-n" => toks.first().is_some_and(|n| n.parse::<u32>().is_ok()),
+                _ => false,
+            };
+            if takes_value && !toks.is_empty() {
                 toks.remove(0);
-                if a == "-n" && toks.len() > 1 && toks[0].chars().all(|c| c.is_ascii_digit()) {
-                    toks.remove(0);
-                }
             }
-        } else {
-            break;
         }
     }
     toks
 }
 
-fn task_basename(tok: &str) -> String {
-    let t = tok.trim_matches(|c| c == '"' || c == '\'');
-    t.rsplit('/').next().unwrap_or(t).to_string()
-}
-
 // The file a step's `>` / `>>` writes (its last path component).
 pub(crate) fn task_redirect_file(text: &str) -> Option<String> {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    for (i, t) in toks.iter().enumerate() {
-        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
-        let target = if rest == ">" || rest == ">>" {
-            toks.get(i + 1).copied()
-        } else {
-            rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>'))
-        };
-        if let Some(f) = target.filter(|f| !f.is_empty() && !f.starts_with('&')) {
-            if f != "/dev/null" {
-                return Some(task_basename(f));
-            }
-        }
-    }
-    None
+    let shell = read_shell(text);
+    let mut redirects = shell.commands.iter().flat_map(|c| &c.redirects);
+    redirects
+        .find(|r| r.writes_file() && r.target.text != "/dev/null")
+        .map(|r| basename(&r.target.text).to_string())
 }
 
 // The file a curl step sends as its body (`--data @…/body.json`).
 pub(crate) fn task_data_file(text: &str) -> Option<String> {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    for (i, t) in toks.iter().enumerate() {
-        if matches!(*t, "-d" | "--data" | "--data-binary" | "--data-raw") {
-            let n = toks.get(i + 1)?.trim_matches(|c| c == '"' || c == '\'');
-            if let Some(f) = n.strip_prefix('@') {
-                return Some(task_basename(f));
-            }
-        } else if let Some(f) = t.strip_prefix("--data=@") {
-            return Some(task_basename(f));
-        }
-    }
-    None
+    let shell = read_shell(text);
+    shell.commands.iter().find_map(|c| {
+        c.args()
+            .zip(c.args().skip(1).chain([""]))
+            .find_map(|(arg, next)| {
+                let body = match arg {
+                    "-d" | "--data" | "--data-binary" | "--data-raw" => next,
+                    _ => arg.strip_prefix("--data=")?,
+                };
+                Some(basename(body.strip_prefix('@')?).to_string())
+            })
+    })
 }
 
 /// The command line split into statements (`;`, `&&`, `||`, newline), each
 /// into pipeline stages (`|`), each into words with quotes resolved.
-/// Redirections are dropped.
-#[allow(unused_assignments)]
+/// Redirections and leading `VAR=value`s are dropped; the commands inside
+/// `$(…)` come last.
 pub(crate) fn shell_stages(cmd: &str) -> Vec<Vec<Vec<String>>> {
+    let shell = read_shell(cmd);
     let mut stmts: Vec<Vec<Vec<String>>> = Vec::new();
-    let mut stages: Vec<Vec<String>> = Vec::new();
-    let mut words: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_word = false;
-    let chars: Vec<char> = cmd.chars().collect();
-    let mut i = 0;
-    macro_rules! end_word {
-        () => {
-            if in_word {
-                words.push(std::mem::take(&mut cur));
-                in_word = false;
-            }
-        };
-    }
-    macro_rules! end_stage {
-        () => {
-            end_word!();
-            if !words.is_empty() {
-                stages.push(std::mem::take(&mut words));
-            }
-        };
-    }
-    macro_rules! end_stmt {
-        () => {
-            end_stage!();
-            if !stages.is_empty() {
-                stmts.push(std::mem::take(&mut stages));
-            }
-        };
-    }
-    while i < chars.len() {
-        let c = chars[i];
-        match c {
-            '\'' => {
-                in_word = true;
-                i += 1;
-                while i < chars.len() && chars[i] != '\'' {
-                    cur.push(chars[i]);
-                    i += 1;
-                }
-            }
-            '"' => {
-                in_word = true;
-                i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' && i + 1 < chars.len() {
-                        i += 1;
-                    }
-                    cur.push(chars[i]);
-                    i += 1;
-                }
-            }
-            '\\' => {
-                if i + 1 < chars.len() && chars[i + 1] != '\n' {
-                    in_word = true;
-                    cur.push(chars[i + 1]);
-                }
-                i += 1;
-            }
-            ';' | '\n' => {
-                end_stmt!();
-            }
-            '&' if chars.get(i + 1) == Some(&'&') => {
-                end_stmt!();
-                i += 1;
-            }
-            '&' if cur.ends_with('>') => cur.push('&'),
-            '&' => {
-                end_stmt!();
-            }
-            '|' if chars.get(i + 1) == Some(&'|') => {
-                end_stmt!();
-                i += 1;
-            }
-            '|' => {
-                end_stage!();
-            }
-            '(' | ')' => {
-                end_word!();
-            }
-            c if c.is_whitespace() => {
-                end_word!();
-            }
-            c => {
-                in_word = true;
-                cur.push(c);
-            }
+    let (line, inner): (Vec<_>, Vec<_>) = shell
+        .commands
+        .iter()
+        .filter(|c| !c.words.is_empty())
+        .partition(|c| c.place == Place::Line);
+    for c in line.into_iter().chain(inner) {
+        let words = c.words.iter().map(|w| w.text.clone()).collect();
+        match stmts.last_mut() {
+            Some(stmt) if c.link == Link::Pipe => stmt.push(words),
+            _ => stmts.push(vec![words]),
         }
-        i += 1;
     }
-    end_stmt!();
-    for stmt in stmts.iter_mut() {
-        for st in stmt.iter_mut() {
-            *st = strip_redirects(std::mem::take(st));
-        }
-        stmt.retain(|st| !st.is_empty());
-    }
-    stmts.retain(|s| !s.is_empty());
     stmts
-}
-
-fn strip_redirects(words: Vec<String>) -> Vec<String> {
-    let redirect = |w: &str| {
-        let t = w.trim_start_matches(|c: char| c.is_ascii_digit());
-        t.starts_with('>') || t.starts_with('<')
-    };
-    let mut out = Vec::new();
-    let mut it = words.into_iter();
-    while let Some(w) = it.next() {
-        if redirect(&w) {
-            // `>` alone takes the next word as its file.
-            if w.trim_start_matches(|c: char| c.is_ascii_digit()).len() <= 2 && !w.contains('&') {
-                let t = w.trim_start_matches(|c: char| c.is_ascii_digit());
-                if t == ">" || t == ">>" || t == "<" {
-                    it.next();
-                }
-            }
-            continue;
-        }
-        out.push(w);
-    }
-    out
 }
 
 /// The absolute folder a command moved to (`cd /abs/dir && ...`).
 pub(crate) fn shell_dir(cmds: &[String], workdir: Option<String>) -> Option<String> {
     let mut dir = workdir;
     for cmd in cmds {
-        for stmt in shell_stages(cmd) {
-            if let [stage] = stmt.as_slice() {
-                if let [c, d] = stage.as_slice() {
-                    if c == "cd" && d.starts_with('/') {
-                        dir = Some(d.clone());
-                    }
+        for c in &read_shell(cmd).commands {
+            if let ([cd, to], Place::Line, false) = (c.words.as_slice(), c.place, c.in_subshell) {
+                if cd.text == "cd" && to.text.starts_with('/') {
+                    dir = Some(to.text.clone());
                 }
             }
         }
@@ -701,11 +896,9 @@ pub(crate) fn shell_dir(cmds: &[String], workdir: Option<String>) -> Option<Stri
 /// `sed -i` and `tee` files, `cp`/`mv` destinations, `rm` targets. A command
 /// may both read and write; this reads nothing about the reads.
 pub fn shell_write_targets(cmd: &str) -> Vec<String> {
-    // A heredoc's body is text, not commands.
-    let cmd = &crate::guard_policy::mask_heredoc_bodies(cmd);
     let mut out: Vec<String> = Vec::new();
     let mut push = |w: &str| {
-        let w = w.trim_matches(|c| c == '"' || c == '\'' || c == ',');
+        let w = w.trim_matches(',');
         if plausible_write_target(w) {
             let w = w.strip_prefix("./").unwrap_or(w).to_string();
             if !out.contains(&w) {
@@ -713,120 +906,34 @@ pub fn shell_write_targets(cmd: &str) -> Vec<String> {
             }
         }
     };
-    for stmt in shell_stages(cmd) {
-        for words in stmt {
-            let Some(first) = words.first() else { continue };
-            let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-            match first.as_str() {
-                "sed"
-                    if args
-                        .iter()
-                        .any(|a| a.starts_with("-i") || *a == "--in-place") =>
-                {
-                    // The expression is the first non-flag word, unless `-e`
-                    // (or `-f`) carries it.
-                    let mut skip_expr = !args.iter().any(|a| matches!(*a, "-e" | "-f"));
-                    let mut after_e = false;
-                    for a in &args {
-                        if after_e {
-                            after_e = false;
-                            continue;
-                        }
-                        if matches!(*a, "-e" | "-f") {
-                            after_e = true;
-                            continue;
-                        }
-                        // `-i ''` (BSD sed) leaves an empty word.
-                        if a.starts_with('-') || a.is_empty() {
-                            continue;
-                        }
-                        if skip_expr {
-                            skip_expr = false;
-                            continue;
-                        }
+    let shell = read_shell(cmd);
+    for c in &shell.commands {
+        let flag = |a: &str| a.starts_with('-');
+        // `-i ''` (BSD sed) leaves an empty word.
+        let files = || c.args().filter(|a| !flag(a) && !a.is_empty());
+        match c.words.first().map_or("", |w| &w.text) {
+            "tee" | "rm" => files().for_each(&mut push),
+            "cp" | "mv" if files().count() >= 2 => files().last().into_iter().for_each(&mut push),
+            "sed" if c.args().any(|a| a.starts_with("-i") || a == "--in-place") => {
+                // The expression is the first word, unless `-e` (or `-f`)
+                // carries it.
+                let carried = |a: &str| matches!(a, "-e" | "-f");
+                let mut expression = !c.args().any(carried);
+                let mut previous = "";
+                for a in c.args() {
+                    let is_file = !flag(a) && !a.is_empty() && !carried(previous);
+                    if is_file && !std::mem::take(&mut expression) {
                         push(a);
                     }
+                    previous = a;
                 }
-                "tee" => {
-                    for a in &args {
-                        if !a.starts_with('-') {
-                            push(a);
-                        }
-                    }
-                }
-                "cp" | "mv" => {
-                    let files: Vec<&&str> = args.iter().filter(|a| !a.starts_with('-')).collect();
-                    if files.len() >= 2 {
-                        push(files[files.len() - 1]);
-                    }
-                }
-                "rm" => {
-                    for a in &args {
-                        if !a.starts_with('-') {
-                            push(a);
-                        }
-                    }
-                }
-                _ => {}
             }
+            _ => {}
         }
     }
-    // Redirections are dropped by `shell_stages`, so find them in the text,
-    // outside quotes: a `>` in a quoted grep pattern, jq filter or code
-    // snippet is not a redirect.
-    let bytes = cmd.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        if let Some(q) = quote {
-            if bytes[i] == q {
-                quote = None;
-            } else if q == b'"' && bytes[i] == b'\\' {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'\'' || bytes[i] == b'"' {
-            quote = Some(bytes[i]);
-            i += 1;
-            continue;
-        }
-        if bytes[i] == b'>' {
-            let two = i + 1 < bytes.len() && bytes[i + 1] == b'>';
-            let mut j = i + if two { 2 } else { 1 };
-            // `2>`, `&>` and `>&2`: the fd forms. `>&` names a descriptor.
-            if j < bytes.len() && bytes[j] == b'&' {
-                i = j + 1;
-                continue;
-            }
-            // Not a heredoc marker or a `->` arrow in prose.
-            let before = if i > 0 { bytes[i - 1] } else { b' ' };
-            if before == b'-' || before == b'<' || before == b'=' {
-                i += 1;
-                continue;
-            }
-            while j < bytes.len() && bytes[j] == b' ' {
-                j += 1;
-            }
-            let start = j;
-            let quote = bytes.get(j).copied().filter(|c| *c == b'"' || *c == b'\'');
-            if let Some(q) = quote {
-                j += 1;
-                while j < bytes.len() && bytes[j] != q {
-                    j += 1;
-                }
-                push(&cmd[start + 1..j.min(cmd.len())]);
-                i = j + 1;
-                continue;
-            }
-            while j < bytes.len() && !matches!(bytes[j], b' ' | b';' | b'|' | b'&' | b'\n' | b')') {
-                j += 1;
-            }
-            push(&cmd[start..j]);
-            i = j;
-        } else {
-            i += 1;
+    for redirect in shell.commands.iter().flat_map(|c| &c.redirects) {
+        if redirect.writes_file() {
+            push(&redirect.target.text);
         }
     }
     out
@@ -841,42 +948,48 @@ const FILE_EXTENSIONS: [&str; 22] = [
     "css", "yml", "yaml", "txt", "log", "ps1", "mjs", "lock", "csv",
 ];
 
-/// The files a shell command line reads, when it uses a reader such as
-/// `sed -n`, `cat`, `head`, `tail` or `grep`. A command naming several files
-/// is returned with all of them; the caller splits the bytes evenly, which is
-/// approximate.
-pub fn shell_named_files(cmd: &str) -> Vec<String> {
-    let words: Vec<&str> = cmd
-        .split(|c: char| c.is_whitespace() || matches!(c, ';' | '|' | '&' | '(' | ')' | '<' | '>'))
-        .collect();
-    let reads = words
-        .iter()
-        .any(|w| SHELL_READERS.contains(&w.trim_matches('"')));
-    if !reads {
-        return Vec::new();
+/// `docs/$f` or `docs/${f}` with `f`'s value in place.
+fn fill_variable(word: &str, name: &str, value: &str) -> String {
+    let word = word.replace(&format!("${{{name}}}"), value);
+    match word.split_once(&format!("${name}")) {
+        // `$file` isn't `$f`.
+        Some((before, after)) if !after.starts_with(|c: char| c.is_alphanumeric() || c == '_') => {
+            format!("{before}{value}{after}")
+        }
+        _ => word,
     }
+}
+
+/// The files a shell command line reads with a reader such as `sed -n`, `cat`,
+/// `head`, `tail` or `grep`: that command's own arguments and `<` file, with a
+/// `for` loop's variable standing for each of its files. A command naming
+/// several files is returned with all of them; the caller splits the bytes
+/// evenly, which is approximate.
+pub fn shell_named_files(cmd: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for w in words {
-        let w = w.trim_matches(|c| c == '"' || c == '\'' || c == '`' || c == ',');
-        if w.is_empty() || w.starts_with('-') || w.contains('*') || w.contains('$') {
-            continue;
-        }
-        let name = w.rsplit('/').next().unwrap_or(w);
-        let Some((stem, ext)) = name.rsplit_once('.') else {
-            continue;
-        };
-        if stem.is_empty() || !FILE_EXTENSIONS.contains(&ext) {
-            continue;
-        }
-        if !w
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '#'))
-        {
-            continue;
-        }
+    let mut push = |w: &str| {
+        let named = basename(w)
+            .rsplit_once('.')
+            .is_some_and(|(stem, ext)| !stem.is_empty() && FILE_EXTENSIONS.contains(&ext));
+        let plain =
+            |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~' | '#');
         let w = w.strip_prefix("./").unwrap_or(w).to_string();
-        if !out.contains(&w) {
+        if named && !w.starts_with('-') && w.chars().all(plain) && !out.contains(&w) {
             out.push(w);
+        }
+    };
+    let shell = read_shell(cmd);
+    for c in &shell.commands {
+        let name = c.words.first().map_or("", |w| basename(&w.text));
+        if !SHELL_READERS.contains(&name) {
+            continue;
+        }
+        let inputs = c.redirects.iter().filter(|r| r.op == "<");
+        for w in c.args().chain(inputs.map(|r| r.target.text.as_str())) {
+            push(w);
+            for (var, value) in shell.loop_values.iter().filter(|_| w.contains('$')) {
+                push(&fill_variable(w, var, value));
+            }
         }
     }
     out
@@ -1034,5 +1147,98 @@ mod tests {
             "no slash or extension: not taken for a file"
         );
         assert_eq!(w("printf '%s' \"a > b\" > out.txt"), ["out.txt"]);
+    }
+
+    // Where tree-sitter-bash misreads or can't read a line; a new version of
+    // it is checked here.
+    #[test]
+    fn the_reader_covers_what_the_grammar_gets_wrong() {
+        // Its heredoc ends at a body line that only begins with the tag.
+        let cmd = "cat > a.md <<'E'\n    Extra rm b.md\nE\nls";
+        assert_eq!(st_bash_command_words(cmd), "cat, ls");
+        assert_eq!(shell_write_targets(cmd), ["a.md"]);
+        assert_eq!(
+            st_bash_markdown_heredoc(cmd).unwrap().1,
+            "    Extra rm b.md"
+        );
+        // It splits a word at the second `$`, and gives a redirect the
+        // arguments after it.
+        assert_eq!(
+            shell_stages("cp $a/$b.md 2>&1 c.md"),
+            [[["cp", "$a/$b.md", "c.md"]]]
+        );
+        assert_eq!(st_bash_command_words("f=$a/$b.md; ls $f"), "ls");
+        // It takes these two lines for one `head`.
+        assert_eq!(
+            task_split_steps("ls | head -5\necho x 2>&1"),
+            ["ls | head -5", "echo x 2>&1"]
+        );
+        // `==;` is an error to it, and so is a quote left open.
+        assert_eq!(
+            task_split_steps("cat a.md; echo ==; ls | wc"),
+            ["cat a.md", "echo ==", "ls | wc"]
+        );
+        assert_eq!(st_bash_command_words("cat <<E\nx\nE\ngrep 'x"), "cat, grep");
+    }
+
+    #[test]
+    fn windows_paths_keep_their_backslashes() {
+        for cmd in [
+            r"Get-Content C:\x\a.md > C:\x\b.md",
+            // Not bash: read by the fallback.
+            r"if (Test-Path C:\x) { Get-Content a.md > C:\x\b.md }",
+        ] {
+            assert_eq!(shell_write_targets(cmd), [r"C:\x\b.md"], "{cmd}");
+        }
+        assert_eq!(
+            shell_write_targets("rm /c/Users/x/a.md"),
+            ["/c/Users/x/a.md"]
+        );
+    }
+
+    #[test]
+    fn steps_and_reads_come_from_inside_loops() {
+        let cmd = "for f in a.md b.md; do\n  sed -n 1,5p docs/$f | head\ndone; F=$(git log)";
+        assert_eq!(shell_named_files(cmd), ["docs/a.md", "docs/b.md"]);
+        assert_eq!(st_bash_command_words(cmd), "sed, head, git");
+        assert_eq!(
+            task_split_steps(cmd),
+            ["sed -n 1,5p docs/$f | head", "F=$(git log)"]
+        );
+        assert_eq!(task_tokens("F=$(git log)"), ["git", "log"]);
+        let moves = ["cd /a && ls; (cd /b && ls)".to_string()];
+        assert_eq!(shell_dir(&moves, None).as_deref(), Some("/a"));
+    }
+
+    // On overflow this ends the test run, not just the test.
+    #[test]
+    fn deep_nesting_does_not_overflow_the_stack() {
+        let shapes = [
+            ("echo ", "$(", ")"),
+            ("", "echo \"$(", ")\""),
+            ("", "echo > $(", ")"),
+            ("", "( ", " )"),
+            ("", "{ ", "; }"),
+            ("", "if true; then ", "; fi"),
+            ("", "ls && ", ""),
+            ("", "ls || ", ""),
+            ("echo $((", "(", ")"),
+        ];
+        let read = move || {
+            // Either side of the limit, and far past it.
+            for levels in [60, 190, 5_000] {
+                for (before, open, close) in shapes {
+                    let (open, close) = (open.repeat(levels), close.repeat(levels));
+                    let cmd = format!("{before}{open}ls{close}");
+                    assert!(!read_shell(&cmd).commands.is_empty(), "{before}{open:.9}");
+                }
+            }
+        };
+        let small = std::thread::Builder::new().stack_size(2 << 20);
+        small.spawn(read).unwrap().join().unwrap();
+        // A long `&&` chain reads the same past the limit.
+        let chain = vec!["cat a.md"; 1_000].join(" && ");
+        assert_eq!(task_split_steps(&chain).len(), 1_000);
+        assert_eq!(shell_named_files(&chain), ["a.md"]);
     }
 }

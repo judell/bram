@@ -315,6 +315,22 @@ choices at once ... new session must come first").
 
 Why → [2026-12-08-one-choice-at-a-time.md](decisions/2026-12-08-one-choice-at-a-time.md).
 
+## Rust: new code gets its own file
+
+New Rust code goes in its own file under `src-tauri/src/` by default, not in
+`lib.rs` (Jon, 2026-12-28, #487). Only one started item can hold a file, so
+everything in `lib.rs` waits its turn, and the file grew by about 18,000
+lines from 2026-11-12 to 2026-12-28.
+
+- **A new feature, route handler, reader or helper family** starts as a
+  module, with its tests in it or beside it (`limits.rs`, `limits_tests.rs`).
+- **`lib.rs` gets only the wiring:** the `mod` line, the route or command
+  registration, the call. Keep it to a few lines.
+- **A change to code already in `lib.rs` stays there.** Moving existing code
+  is its own item, with no other change in it, so it can be checked line by
+  line.
+- **When new code has to go in `lib.rs`,** the item's draft says why.
+
 ## Rust: typed data, not hand-read JSON
 
 Data inside the host is typed (Jon, 2026-11-11, a standing rule):

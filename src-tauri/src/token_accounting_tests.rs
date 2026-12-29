@@ -1,5 +1,6 @@
 use super::*;
 use crate::format_iso_utc_ms;
+use crate::rust_test_blocks::tests::SRC;
 
 fn assistant(id: &str, ts: &str, input: u64, read: u64, create: u64, out: u64) -> String {
     format!(
@@ -150,37 +151,6 @@ fn opencode_input_excludes_cache_so_context_adds_it_back() {
     assert!(opencode_call("nope", 0).is_err());
 }
 
-const SRC: &str = r##"fn a() {
-    let s = "}{ not code";
-    let c = '{';
-    let lt: &'static str = "x";
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-    const RAW: &str = r#"}}}"#;
-    #[test]
-    fn t() {
-        assert_eq!(format!("{}", 1), "1");
-    }
-}
-fn after() {}
-#[cfg(test)]
-#[path = "x.rs"]
-mod other;
-#[cfg(test)]
-mod second {
-    // } in a comment
-    fn q() {}
-}
-"##;
-
-#[test]
-fn test_spans_skip_braces_in_strings_chars_and_comments() {
-    let spans = test_spans(SRC);
-    assert_eq!(spans, vec![(6, 14), (19, 23)], "{spans:?}");
-}
-
 #[test]
 fn read_result_lines_inside_and_outside_a_test_span() {
     // A Read result: spaces, line number, tab, text.
@@ -227,20 +197,6 @@ fn grep_content_mode_splits_two_files_and_context_lines() {
 }
 
 #[test]
-fn shell_reads_name_their_files_and_other_commands_name_none() {
-    assert_eq!(
-        shell_named_files("sed -n '100,200p' src-tauri/src/lib.rs"),
-        vec!["src-tauri/src/lib.rs"]
-    );
-    assert_eq!(
-        shell_named_files("grep -n \"foo\" app/__shell/helpers.js | head -80"),
-        vec!["app/__shell/helpers.js"]
-    );
-    assert_eq!(shell_named_files("cat a.md b.md"), vec!["a.md", "b.md"]);
-    assert!(shell_named_files("cargo build --manifest-path src-tauri/Cargo.toml").is_empty());
-}
-
-#[test]
 fn tool_results_pair_with_their_calls_through_the_parser() {
     let lines = [
         r#"{"type":"user","timestamp":"2026-11-01T10:00:00.000Z","message":{"role":"user","content":"hello"}}"#,
@@ -272,18 +228,6 @@ fn a_real_user_message_starts_the_turn() {
     p.feed(&lines);
     assert_eq!(p.turn_start.0, 1);
     assert_eq!(p.calls.len() - p.turn_start.0, 2);
-}
-
-#[test]
-fn heredoc_text_is_not_a_file_written() {
-    assert_eq!(
-        shell_write_targets("git commit -F - <<'EOF'\nrm docs/old.md\na > b.length\nEOF"),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        shell_write_targets("cat > notes.md <<EOF\nmv a.rs b.rs\nEOF\nrm c.md"),
-        ["c.md", "notes.md"]
-    );
 }
 
 #[test]
@@ -2078,22 +2022,6 @@ fn agy_live_reading_is_the_named_conversations() {
 const LIB: &str = "src-tauri/src/lib.rs";
 
 #[test]
-fn a_codex_exec_call_with_several_commands_names_each_of_them() {
-    let raw = r#"const rs=await Promise.allSettled([
-tools.exec_command({cmd:"sed -n '10,20p' src-tauri/src/lib.rs",max_output_tokens:9000}),
-tools.exec_command({cmd:"git rev-parse HEAD; sed -n '50,60p' src-tauri/src/lib.rs",max_output_tokens:9000}),
-]);"#;
-    let (cmds, _) = shell_call(raw);
-    assert_eq!(cmds.len(), 2);
-    // A function_call's JSON arguments.
-    let (cmds, wd) = shell_call(r#"{"cmd":"head -n 5 src-tauri/src/lib.rs","workdir":"/w"}"#);
-    assert_eq!(cmds, vec!["head -n 5 src-tauri/src/lib.rs"]);
-    assert_eq!(wd.as_deref(), Some("/w"));
-    let (cmds, _) = shell_call(r#"{"command":["bash","-lc","tail -n 3 src-tauri/src/lib.rs"]}"#);
-    assert_eq!(cmds, vec!["tail -n 3 src-tauri/src/lib.rs"]);
-}
-
-#[test]
 fn the_parsers_keep_the_folder_of_a_shell_read() {
     let lines = [
         r#"{"type":"user","timestamp":"2026-11-01T10:00:00.000Z","cwd":"/r/sub","message":{"role":"user","content":"hello"}}"#,
@@ -2786,36 +2714,6 @@ fn suggest_resolved_view_wire_shape() {
 // --- handoff-recovery-instrument ------------------------------------------
 
 #[test]
-fn shell_write_targets_find_redirects_sed_tee_and_moves_and_skip_devices() {
-    let w = |c: &str| shell_write_targets(c);
-    assert_eq!(w("echo x > /tmp/out.json"), ["/tmp/out.json"]);
-    assert_eq!(w("cat a.txt >> notes.md 2>&1"), ["notes.md"]);
-    assert_eq!(w("sed -i '' 's/a/b/' /r/d.toml"), ["/r/d.toml"]);
-    assert_eq!(w("sed -i -e 's/a/b/' x.rs y.rs"), ["x.rs", "y.rs"]);
-    assert_eq!(w("jq . in.json | tee -a /tmp/log.txt"), ["/tmp/log.txt"]);
-    assert_eq!(w("cp src/a.rs /tmp/backup/a.rs"), ["/tmp/backup/a.rs"]);
-    assert_eq!(w("rm -f docs/old.md"), ["docs/old.md"]);
-    assert!(w("cargo test 2>&1 | head").is_empty());
-    assert!(w("grep -n 'x -> y' lib.rs > /dev/null").is_empty());
-    assert!(
-        w("echo \"$OUT\" > $FILE").is_empty(),
-        "shell expansion is not a file"
-    );
-    assert!(w("sed -n '1,5p' a.rs").is_empty(), "sed without -i reads");
-    assert!(
-        w("grep -n 'if n > 0' lib.rs").is_empty(),
-        "a quoted > is not a redirect"
-    );
-    assert!(w("jq '.[] | select(.n > 5000)' x.json").is_empty());
-    assert!(w("awk '$1 > 200' f.txt | head").is_empty());
-    assert!(
-        w("echo x > deadline").is_empty(),
-        "no slash or extension: not taken for a file"
-    );
-    assert_eq!(w("printf '%s' \"a > b\" > out.txt"), ["out.txt"]);
-}
-
-#[test]
 fn shell_search_kind_tells_history_from_tree_from_a_file_grep() {
     let k = |c: &str| shell_search_kind(c);
     assert_eq!(
@@ -2829,15 +2727,6 @@ fn shell_search_kind_tells_history_from_tree_from_a_file_grep() {
     assert_eq!(k("rg -n foo src/lib.rs"), None, "a named file is a read");
     assert_eq!(k("grep -n foo a.rs b.rs"), None);
     assert_eq!(k("cat x.md"), None);
-}
-
-#[test]
-fn patch_paths_read_raw_and_exec_quoted_patches() {
-    let raw = "*** Begin Patch\n*** Update File: /r/x.rs\n@@\n-a\n+b\n*** Add File: /r/new.md\n+hi\n*** End Patch";
-    assert_eq!(patch_paths(raw), ["/r/x.rs", "/r/new.md"]);
-    let quoted = r#"text(await tools.apply_patch("*** Begin Patch\n*** Delete File: docs/old.md\n*** End Patch"));"#;
-    assert_eq!(patch_paths(quoted), ["docs/old.md"]);
-    assert!(patch_paths("no patch here").is_empty());
 }
 
 #[test]

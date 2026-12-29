@@ -35,6 +35,33 @@ mod safekeeping;
 // wrote here, and the state folder at quit.
 mod uninstall;
 
+// parser-own-files: each family of hand-written parsers has its own file.
+mod codex_script;
+mod git_diff_text;
+mod makefile;
+mod rust_test_blocks;
+mod shell_text;
+mod text_codecs;
+mod windows_shell;
+
+use codex_script::{
+    diff_patch_paths as patch_paths, exec_wrapped_apply_patch, st_apply_patch_to_unified_diff,
+    st_codex_exec_cmds, st_codex_exec_nested_mcp_name, st_codex_exec_string_field,
+    st_patch_summary,
+};
+use git_diff_text::{git_unquote_path, parse_line_diff, split_diff_by_file};
+use makefile::{task_parse_makefile, MakeTargetDef, ParsedMakefile};
+use shell_text::{
+    split_shell_words_limited, st_bash_command_words, st_bash_markdown_heredoc,
+    st_line_oriented_command_display, task_data_file, task_redirect_file, task_split_steps,
+    task_tokens, unwrap_codex_shell_command,
+};
+use text_codecs::{
+    civil_from_days, format_iso_utc, format_iso_utc_ms, percent_decode, percent_encode,
+    st_decode_base64,
+};
+use windows_shell::task_expand_wrappers;
+
 use include_dir::{include_dir, Dir};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use tauri::{http, ipc::Channel, AppHandle, Emitter, Manager, State};
@@ -5963,74 +5990,6 @@ fn git_run_allow_exit<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> O
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-// A path as git prints it in line-based output (status, --numstat,
-// --name-only, `diff --git` headers), as its real name. Git wraps a name in
-// quotes and escapes it when it holds a quote, a backslash, a control
-// character or, by default (core.quotePath), any non-ASCII byte: `café.txt`
-// is printed as `"caf\303\251.txt"`. An unquoted name comes back as it is.
-fn git_unquote_path(printed: &str) -> String {
-    let Some(inner) = printed
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    else {
-        return printed.to_string();
-    };
-    let bytes = inner.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' || i + 1 == bytes.len() {
-            out.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-        let octal = bytes
-            .get(i + 1..i + 4)
-            .and_then(|d| std::str::from_utf8(d).ok())
-            .and_then(|d| u8::from_str_radix(d, 8).ok());
-        if let Some(byte) = octal {
-            out.push(byte);
-            i += 4;
-            continue;
-        }
-        out.push(match bytes[i + 1] {
-            b'a' => 7,
-            b'b' => 8,
-            b't' => b'\t',
-            b'n' => b'\n',
-            b'v' => 11,
-            b'f' => 12,
-            b'r' => b'\r',
-            other => other,
-        });
-        i += 2;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-// The new-side path of a `diff --git ` header, given what follows that
-// prefix: `a/<p> b/<p>`, with either side quoted when its name needs it.
-fn diff_header_new_path(rest: &str) -> Option<String> {
-    if rest.ends_with('"') {
-        // A quote inside a quoted name is escaped, so ` "b/` starts the side.
-        let at = rest.rfind(" \"b/")?;
-        return git_unquote_path(&rest[at + 1..])
-            .strip_prefix("b/")
-            .map(str::to_string);
-    }
-    // Both sides name the same path unless this is a rename: split in half,
-    // so a name holding " b/" stays whole.
-    let half = rest.len() / 2;
-    if let (Some(a), Some(b)) = (rest.get(..half), rest.get(half..)) {
-        if let (Some(a), Some(b)) = (a.strip_prefix("a/"), b.strip_prefix(" b/")) {
-            if a == b {
-                return Some(b.to_string());
-            }
-        }
-    }
-    rest.split_once(" b/").map(|(_, b)| b.to_string())
-}
-
 // Update-availability check. Fetched once from GitHub at first request and
 // cached for the process lifetime — repeat hits are cheap and we don't
 // want to thrash the API's 60/hr anonymous limit. `XMLUI_DESKTOP_FAKE_CURRENT`
@@ -11422,250 +11381,6 @@ mod askuserquestion_menu_tests {
         let payload =
             serde_json::json!({"tool_input": {"questions": [{"question": "?", "options": []}]}});
         assert!(askuserquestion_to_menu(&payload, "AskUserQuestion").is_none());
-    }
-}
-
-fn split_shell_words_limited(input: &str, limit: usize) -> Vec<String> {
-    split_words(input, limit, false)
-}
-
-// `windows`: a backslash is an ordinary character (a path's separator), except
-// before a double quote, which it escapes.
-fn split_words(input: &str, limit: usize, windows: bool) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut chars = input.chars().peekable();
-    let mut single = false;
-    let mut double = false;
-    while let Some(ch) = chars.next() {
-        match ch {
-            '\'' if !double => single = !single,
-            '"' if !single => double = !double,
-            '\\' if !single && (!windows || chars.peek() == Some(&'"')) => {
-                if let Some(next) = chars.next() {
-                    current.push(next);
-                }
-            }
-            c if c.is_whitespace() && !single && !double => {
-                if !current.is_empty() {
-                    words.push(std::mem::take(&mut current));
-                    if words.len() >= limit {
-                        break;
-                    }
-                }
-            }
-            c => current.push(c),
-        }
-    }
-    if words.len() < limit && !current.is_empty() {
-        words.push(current);
-    }
-    words
-}
-
-fn shell_basename(command: &str) -> &str {
-    command.rsplit('/').next().unwrap_or(command)
-}
-
-fn unwrap_codex_shell_command(command: &str) -> Option<String> {
-    let words = split_shell_words_limited(command, 3);
-    if words.len() >= 3 {
-        let shell = shell_basename(&words[0]);
-        let flag = words[1].as_str();
-        let is_shell = matches!(shell, "bash" | "sh" | "zsh");
-        let is_command_flag = flag.starts_with('-') && flag.contains('c');
-        if is_shell && is_command_flag && !words[2].trim().is_empty() {
-            return Some(words[2].trim().to_string());
-        }
-    }
-    unwrap_windows_shell_command(command)
-}
-
-// codex-windows-shell-unwrap: PowerShell/cmd wrapper shapes, matched case-
-// insensitively with any `.exe` suffix stripped. PowerShell preamble flags
-// are skipped up to the command flag; `-EncodedCommand` is base64-encoded
-// UTF-16LE. `-File` runs a script from disk, not an inline command — None.
-fn unwrap_windows_shell_command(command: &str) -> Option<String> {
-    let words = split_words(command, usize::MAX, true);
-    if words.len() < 3 {
-        return None;
-    }
-    let mut shell = words[0]
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    if let Some(stripped) = shell.strip_suffix(".exe") {
-        shell = stripped.to_string();
-    }
-    match shell.as_str() {
-        "powershell" | "pwsh" => {
-            let mut i = 1;
-            while i < words.len() {
-                let flag = words[i].to_ascii_lowercase();
-                match flag.as_str() {
-                    "-command" | "-c" => {
-                        let rest = words[i + 1..].join(" ");
-                        let rest = rest.trim();
-                        return if rest.is_empty() {
-                            None
-                        } else {
-                            Some(rest.to_string())
-                        };
-                    }
-                    "-encodedcommand" | "-enc" | "-ec" | "-e" => {
-                        return words
-                            .get(i + 1)
-                            .and_then(|b64| st_decode_base64(b64))
-                            .and_then(|bytes| st_utf16le_to_string(&bytes));
-                    }
-                    "-file" => return None,
-                    "-executionpolicy" | "-windowstyle" | "-version" | "-outputformat"
-                    | "-inputformat" | "-psconsolefile" => i += 2,
-                    f if f.starts_with('-') => i += 1,
-                    _ => return None,
-                }
-            }
-            None
-        }
-        "cmd" => {
-            let flag = words[1].to_ascii_lowercase();
-            if flag == "/c" || flag == "/k" {
-                let rest = words[2..].join(" ");
-                let rest = rest.trim();
-                if rest.is_empty() {
-                    None
-                } else {
-                    Some(rest.to_string())
-                }
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-fn st_decode_base64(input: &str) -> Option<Vec<u8>> {
-    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut vals: Vec<u32> = Vec::new();
-    for ch in input.bytes() {
-        if ch == b'=' || ch.is_ascii_whitespace() {
-            continue;
-        }
-        vals.push(ALPHABET.iter().position(|&a| a == ch)? as u32);
-    }
-    let mut out = Vec::with_capacity(vals.len() * 3 / 4);
-    for chunk in vals.chunks(4) {
-        let mut acc = 0u32;
-        for (idx, v) in chunk.iter().enumerate() {
-            acc |= v << (18 - 6 * idx);
-        }
-        for b in 0..(chunk.len() * 6 / 8) {
-            out.push(((acc >> (16 - 8 * b)) & 0xff) as u8);
-        }
-    }
-    Some(out)
-}
-
-fn st_utf16le_to_string(bytes: &[u8]) -> Option<String> {
-    if bytes.len() % 2 != 0 {
-        return None;
-    }
-    let units: Vec<u16> = bytes
-        .chunks(2)
-        .map(|p| u16::from_le_bytes([p[0], p[1]]))
-        .collect();
-    String::from_utf16(&units).ok()
-}
-
-#[cfg(test)]
-mod codex_windows_shell_tests {
-    use super::{st_codex_tool_command_display, unwrap_codex_shell_command};
-
-    #[test]
-    fn posix_bash_unwrap_unchanged() {
-        assert_eq!(
-            unwrap_codex_shell_command("/bin/bash -lc 'git status'").as_deref(),
-            Some("git status")
-        );
-    }
-
-    #[test]
-    fn powershell_command_flag_with_preamble_unwraps() {
-        assert_eq!(
-            unwrap_codex_shell_command(r#"PowerShell.exe -NoProfile -Command "git status""#)
-                .as_deref(),
-            Some("git status")
-        );
-    }
-
-    #[test]
-    fn pwsh_short_flag_unwraps() {
-        assert_eq!(
-            unwrap_codex_shell_command(r#"pwsh -c "rg -n TODO src""#).as_deref(),
-            Some("rg -n TODO src")
-        );
-    }
-
-    #[test]
-    fn cmd_slash_c_unwraps() {
-        assert_eq!(
-            unwrap_codex_shell_command("cmd /c dir /s").as_deref(),
-            Some("dir /s")
-        );
-    }
-
-    #[test]
-    fn encoded_command_decodes_utf16le_base64() {
-        assert_eq!(
-            unwrap_codex_shell_command("powershell -EncodedCommand ZwBpAHQAIABzAHQAYQB0AHUAcwA=")
-                .as_deref(),
-            Some("git status")
-        );
-    }
-
-    #[test]
-    fn unknown_wrapper_stays_none() {
-        assert_eq!(unwrap_codex_shell_command("python -c 'print(1)'"), None);
-    }
-
-    #[test]
-    fn windows_paths_keep_their_backslashes() {
-        for (wrapped, command) in [
-            (
-                r#"powershell.exe -NoProfile -Command "Get-Content C:\Users\jon\x""#,
-                r"Get-Content C:\Users\jon\x",
-            ),
-            (r"cmd /c dir C:\Users", r"dir C:\Users"),
-            (
-                r#"C:\Windows\System32\cmd.exe /c "type a.txt""#,
-                "type a.txt",
-            ),
-            (r#"pwsh -c "echo \"hi\" x""#, r#"echo "hi" x"#),
-        ] {
-            assert_eq!(
-                unwrap_codex_shell_command(wrapped).as_deref(),
-                Some(command)
-            );
-        }
-    }
-
-    // Pinned to the 2026-08-13 record from a native-Windows Codex session:
-    // function_call name="shell_command", arguments carrying `command`
-    // (raw PowerShell script, no wrapper), `workdir`, `timeout_ms`.
-    #[test]
-    fn shell_command_payload_projects_command_display() {
-        let call = serde_json::json!({
-            "type": "function_call",
-            "name": "shell_command",
-            "arguments": "{\"command\":\"$file = 'C:\\\\Users\\\\jon\\\\x.jsonl'\\nSelect-String -Path $file -Pattern 'shell_command'\",\"workdir\":\"C:\\\\Users\\\\jon\\\\bram\",\"timeout_ms\":10000}"
-        });
-        let display = st_codex_tool_command_display(&call);
-        assert!(
-            display.contains("Select-String -Path $file"),
-            "display: {display}"
-        );
     }
 }
 
@@ -50442,25 +50157,6 @@ fn edit_strings_diff(old_string: &str, new_string: &str, display_path: &str) -> 
         .to_string()
 }
 
-fn patch_paths(patch: &str) -> Vec<String> {
-    let mut paths = Vec::new();
-    for line in patch.lines() {
-        let candidate = line
-            .strip_prefix("*** Update File: ")
-            .or_else(|| line.strip_prefix("*** Add File: "))
-            .or_else(|| line.strip_prefix("*** Delete File: "))
-            .or_else(|| line.strip_prefix("--- a/"))
-            .or_else(|| line.strip_prefix("+++ b/"));
-        if let Some(path) = candidate {
-            let p = path.trim();
-            if !p.is_empty() && p != "/dev/null" && !paths.iter().any(|seen| seen == p) {
-                paths.push(p.to_string());
-            }
-        }
-    }
-    paths
-}
-
 fn format_pending_tool_call(call: &PendingToolCall) -> String {
     let input = &call.input;
     let field = |name: &str| input.get(name).and_then(|v| v.as_str()).unwrap_or("");
@@ -51726,73 +51422,9 @@ mod tool_summary_generic_probe_tests {
     }
 }
 
-fn st_codex_exec_nested_mcp_name(script: &str) -> Option<String> {
-    let marker = "tools.mcp__";
-    let mut names = Vec::new();
-    for (start, _) in script.match_indices(marker) {
-        let name_start = start + "tools.".len();
-        let rest = script.get(name_start..)?;
-        let len = rest
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-            .count();
-        let name = rest.get(..len)?;
-        if !name.is_empty() {
-            names.push(name.to_string());
-        }
-    }
-    if names.len() == 1 {
-        names.pop()
-    } else {
-        None
-    }
-}
-
 fn st_mcp_display_name(name: &str) -> Option<String> {
     let (server, tool) = name.strip_prefix("mcp__")?.split_once("__")?;
     Some(format!("{}.{}", server, tool))
-}
-
-fn st_codex_exec_string_field(script: &str, key: &str) -> Option<String> {
-    let marker = format!("{}:", key);
-    let mut offset = 0usize;
-    while let Some(found) = script.get(offset..)?.find(&marker) {
-        let mut index = offset + found + marker.len();
-        while script
-            .as_bytes()
-            .get(index)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            index += 1;
-        }
-        let quote = *script.as_bytes().get(index)?;
-        if quote != b'"' && quote != b'\'' {
-            offset = index;
-            continue;
-        }
-        index += 1;
-        let mut value = String::new();
-        let mut escaped = false;
-        for character in script.get(index..)?.chars() {
-            if escaped {
-                value.push(match character {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    other => other,
-                });
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == quote as char {
-                return Some(value);
-            } else {
-                value.push(character);
-            }
-        }
-        return None;
-    }
-    None
 }
 
 fn st_codex_tool_name(payload: &serde_json::Value) -> String {
@@ -51820,15 +51452,6 @@ fn st_codex_tool_name(payload: &serde_json::Value) -> String {
     }
 }
 
-// "<first file> patch", from an apply_patch body.
-fn st_patch_summary(patch: &str) -> String {
-    let headers = ["*** Add File: ", "*** Update File: ", "*** Delete File: "];
-    patch
-        .lines()
-        .find_map(|line| headers.iter().find_map(|h| line.strip_prefix(h)))
-        .map_or_else(|| "patch".to_string(), |path| format!("{} patch", path))
-}
-
 fn st_codex_tool_input(payload: &serde_json::Value) -> serde_json::Value {
     let (field, missing) = match payload.get("type").and_then(|v| v.as_str()) {
         Some("function_call") => ("arguments", serde_json::json!({})),
@@ -51842,288 +51465,6 @@ fn st_codex_tool_input(payload: &serde_json::Value) -> serde_json::Value {
         Some(value) => value.clone(),
         None => missing,
     }
-}
-
-fn st_codex_js_string_at(script: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = script.as_bytes();
-    let quote = *bytes.get(start)?;
-    if quote != b'"' && quote != b'\'' && quote != b'`' {
-        return None;
-    }
-    let mut value = String::new();
-    let mut index = start + 1;
-    while index < bytes.len() {
-        if bytes[index] == quote {
-            return Some((value, index + 1));
-        }
-        if bytes[index] == b'\\' {
-            index += 1;
-            let escaped = *bytes.get(index)?;
-            match escaped {
-                b'n' => value.push('\n'),
-                b'r' => value.push('\r'),
-                b't' => value.push('\t'),
-                b'b' => value.push('\u{0008}'),
-                b'f' => value.push('\u{000C}'),
-                b'u' => {
-                    let unit = |at: usize| u16::from_str_radix(script.get(at..at + 4)?, 16).ok();
-                    let first = unit(index + 1)?;
-                    index += 4;
-                    // An emoji is two escapes, a surrogate pair.
-                    let second = script
-                        .get(index + 1..index + 3)
-                        .filter(|next| *next == "\\u" && (0xD800..0xDC00).contains(&first))
-                        .and_then(|_| unit(index + 3));
-                    if second.is_some() {
-                        index += 6;
-                    }
-                    let units = [Some(first), second].into_iter().flatten();
-                    value.extend(
-                        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
-                    );
-                }
-                other => value.push(other as char),
-            }
-            index += 1;
-            continue;
-        }
-        let character = script.get(index..)?.chars().next()?;
-        value.push(character);
-        index += character.len_utf8();
-    }
-    None
-}
-
-fn st_codex_js_comment_at(bytes: &[u8], index: usize) -> bool {
-    matches!(bytes.get(index + 1), Some(b'/' | b'*'))
-}
-
-// The index after the `//` or `/* */` comment at `start` (a line comment ends
-// before its newline); None for a block comment that never closes.
-fn st_codex_js_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let body = bytes.get(start + 2..)?;
-    if bytes[start + 1] == b'/' {
-        let len = body.iter().position(|b| *b == b'\n');
-        return Some(len.map_or(bytes.len(), |n| start + 2 + n));
-    }
-    let len = body.windows(2).position(|pair| pair == b"*/")?;
-    Some(start + 2 + len + 2)
-}
-
-fn st_codex_js_object_end(script: &str, start: usize) -> Option<usize> {
-    let bytes = script.as_bytes();
-    if bytes.get(start) != Some(&b'{') {
-        return None;
-    }
-    let mut closers = Vec::new();
-    let mut index = start;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                index = st_codex_js_string_at(script, index)?.1;
-                continue;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                index = st_codex_js_comment_end(bytes, index)?;
-                continue;
-            }
-            b'{' => closers.push(b'}'),
-            b'[' => closers.push(b']'),
-            b'(' => closers.push(b')'),
-            b'}' | b']' | b')' => {
-                if closers.pop() != Some(bytes[index]) {
-                    return None;
-                }
-                if closers.is_empty() {
-                    return Some(index + 1);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-// What follows an object key ending at `index`: None when no colon does, else
-// the string literal after it (None inside for a template or anything else).
-fn st_codex_js_value_after_key(object: &str, index: usize) -> Option<Option<String>> {
-    let bytes = object.as_bytes();
-    let skip_spaces = |mut at: usize| {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        at
-    };
-    let colon = skip_spaces(index);
-    if bytes.get(colon) != Some(&b':') {
-        return None;
-    }
-    let value_start = skip_spaces(colon + 1);
-    if bytes.get(value_start) == Some(&b'`') {
-        return Some(None);
-    }
-    Some(st_codex_js_string_at(object, value_start).map(|(value, _)| value))
-}
-
-fn st_codex_js_object_string_field(object: &str, key: &str) -> Option<String> {
-    let bytes = object.as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                let (candidate, end) = st_codex_js_string_at(object, index)?;
-                if depth == 1 && candidate == key {
-                    if let Some(value) = st_codex_js_value_after_key(object, end) {
-                        return value;
-                    }
-                }
-                index = end;
-                continue;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                index = st_codex_js_comment_end(bytes, index)?;
-                continue;
-            }
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => depth = depth.checked_sub(1)?,
-            byte if depth == 1 && (byte.is_ascii_alphabetic() || byte == b'_') => {
-                let start = index;
-                index += 1;
-                while bytes
-                    .get(index)
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                {
-                    index += 1;
-                }
-                if object.get(start..index)? == key {
-                    if let Some(value) = st_codex_js_value_after_key(object, index) {
-                        return value;
-                    }
-                }
-                continue;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-// Codex "unified exec" (custom_tool_call, name="exec", CLI upgrade — NOT
-// model-specific): `input` is a JS orchestration script that calls either
-// `tools.exec_command({cmd:"..."})` or `tools.shell_command({command:"..."})`.
-// Read only literal fields from those call objects; dynamic or malformed
-// shapes return no commands so callers retain the raw-script fallback.
-fn st_codex_exec_cmds(input: &str) -> Vec<String> {
-    const CALLS: [(&str, &str, bool); 2] = [
-        ("tools.exec_command", "cmd", false),
-        ("tools.shell_command", "command", true),
-    ];
-    let bytes = input.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                let Some((_, end)) = st_codex_js_string_at(input, index) else {
-                    return Vec::new();
-                };
-                index = end;
-                continue;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                let Some(end) = st_codex_js_comment_end(bytes, index) else {
-                    return Vec::new();
-                };
-                index = end;
-                continue;
-            }
-            _ => {}
-        }
-
-        let matched = CALLS.iter().find(|(marker, _, _)| {
-            bytes[index..].starts_with(marker.as_bytes())
-                && bytes
-                    .get(index + marker.len())
-                    .map(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-                    .unwrap_or(true)
-        });
-        let Some((marker, field, unwrap_shell)) = matched else {
-            index += 1;
-            continue;
-        };
-        let mut object_start = index + marker.len();
-        while bytes.get(object_start).is_some_and(u8::is_ascii_whitespace) {
-            object_start += 1;
-        }
-        if bytes.get(object_start) != Some(&b'(') {
-            index += marker.len();
-            continue;
-        }
-        object_start += 1;
-        while bytes.get(object_start).is_some_and(u8::is_ascii_whitespace) {
-            object_start += 1;
-        }
-        let Some(object_end) = st_codex_js_object_end(input, object_start) else {
-            return Vec::new();
-        };
-        let object = input.get(object_start..object_end).unwrap_or_default();
-        if let Some(command) = st_codex_js_object_string_field(object, field) {
-            let command = if *unwrap_shell {
-                unwrap_codex_shell_command(&command).unwrap_or(command)
-            } else {
-                command
-            };
-            out.push(command);
-        }
-        index = object_end;
-    }
-    out
-}
-
-// codex-exec-wrapped-apply-patch-diff: Codex unified-exec expresses an
-// apply_patch as a JS script that assigns a "*** Begin Patch…" string literal
-// (any of the three quotes; a `${…}` in a template stays as written)
-// and calls tools.apply_patch(...). Extract and JS-unescape that patch literal
-// so the existing apply_patch rendering path can show a diff. Returns None for
-// any exec script that isn't an apply_patch wrapper (real shell exec, or a
-// patch shape we don't recognize) — the caller keeps its current behavior.
-fn exec_wrapped_apply_patch(script: &str) -> Option<String> {
-    if !script.contains("tools.apply_patch(") {
-        return None;
-    }
-    let bytes = script.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            quote @ (b'"' | b'\'' | b'`') => {
-                let (decoded, end) = st_codex_js_string_at(script, index)?;
-                let patch = if script[..index].ends_with("String.raw") {
-                    script[index + 1..end - 1].to_string()
-                } else {
-                    decoded
-                };
-                // A template can hold a nested one, which ends the literal
-                // early: take a patch from it only when it is whole.
-                if patch.trim_start().starts_with("*** Begin Patch")
-                    && (quote != b'`' || patch.trim_end().ends_with("*** End Patch"))
-                {
-                    return Some(patch);
-                }
-                index = end;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                index = st_codex_js_comment_end(bytes, index)?;
-            }
-            _ => index += 1,
-        }
-    }
-    None
 }
 
 // codex-windows-shell-command: newer Codex CLIs (first seen on native
@@ -52294,81 +51635,6 @@ fn st_cap_chars(s: &str, cap: usize) -> String {
     s.chars().take(cap).collect()
 }
 
-// Break a single-line shell command at top-level `;` `|` `||` `&&`
-// separators (quote- and escape-aware) so the Transcript expansion shows
-// one operation per line.
-fn st_line_oriented_command_display(command: &str) -> String {
-    let text = command.replace("\r\n", "\n").replace('\r', "\n");
-    let text = text.trim();
-    if text.is_empty() {
-        return String::new();
-    }
-    if text.contains('\n') {
-        return text.to_string();
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::new();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        let next = chars.get(i + 1).copied().unwrap_or('\0');
-        if escaped {
-            out.push(ch);
-            escaped = false;
-            i += 1;
-            continue;
-        }
-        if ch == '\\' {
-            out.push(ch);
-            escaped = true;
-            i += 1;
-            continue;
-        }
-        if let Some(q) = quote {
-            out.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            out.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ';' || ch == '|' {
-            if ch == '|' && next == '|' {
-                out.push_str("||\n");
-                i += 1;
-            } else {
-                out.push(ch);
-                out.push('\n');
-            }
-            while chars.get(i + 1).copied() == Some(' ') {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '&' && next == '&' {
-            out.push_str("&&\n");
-            i += 1;
-            while chars.get(i + 1).copied() == Some(' ') {
-                i += 1;
-            }
-            i += 1;
-            continue;
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out
-}
-
 // A tool body cut to what the Transcript shows, with the note to put after it
 // (empty when nothing was cut).
 fn st_cap_body(content: &str) -> (String, String) {
@@ -52415,87 +51681,6 @@ fn st_capped_markdown(content: &str) -> String {
         body.push_str(&note);
     }
     body
-}
-
-// A shell heredoc is known to be Markdown when its opening command names a
-// `.md` target. Split that body from the shell envelope so the Transcript can
-// render the payload as Markdown without treating the surrounding command as
-// prose. The display keeps an explicit placeholder between the delimiters.
-fn st_bash_markdown_heredoc(command: &str) -> Option<(String, String)> {
-    fn markdown_path_hint(line: &str) -> bool {
-        let lower = line.to_ascii_lowercase();
-        let bytes = lower.as_bytes();
-        let mut from = 0usize;
-        while let Some(found) = lower[from..].find(".md") {
-            let after = from + found + 3;
-            if after == bytes.len()
-                || (!bytes[after].is_ascii_alphanumeric() && bytes[after] != b'_')
-            {
-                return true;
-            }
-            from = after;
-        }
-        false
-    }
-
-    fn delimiter(line: &str) -> Option<(String, bool)> {
-        let marker = line.find("<<")?;
-        let mut rest = &line[marker + 2..];
-        if rest.starts_with('<') {
-            return None;
-        }
-        let strip_tabs = rest.starts_with('-');
-        if strip_tabs {
-            rest = &rest[1..];
-        }
-        rest = rest.trim_start();
-        let first = rest.chars().next()?;
-        if first == '\'' || first == '"' {
-            let quoted = &rest[first.len_utf8()..];
-            let end = quoted.find(first)?;
-            let value = &quoted[..end];
-            return (!value.is_empty()).then(|| (value.to_string(), strip_tabs));
-        }
-        let value = rest
-            .chars()
-            .take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_')
-            .collect::<String>();
-        (!value.is_empty()).then(|| (value, strip_tabs))
-    }
-
-    let normalized = command.replace("\r\n", "\n").replace('\r', "\n");
-    let lines: Vec<&str> = normalized.split('\n').collect();
-    for start in 0..lines.len() {
-        if !markdown_path_hint(lines[start]) {
-            continue;
-        }
-        let Some((end_marker, strip_tabs)) = delimiter(lines[start]) else {
-            continue;
-        };
-        let Some(end) = ((start + 1)..lines.len()).find(|idx| {
-            let candidate = if strip_tabs {
-                lines[*idx].trim_start_matches('\t')
-            } else {
-                lines[*idx]
-            };
-            candidate == end_marker
-        }) else {
-            continue;
-        };
-        let markdown = lines[start + 1..end].join("\n");
-        if markdown.trim().is_empty() {
-            continue;
-        }
-        let mut display = Vec::with_capacity(lines.len() - (end - start) + 1);
-        display.extend(lines[..=start].iter().map(|line| (*line).to_string()));
-        display.push("# Markdown body rendered below".to_string());
-        display.extend(lines[end..].iter().map(|line| (*line).to_string()));
-        return Some((
-            display.join("\n"),
-            st_capped_markdown(markdown.trim_matches('\n')),
-        ));
-    }
-    None
 }
 
 fn st_tool_command_markdown(name: &str, input: &serde_json::Value) -> String {
@@ -52780,72 +51965,6 @@ fn st_edit_tool_diff(name: &str, input: &serde_json::Value) -> String {
         .join("\n")
 }
 
-// Normalize a Codex apply_patch envelope into a standard unified diff so
-// DiffView (via /__diff/annotate) renders it git-style — file headers plus
-// red/green hunks — instead of the raw `*** Begin Patch / *** Add File: /
-// @@` scaffolding (apply-patch-diffview-render iterate: "improve the
-// format"). Drops the Begin/End wrapper and maps the file markers to
-// ---/+++ headers; every other line (@@, +, -, context) passes through
-// unchanged. Input without the envelope is returned as-is.
-fn st_apply_patch_to_unified_diff(patch: &str) -> String {
-    if !patch.contains("*** Begin Patch") {
-        return patch.to_string();
-    }
-    let mut out: Vec<String> = Vec::new();
-    for line in patch.lines() {
-        if line == "*** Begin Patch" || line == "*** End Patch" {
-            continue;
-        }
-        if let Some(p) = line.strip_prefix("*** Add File: ") {
-            out.push("--- /dev/null".to_string());
-            out.push(format!("+++ b/{}", p));
-        } else if let Some(p) = line.strip_prefix("*** Update File: ") {
-            out.push(format!("--- a/{}", p));
-            out.push(format!("+++ b/{}", p));
-        } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
-            out.push(format!("--- a/{}", p));
-            out.push("+++ /dev/null".to_string());
-        } else {
-            out.push(line.to_string());
-        }
-    }
-    out.join("\n")
-}
-
-#[cfg(test)]
-mod apply_patch_diff_tests {
-    use super::st_apply_patch_to_unified_diff;
-
-    #[test]
-    fn add_file_becomes_dev_null_header() {
-        let patch = "*** Begin Patch\n*** Add File: resources/x.json\n+{\"a\":1}\n*** End Patch";
-        assert_eq!(
-            st_apply_patch_to_unified_diff(patch),
-            "--- /dev/null\n+++ b/resources/x.json\n+{\"a\":1}"
-        );
-    }
-
-    #[test]
-    fn update_and_delete_map_to_ab_headers() {
-        let upd = "*** Begin Patch\n*** Update File: src/f.rs\n@@\n-old\n+new\n*** End Patch";
-        assert_eq!(
-            st_apply_patch_to_unified_diff(upd),
-            "--- a/src/f.rs\n+++ b/src/f.rs\n@@\n-old\n+new"
-        );
-        let del = "*** Begin Patch\n*** Delete File: src/gone.rs\n*** End Patch";
-        assert_eq!(
-            st_apply_patch_to_unified_diff(del),
-            "--- a/src/gone.rs\n+++ /dev/null"
-        );
-    }
-
-    #[test]
-    fn non_envelope_input_is_unchanged() {
-        let plain = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b";
-        assert_eq!(st_apply_patch_to_unified_diff(plain), plain);
-    }
-}
-
 // Codex "unified exec" (custom_tool_call name=exec) transitional parsing.
 #[cfg(test)]
 mod codex_unified_exec_tests {
@@ -53016,38 +52135,6 @@ mod codex_unified_exec_tests {
         );
     }
 
-    // Shapes from Codex sessions of December 2026.
-    #[test]
-    fn a_patch_in_a_template_or_single_quotes_renders_as_diff() {
-        use crate::exec_wrapped_apply_patch;
-        let patch = "*** Begin Patch\n*** Update File: app/a.js\n@@\n-old\n+it's `new` \u{1F600}\n*** End Patch";
-        for script in [
-            "// don't stop here\nconst patch = `*** Begin Patch\n*** Update File: app/a.js\n@@\n-old\n+it's \\`new\\` \u{1F600}\n*** End Patch\n`;\ntext(await tools.apply_patch(patch));",
-            "text(await tools.apply_patch('*** Begin Patch\\n*** Update File: app/a.js\\n@@\\n-old\\n+it\\'s `new` \\uD83D\\uDE00\\n*** End Patch'));",
-        ] {
-            assert_eq!(
-                exec_wrapped_apply_patch(script).as_deref().map(str::trim),
-                Some(patch)
-            );
-            assert_eq!(st_codex_tool_name(&exec_call(script)), "apply_patch");
-        }
-        // A nested template cuts the literal short: no diff of half a patch.
-        assert_eq!(
-            exec_wrapped_apply_patch(
-                "tools.apply_patch(`*** Begin Patch\n+${a ? `x` : ''}\n*** End Patch`)"
-            ),
-            None
-        );
-        // String.raw keeps its backslashes.
-        assert_eq!(
-            exec_wrapped_apply_patch(
-                "tools.apply_patch(String.raw`*** Begin Patch\n+a\\nb\n*** End Patch`)"
-            )
-            .as_deref(),
-            Some("*** Begin Patch\n+a\\nb\n*** End Patch")
-        );
-    }
-
     #[test]
     fn exec_without_apply_patch_is_unchanged() {
         let call = exec_call("await tools.web_search({query:\"hi\"});");
@@ -53083,18 +52170,6 @@ mod codex_unified_exec_tests {
         );
         assert_eq!(st_codex_tool_name(&call), "exec");
         assert!(st_codex_tool_command_display(&call).contains("list_components"));
-    }
-
-    #[test]
-    fn extracts_embedded_shell_commands_quote_aware() {
-        let script = r#"const rs = await Promise.all([
-  tools.exec_command({cmd:"git status --short", "workdir":"/x"}),
-  tools.exec_command({cmd:"rg -n \"GPT-5\\.5\" app", "workdir":"/x"}),
-]);"#;
-        let cmds = st_codex_exec_cmds(script);
-        assert_eq!(cmds.len(), 2);
-        assert_eq!(cmds[0], "git status --short");
-        assert_eq!(cmds[1], "rg -n \"GPT-5\\.5\" app");
     }
 
     #[test]
@@ -54487,215 +53562,6 @@ fn st_notification_turn(text_joined: &str) -> Option<serde_json::Value> {
         "entries": [ { "kind": "text", "text": display } ],
         "images": [],
     }))
-}
-
-// promote-tool-descriptions-to-row: the distinct leading command words of
-// a Bash invocation ("cargo, jq, curl"), for the collapsed row's
-// Bash (…) detail. Heuristic, not a shell parser: split into segments on
-// newlines / && / || / ; / |, take each segment's first token after
-// skipping env assignments and wrapper prefixes, basename it, dedupe,
-// cap at 4. Heredoc bodies are skipped wholesale (a commit-message
-// heredoc's prose lines are not commands).
-fn st_bash_command_words(cmd: &str) -> String {
-    // Prefixes skipped to reach the real command word.
-    const WRAPPERS: [&str; 8] = [
-        "sudo", "env", "nohup", "time", "command", "do", "then", "else",
-    ];
-    // Segment openers whose following tokens are variables/conditions,
-    // not commands — the whole segment is dropped.
-    const DROPPERS: [&str; 12] = [
-        "cd", "export", "set", "exit", "for", "while", "until", "if", "fi", "done", "esac", "case",
-    ];
-    // Quote-aware segmentation: split on | ; && || and newlines only
-    // OUTSIDE single/double quotes, so a pipe inside a grep pattern
-    // ("a\|b") can never start a phantom segment (the (grep,
-    // nameDetail", head, kind:) specimen, 2026-07-22).
-    let mut segments: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    let mut heredoc_end: Option<String> = None;
-    for line in cmd.lines() {
-        if let Some(end) = &heredoc_end {
-            if line.trim() == end.as_str() {
-                heredoc_end = None;
-            }
-            continue;
-        }
-        for ch in line.chars() {
-            if escaped {
-                cur.push(ch);
-                escaped = false;
-                continue;
-            }
-            match ch {
-                '\\' if !in_single => {
-                    escaped = true;
-                    cur.push(ch);
-                }
-                '\'' if !in_double => {
-                    in_single = !in_single;
-                    cur.push(ch);
-                }
-                '"' if !in_single => {
-                    in_double = !in_double;
-                    cur.push(ch);
-                }
-                '|' | ';' | '&' if !in_single && !in_double => {
-                    if !cur.trim().is_empty() {
-                        segments.push(cur.clone());
-                    }
-                    cur.clear();
-                }
-                _ => cur.push(ch),
-            }
-        }
-        // Line boundary ends a segment, unless a trailing backslash continues
-        // the line (outside quotes).
-        if escaped {
-            escaped = false;
-            cur.pop();
-            cur.push(' ');
-        } else if !in_single && !in_double {
-            if !cur.trim().is_empty() {
-                segments.push(cur.clone());
-            }
-            cur.clear();
-        }
-        if let Some(pos) = line.find("<<") {
-            let marker = line[pos + 2..]
-                .trim_start_matches(['-', ' '])
-                .trim()
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .trim_matches(['\'', '"'])
-                .to_string();
-            if !marker.is_empty()
-                && marker
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            {
-                heredoc_end = Some(marker);
-            }
-        }
-    }
-    if !cur.trim().is_empty() {
-        segments.push(cur);
-    }
-    let mut words: Vec<String> = Vec::new();
-    for segment in &segments {
-        let mut tokens = segment.split_whitespace().peekable();
-        if let Some(first) = tokens.peek() {
-            if DROPPERS.contains(&first.trim_start_matches(['(', '{']).trim_end_matches(';')) {
-                continue;
-            }
-        }
-        while let Some(tok) = tokens.peek() {
-            let t = tok.trim_start_matches(['(', '{', '$']);
-            if t.is_empty()
-                || WRAPPERS.contains(&t)
-                || (t.contains('=')
-                    && t.split('=').next().is_some_and(|k| {
-                        !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
-                    }))
-            {
-                tokens.next();
-                continue;
-            }
-            break;
-        }
-        let Some(first) = tokens.next() else { continue };
-        let word = first
-            .trim_start_matches(['(', '{'])
-            .rsplit('/')
-            .next()
-            .unwrap_or("")
-            .trim_end_matches([')', '}'])
-            .to_string();
-        // Bare tool names only: alphabetic start, then [alnum . _ + -].
-        // Anything carrying quotes, colons, or pattern debris is not a
-        // command word.
-        let bare = word.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
-            && word
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '+' | '-'));
-        if !bare || DROPPERS.contains(&word.as_str()) {
-            continue;
-        }
-        if !words.contains(&word) {
-            words.push(word);
-        }
-    }
-    words.truncate(4);
-    words.join(", ")
-}
-
-#[cfg(test)]
-mod bash_command_words_tests {
-    use super::st_bash_command_words;
-
-    #[test]
-    fn extracts_pipeline_and_compound_commands() {
-        assert_eq!(
-            st_bash_command_words("rm a.txt \\\n  b.txt\nls \\\n| wc"),
-            "rm, ls, wc"
-        );
-        assert_eq!(st_bash_command_words("grep -n foo bar.txt"), "grep");
-        assert_eq!(
-            st_bash_command_words("cd /x && cargo build 2>&1 | tail -1"),
-            "cargo, tail"
-        );
-        assert_eq!(
-            st_bash_command_words("RUST_LOG=debug /usr/bin/python3 x.py; rg pat | sed s/a/b/"),
-            "python3, rg, sed"
-        );
-    }
-
-    #[test]
-    fn heredoc_bodies_are_not_commands() {
-        let cmd = "cat > /tmp/msg.txt <<'EOF'\nSplit the paste and submit writes\n\nprose line here\nEOF\njq -n '{}' > /tmp/b.json && curl -sS http://x";
-        assert_eq!(st_bash_command_words(cmd), "cat, jq, curl");
-    }
-
-    #[test]
-    fn quoted_pipes_and_debris_do_not_become_commands() {
-        // Live specimen 2026-07-22: pipes inside grep patterns split
-        // phantom segments; debris tokens leaked into the parens.
-        let cmd = "grep -n \"_parse\\|nameDetail\" f.xs | head -8; grep -c \"kind: 'tool'\\|kind: \\\"tool\\\"\" f.xs";
-        assert_eq!(st_bash_command_words(cmd), "grep, head");
-        assert_eq!(
-            st_bash_command_words("for pid in $(pgrep -f x); do ps -p $pid; done"),
-            "ps"
-        );
-    }
-
-    #[test]
-    fn dedupes_and_caps() {
-        assert_eq!(st_bash_command_words("grep a; grep b; grep c"), "grep");
-        assert_eq!(
-            st_bash_command_words("a1 && b2 && c3 && d4 && e5 && f6"),
-            "a1, b2, c3, d4"
-        );
-    }
-
-    #[test]
-    fn codex_exec_variants_carry_detail() {
-        use super::st_codex_name_detail;
-        let call = serde_json::json!({
-            "type": "function_call",
-            "name": "exec_command",
-            "arguments": "{\"cmd\": \"rg -n foo | sed s/a/b/\"}"
-        });
-        assert_eq!(st_codex_name_detail(&call), "rg, sed");
-        let unified = serde_json::json!({
-            "type": "custom_tool_call",
-            "name": "exec",
-            "input": "await tools.exec_command({cmd:\"git status --short\"});\ntools.exec_command({cmd:\"ls -la\"});"
-        });
-        assert_eq!(st_codex_name_detail(&unified), "git, ls");
-    }
 }
 
 // Walk JSONL lines and build the structured turn array. (A historical
@@ -66185,47 +65051,6 @@ fn read_projected_turns<R: tauri::Runtime>(
     Ok(bytes)
 }
 
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.as_bytes() {
-        let c = *b;
-        let unreserved =
-            c.is_ascii_alphanumeric() || c == b'-' || c == b'_' || c == b'.' || c == b'~';
-        if unreserved {
-            out.push(c as char);
-        } else {
-            out.push_str(&format!("%{:02X}", c));
-        }
-    }
-    out
-}
-
-fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let hex = |b: u8| -> Option<u8> {
-        match b {
-            b'0'..=b'9' => Some(b - b'0'),
-            b'a'..=b'f' => Some(b - b'a' + 10),
-            b'A'..=b'F' => Some(b - b'A' + 10),
-            _ => None,
-        }
-    };
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
-                out.push(h * 16 + l);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(if bytes[i] == b'+' { b' ' } else { bytes[i] });
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 fn mime_for(path: &std::path::Path) -> &'static str {
     match path.extension().and_then(|e| e.to_str()) {
         Some("html") => "text/html; charset=utf-8",
@@ -76625,81 +75450,6 @@ impl LineHistory {
     }
 }
 
-// One file's section of a `git diff -U0 --full-index` output.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-struct LineDiffFile {
-    path: String,
-    old_blob: String,
-    new_blob: String,
-    // (old_start, old_count, new_start, new_count); a missing count is 1.
-    hunks: Vec<(usize, usize, usize, usize)>,
-}
-
-fn parse_hunk_range(s: &str) -> Option<(usize, usize)> {
-    match s.split_once(',') {
-        Some((a, b)) => Some((a.parse().ok()?, b.parse().ok()?)),
-        None => Some((s.parse().ok()?, 1)),
-    }
-}
-
-fn parse_line_diff(text: &str) -> Vec<LineDiffFile> {
-    let mut out: Vec<LineDiffFile> = Vec::new();
-    let mut in_hunks = false;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            let path = diff_header_new_path(rest).unwrap_or_default();
-            out.push(LineDiffFile {
-                path,
-                ..Default::default()
-            });
-            in_hunks = false;
-            continue;
-        }
-        let Some(cur) = out.last_mut() else {
-            continue;
-        };
-        if let Some(rest) = line.strip_prefix("@@ -") {
-            // Hunk body lines start with ' ', '+', '-' or '\', never "@@",
-            // so this cannot be content.
-            in_hunks = true;
-            if let Some((spec, _)) = rest.split_once(" @@") {
-                let mut it = spec.split_whitespace();
-                let old = it.next().and_then(parse_hunk_range);
-                let new = it
-                    .next()
-                    .and_then(|s| s.strip_prefix('+'))
-                    .and_then(parse_hunk_range);
-                if let (Some((a, b)), Some((c, d))) = (old, new) {
-                    cur.hunks.push((a, b, c, d));
-                }
-            }
-            continue;
-        }
-        if in_hunks {
-            // Body line; a `+++ b/x` here is added content, not a header.
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("index ") {
-            let ids = rest.split_whitespace().next().unwrap_or("");
-            if let Some((old, new)) = ids.split_once("..") {
-                cur.old_blob = old.to_string();
-                cur.new_blob = new.to_string();
-            }
-        } else if let Some(p) = line
-            .strip_prefix("+++ ")
-            // A deleted file's new side is /dev/null; its path is on "---".
-            .or_else(|| line.strip_prefix("--- "))
-        {
-            let name = git_unquote_path(p.trim_end_matches('\t'));
-            if let Some(path) = name.strip_prefix("b/").or_else(|| name.strip_prefix("a/")) {
-                cur.path = path.to_string();
-            }
-        }
-    }
-    out.retain(|f| !f.path.is_empty());
-    out
-}
-
 // Per-path result of the line rule: step index -> (added, removed) lines
 // credited to that step, plus lines no step explains.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -78670,8 +77420,8 @@ mod membership_wire_contract_tests {
 mod membership_line_credit_tests {
     use super::membership_port_support::{commit_all, git, numstat, scratch_repo, snap};
     use super::{
-        membership_line_credit, membership_runs, membership_step_chain, parse_line_diff,
-        LineDiffFile, LineHistory, LineOrigin, MembershipLineCredit,
+        membership_line_credit, membership_runs, membership_step_chain, LineHistory, LineOrigin,
+        MembershipLineCredit,
     };
     use std::collections::BTreeMap;
     use std::path::Path;
@@ -78718,53 +77468,6 @@ mod membership_line_credit_tests {
             .values()
             .fold((0, 0), |acc, v| (acc.0 + v.0, acc.1 + v.1));
         assert_eq!((a, r), numstat(root, now, path), "totals match numstat");
-    }
-
-    #[test]
-    fn parser_reads_paths_blobs_and_hunks_across_files() {
-        let z = "0".repeat(40);
-        let b1 = "1".repeat(40);
-        let b2 = "2".repeat(40);
-        let b3 = "3".repeat(40);
-        let text = format!(
-            "diff --git a/m.txt b/m.txt\nindex {b1}..{b2} 100644\n--- a/m.txt\n+++ b/m.txt\n\
-@@ -3 +3 @@\n-old\n+new\n@@ -10,0 +11,2 @@\n+x\n+++ b/fake\n\
-diff --git a/n.txt b/n.txt\nnew file mode 100644\nindex {z}..{b3} \n--- /dev/null\n+++ b/n.txt\n\
-@@ -0,0 +1,2 @@\n+p\n+q\n\
-diff --git a/d.txt b/d.txt\ndeleted file mode 100644\nindex {b1}..{z}\n--- a/d.txt\n+++ /dev/null\n\
-@@ -1,3 +0,0 @@\n-a\n-b\n-c\n\
-diff --git a/bin.dat b/bin.dat\nindex {b2}..{b3} 100644\nBinary files a/bin.dat and b/bin.dat differ\n"
-        );
-        let files = parse_line_diff(&text);
-        assert_eq!(
-            files,
-            vec![
-                LineDiffFile {
-                    path: "m.txt".into(),
-                    old_blob: b1.clone(),
-                    new_blob: b2.clone(),
-                    hunks: vec![(3, 1, 3, 1), (10, 0, 11, 2)],
-                },
-                LineDiffFile {
-                    path: "n.txt".into(),
-                    old_blob: z.clone(),
-                    new_blob: b3.clone(),
-                    hunks: vec![(0, 0, 1, 2)],
-                },
-                LineDiffFile {
-                    path: "d.txt".into(),
-                    old_blob: b1,
-                    new_blob: z,
-                    hunks: vec![(1, 3, 0, 0)],
-                },
-                LineDiffFile {
-                    path: "bin.dat".into(),
-                    old_blob: b2,
-                    new_blob: b3,
-                    hunks: vec![],
-                },
-            ]
-        );
     }
 
     #[test]
@@ -90988,44 +89691,6 @@ fn unix_now_ms() -> i64 {
         .unwrap_or(0)
 }
 
-// Howard Hinnant's days-from-civil, inverted. Used by format_iso_utc to
-// avoid pulling in chrono just for one timestamp formatter.
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719468;
-    let era = z.div_euclid(146097);
-    let doe = (z - era * 146097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32;
-    let m = (if mp < 10 { mp + 3 } else { mp - 9 }) as u32;
-    let y = y + if m <= 2 { 1 } else { 0 };
-    (y, m, d)
-}
-
-fn format_iso_utc(ms: i64) -> String {
-    let secs = ms / 1000;
-    let days = secs.div_euclid(86400);
-    let secs_of_day = secs.rem_euclid(86400);
-    let h = secs_of_day / 3600;
-    let m = secs_of_day % 3600 / 60;
-    let s = secs_of_day % 60;
-    let (y, mo, d) = civil_from_days(days);
-    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, mo, d, h, m, s)
-}
-
-// Millisecond-precision variant for bram-trace lines, where sub-second
-// alignment with inspector trace `ts` fields matters.
-fn format_iso_utc_ms(ms: i64) -> String {
-    let whole = format_iso_utc(ms);
-    format!(
-        "{}.{:03}Z",
-        whole.trim_end_matches('Z'),
-        ms.rem_euclid(1000)
-    )
-}
-
 fn worklist_item_id(item: &serde_json::Value) -> Option<String> {
     item.get("id")
         .and_then(|v| v.as_str())
@@ -98785,32 +97450,6 @@ mod c2_file_containment_tests {
 // Beyond this many untracked files the pane states the elision instead of
 // paying for it (no-silent-caps).
 const WORKLIST_UNTRACKED_DIFF_LIMIT: usize = 20;
-
-// issue-317: split one batched `git diff` into per-file bodies, so batching
-// does not cost the per-file `cap_patch` treatment. Keys on the b-side path of
-// each `diff --git a/<p> b/<p>` header, unquoted, so the lookup matches the
-// string the caller declared.
-fn split_diff_by_file(batched: &str) -> Vec<(String, String)> {
-    let mut out: Vec<(String, String)> = Vec::new();
-    let mut current: Option<String> = None;
-    let mut body = String::new();
-    for line in batched.lines() {
-        if let Some(rest) = line.strip_prefix("diff --git ") {
-            if let Some(path) = current.take() {
-                out.push((path, std::mem::take(&mut body)));
-            }
-            current = diff_header_new_path(rest);
-        }
-        if current.is_some() {
-            body.push_str(line);
-            body.push('\n');
-        }
-    }
-    if let Some(path) = current {
-        out.push((path, body));
-    }
-    out
-}
 
 fn handle_search_doc<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -110757,24 +109396,6 @@ mod quoted_path_tests {
     }
 
     #[test]
-    fn unquotes_what_git_quotes() {
-        assert_eq!(git_unquote_path("plain name.txt"), "plain name.txt");
-        assert_eq!(
-            git_unquote_path(r#""docs/caf\303\251.txt""#),
-            "docs/café.txt"
-        );
-        assert_eq!(git_unquote_path(r#""a \"b\"\t\\c""#), "a \"b\"\t\\c");
-        assert_eq!(
-            diff_header_new_path("a/x b/y b/x b/y").as_deref(),
-            Some("x b/y")
-        );
-        assert_eq!(
-            diff_header_new_path(r#"a/old.txt "b/caf\303\251.txt""#).as_deref(),
-            Some("café.txt")
-        );
-    }
-
-    #[test]
     fn commit_gate_sees_no_drift() {
         let (root, files) = repo("gate");
         let snap = gate_raw_snapshot_in(&root, &files).unwrap();
@@ -111826,11 +110447,11 @@ mod worklist_authorization_tests {
         ensure_no_unrelated_staged_files, ensure_worklist_commit_authorized,
         inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_payload,
         read_json_list, resource_relative_path, retire_worklist_authorization_record,
-        split_diff_by_file, staged_path_covered_by, staged_paths_left_behind,
-        validate_post_commit_prune_status, validate_worklist_advance_status,
-        validate_worklist_mutate_authorization, work_ended_applies, worklist_auth_feedback_for_ids,
-        worklist_commit_add_args, worklist_commit_consumed_retry_message,
-        worklist_commit_files_for_ids, worklist_item_display_name, worklist_iteration_comment_body,
+        staged_path_covered_by, staged_paths_left_behind, validate_post_commit_prune_status,
+        validate_worklist_advance_status, validate_worklist_mutate_authorization,
+        work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
+        worklist_commit_consumed_retry_message, worklist_commit_files_for_ids,
+        worklist_item_display_name, worklist_iteration_comment_body,
         worklist_lifecycle_comment_body, worklist_lifecycle_item_issue_numbers,
         worklist_mirror_signature_line, worklist_pushed_lifecycle_comment_body,
         worklist_raw_parseable, AuthExtension, DeclaredWork, MutateCaller,
@@ -112970,31 +111591,6 @@ mod worklist_authorization_tests {
     // staged list.
     fn staged_path_covered_by_any(entry: &str, staged: &[String]) -> bool {
         staged.iter().any(|s| staged_path_covered_by(entry, s))
-    }
-
-    #[test]
-    fn batched_diff_splits_into_per_file_bodies() {
-        // issue-317: batching must not cost the per-file cap_patch treatment,
-        // so one `git diff` over many paths is split back apart by header.
-        let batched = "diff --git a/src/a.rs b/src/a.rs\nindex 111..222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1 +1 @@\n-old\n+new\ndiff --git a/docs/b.md b/docs/b.md\nindex 333..444 100644\n--- a/docs/b.md\n+++ b/docs/b.md\n@@ -1 +1 @@\n-x\n+y\n";
-        let parts = split_diff_by_file(batched);
-        assert_eq!(parts.len(), 2, "{parts:?}");
-        assert_eq!(parts[0].0, "src/a.rs");
-        assert_eq!(parts[1].0, "docs/b.md");
-        assert!(parts[0].1.contains("+new"), "{}", parts[0].1);
-        assert!(!parts[0].1.contains("docs/b.md"), "bodies must not bleed");
-        assert!(parts[1].1.contains("+y"), "{}", parts[1].1);
-    }
-
-    #[test]
-    fn batched_diff_split_handles_quoted_paths_and_empty_input() {
-        // git quotes paths that need escaping; the key must match what the
-        // item declared.
-        let batched = "diff --git \"a/we ird.txt\" \"b/we ird.txt\"\n@@ -1 +1 @@\n+z\n";
-        let parts = split_diff_by_file(batched);
-        assert_eq!(parts.len(), 1);
-        assert_eq!(parts[0].0, "we ird.txt");
-        assert!(split_diff_by_file("").is_empty());
     }
 
     #[test]
@@ -128899,90 +127495,6 @@ const TASK_SPELLINGS_MAX: usize = 8;
 const TASK_EXCLUDED_STEPS_MAX: usize = 200;
 const TASK_CANDIDATES_MAX: usize = 500;
 
-// The Transcript shows single-line commands broken after `|`; undo that so a
-// pipeline stays one step. Other newlines are step boundaries.
-fn task_join_pipe_continuations(command: &str) -> String {
-    let text = command.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::new();
-    for line in text.lines() {
-        // A trailing backslash continues the command on the next line.
-        if let Some(stripped) = line.strip_suffix('\\') {
-            out.push_str(stripped);
-            out.push(' ');
-            continue;
-        }
-        out.push_str(line);
-        // A heredoc body is data, not commands: stop at the line that opens it.
-        if line.contains("<<") {
-            out.push('\n');
-            break;
-        }
-        if line.trim_end().ends_with('|') {
-            out.push(' ');
-        } else {
-            out.push('\n');
-        }
-    }
-    out
-}
-
-// Quote-aware split on `&&`, `;` and newline. `|` and `||` are not split
-// points: a pipeline is one step.
-fn task_split_steps(command: &str) -> Vec<String> {
-    let text = task_join_pipe_continuations(command);
-    let chars: Vec<char> = text.chars().collect();
-    let mut steps: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    let mut i = 0usize;
-    let flush = |cur: &mut String, steps: &mut Vec<String>| {
-        let t = cur.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !t.is_empty() {
-            steps.push(t);
-        }
-        cur.clear();
-    };
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && quote != Some('\'') {
-            cur.push(ch);
-            if let Some(n) = chars.get(i + 1) {
-                cur.push(*n);
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(q) = quote {
-            cur.push(ch);
-            if ch == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if ch == '\'' || ch == '"' {
-            quote = Some(ch);
-            cur.push(ch);
-            i += 1;
-            continue;
-        }
-        if ch == ';' || ch == '\n' {
-            flush(&mut cur, &mut steps);
-            i += 1;
-            continue;
-        }
-        if ch == '&' && chars.get(i + 1) == Some(&'&') {
-            flush(&mut cur, &mut steps);
-            i += 2;
-            continue;
-        }
-        cur.push(ch);
-        i += 1;
-    }
-    flush(&mut cur, &mut steps);
-    steps
-}
-
 // Whitespace collapsed, the absolute project root made relative. `$VAR`
 // paths are left as written.
 fn task_normalize_step(step: &str, root: &str) -> String {
@@ -129023,73 +127535,6 @@ fn task_normalize_step(step: &str, root: &str) -> String {
     }
     out.push_str(rest);
     out
-}
-
-fn task_tokens(step: &str) -> Vec<&str> {
-    let mut toks: Vec<&str> = step.split_whitespace().collect();
-    // Loop and branch keywords that lead a line of a multi-line script.
-    while let Some(t) = toks.first() {
-        if matches!(*t, "do" | "then" | "else" | "elif") && toks.len() > 1 {
-            toks.remove(0);
-        } else {
-            break;
-        }
-    }
-    // Wrappers are not the command: leading VAR=value assignments, `env`
-    // with its `-u VAR` / VAR=value args, sudo, time, nice, caffeinate, nohup.
-    let is_assign = |t: &str| {
-        t.split_once('=')
-            .map(|(k, _)| !k.is_empty() && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
-            .unwrap_or(false)
-            && !t.starts_with('-')
-    };
-    loop {
-        let Some(t) = toks.first().copied() else {
-            break;
-        };
-        if toks.len() <= 1 {
-            break;
-        }
-        let tbase = t.rsplit('/').next().unwrap_or(t);
-        if is_assign(t) {
-            // `F=$(sqlite3 …)`: the command is inside the substitution.
-            let value = t.split_once('=').map(|(_, v)| v).unwrap_or("");
-            match value.strip_prefix("$(").or_else(|| value.strip_prefix('`')) {
-                Some(rest) if !rest.is_empty() => toks[0] = rest,
-                _ => {
-                    toks.remove(0);
-                }
-            }
-        } else if tbase == "env" {
-            toks.remove(0);
-            while let Some(a) = toks.first().copied() {
-                if toks.len() <= 1 {
-                    break;
-                }
-                if a == "-u" && toks.len() > 2 {
-                    toks.drain(0..2);
-                } else if a.starts_with('-') || is_assign(a) {
-                    toks.remove(0);
-                } else {
-                    break;
-                }
-            }
-        } else if matches!(tbase, "sudo" | "time" | "nice" | "caffeinate" | "nohup") {
-            toks.remove(0);
-            while let Some(a) = toks.first().copied() {
-                if toks.len() <= 1 || !a.starts_with('-') {
-                    break;
-                }
-                toks.remove(0);
-                if a == "-n" && toks.len() > 1 && toks[0].chars().all(|c| c.is_ascii_digit()) {
-                    toks.remove(0);
-                }
-            }
-        } else {
-            break;
-        }
-    }
-    toks
 }
 
 fn task_is_bram_protocol(step: &str) -> bool {
@@ -129201,11 +127646,6 @@ fn task_bram_route(step: &str) -> Option<String> {
     None
 }
 
-fn task_basename(tok: &str) -> String {
-    let t = tok.trim_matches(|c| c == '"' || c == '\'');
-    t.rsplit('/').next().unwrap_or(t).to_string()
-}
-
 // The `op` a request body names: `"op":"advance"`, `\"op\":\"advance\"` or a
 // jq object `{op:"advance"}`.
 fn task_op_in(text: &str) -> Option<String> {
@@ -129222,41 +127662,6 @@ fn task_op_in(text: &str) -> Option<String> {
             if !op.is_empty() {
                 return Some(op);
             }
-        }
-    }
-    None
-}
-
-// The file a step's `>` / `>>` writes (its last path component).
-fn task_redirect_file(text: &str) -> Option<String> {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    for (i, t) in toks.iter().enumerate() {
-        let rest = t.trim_start_matches(|c: char| c.is_ascii_digit());
-        let target = if rest == ">" || rest == ">>" {
-            toks.get(i + 1).copied()
-        } else {
-            rest.strip_prefix(">>").or_else(|| rest.strip_prefix('>'))
-        };
-        if let Some(f) = target.filter(|f| !f.is_empty() && !f.starts_with('&')) {
-            if f != "/dev/null" {
-                return Some(task_basename(f));
-            }
-        }
-    }
-    None
-}
-
-// The file a curl step sends as its body (`--data @…/body.json`).
-fn task_data_file(text: &str) -> Option<String> {
-    let toks: Vec<&str> = text.split_whitespace().collect();
-    for (i, t) in toks.iter().enumerate() {
-        if matches!(*t, "-d" | "--data" | "--data-binary" | "--data-raw") {
-            let n = toks.get(i + 1)?.trim_matches(|c| c == '"' || c == '\'');
-            if let Some(f) = n.strip_prefix('@') {
-                return Some(task_basename(f));
-            }
-        } else if let Some(f) = t.strip_prefix("--data=@") {
-            return Some(task_basename(f));
         }
     }
     None
@@ -129714,98 +128119,6 @@ fn task_step_is_data(toks: &[&str]) -> bool {
     toks.get(1) == Some(&"=") || toks.first().is_some_and(|t| t.ends_with('='))
 }
 
-// The argument at the start of `s`: a quoted string's contents (`"…"` with
-// `\"` and `""` unescaped, `'…'` with `''` unescaped), anything after the
-// closing quote dropped (output piped onward is not the task); unquoted, the
-// rest of `s`.
-fn task_take_wrapped_arg(s: &str) -> String {
-    let s = s.trim_start();
-    let Some(q) = s.chars().next().filter(|c| *c == '"' || *c == '\'') else {
-        return s.to_string();
-    };
-    let mut out = String::new();
-    let mut chars = s[1..].chars().peekable();
-    while let Some(ch) = chars.next() {
-        if q == '"' && ch == '\\' && chars.peek() == Some(&'"') {
-            out.push('"');
-            chars.next();
-        } else if ch == q {
-            if chars.peek() == Some(&q) {
-                out.push(q);
-                chars.next();
-            } else {
-                break;
-            }
-        } else {
-            out.push(ch);
-        }
-    }
-    out
-}
-
-// issue-483-tasks-unwrap-shell-wrappers: a step that only wraps another
-// command (`powershell -Command "…"`, `cmd /c '…'`, `call x`, `timeout N x`)
-// is replaced by the steps of the command inside, so the report judges what
-// ran, not the wrapper. Each result may carry a bucket it must go to (a
-// Windows `timeout /t` wait, a `call` of the VS environment script). A step
-// that wraps nothing comes back as itself.
-fn task_expand_wrappers(text: &str, depth: u8) -> Vec<(String, Option<usize>)> {
-    let itself = || vec![(text.to_string(), None)];
-    if depth >= 3 {
-        return itself();
-    }
-    let toks = task_tokens(text);
-    let Some(first) = toks.first().copied() else {
-        return itself();
-    };
-    // Where a token starts in `text` (task_tokens returns slices of it).
-    let offset = |t: &str| t.as_ptr() as usize - text.as_ptr() as usize;
-    let base_raw = first.rsplit(['/', '\\']).next().unwrap_or(first);
-    let base_owned = base_raw.to_ascii_lowercase();
-    let base = base_owned.strip_suffix(".exe").unwrap_or(&base_owned);
-    let inner = match base {
-        "powershell" | "pwsh" => toks
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("-command") || t.eq_ignore_ascii_case("-c"))
-            .and_then(|i| toks.get(i + 1))
-            .map(|t| task_take_wrapped_arg(&text[offset(t)..])),
-        "cmd" => toks
-            .iter()
-            .position(|t| t.eq_ignore_ascii_case("/c") || t.eq_ignore_ascii_case("//c"))
-            .and_then(|i| toks.get(i + 1))
-            .map(|t| task_take_wrapped_arg(&text[offset(t)..])),
-        "call" => {
-            let lower = text.to_ascii_lowercase();
-            if lower.contains("vsdevcmd") || lower.contains("vcvars") {
-                return vec![(text.to_string(), Some(3))];
-            }
-            toks.get(1).map(|t| text[offset(t)..].to_string())
-        }
-        "timeout" => {
-            let Some(arg) = toks.get(1) else {
-                return itself();
-            };
-            if arg.starts_with('/') {
-                // Windows' `timeout /t N` is a wait.
-                return vec![(text.to_string(), Some(3))];
-            }
-            let secs = arg.trim_end_matches(['s', 'm', 'h']);
-            if secs.is_empty() || !secs.chars().all(|c| c.is_ascii_digit() || c == '.') {
-                return itself();
-            }
-            toks.get(2).map(|t| text[offset(t)..].to_string())
-        }
-        _ => None,
-    };
-    let Some(inner) = inner.filter(|s| !s.trim().is_empty()) else {
-        return itself();
-    };
-    task_split_steps(&inner)
-        .iter()
-        .flat_map(|s| task_expand_wrappers(s, depth + 1))
-        .collect()
-}
-
 // `runnable(first_word)`: whether the step's first word is something you
 // can run (task_first_word_runnable in production). A step that isn't is
 // counted as notACommand, not clustered (issue-483-tasks-runnable-first-word).
@@ -130044,90 +128357,6 @@ fn task_report_json(
     doc
 }
 
-// --- issue-483-save-as-task: the root Makefile, read back ------------------
-//
-// A save writes a target plus a comment block recording how the agent sorted
-// the cluster's spellings (the host can't recover that from the recipe):
-//
-//   # Saved by Bram from the agents' `cargo test` runs. Replaces:
-//   #   cargo test pty_menu_tests  ->  make rust-tests-module M=pty_menu_tests
-//   # Not a task: cargo test | grep "test result" (reads the output)
-//   .PHONY: rust-tests-module
-//
-// Parsing is tolerant: unknown comment lines are ignored.
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct MakeTargetDef {
-    name: String,
-    // Recipe lines as written, minus the tab and `@`/`-`/`+` prefixes.
-    body: Vec<String>,
-    // The same lines with `$(…)`/`${…}` removed, split into steps: what a
-    // candidate's key is matched against.
-    match_steps: Vec<String>,
-    // 1-based physical lines: the rule's head, and its last recipe line.
-    line: usize,
-    end_line: usize,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct MakeSavedBlock {
-    // The cluster key named in the header's backticks ("" when absent).
-    key: String,
-    // (spelling, invocation) per `->` line.
-    replaces: Vec<(String, String)>,
-    // (spelling, why) per `Not a task:` line.
-    not_tasks: Vec<(String, String)>,
-    // 1-based physical line of the `# Saved by Bram` header.
-    line: usize,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-struct ParsedMakefile {
-    targets: Vec<MakeTargetDef>,
-    blocks: Vec<MakeSavedBlock>,
-}
-
-// Drop `$(…)` and `${…}` (balanced) and un-double `$$`.
-fn task_strip_make_vars(s: &str) -> String {
-    let chars: Vec<char> = s.chars().collect();
-    let mut out = String::new();
-    let mut i = 0usize;
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '$' {
-            match chars.get(i + 1) {
-                Some('$') => {
-                    out.push('$');
-                    i += 2;
-                    continue;
-                }
-                Some(&open) if open == '(' || open == '{' => {
-                    let close = if open == '(' { ')' } else { '}' };
-                    let mut depth = 0usize;
-                    let mut j = i + 1;
-                    while j < chars.len() {
-                        if chars[j] == open {
-                            depth += 1;
-                        } else if chars[j] == close {
-                            depth -= 1;
-                            if depth == 0 {
-                                break;
-                            }
-                        }
-                        j += 1;
-                    }
-                    i = j + 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        out.push(ch);
-        i += 1;
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 // The targets a `make` step names, or None when the step isn't `make` on the
 // root Makefile (`-C <other>` or `-f <other>`). An empty list is a bare
 // `make`: the default goal. `VAR=value` arguments and flags are skipped.
@@ -130233,200 +128462,6 @@ fn task_make_invocation(step: &str) -> Option<Vec<String>> {
         targets.push(t.to_string());
     }
     Some(targets)
-}
-
-// `#   <spelling>  ->  <invocation>`: two or more spaces either side of `->`.
-fn task_parse_mapping_line(rest: &str) -> Option<(String, String)> {
-    if !rest.starts_with(char::is_whitespace) {
-        return None;
-    }
-    let mut from = 0usize;
-    while let Some(off) = rest[from..].find("->") {
-        let p = from + off;
-        if rest[..p].ends_with("  ") && rest[p + 2..].starts_with("  ") {
-            let spelling = rest[..p].trim();
-            let invocation = rest[p + 2..].trim();
-            if !spelling.is_empty() && !invocation.is_empty() {
-                return Some((spelling.to_string(), invocation.to_string()));
-            }
-        }
-        from = p + 2;
-    }
-    None
-}
-
-// `# Not a task: <spelling> (<why>)`; the why is the final balanced group.
-fn task_parse_not_task_line(rest: &str) -> Option<(String, String)> {
-    let body = rest.trim().strip_prefix("Not a task:")?.trim();
-    if body.is_empty() {
-        return None;
-    }
-    if body.ends_with(')') {
-        let mut depth = 0i32;
-        for (idx, c) in body.char_indices().rev() {
-            if c == ')' {
-                depth += 1;
-            } else if c == '(' {
-                depth -= 1;
-                if depth == 0 {
-                    let spelling = body[..idx].trim();
-                    if spelling.is_empty() {
-                        break;
-                    }
-                    let why = &body[idx + 1..body.len() - 1];
-                    return Some((spelling.to_string(), why.trim().to_string()));
-                }
-            }
-        }
-    }
-    Some((body.to_string(), String::new()))
-}
-
-fn task_push_recipe(parsed: &mut ParsedMakefile, current: &[usize], recipe: &str) {
-    let recipe = recipe.trim().trim_start_matches(['@', '-', '+']).trim();
-    if recipe.is_empty() || recipe.starts_with('#') {
-        return;
-    }
-    let steps = task_split_steps(&task_strip_make_vars(recipe));
-    for &ti in current {
-        let t = &mut parsed.targets[ti];
-        t.body.push(recipe.to_string());
-        t.match_steps.extend(steps.iter().cloned());
-    }
-}
-
-fn task_parse_makefile(text: &str) -> ParsedMakefile {
-    let mut parsed = ParsedMakefile::default();
-    // Backslash continuations joined into one logical line, with the
-    // 1-based physical lines it spans.
-    let mut lines: Vec<(String, usize, usize)> = Vec::new();
-    let mut pending = String::new();
-    let mut pending_start = 0usize;
-    let mut last_no = 0usize;
-    for (i, raw) in text.replace("\r\n", "\n").lines().enumerate() {
-        let no = i + 1;
-        last_no = no;
-        if pending.is_empty() {
-            pending_start = no;
-        }
-        if let Some(s) = raw.strip_suffix('\\') {
-            pending.push_str(s);
-            pending.push(' ');
-            continue;
-        }
-        pending.push_str(raw);
-        lines.push((std::mem::take(&mut pending), pending_start, no));
-    }
-    if !pending.is_empty() {
-        lines.push((pending, pending_start, last_no));
-    }
-    let mut current: Vec<usize> = Vec::new();
-    let mut block: Option<MakeSavedBlock> = None;
-    let mut in_define = false;
-    for (line, l_start, l_end) in &lines {
-        let (l_start, l_end) = (*l_start, *l_end);
-        let trimmed = line.trim();
-        if in_define {
-            if trimmed == "endef" {
-                in_define = false;
-            }
-            continue;
-        }
-        if line.starts_with('\t') {
-            if !current.is_empty() {
-                task_push_recipe(&mut parsed, &current, trimmed);
-                for &ti in &current {
-                    parsed.targets[ti].end_line = l_end;
-                }
-            }
-            continue;
-        }
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Some(rest) = trimmed.strip_prefix('#') {
-            if rest.trim_start().starts_with("Saved by Bram") {
-                if let Some(b) = block.take() {
-                    parsed.blocks.push(b);
-                }
-                let key = rest
-                    .split('`')
-                    .nth(1)
-                    .map(|k| k.trim().to_string())
-                    .unwrap_or_default();
-                block = Some(MakeSavedBlock {
-                    key,
-                    line: l_start,
-                    ..Default::default()
-                });
-            } else if let Some(b) = block.as_mut() {
-                if let Some(m) = task_parse_mapping_line(rest) {
-                    b.replaces.push(m);
-                } else if let Some(n) = task_parse_not_task_line(rest) {
-                    b.not_tasks.push(n);
-                }
-            }
-            continue;
-        }
-        // Any other line ends a comment block and a recipe.
-        if let Some(b) = block.take() {
-            parsed.blocks.push(b);
-        }
-        current.clear();
-        if trimmed == "define" || trimmed.starts_with("define ") {
-            in_define = true;
-            continue;
-        }
-        let Some((head, tail)) = line.split_once(':') else {
-            continue;
-        };
-        let tail = match tail.strip_prefix(':') {
-            Some(t) if t.starts_with('=') => continue, // `::=`
-            Some(t) => t,                              // double-colon rule
-            None if tail.starts_with('=') => continue, // `:=`
-            None => tail,
-        };
-        if head.contains('=') || head.starts_with(char::is_whitespace) {
-            continue;
-        }
-        let (deps, inline) = match tail.split_once(';') {
-            Some((d, r)) => (d, Some(r)),
-            None => (tail, None),
-        };
-        if deps.contains('=') {
-            continue; // target-specific variable
-        }
-        for name in head.split_whitespace() {
-            if name.starts_with('.')
-                || name.contains('%')
-                || !name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/'))
-            {
-                continue;
-            }
-            let ti = match parsed.targets.iter().position(|t| t.name == name) {
-                Some(ti) => ti,
-                None => {
-                    parsed.targets.push(MakeTargetDef {
-                        name: name.to_string(),
-                        line: l_start,
-                        ..Default::default()
-                    });
-                    parsed.targets.len() - 1
-                }
-            };
-            parsed.targets[ti].end_line = parsed.targets[ti].end_line.max(l_end);
-            current.push(ti);
-        }
-        if let Some(r) = inline {
-            task_push_recipe(&mut parsed, &current, r);
-        }
-    }
-    if let Some(b) = block.take() {
-        parsed.blocks.push(b);
-    }
-    parsed
 }
 
 fn task_push_unique(v: &mut Vec<String>, s: &str) {
@@ -131001,6 +129036,7 @@ fn task_candidates_route<R: tauri::Runtime>(app: &AppHandle<R>, all: bool) -> Ve
 #[cfg(test)]
 mod task_candidates_tests {
     use super::*;
+    use crate::makefile::{tests::SAVED_MAKEFILE, MakeSavedBlock};
 
     fn step(cmd: &str, session: &str) -> TaskStep {
         TaskStep {
@@ -131164,34 +129200,6 @@ mod task_candidates_tests {
         assert!(!task_first_word_runnable("foreach", &root, &path));
         assert!(!task_first_word_runnable("", &root, &path));
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn splits_on_and_and_semicolon_not_pipes_or_quotes() {
-        assert_eq!(
-            task_split_steps("cd a && cargo test; echo done"),
-            vec!["cd a", "cargo test", "echo done"]
-        );
-        assert_eq!(
-            task_split_steps("echo 'a && b; c' && ls"),
-            vec!["echo 'a && b; c'", "ls"]
-        );
-        assert_eq!(
-            task_split_steps("cat f | grep x | wc -l"),
-            vec!["cat f | grep x | wc -l"]
-        );
-        // The Transcript's pipe-broken display is one step again.
-        assert_eq!(task_split_steps("cat f |\ngrep x"), vec!["cat f | grep x"]);
-        // A backslash continuation joins lines.
-        assert_eq!(
-            task_split_steps("sqlite3 \\\n  studio.db \"select 1\""),
-            vec!["sqlite3 studio.db \"select 1\""]
-        );
-        // A heredoc body is not split into steps.
-        assert_eq!(
-            task_split_steps("cat > f <<'EOF'\nfn a() {}\n}\nEOF"),
-            vec!["cat > f <<'EOF'"]
-        );
     }
 
     #[test]
@@ -131474,63 +129482,6 @@ mod task_candidates_tests {
         let r = task_candidates_core("/r", &steps);
         assert_eq!(r.candidates[0].spellings.len(), 8);
         assert_eq!(r.candidates[0].runs, 12);
-    }
-
-    // issue-483-save-as-task: the comment block a save writes.
-    const SAVED_MAKEFILE: &str = "\
-# Saved by Bram from the agents' `cargo test` runs. Replaces:
-#   cargo test  ->  make rust-tests-all
-#   cargo test --manifest-path src-tauri/Cargo.toml  ->  make rust-tests-all
-#   cargo test pty_menu_tests  ->  make rust-tests-module M=pty_menu_tests
-#   cargo test send_ledger    ->  make rust-tests-module M=send_ledger
-# Not a task: cargo test 2>&1 | grep \"test result\" | head -1 (reads the output)
-# An unknown line the parser ignores.
-.PHONY: rust-tests-all rust-tests-module
-rust-tests-all:
-\t@cargo test --manifest-path src-tauri/Cargo.toml
-
-rust-tests-module:
-\tcargo test --manifest-path src-tauri/Cargo.toml $(M)
-
-build:
-\t-cargo build --manifest-path src-tauri/Cargo.toml
-";
-
-    #[test]
-    fn parses_makefile_comment_block() {
-        let mk = task_parse_makefile(SAVED_MAKEFILE);
-        let names: Vec<&str> = mk.targets.iter().map(|t| t.name.as_str()).collect();
-        assert_eq!(names, vec!["rust-tests-all", "rust-tests-module", "build"]);
-        assert_eq!(
-            mk.targets[1].body,
-            vec!["cargo test --manifest-path src-tauri/Cargo.toml $(M)"]
-        );
-        assert_eq!(
-            mk.targets[1].match_steps,
-            vec!["cargo test --manifest-path src-tauri/Cargo.toml"]
-        );
-        assert_eq!(
-            mk.targets[2].body,
-            vec!["cargo build --manifest-path src-tauri/Cargo.toml"]
-        );
-        assert_eq!(mk.blocks.len(), 1);
-        let b = &mk.blocks[0];
-        assert_eq!(b.key, "cargo test");
-        assert_eq!(b.replaces.len(), 4);
-        assert_eq!(
-            b.replaces[2],
-            (
-                "cargo test pty_menu_tests".to_string(),
-                "make rust-tests-module M=pty_menu_tests".to_string()
-            )
-        );
-        assert_eq!(
-            b.not_tasks,
-            vec![(
-                "cargo test 2>&1 | grep \"test result\" | head -1".to_string(),
-                "reads the output".to_string()
-            )]
-        );
     }
 
     #[test]

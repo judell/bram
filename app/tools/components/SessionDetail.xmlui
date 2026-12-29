@@ -151,21 +151,27 @@
             value="{$item.__findPreview}"
             highlightText="{window.__bramSearchTerms($item.__needle)}"
             highlightActiveIndex="{$item.__activeOcc}" />
-          <!-- image strip -->
+          <!-- image strip. An Image fills its container by default, so it
+               takes "auto" sizes under two maxima, and a start alignment keeps
+               the column from stretching it.
+               https://www.xmlui.org/docs/reference/components/Image -->
           <VStack
             when="{$item.kind === 'images'}"
             gap="$space-2"
-            paddingVertical="$space-1">
+            paddingVertical="$space-1"
+            horizontalAlignment="start">
             <Items data="{$item.images || []}">
-              <Image src="{window.imageSrcForPath($item)}" maxHeight="220px" fit="contain" />
+              <Image src="{window.imageSrcForPath($item)}" width="auto" height="auto"
+                maxWidth="100%" maxHeight="220px" fit="contain" />
             </Items>
           </VStack>
           <!-- images a turn produced or named in the repo, as the Transcript
                shows them -->
           <VStack when="{$item.kind === 'files'}" gap="$space-2" paddingVertical="$space-1">
             <Items data="{$item.files || []}">
-              <VStack gap="$space-0_5">
-                <Image src="{window.imageSrcForPath($item.path)}" maxHeight="220px" fit="contain" />
+              <VStack gap="$space-0_5" horizontalAlignment="start">
+                <Image src="{window.imageSrcForPath($item.path)}" width="auto" height="auto"
+                  maxWidth="100%" maxHeight="220px" fit="contain" />
                 <Text fontSize="$fontSize-sm" color="$textColor-secondary" breakMode="anywhere"
                   value="{$item.repoPath || $item.path}" />
               </VStack>

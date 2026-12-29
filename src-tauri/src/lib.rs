@@ -106530,15 +106530,99 @@ fn git_tab_commit_refusal(root: &Path, paths: &[String]) -> Option<String> {
             ));
         }
     }
+    let file = unsettled_conflict(root, paths)?;
+    Some(format!(
+        "{}, then commit here.",
+        unsettled_conflict_advice(&file)
+    ))
+}
+
+// The first of `paths` (of the whole index, when there are none) that still
+// holds a conflict.
+fn unsettled_conflict(root: &Path, paths: &[String]) -> Option<String> {
     let mut args: Vec<&str> = vec!["--literal-pathspecs", "ls-files", "-u", "-z", "--"];
     args.extend(paths.iter().map(|p| p.as_str()));
     let unmerged = git_in(root, None, &args).unwrap_or_default();
     let file = unmerged.split('\0').next()?.split_once('\t')?.1;
-    Some(format!(
+    Some(file.to_string())
+}
+
+fn unsettled_conflict_advice(file: &str) -> String {
+    format!(
         "{} still has a conflict. Edit it to settle the marked lines, run git add on it in \
-         the terminal, then commit here.",
+         the terminal",
         file
-    ))
+    )
+}
+
+// The states in which git refuses a commit of named files, so the Worklist
+// commit has to take the whole index. A revert allows named files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UnfinishedCommit {
+    Merge,
+    CherryPick,
+}
+
+impl UnfinishedCommit {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Merge => "merge",
+            Self::CherryPick => "cherry-pick",
+        }
+    }
+}
+
+fn unfinished_commit(root: &Path) -> Option<UnfinishedCommit> {
+    // Asked of git, not looked for under .git: a linked worktree keeps these
+    // elsewhere.
+    let has = |head: &str| git_in(root, None, &["rev-parse", "-q", "--verify", head]).is_ok();
+    if has("MERGE_HEAD") {
+        return Some(UnfinishedCommit::Merge);
+    }
+    // A rebase can stop with CHERRY_PICK_HEAD set too; rebases are not handled.
+    let rebasing = git_in(root, None, &["rev-parse", "--git-path", "rebase-merge"])
+        .map_or(false, |p| root.join(p.trim()).exists());
+    (has("CHERRY_PICK_HEAD") && !rebasing).then_some(UnfinishedCommit::CherryPick)
+}
+
+// The Worklist commit's `git commit` argv. An unfinished merge or cherry-pick
+// takes no file list; ensure_no_unrelated_staged_files has already held what
+// is staged to the items' files. Otherwise the pathspec is what is STAGED for
+// the items, not `files − skipped_unmatched`: a deletion staged before this
+// call (the apply did `git rm`) makes `git add -A -- <path>` report "did not
+// match any files", and dropping it left the staged deletion behind to block
+// the NEXT commit (worklist-commit-omits-staged-deletions). A path never
+// tracked and gone is absent from `staged`, so `git commit -- <path>` never
+// sees a nothing-matching pathspec.
+fn worklist_commit_args(
+    message: &str,
+    unfinished: Option<UnfinishedCommit>,
+    files: &[String],
+    staged: &[String],
+) -> Vec<String> {
+    let mut args = vec!["commit".to_string(), "-m".to_string(), message.to_string()];
+    if unfinished.is_none() {
+        args.push("--".to_string());
+        args.extend(
+            files
+                .iter()
+                .filter(|f| staged.iter().any(|s| staged_path_covered_by(f, s)))
+                .cloned(),
+        );
+    }
+    args
+}
+
+// The unrelated-staged-files refusal, saying why a merge's own files count.
+fn unrelated_staged_refusal(refusal: String, unfinished: Option<UnfinishedCommit>) -> String {
+    match unfinished.map(UnfinishedCommit::name) {
+        Some(what) => format!(
+            "{}. A {} is unfinished, so its commit takes everything staged: every file the {} \
+             changed has to be on the items' files lists. Add them there, then Commit again.",
+            refusal, what, what
+        ),
+        None => refusal,
+    }
 }
 
 // Commit exactly `paths` (working-tree content) on top of HEAD without
@@ -106993,6 +107077,213 @@ mod git_tab_tests {
             std::fs::read_to_string(dir.join("base.txt")).unwrap(),
             "staged part\nand more\n"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A repository on its own branch, with `side` changing a.txt and b.txt and
+    // adding new.txt; `ours` names the files changed here too, which conflict.
+    fn diverged_repo(tag: &str, ours: &[&str]) -> PathBuf {
+        let dir = temp_repo(tag);
+        let write = |names: &[&str], text: &str| {
+            for name in names {
+                std::fs::write(dir.join(name), text).unwrap();
+            }
+        };
+        write(&["a.txt", "b.txt", "other.txt"], "one\n");
+        g(&dir, &["add", "-A"]);
+        g(&dir, &["commit", "-qm", "start"]);
+        g(&dir, &["checkout", "-qb", "side"]);
+        write(&["a.txt", "b.txt", "new.txt"], "side\n");
+        g(&dir, &["add", "-A"]);
+        g(&dir, &["commit", "-qm", "side"]);
+        g(&dir, &["checkout", "-q", "-"]);
+        write(ours, "main\n");
+        write(&["base.txt"], "moved on\n");
+        g(&dir, &["commit", "-qam", "ours"]);
+        dir
+    }
+
+    fn start_merge(dir: &Path) {
+        let _ = git_in(dir, None, &["merge", "-q", "--no-commit", "side"]);
+        assert_eq!(unfinished_commit(dir), Some(UnfinishedCommit::Merge));
+    }
+
+    fn settle(dir: &Path, name: &str) {
+        std::fs::write(dir.join(name), "settled\n").unwrap();
+        g(dir, &["add", name]);
+    }
+
+    // The index, what differs from it, and the unfinished operation's files.
+    fn repo_state(dir: &Path) -> String {
+        let mut out = g(dir, &["ls-files", "-s"]) + &g(dir, &["status", "--porcelain"]);
+        for name in ["MERGE_HEAD", "MERGE_MSG", "CHERRY_PICK_HEAD"] {
+            let path = g(dir, &["rev-parse", "--git-path", name]);
+            out += &std::fs::read_to_string(dir.join(path.trim())).unwrap_or_default();
+        }
+        out
+    }
+
+    // handle_worklist_commit's git steps, in its order, for one item's files.
+    // An empty message is how these tests make git refuse the commit itself.
+    fn item_commit(dir: &Path, files: &[&str], message: &str) -> Result<(), String> {
+        let files: Vec<String> = files.iter().map(|f| f.to_string()).collect();
+        if let Some(file) = unsettled_conflict(dir, &[]) {
+            return Err(unsettled_conflict_advice(&file));
+        }
+        let unfinished = unfinished_commit(dir);
+        let staged = || -> Vec<String> {
+            g(dir, &["diff", "--cached", "--name-only", "--no-renames"])
+                .lines()
+                .map(str::to_string)
+                .collect()
+        };
+        ensure_no_unrelated_staged_files(&staged(), &files)
+            .map_err(|e| unrelated_staged_refusal(e, unfinished))?;
+        let before = git_index_tree(dir).unwrap();
+        for file in &files {
+            let add = worklist_commit_add_args(std::slice::from_ref(file));
+            let add: Vec<&str> = add.iter().map(|a| a.as_str()).collect();
+            if let Err(e) = git_in(dir, None, &add) {
+                assert!(e.contains("did not match any files"), "{e}");
+            }
+        }
+        let args = worklist_commit_args(message, unfinished, &files, &staged());
+        let args: Vec<&str> = args.iter().map(|a| a.as_str()).collect();
+        git_in(dir, None, &args).map(|_| ()).map_err(|e| {
+            git_reset_index_paths(dir, &before, &files).unwrap();
+            e
+        })
+    }
+
+    fn parents(dir: &Path) -> usize {
+        g(dir, &["log", "-1", "--format=%P"])
+            .split_whitespace()
+            .count()
+    }
+
+    const SIDE_FILES: [&str; 3] = ["a.txt", "b.txt", "new.txt"];
+
+    #[test]
+    fn item_commit_finishes_a_clean_merge() {
+        let dir = diverged_repo("m-clean", &["other.txt"]);
+        start_merge(&dir);
+        item_commit(&dir, &SIDE_FILES, "merge side").unwrap();
+        assert_eq!(parents(&dir), 2);
+        assert_eq!(unfinished_commit(&dir), None);
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_commit_finishes_settled_conflicts_and_takes_no_unstaged_extra() {
+        let dir = diverged_repo("m-settled", &["a.txt"]);
+        start_merge(&dir);
+        settle(&dir, "a.txt");
+        std::fs::write(dir.join("other.txt"), "mine, not the item's\n").unwrap();
+        item_commit(&dir, &SIDE_FILES, "merge side").unwrap();
+        assert_eq!(parents(&dir), 2);
+        assert_eq!(g(&dir, &["show", "HEAD:a.txt"]), "settled\n");
+        assert_eq!(g(&dir, &["show", "HEAD:other.txt"]), "one\n");
+        assert_eq!(g(&dir, &["status", "--porcelain"]), " M other.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_commit_refuses_unsettled_conflicts_before_staging() {
+        let dir = diverged_repo("m-unsettled", &["a.txt", "b.txt"]);
+        start_merge(&dir);
+        settle(&dir, "a.txt");
+        let before = repo_state(&dir);
+        let why = item_commit(&dir, &SIDE_FILES, "merge side").unwrap_err();
+        assert!(why.starts_with("b.txt still has a conflict"), "{why}");
+        // Also when the conflicted file is none of the item's.
+        assert!(item_commit(&dir, &["a.txt"], "merge side").is_err());
+        assert_eq!(repo_state(&dir), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_commit_during_a_merge_refuses_a_file_no_item_covers() {
+        let dir = diverged_repo("m-uncovered", &["a.txt"]);
+        start_merge(&dir);
+        settle(&dir, "a.txt");
+        let before = repo_state(&dir);
+        // new.txt came in with the merge, and is refused all the same.
+        let why = item_commit(&dir, &["a.txt", "b.txt"], "merge side").unwrap_err();
+        assert!(why.contains("new.txt") && why.contains("merge"), "{why}");
+        assert_eq!(repo_state(&dir), before);
+        std::fs::write(dir.join("other.txt"), "staged by hand\n").unwrap();
+        g(&dir, &["add", "other.txt"]);
+        let why = item_commit(&dir, &SIDE_FILES, "merge side").unwrap_err();
+        assert!(why.contains("other.txt"), "{why}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refused_item_commit_leaves_the_merge_and_a_second_try_works() {
+        let dir = diverged_repo("m-retry", &["a.txt"]);
+        start_merge(&dir);
+        settle(&dir, "a.txt");
+        // Half-done work on an item file, for the restore to put back.
+        std::fs::write(dir.join("b.txt"), "side\nmore\n").unwrap();
+        let before = repo_state(&dir);
+        assert!(item_commit(&dir, &SIDE_FILES, "").is_err());
+        assert_eq!(repo_state(&dir), before);
+        item_commit(&dir, &SIDE_FILES, "merge side").unwrap();
+        assert_eq!(parents(&dir), 2);
+        assert_eq!(g(&dir, &["show", "HEAD:b.txt"]), "side\nmore\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item_commit_finishes_a_cherry_pick() {
+        let dir = diverged_repo("m-pick", &["a.txt"]);
+        g(&dir, &["config", "user.name", "Picker"]);
+        assert!(git_in(&dir, None, &["cherry-pick", "side"]).is_err());
+        assert_eq!(unfinished_commit(&dir), Some(UnfinishedCommit::CherryPick));
+        settle(&dir, "a.txt");
+        let before = repo_state(&dir);
+        assert!(item_commit(&dir, &SIDE_FILES, "").is_err());
+        assert_eq!(repo_state(&dir), before);
+        item_commit(&dir, &SIDE_FILES, "pick side").unwrap();
+        assert_eq!(parents(&dir), 1);
+        assert_eq!(unfinished_commit(&dir), None);
+        // git keeps the picked commit's author.
+        assert_eq!(g(&dir, &["log", "-1", "--format=%an %cn"]), "T Picker\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn merge_is_seen_from_a_linked_worktree() {
+        let dir = diverged_repo("m-linked", &["other.txt"]);
+        let linked = dir.with_extension("linked");
+        let at = linked.to_string_lossy().to_string();
+        g(&dir, &["worktree", "add", "-q", "-b", "linked", &at]);
+        start_merge(&linked);
+        assert!(linked.join(".git").is_file());
+        assert_eq!(unfinished_commit(&dir), None);
+        item_commit(&linked, &SIDE_FILES, "merge side").unwrap();
+        assert_eq!(parents(&linked), 2);
+        let _ = std::fs::remove_dir_all(&linked);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rebase_revert_and_ordinary_commits_still_name_their_files() {
+        let files = vec!["a.txt".to_string()];
+        let args = worklist_commit_args("m", None, &files, &files);
+        assert_eq!(args, ["commit", "-m", "m", "--", "a.txt"]);
+
+        let dir = diverged_repo("m-rebase", &["a.txt"]);
+        assert!(git_in(&dir, None, &["rebase", "side"]).is_err());
+        assert_eq!(unfinished_commit(&dir), None);
+        g(&dir, &["rebase", "--abort"]);
+        std::fs::write(dir.join("a.txt"), "later\n").unwrap();
+        g(&dir, &["commit", "-qam", "later"]);
+        assert!(git_in(&dir, None, &["revert", "--no-edit", "HEAD~1"]).is_err());
+        settle(&dir, "a.txt");
+        assert_eq!(unfinished_commit(&dir), None);
+        item_commit(&dir, &["a.txt", "base.txt"], "undo").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -109989,6 +110280,34 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             return json_error(400, msg);
         }
     };
+    let Some(root) = project_root(Some(app)) else {
+        return json_error(500, "no project root");
+    };
+    // Before anything is staged: `git add` would settle a conflicted file with
+    // its markers still in it.
+    if let Some(file) = unsettled_conflict(&root, &[]) {
+        append_bram_trace_line(
+            app,
+            "worklist-commit",
+            &format!("op=refuse-unsettled-conflict path={}", file),
+        );
+        release_claim_on_commit_refusal(
+            app,
+            &ids,
+            &format!(
+                "{} still has a conflict; settle it, then Commit again",
+                file
+            ),
+        );
+        return json_error(
+            409,
+            format!(
+                "commit refused: {}, then click Commit again. Nothing was staged or committed.",
+                unsettled_conflict_advice(&file)
+            ),
+        );
+    }
+    let unfinished = unfinished_commit(&root);
     // worklist-commit-refuses-unformatted-rust: keep EVERY commit fmt-clean at
     // the gate, so CI's Format check cannot regress from a commit made without
     // `cargo fmt` (c2ff3e6a). Source repo only, and only when the commit
@@ -110180,15 +110499,20 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         Err(e) => return json_error(500, e),
     };
     if let Err(e) = ensure_no_unrelated_staged_files(&staged_before, &files) {
-        return json_error(400, e);
+        return json_error(400, unrelated_staged_refusal(e, unfinished));
     }
-    let Some(root) = project_root(Some(app)) else {
-        return json_error(500, "no project root");
-    };
     // Every refusal below, up to the commit, puts the index back as it was:
     // files left staged make the next item's commit refuse as "unrelated
-    // files are staged". HEAD stands in for an index that holds conflicts.
-    let index_before = git_index_tree(&root).unwrap_or_else(|| "HEAD".to_string());
+    // files are staged". With no tree to go back to, nothing is staged: a
+    // stand-in such as HEAD would lose what the index holds.
+    let Some(index_before) = git_index_tree(&root) else {
+        release_claim_on_commit_refusal(app, &ids, "git couldn't record what is staged");
+        return json_error(
+            409,
+            "commit refused: git couldn't record what is staged, so a failed commit couldn't \
+             be undone. Nothing was staged or committed; git status says why.",
+        );
+    };
     let unstage = || {
         if let Err(e) = git_reset_index_paths(&root, &index_before, &files) {
             append_bram_trace_line(
@@ -110278,7 +110602,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     };
     if let Err(e) = ensure_no_unrelated_staged_files(&staged_after, &files) {
         unstage();
-        return json_error(400, e);
+        return json_error(400, unrelated_staged_refusal(e, unfinished));
     }
     // A deletion staged before this call also fails `git add` as
     // unmatched, yet the commit carries it through `staged_after`; only
@@ -110344,29 +110668,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         );
     }
 
-    let mut commit_args = vec![
-        "commit".to_string(),
-        "-m".to_string(),
-        message.to_string(),
-        "--".to_string(),
-    ];
-    // Scope the commit pathspec to what is actually STAGED for the item,
-    // not `files − skipped_unmatched`. A deletion staged before this call
-    // (the apply did `git rm`) makes `git add -A -- <path>` report "did
-    // not match any files" — the path landed in skipped_unmatched and was
-    // dropped from the commit, leaving the staged deletion behind to block
-    // the NEXT commit as an unrelated staged file (pa elections field
-    // report, worklist-commit-omits-staged-deletions). `staged_after`
-    // lists staged deletions, so intersecting with it includes them; a
-    // truly-unmatched path (never tracked, gone) is absent from it and
-    // stays excluded, and `git commit -- <path>` never sees a
-    // nothing-matching pathspec.
-    commit_args.extend(
-        files
-            .iter()
-            .filter(|f| staged_after.iter().any(|s| staged_path_covered_by(f, s)))
-            .cloned(),
-    );
+    let commit_args = worklist_commit_args(message, unfinished, &files, &staged_after);
     // issue-312 belt-and-braces: the cost of that bug was its silence — ok
     // plus a sha, the item pruned, and files left in the index for the next
     // commit to refuse or absorb. Anything the item staged but the pathspec
@@ -110378,7 +110680,10 @@ fn handle_worklist_commit<R: tauri::Runtime>(
         .skip(1)
         .cloned()
         .collect();
-    let left_behind = staged_paths_left_behind(&commit_pathspec, &staged_after);
+    let left_behind = match unfinished {
+        Some(_) => Vec::new(), // no pathspec: the whole index goes in
+        None => staged_paths_left_behind(&commit_pathspec, &staged_after),
+    };
     if !left_behind.is_empty() {
         if bram_trace_enabled() {
             append_bram_trace_line(

@@ -31,6 +31,18 @@ pub(crate) struct ShellLine {
     /// Set when `read_unparsed` guessed the commands. The guard must not
     /// judge a line by a guess.
     pub(crate) unread: Option<Unread>,
+    /// With `unread`, the commands in the parts the grammar did read.
+    parts: Vec<ShellCommand>,
+}
+
+impl ShellLine {
+    /// The commands the grammar read, never a guess.
+    pub(crate) fn parsed_commands(&self) -> &[ShellCommand] {
+        match self.unread {
+            Some(_) => &self.parts,
+            None => &self.commands,
+        }
+    }
 }
 
 /// Why the grammar's tree for a line wasn't used.
@@ -104,9 +116,41 @@ impl ShellCommand {
     fn args(&self) -> impl Iterator<Item = &str> {
         self.words.iter().skip(1).map(|w| w.text.as_str())
     }
+
+    /// The words from the command a wrapper such as `sudo` runs, or all of
+    /// them.
+    pub(crate) fn unwrapped(&self) -> &[ShellWord] {
+        let mut words = self.words.as_slice();
+        while let Some(first) = words.first() {
+            let wrapper = first.bare();
+            let value_options: &[&str] = match wrapper.as_str() {
+                "sudo" => &["-u", "-g"],
+                "env" => &["-u"],
+                "nice" => &["-n"],
+                "xargs" => &["-I", "-L", "-n", "-P"],
+                "time" | "nohup" | "command" | "exec" | "caffeinate" => &[],
+                _ => break,
+            };
+            words = &words[1..];
+            while let Some(word) = words.first() {
+                if !word.text.starts_with('-') && !is_assignment(&word.text) {
+                    break;
+                }
+                let taken = 1 + usize::from(value_options.contains(&word.text.as_str()));
+                words = words.get(taken..).unwrap_or(&[]);
+            }
+        }
+        words
+    }
 }
 
 impl ShellWord {
+    /// The word as bash runs it when it names a command: `text` keeps a
+    /// backslash inside a word, for Windows paths.
+    pub(crate) fn bare(&self) -> String {
+        self.text.replace('\\', "")
+    }
+
     /// Two words with nothing between them are one: the grammar ends a word at
     /// the second `$` of `$dir/$name.json`.
     fn extend(&mut self, rest: ShellWord) {
@@ -116,9 +160,12 @@ impl ShellWord {
 }
 
 impl ShellRedirect {
-    /// `>&2` and `2>&1` name a descriptor, not a file.
+    /// `>&2`, `2>&1`, `>&-` and `>&3-` name a descriptor, not a file.
     pub(crate) fn writes_file(&self) -> bool {
-        self.op.contains('>') && !self.op.ends_with('&')
+        let target = &self.target.text;
+        let digits = target.strip_suffix('-').unwrap_or(target);
+        let descriptor = self.op.ends_with('&') && digits.chars().all(|c| c.is_ascii_digit());
+        self.op.contains('>') && !descriptor
     }
 }
 
@@ -146,22 +193,42 @@ fn read_shell_uncached(command: &str) -> ShellLine {
     // that merely begins with `E`, and reads the rest of the body as commands
     // without reporting an error.
     let text = mask_heredoc_bodies(&unix_lines(command));
-    let (mut trees, unread) = bash_trees(&text);
-    let line = ShellLine {
-        text,
-        unread,
-        ..Default::default()
-    };
-    let Some(tree) = trees.pop().filter(|_| unread.is_none()) else {
-        return read_unparsed(line);
-    };
+    let (trees, unread) = bash_trees(&text);
     let mut reader = TreeReader {
-        line,
+        line: ShellLine {
+            text,
+            unread,
+            ..Default::default()
+        },
         last: 0,
         subshells: 0,
     };
-    reader.children(tree.root_node(), Link::Start, Place::Line);
-    reader.line
+    let root = trees.last().map(|tree| tree.root_node());
+    if unread.is_none() {
+        root.inspect(|root| reader.children(*root, Link::Start, Place::Line));
+        return reader.line;
+    }
+    let mut pending: Vec<Node> = root.into_iter().collect();
+    while let Some(node) = pending.pop() {
+        if node.has_error() || too_deep(node) {
+            let children: Vec<Node> = node.children(&mut node.walk()).collect();
+            pending.extend(children.into_iter().rev());
+        } else if node.kind() == "file_redirect" {
+            // Its command is among the parts that weren't read.
+            let at = reader.line.commands.len();
+            let command = ShellCommand::new(node.byte_range(), Link::Start, Place::Line);
+            reader.line.commands.push(command);
+            reader.redirect(node, at, Place::Line);
+        } else {
+            reader.walk(node, Link::Start, Place::Line);
+        }
+    }
+    read_unparsed(ShellLine {
+        text: reader.line.text,
+        unread,
+        parts: reader.line.commands,
+        ..Default::default()
+    })
 }
 
 /// The tree is walked by recursion, and a stack overflow ends the whole app.
@@ -174,7 +241,8 @@ const MAX_PARSES: usize = 5;
 
 /// The library's readings of a line. The grammar can take two lines for one
 /// command (`ls | head -5`, then `echo x 2>&1`); each further tree has such
-/// lines apart, and the last is right. With an `Unread`, none of them is.
+/// lines apart, and the last is right. With an `Unread`, the last is the one
+/// that has the error, or is too deep to walk by recursion.
 pub(crate) fn bash_trees(text: &str) -> (Vec<tree_sitter::Tree>, Option<Unread>) {
     let mut trees = Vec::new();
     let mut parser = tree_sitter::Parser::new();
@@ -186,14 +254,18 @@ pub(crate) fn bash_trees(text: &str) -> (Vec<tree_sitter::Tree>, Option<Unread>)
     }
     let mut source = text.to_string();
     for _ in 0..MAX_PARSES {
-        let Some(tree) = parser
-            .parse(&source, None)
-            .filter(|tree| !tree.root_node().has_error())
-        else {
+        let Some(tree) = parser.parse(&source, None) else {
             return (trees, Some(Unread::Error));
         };
-        if too_deep(&tree) {
-            break;
+        let root = tree.root_node();
+        let unread = if root.has_error() {
+            Some(Unread::Error)
+        } else {
+            too_deep(root).then_some(Unread::TooComplex)
+        };
+        if unread.is_some() {
+            trees.push(tree);
+            return (trees, unread);
         }
         let mut joins = Vec::new();
         joined_lines(tree.root_node(), &source, &mut joins);
@@ -209,8 +281,8 @@ pub(crate) fn bash_trees(text: &str) -> (Vec<tree_sitter::Tree>, Option<Unread>)
     (trees, Some(Unread::TooComplex))
 }
 
-fn too_deep(tree: &tree_sitter::Tree) -> bool {
-    let mut cursor = tree.walk();
+fn too_deep(node: Node) -> bool {
+    let mut cursor = node.walk();
     let mut depth = 0;
     while depth <= MAX_DEPTH {
         if cursor.goto_first_child() {

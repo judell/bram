@@ -7,7 +7,7 @@
 // - A reason starting `no-trace:` is an allow for a call the policy has nothing
 //   to say about (not a write, or outside a managed project).
 
-use crate::shell_text::{bash_trees, read_shell, Unread};
+use crate::shell_text::{bash_trees, read_shell, ShellCommand, Unread};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -803,7 +803,8 @@ fn shell_commands(command: &str) -> Result<Vec<(String, String)>, Unread> {
     }
     let mut out = Vec::new();
     // Last tree and last child first, so commands come off in line order.
-    let mut stack: Vec<_> = trees.iter().rev().map(|t| t.root_node()).collect();
+    let read = trees.iter().rev().map(|t| t.root_node());
+    let mut stack: Vec<_> = read.filter(|root| !root.has_error()).collect();
     while let Some(node) = stack.pop() {
         let children: Vec<_> = node.children(&mut node.walk()).collect();
         stack.extend(children.into_iter().rev());
@@ -1525,6 +1526,11 @@ fn git_invocation_is_readonly(verb: &str, args: &[String]) -> bool {
 /// = a write, where `tok` is the matched token — surfaced in the deny reason
 /// so a misclassification is a one-line diagnosis instead of a guessing game.
 fn write_patterns_token(command: &str, skip: SkipPattern) -> Option<String> {
+    raw_write_token(command, skip).or_else(|| parsed_write_token(command, skip))
+}
+
+/// The write a scan of the raw line finds.
+fn raw_write_token(command: &str, skip: SkipPattern) -> Option<String> {
     // Quote-blind checks first, on the RAW command: redirects have their own
     // quote-awareness (#299 case 3), and the python/node inspectors read
     // quoted script bodies on purpose.
@@ -1549,6 +1555,12 @@ fn write_patterns_token(command: &str, skip: SkipPattern) -> Option<String> {
     if open_write_mode(&c) {
         return Some("open(write-mode)".to_string());
     }
+    scan_write_token(scan, skip)
+}
+
+/// The write named by the bare words of `scan`, whose quoted text is blanked.
+fn scan_write_token(scan: &str, skip: SkipPattern) -> Option<String> {
+    let c = chars(scan);
     if cmd_word(&c, &["tee"]) {
         return Some("tee".to_string());
     }
@@ -1578,6 +1590,105 @@ fn write_patterns_token(command: &str, skip: SkipPattern) -> Option<String> {
         return Some("sh -c".to_string());
     }
     None
+}
+
+/// The same question asked of each command as the grammar reads it, for what a
+/// scan of the raw line can't see.
+fn parsed_write_token(command: &str, skip: SkipPattern) -> Option<String> {
+    let line = read_shell(command);
+    line.parsed_commands().iter().find_map(|c| {
+        let scan = command_scan(&line.text, c);
+        if let Some(token) = scan_write_token(&scan, skip) {
+            return Some(token);
+        }
+        // An inline script is read from the raw text, which finds its
+        // interpreter only under a plain name.
+        if let Some(name) = c.unwrapped().first() {
+            let plain = name.bare();
+            if plain != line.text[name.range.clone()] {
+                let raw = plain + &line.text[name.range.end..c.range.end.max(name.range.end)];
+                if python_dash_c_writes(&raw) {
+                    return Some("python -c".to_string());
+                }
+                if node_dash_e_writes(&raw) {
+                    return Some("node -e".to_string());
+                }
+            }
+        }
+        let writes = |t: &&str| !is_nonrepo_redirect_target(t) && !t.starts_with(">(");
+        if redirect_files(c).any(|t| writes(&t)) {
+            return Some("redirect".to_string());
+        }
+        let dd = dd_files(c).any(|t| writes(&t));
+        dd.then(|| "dd of=".to_string())
+    })
+}
+
+/// One command's text for `scan_write_token`. Its name, and the options and
+/// subcommand that make it a write, lose their quotes; any other quoted word is
+/// blanked, as data. So is a word holding a `$(…)`, whose commands come
+/// separately.
+fn command_scan(text: &str, command: &ShellCommand) -> String {
+    let words = command.unwrapped();
+    let name = words.first().map(|w| w.bare()).unwrap_or_default();
+    // How many words after its options pick what the command does.
+    let mut subcommands: usize = match name.as_str() {
+        "git" => 1,
+        "gh" => 2,
+        _ => 0,
+    };
+    let options = matches!(name.as_str(), "sed" | "perl" | "bash" | "sh");
+    let mut is_value = false;
+    let mut out = String::new();
+    for (i, word) in words.iter().enumerate() {
+        let raw = &text[word.range.clone()];
+        let plain = word.bare();
+        let is_option = plain.starts_with('-');
+        let picks = i == 0
+            || (is_option && (options || subcommands > 0))
+            || (!is_option && !is_value && subcommands > 0);
+        if i > 0 && !is_option && !is_value {
+            subcommands = subcommands.saturating_sub(1);
+        }
+        is_value = name == "git" && GIT_VALUE_OPTIONS.contains(&plain.as_str());
+        let one_word = |c: char| !c.is_whitespace() && !";&|`()'\"".contains(c);
+        if picks && plain.chars().all(one_word) {
+            out += &plain;
+        } else if raw.contains(['`', '(']) {
+            out += "\"\"";
+        } else {
+            out += &mask_quoted_spans(raw).unwrap_or_default();
+        }
+        out.push(' ');
+    }
+    out
+}
+
+/// The files a command's redirects write.
+fn redirect_files(command: &ShellCommand) -> impl Iterator<Item = &str> {
+    let writes = command.redirects.iter().filter(|r| r.writes_file());
+    writes.map(|r| r.target.text.as_str())
+}
+
+/// The files `dd` writes.
+fn dd_files(command: &ShellCommand) -> impl Iterator<Item = &str> {
+    let words = command.unwrapped();
+    let dd = words.first().is_some_and(|w| w.bare() == "dd");
+    let args = words.iter().filter(move |_| dd);
+    args.filter_map(|w| w.text.strip_prefix("of="))
+}
+
+/// The files a command writes by redirect, `tee` or `dd`.
+fn command_files(command: &ShellCommand) -> impl Iterator<Item = &str> {
+    let words = command.unwrapped();
+    let tee = words.first().is_some_and(|w| w.bare() == "tee");
+    let args = words.iter().skip(1).filter(move |_| tee);
+    let files = args
+        .map(|w| w.text.as_str())
+        .filter(|w| !w.starts_with('-'));
+    redirect_files(command)
+        .chain(files)
+        .chain(dd_files(command))
 }
 
 fn write_patterns_match(command: &str, skip: SkipPattern) -> bool {
@@ -1810,19 +1921,12 @@ fn bash_write_targets(command: &str) -> BashWriteTarget {
         return BashWriteTarget::Unknown;
     }
     let mut out: Vec<String> = Vec::new();
-    for c in &line.commands {
-        let redirects = c.redirects.iter().filter(|r| r.writes_file());
-        let tee = c.words.iter().skip_while(|w| w.text != "tee").skip(1);
-        for target in redirects
-            .map(|r| &r.target)
-            .chain(tee.filter(|w| !w.text.starts_with('-')))
-        {
-            if bash_target_is_untrustworthy(&target.text) {
-                return BashWriteTarget::Unknown;
-            }
-            if !target.text.is_empty() && !out.contains(&target.text) {
-                out.push(target.text.clone());
-            }
+    for target in line.commands.iter().flat_map(command_files) {
+        if bash_target_is_untrustworthy(target) {
+            return BashWriteTarget::Unknown;
+        }
+        if !target.is_empty() && !out.iter().any(|seen| seen == target) {
+            out.push(target.to_string());
         }
     }
     if out.is_empty() {
@@ -3054,6 +3158,15 @@ fn subagent_worklist_write_denied(root: &Path, rel: Option<&str>, agent_id: &str
         && rel
             .and_then(|r| state_leaf(root, r))
             .is_some_and(|leaf| leaf == WORKLIST_LEAF || leaf.starts_with(WORKLIST_DRAFTS_LEAF))
+}
+
+/// The files a subagent's command may write: what either reading of it names.
+fn subagent_write_targets(command: &str) -> Vec<String> {
+    let mut out = redirect_targets(command);
+    let line = read_shell(command);
+    let parsed = line.parsed_commands().iter().flat_map(command_files);
+    out.extend(parsed.map(str::to_string));
+    out
 }
 
 /// codex-patch-subagent-rules: the `Bash` / MCP deny text for a subagent's
@@ -4606,7 +4719,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         return allow("unmanaged-repo", "-");
     };
     if !agent_id.trim().is_empty() {
-        for raw_target in redirect_targets(&command) {
+        for raw_target in subagent_write_targets(&command) {
             let rel = normalize_target(&project_root, &cwd.join(&raw_target).to_string_lossy());
             if subagent_worklist_write_denied(&project_root, rel.as_deref(), &agent_id) {
                 // The header's target is the command preview, not the redirect
@@ -4638,7 +4751,12 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     if command.contains(&state_rel(&project_root, WORKLIST_DRAFTS_LEAF))
         || command.contains(".worklist-intent.json")
     {
-        return allow("bram-lifecycle-channel", "-");
+        // The channel's reason skips Claude's own permission prompt
+        // (guard.rs), so only the plainly written form gets it.
+        return match raw_write_token(&command, SkipPattern::None) {
+            Some(_) => allow("bram-lifecycle-channel", "-"),
+            None => allow("bram-lifecycle-named", "-"),
+        };
     }
     if let Some(w) = active_withdrawn_approval(&project_root) {
         return deny_msg(
@@ -5979,7 +6097,7 @@ fn codex_subagent_verdict(
         let writes =
             bash_writes(&command) || (has_redirect(&command) && redirect_is_write(&command));
         if writes {
-            for raw in redirect_targets(&command) {
+            for raw in subagent_write_targets(&command) {
                 let rel = codex_normalize_target(root, base, &raw);
                 if rel.as_deref().is_some_and(worklist_write) {
                     return refuse("subagent-worklist-write", SUBAGENT_WORKLIST_WRITE_BODY, "-");
@@ -10814,6 +10932,175 @@ mod guard_gap_tests {
         }
         let _ = std::fs::remove_dir_all(&empty);
         let _ = std::fs::remove_dir_all(&covered);
+    }
+
+    // Each form with the board empty and with a started item, and what the
+    // guard takes the write's target to be (`None`: it can't say).
+    #[test]
+    fn a_write_is_refused_however_it_is_spelled() {
+        let empty = project("forms-empty");
+        board(&empty, json!([]));
+        let covered = project("forms-covered");
+        let item = json!({"id": "i1", "status": "proposed", "begunAtMs": 1,
+            "files": ["app/a.txt"]});
+        board(&covered, json!([item]));
+        let file = Some("app/a.txt");
+        let forms = [
+            (r#"echo "$(git push)""#, None),
+            (r#"echo "$(git commit -m x)""#, None),
+            (r#"echo "$(rm app/a.txt)""#, None),
+            (r#"echo "$(sed -i s/a/b/ app/a.txt)""#, None),
+            (r#"echo "$(cp x app/a.txt)""#, None),
+            (r#"echo "$(tee app/a.txt < x)""#, file),
+            (r#"echo "$(echo x > app/a.txt)""#, file),
+            (r#"echo "$(ls | xargs rm)""#, None),
+            (r#"echo "a `git push`""#, None),
+            (r#"echo "a $(echo "b $(git push)")""#, None),
+            (r#"x="$(git push)""#, None),
+            (
+                "cat > /tmp/x <<E\n'\nE\necho \"$(git push)\"",
+                Some("/tmp/x"),
+            ),
+            ("echo x >&app/a.txt", file),
+            ("echo x >& app/a.txt", file),
+            ("echo x >&'app/a.txt'", file),
+            (r#""rm" app/a.txt"#, None),
+            ("'rm' app/a.txt", None),
+            (r#"r"m" app/a.txt"#, None),
+            (r"r\m app/a.txt", None),
+            (r"\rm app/a.txt", None),
+            (r#"sudo "rm" app/a.txt"#, None),
+            (r#""git" push"#, None),
+            (r"g\it push", None),
+            (r#"git -C "a b" "push""#, None),
+            (r#""sed" "-i" s/a/b/ app/a.txt"#, None),
+            (r#""tee" app/a.txt < x"#, file),
+            (r"t\ee app/a.txt < x", file),
+            (r#""bash" -c 'ls'"#, None),
+            (r#""python3" -c "open('app/a.txt', 'w')""#, None),
+            (r#""node" -e "fs.rmSync('app/a.txt')""#, None),
+            ("dd if=x of=app/a.txt", file),
+            ("dd if=x 'of=app/a.txt' bs=1", file),
+            ("sudo -u me dd of=app/a.txt", file),
+            ("dd if=x of=$F", None),
+            // Lines the grammar can't read whole.
+            (r#"echo ==; echo "$(git push)""#, None),
+            ("\"rm\" app/a.txt\necho ==;", None),
+            ("dd of=app/a.txt\necho ==;", None),
+            ("echo ==; echo x >&app/a.txt", None),
+        ];
+        let deep = format!("{}\"rm\" app/a.txt", "ls && ".repeat(300));
+        for (command, target) in forms.into_iter().chain([(deep.as_str(), None)]) {
+            let found = match bash_write_targets(command) {
+                BashWriteTarget::Paths(paths) => Some(paths.join(" ")),
+                BashWriteTarget::Unknown => None,
+            };
+            assert_eq!(found.as_deref(), target, "{command}");
+            for provider in PROVIDERS {
+                let answer = |root| decide(provider, root, "Bash", json!({ "command": command }));
+                let v = answer(&empty);
+                assert_eq!(v.decision, "deny", "{provider} {command}");
+                assert!(v.reason.starts_with("bash-write-no-coverage"), "{command}");
+                assert_eq!(answer(&covered).decision, "allow", "{provider} {command}");
+            }
+        }
+        for command in [
+            r#"echo '$(git push)'"#,
+            r#"echo "\$(git push)""#,
+            r#"echo "git push; rm x > y""#,
+            r#"echo "$(echo 'git push; rm x > y')""#,
+            r#"echo "$(git log --grep "rm x")""#,
+            r#"echo "$(git branch --show-current) $(git tag --list 'v*')""#,
+            r#"echo "$(git branch --format '%(refname)' --sort "-committerdate")""#,
+            r#"echo "$(date > /tmp/x) $(ls 2>/dev/null) $(ls >&2)""#,
+            r#"grep "rm" a.md"#,
+            r#"grep "\"rm\" x" a.md"#,
+            r#"git log --grep "rm" -S'tee'"#,
+            r#"git -C "a b" log "push""#,
+            r#"gh issue view 1 --jq '"rm"'"#,
+            r#""ls" -l"#,
+            "ls # \"rm\" x >&y",
+            "cat <<'E'\n\"$(git push)\" >&y\nE",
+            "cat <<E\ndd of=x\nE",
+            "dd if=a.md bs=1 count=4",
+            "dd if=a.md of=/dev/null",
+            "dd if=a.md of=/tmp/x",
+            "echo dd of=x",
+            "grep dd of=x",
+            "ls 2>&1",
+            "ls >&2",
+            "ls 2>&-",
+            "exec 3>&1 4>&3-",
+            "ls >/dev/null 2>&1",
+            "ls >&/dev/null",
+            "ls >& /tmp/x",
+            r"Get-ChildItem C:\r\m *>&1",
+            r"if (Test-Path C:\x) { Get-Content .\rm.md }",
+            "echo ==; echo '\"rm\" x'",
+        ] {
+            for provider in PROVIDERS {
+                let v = decide(provider, &empty, "Bash", json!({ "command": command }));
+                assert_eq!(v.decision, "allow", "{provider} {command}");
+            }
+        }
+        // Only the plain form skips Claude's own prompt.
+        for (command, reason) in [
+            ("rm .bram/worklist-drafts/i1.md", "bram-lifecycle-channel"),
+            (
+                r#""rm" .bram/worklist-drafts/i1.md"#,
+                "bram-lifecycle-named",
+            ),
+        ] {
+            let v = decide("claude-rs", &empty, "Bash", json!({ "command": command }));
+            assert_eq!(v.decision, "allow", "{command}");
+            assert_eq!(v.reason, reason, "{command}");
+        }
+        let _ = std::fs::remove_dir_all(&empty);
+        let _ = std::fs::remove_dir_all(&covered);
+    }
+
+    #[test]
+    fn a_subagent_shell_write_to_the_board_is_refused_however_it_is_spelled() {
+        let root = project("forms-subagent");
+        let child = |provider: &str, command: &str| {
+            let policy = match provider {
+                "codex-rs" => "codex-rs",
+                _ => "claude-rs",
+            };
+            let payload = json!({
+                "hook_event_name": "PreToolUse",
+                "tool_name": "Bash",
+                "tool_input": { "command": command },
+                "cwd": root.to_string_lossy(),
+                "agent_id": "child",
+            });
+            shadow_worklist_decision_for(policy, provider, &payload).unwrap()
+        };
+        for provider in PROVIDERS {
+            for command in [
+                "(echo x > .bram/worklist.json)",
+                "tee .bram/worklist.json < x",
+                "echo x | tee -a app/a.txt .bram/worklist.json",
+                "\"tee\" .bram/worklist-drafts/i1.md < x",
+                "echo \"$(echo x > .bram/worklist.json)\"",
+                "echo x >&.bram/worklist.json",
+                "dd if=x of=.bram/worklist.json",
+                "echo ==; (echo x > .bram/worklist.json)",
+            ] {
+                let v = child(provider, command);
+                assert_eq!(v.reason, "subagent-worklist-write", "{provider} {command}");
+            }
+            for command in [
+                "(echo x > app/a.txt)",
+                "tee app/a.txt < .bram/worklist.json",
+                "grep tee .bram/worklist.json > app/a.txt",
+                "(cat .bram/worklist.json)",
+            ] {
+                let v = child(provider, command);
+                assert_eq!(v.decision, "allow", "{provider} {command}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

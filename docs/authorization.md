@@ -339,8 +339,15 @@ blocking rule. The policy to wait for approval still binds.
 drafts folder is allowed outright (the drafts are the agent's to write), and
 a redirect into `worklist.json` passes on any active coverage, so neither
 gets the version, status and prose checks a file tool's write does. A
-subagent's redirect into either is refused. The seeded rule to use the file
-tools is therefore an instruction, not a refusal.
+subagent's write into either is refused when the guard can read the file it
+writes from the command (`subagent_write_targets`). The seeded rule to use the
+file tools is therefore an instruction, not a refusal.
+
+**A shell command is read twice.** `write_patterns_token` (`guard_policy.rs`)
+scans the raw line, then `parsed_write_token` asks the same of each command the
+shell reader (`read_shell`) finds on it, on all four providers. Either one can
+call the line a write. Where the reader can't read a whole line, it judges the
+parts it could.
 
 **Git's own options don't hide the verb.** `git -C <path> commit`,
 `git -c k=v push` and the like are judged as the plain verb is

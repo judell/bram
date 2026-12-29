@@ -1,355 +1,244 @@
 //! Readers for Codex's `exec` scripts and `apply_patch` envelopes.
+//!
+//! Codex only: the other providers don't wrap tool calls in JavaScript. A
+//! script that doesn't parse reads as nothing, so callers show its raw text.
 
 use crate::shell_text::unwrap_codex_shell_command;
 use serde::Deserialize;
+use std::cell::RefCell;
+use tree_sitter::{Node, Parser, Tree};
 
-// Added for the library switch that follows; the import keeps it declared as used.
-use tree_sitter_javascript as _;
+// One Transcript row asks about its script several times over, and parsing is
+// most of the cost, so the last tree is kept.
+fn parse_script(script: &str) -> Option<Tree> {
+    thread_local! {
+        static LAST: RefCell<(String, Option<Tree>)> = RefCell::default();
+    }
+    LAST.with_borrow_mut(|(last, tree)| {
+        if last != script {
+            *tree = read_script(script);
+            script.clone_into(last);
+        }
+        tree.clone()
+    })
+}
 
-pub(crate) fn st_codex_exec_nested_mcp_name(script: &str) -> Option<String> {
-    let marker = "tools.mcp__";
-    let mut names = Vec::new();
-    for (start, _) in script.match_indices(marker) {
-        let name_start = start + "tools.".len();
-        let rest = script.get(name_start..)?;
-        let len = rest
-            .bytes()
-            .take_while(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-            .count();
-        let name = rest.get(..len)?;
-        if !name.is_empty() {
-            names.push(name.to_string());
+fn read_script(script: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parser
+        .set_language(&tree_sitter_javascript::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(script, None)?;
+    (!tree.root_node().has_error()).then_some(tree)
+}
+
+/// `root` and everything under it, in script order.
+fn nodes(root: Node) -> impl Iterator<Item = Node> {
+    let mut cursor = root.walk();
+    let mut done = false;
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let node = cursor.node();
+        if !cursor.goto_first_child() {
+            while !cursor.goto_next_sibling() {
+                if !cursor.goto_parent() {
+                    done = true;
+                    break;
+                }
+            }
+        }
+        Some(node)
+    })
+}
+
+fn text<'a>(node: Node, script: &'a str) -> &'a str {
+    &script[node.byte_range()]
+}
+
+fn callee<'a>(node: Node, script: &'a str) -> Option<&'a str> {
+    (node.kind() == "call_expression")
+        .then(|| node.child_by_field_name("function"))?
+        .map(|function| text(function, script))
+}
+
+/// The value of an object's `key: …` pair, when this node is that pair.
+fn pair_value<'t>(node: Node<'t>, script: &str, key: &str) -> Option<Node<'t>> {
+    if node.kind() != "pair" {
+        return None;
+    }
+    let name = text(node.child_by_field_name("key")?, script);
+    (name.trim_matches(['"', '\'']) == key).then(|| node.child_by_field_name("value"))?
+}
+
+// The grammar marks escapes but leaves decoding to us. UTF-16 units, so that
+// the two halves of `\uD83D\uDE00` join.
+fn push_escape(escape: &str, units: &mut Vec<u16>) {
+    let body = &escape[1..];
+    let code = match body.chars().next() {
+        Some('n') => 0x0A,
+        Some('r') => 0x0D,
+        Some('t') => 0x09,
+        Some('b') => 0x08,
+        Some('f') => 0x0C,
+        Some('v') => 0x0B,
+        Some('0') if body.len() == 1 => 0,
+        Some('x' | 'u') => {
+            u32::from_str_radix(body[1..].trim_matches(['{', '}']), 16).unwrap_or(0xFFFD)
+        }
+        // A line continuation.
+        Some('\r' | '\n' | '\u{2028}' | '\u{2029}') => return,
+        _ => return units.extend(body.encode_utf16()),
+    };
+    match u16::try_from(code) {
+        Ok(unit) => units.push(unit),
+        Err(_) => {
+            let c = char::from_u32(code).unwrap_or(char::REPLACEMENT_CHARACTER);
+            units.extend(c.encode_utf16(&mut [0; 2]).iter());
         }
     }
-    if names.len() == 1 {
-        names.pop()
+}
+
+/// The string at `node` (quoted, in backticks or `String.raw`) and the node
+/// that carries its quotes. A `${…}` stays as written.
+fn string_literal<'t>(node: Node<'t>, script: &str) -> Option<(Node<'t>, String)> {
+    let raw = callee(node, script) == Some("String.raw");
+    let quoted = if raw {
+        node.child_by_field_name("arguments")?
     } else {
-        None
+        node
+    };
+    if !matches!(quoted.kind(), "string" | "template_string") {
+        return None;
     }
+    let (mut at, end) = (quoted.start_byte() + 1, quoted.end_byte() - 1);
+    if raw {
+        return Some((quoted, script[at..end].to_string()));
+    }
+    let mut units = Vec::new();
+    let mut cursor = quoted.walk();
+    for part in quoted.named_children(&mut cursor) {
+        if part.kind() == "escape_sequence" {
+            units.extend(script[at..part.start_byte()].encode_utf16());
+            push_escape(text(part, script), &mut units);
+            at = part.end_byte();
+        }
+    }
+    units.extend(script[at..end].encode_utf16());
+    Some((quoted, String::from_utf16_lossy(&units)))
+}
+
+/// A string whose whole value the script spells out: no `${…}`.
+fn plain_string(node: Node, script: &str) -> Option<String> {
+    let (quoted, value) = string_literal(node, script)?;
+    let mut cursor = quoted.walk();
+    let fixed = quoted
+        .named_children(&mut cursor)
+        .all(|part| part.kind() != "template_substitution");
+    fixed.then_some(value)
+}
+
+pub(crate) fn st_codex_exec_nested_mcp_name(script: &str) -> Option<String> {
+    if !script.contains("tools.mcp__") {
+        return None;
+    }
+    let tree = parse_script(script)?;
+    let mut names = nodes(tree.root_node()).filter_map(|node| {
+        let object = node.child_by_field_name("object")?;
+        let name = text(node.child_by_field_name("property")?, script);
+        (text(object, script) == "tools" && name.starts_with("mcp__")).then_some(name)
+    });
+    let name = names.next()?;
+    names.next().is_none().then(|| name.to_string())
 }
 
 pub(crate) fn st_codex_exec_string_field(script: &str, key: &str) -> Option<String> {
-    let marker = format!("{}:", key);
-    let mut offset = 0usize;
-    while let Some(found) = script.get(offset..)?.find(&marker) {
-        let mut index = offset + found + marker.len();
-        while script
-            .as_bytes()
-            .get(index)
-            .is_some_and(u8::is_ascii_whitespace)
-        {
-            index += 1;
-        }
-        let quote = *script.as_bytes().get(index)?;
-        if quote != b'"' && quote != b'\'' {
-            offset = index;
-            continue;
-        }
-        index += 1;
-        let mut value = String::new();
-        let mut escaped = false;
-        for character in script.get(index..)?.chars() {
-            if escaped {
-                value.push(match character {
-                    'n' => '\n',
-                    'r' => '\r',
-                    't' => '\t',
-                    other => other,
-                });
-                escaped = false;
-            } else if character == '\\' {
-                escaped = true;
-            } else if character == quote as char {
-                return Some(value);
-            } else {
-                value.push(character);
-            }
-        }
-        return None;
-    }
-    None
+    let tree = parse_script(script)?;
+    let found = nodes(tree.root_node())
+        .find_map(|node| plain_string(pair_value(node, script, key)?, script));
+    found
 }
 
-fn st_codex_js_string_at(script: &str, start: usize) -> Option<(String, usize)> {
-    let bytes = script.as_bytes();
-    let quote = *bytes.get(start)?;
-    if quote != b'"' && quote != b'\'' && quote != b'`' {
-        return None;
-    }
-    let mut value = String::new();
-    let mut index = start + 1;
-    while index < bytes.len() {
-        if bytes[index] == quote {
-            return Some((value, index + 1));
-        }
-        if bytes[index] == b'\\' {
-            index += 1;
-            let escaped = *bytes.get(index)?;
-            match escaped {
-                b'n' => value.push('\n'),
-                b'r' => value.push('\r'),
-                b't' => value.push('\t'),
-                b'b' => value.push('\u{0008}'),
-                b'f' => value.push('\u{000C}'),
-                b'u' => {
-                    let unit = |at: usize| u16::from_str_radix(script.get(at..at + 4)?, 16).ok();
-                    let first = unit(index + 1)?;
-                    index += 4;
-                    // An emoji is two escapes, a surrogate pair.
-                    let second = script
-                        .get(index + 1..index + 3)
-                        .filter(|next| *next == "\\u" && (0xD800..0xDC00).contains(&first))
-                        .and_then(|_| unit(index + 3));
-                    if second.is_some() {
-                        index += 6;
-                    }
-                    let units = [Some(first), second].into_iter().flatten();
-                    value.extend(
-                        char::decode_utf16(units).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)),
-                    );
-                }
-                other => value.push(other as char),
-            }
-            index += 1;
-            continue;
-        }
-        let character = script.get(index..)?.chars().next()?;
-        value.push(character);
-        index += character.len_utf8();
-    }
-    None
-}
-
-fn st_codex_js_comment_at(bytes: &[u8], index: usize) -> bool {
-    matches!(bytes.get(index + 1), Some(b'/' | b'*'))
-}
-
-// The index after the `//` or `/* */` comment at `start` (a line comment ends
-// before its newline); None for a block comment that never closes.
-fn st_codex_js_comment_end(bytes: &[u8], start: usize) -> Option<usize> {
-    let body = bytes.get(start + 2..)?;
-    if bytes[start + 1] == b'/' {
-        let len = body.iter().position(|b| *b == b'\n');
-        return Some(len.map_or(bytes.len(), |n| start + 2 + n));
-    }
-    let len = body.windows(2).position(|pair| pair == b"*/")?;
-    Some(start + 2 + len + 2)
-}
-
-fn st_codex_js_object_end(script: &str, start: usize) -> Option<usize> {
-    let bytes = script.as_bytes();
-    if bytes.get(start) != Some(&b'{') {
-        return None;
-    }
-    let mut closers = Vec::new();
-    let mut index = start;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                index = st_codex_js_string_at(script, index)?.1;
-                continue;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                index = st_codex_js_comment_end(bytes, index)?;
-                continue;
-            }
-            b'{' => closers.push(b'}'),
-            b'[' => closers.push(b']'),
-            b'(' => closers.push(b')'),
-            b'}' | b']' | b')' => {
-                if closers.pop() != Some(bytes[index]) {
-                    return None;
-                }
-                if closers.is_empty() {
-                    return Some(index + 1);
-                }
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
-}
-
-// What follows an object key ending at `index`: None when no colon does, else
-// the string literal after it (None inside for a template or anything else).
-fn st_codex_js_value_after_key(object: &str, index: usize) -> Option<Option<String>> {
-    let bytes = object.as_bytes();
-    let skip_spaces = |mut at: usize| {
-        while bytes.get(at).is_some_and(u8::is_ascii_whitespace) {
-            at += 1;
-        }
-        at
-    };
-    let colon = skip_spaces(index);
-    if bytes.get(colon) != Some(&b':') {
-        return None;
-    }
-    let value_start = skip_spaces(colon + 1);
-    if bytes.get(value_start) == Some(&b'`') {
-        return Some(None);
-    }
-    Some(st_codex_js_string_at(object, value_start).map(|(value, _)| value))
-}
-
-fn st_codex_js_object_string_field(object: &str, key: &str) -> Option<String> {
-    let bytes = object.as_bytes();
-    if bytes.first() != Some(&b'{') {
-        return None;
-    }
-    let mut depth = 0usize;
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                let (candidate, end) = st_codex_js_string_at(object, index)?;
-                if depth == 1 && candidate == key {
-                    if let Some(value) = st_codex_js_value_after_key(object, end) {
-                        return value;
-                    }
-                }
-                index = end;
-                continue;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                index = st_codex_js_comment_end(bytes, index)?;
-                continue;
-            }
-            b'{' | b'[' | b'(' => depth += 1,
-            b'}' | b']' | b')' => depth = depth.checked_sub(1)?,
-            byte if depth == 1 && (byte.is_ascii_alphabetic() || byte == b'_') => {
-                let start = index;
-                index += 1;
-                while bytes
-                    .get(index)
-                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
-                {
-                    index += 1;
-                }
-                if object.get(start..index)? == key {
-                    if let Some(value) = st_codex_js_value_after_key(object, index) {
-                        return value;
-                    }
-                }
-                continue;
-            }
-            _ => {}
-        }
-        index += 1;
-    }
-    None
+/// The value of `field` in the object literal a tool call is given.
+fn shell_field<'t>(call: Node<'t>, script: &str, field: &str) -> Option<Node<'t>> {
+    let arguments = call.child_by_field_name("arguments")?;
+    let mut cursor = arguments.walk();
+    let object = arguments
+        .named_children(&mut cursor)
+        .find(|n| n.kind() != "comment")
+        .filter(|n| n.kind() == "object")?;
+    let mut cursor = object.walk();
+    let value = object
+        .named_children(&mut cursor)
+        .find_map(|pair| pair_value(pair, script, field));
+    value
 }
 
 // Codex "unified exec" (custom_tool_call, name="exec", CLI upgrade — NOT
 // model-specific): `input` is a JS orchestration script that calls either
 // `tools.exec_command({cmd:"..."})` or `tools.shell_command({command:"..."})`.
-// Read only literal fields from those call objects; dynamic or malformed
-// shapes return no commands so callers retain the raw-script fallback.
+// Only literal fields of those call objects are read; a dynamic or unreadable
+// script gives no commands so callers keep the raw-script fallback.
 pub(crate) fn st_codex_exec_cmds(input: &str) -> Vec<String> {
-    const CALLS: [(&str, &str, bool); 2] = [
-        ("tools.exec_command", "cmd", false),
-        ("tools.shell_command", "command", true),
-    ];
-    let bytes = input.as_bytes();
-    let mut out = Vec::new();
-    let mut index = 0usize;
-    while index < bytes.len() {
-        match bytes[index] {
-            b'"' | b'\'' | b'`' => {
-                let Some((_, end)) = st_codex_js_string_at(input, index) else {
-                    return Vec::new();
-                };
-                index = end;
-                continue;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                let Some(end) = st_codex_js_comment_end(bytes, index) else {
-                    return Vec::new();
-                };
-                index = end;
-                continue;
-            }
-            _ => {}
-        }
-
-        let matched = CALLS.iter().find(|(marker, _, _)| {
-            bytes[index..].starts_with(marker.as_bytes())
-                && bytes
-                    .get(index + marker.len())
-                    .map(|byte| !byte.is_ascii_alphanumeric() && *byte != b'_')
-                    .unwrap_or(true)
-        });
-        let Some((marker, field, unwrap_shell)) = matched else {
-            index += 1;
-            continue;
-        };
-        let mut object_start = index + marker.len();
-        while bytes.get(object_start).is_some_and(u8::is_ascii_whitespace) {
-            object_start += 1;
-        }
-        if bytes.get(object_start) != Some(&b'(') {
-            index += marker.len();
-            continue;
-        }
-        object_start += 1;
-        while bytes.get(object_start).is_some_and(u8::is_ascii_whitespace) {
-            object_start += 1;
-        }
-        let Some(object_end) = st_codex_js_object_end(input, object_start) else {
-            return Vec::new();
-        };
-        let object = input.get(object_start..object_end).unwrap_or_default();
-        if let Some(command) = st_codex_js_object_string_field(object, field) {
-            let command = if *unwrap_shell {
-                unwrap_codex_shell_command(&command).unwrap_or(command)
-            } else {
-                command
-            };
-            out.push(command);
-        }
-        index = object_end;
+    if !input.contains("tools.") {
+        return Vec::new();
     }
-    out
+    let Some(tree) = parse_script(input) else {
+        return Vec::new();
+    };
+    // Each shell call's command, None when the script works it out, and
+    // whether it is written in backticks.
+    let calls: Vec<(Option<String>, bool)> = nodes(tree.root_node())
+        .filter_map(|node| {
+            let (field, unwrap_shell) = match callee(node, input)? {
+                "tools.exec_command" => ("cmd", false),
+                "tools.shell_command" => ("command", true),
+                _ => return None,
+            };
+            let value = shell_field(node, input, field);
+            let backticks = value.is_some_and(|v| v.kind() != "string");
+            let command = value.and_then(|v| plain_string(v, input));
+            Some((
+                command.map(|command| match unwrap_shell {
+                    true => unwrap_codex_shell_command(&command).unwrap_or(command),
+                    false => command,
+                }),
+                backticks,
+            ))
+        })
+        .collect();
+    // A partial list would hide the calls it leaves out, so backtick commands
+    // show only when every call in the script reads.
+    let whole = calls.iter().all(|(command, _)| command.is_some());
+    calls
+        .into_iter()
+        .filter(|(_, backticks)| whole || !backticks)
+        .filter_map(|(command, _)| command)
+        .collect()
 }
 
 // codex-exec-wrapped-apply-patch-diff: Codex unified-exec expresses an
-// apply_patch as a JS script that assigns a "*** Begin Patch…" string literal
-// (any of the three quotes; a `${…}` in a template stays as written)
-// and calls tools.apply_patch(...). Extract and JS-unescape that patch literal
-// so the existing apply_patch rendering path can show a diff. Returns None for
-// any exec script that isn't an apply_patch wrapper (real shell exec, or a
-// patch shape we don't recognize) — the caller keeps its current behavior.
+// apply_patch as a JS script that holds a "*** Begin Patch…" string literal
+// and calls tools.apply_patch(...). Return that patch so the apply_patch
+// rendering path can show a diff; None for any other script.
 pub(crate) fn exec_wrapped_apply_patch(script: &str) -> Option<String> {
-    if !script.contains("tools.apply_patch(") {
+    if !script.contains("tools.apply_patch") {
         return None;
     }
-    let bytes = script.as_bytes();
-    let mut index = 0;
-    while index < bytes.len() {
-        match bytes[index] {
-            quote @ (b'"' | b'\'' | b'`') => {
-                let (decoded, end) = st_codex_js_string_at(script, index)?;
-                let patch = if script[..index].ends_with("String.raw") {
-                    script[index + 1..end - 1].to_string()
-                } else {
-                    decoded
-                };
-                // A template can hold a nested one, which ends the literal
-                // early: take a patch from it only when it is whole.
-                if patch.trim_start().starts_with("*** Begin Patch")
-                    && (quote != b'`' || patch.trim_end().ends_with("*** End Patch"))
-                {
-                    return Some(patch);
-                }
-                index = end;
-            }
-            b'/' if st_codex_js_comment_at(bytes, index) => {
-                index = st_codex_js_comment_end(bytes, index)?;
-            }
-            _ => index += 1,
-        }
-    }
-    None
+    let tree = parse_script(script)?;
+    let root = tree.root_node();
+    nodes(root).find(|node| callee(*node, script) == Some("tools.apply_patch"))?;
+    let found = nodes(root).find_map(|node| {
+        let (quoted, patch) = string_literal(node, script)?;
+        // A template that nests another, or holds only part of a patch,
+        // is pieced together at run time: show the script.
+        let pieced = quoted.kind() == "template_string"
+            && (!patch.trim_end().ends_with("*** End Patch")
+                || nodes(quoted).skip(1).any(|n| n.kind() == "template_string"));
+        (!pieced && patch.trim_start().starts_with("*** Begin Patch")).then_some(patch)
+    });
+    found
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -388,51 +277,38 @@ pub fn shell_call(raw: &str) -> (Vec<String>, Option<String>) {
             return (vec![c], a.workdir);
         }
     }
-    let mut cmds = Vec::new();
-    let mut rest = raw;
-    while let Some(i) = rest.find("cmd:") {
-        rest = &rest[i + 4..];
-        let t = rest.trim_start();
-        let Some(q) = t.chars().next().filter(|c| matches!(c, '"' | '\'' | '`')) else {
-            continue;
-        };
-        let mut lit = String::new();
-        let mut chars = t[1..].chars();
-        let mut used = 1;
-        while let Some(c) = chars.next() {
-            used += c.len_utf8();
-            match c {
-                '\\' => match chars.next() {
-                    Some('n') => {
-                        used += 1;
-                        lit.push('\n');
-                    }
-                    Some(e) => {
-                        used += e.len_utf8();
-                        lit.push(e);
-                    }
-                    None => break,
-                },
-                c if c == q => break,
-                c => lit.push(c),
-            }
-        }
-        rest = &t[used.min(t.len())..];
-        cmds.push(lit);
-    }
+    let mut cmds = st_codex_exec_cmds(raw);
     if cmds.is_empty() {
         cmds.push(raw.to_string());
     }
     (cmds, None)
 }
 
+#[derive(Debug, Clone, Copy)]
+enum PatchOp {
+    Add,
+    Update,
+    Delete,
+}
+
+const PATCH_HEADERS: [(&str, PatchOp); 3] = [
+    ("*** Update File: ", PatchOp::Update),
+    ("*** Add File: ", PatchOp::Add),
+    ("*** Delete File: ", PatchOp::Delete),
+];
+
+/// What an `apply_patch` file line does, and to which path.
+fn patch_header(line: &str) -> Option<(PatchOp, &str)> {
+    PATCH_HEADERS
+        .iter()
+        .find_map(|(marker, op)| Some((*op, line.strip_prefix(marker)?)))
+}
+
 pub(crate) fn diff_patch_paths(patch: &str) -> Vec<String> {
     let mut paths = Vec::new();
     for line in patch.lines() {
-        let candidate = line
-            .strip_prefix("*** Update File: ")
-            .or_else(|| line.strip_prefix("*** Add File: "))
-            .or_else(|| line.strip_prefix("*** Delete File: "))
+        let candidate = patch_header(line)
+            .map(|(_, path)| path)
             .or_else(|| line.strip_prefix("--- a/"))
             .or_else(|| line.strip_prefix("+++ b/"));
         if let Some(path) = candidate {
@@ -449,7 +325,7 @@ pub(crate) fn diff_patch_paths(patch: &str) -> Vec<String> {
 /// `exec` script (where the patch's newlines are the two characters `\n`).
 pub fn patch_paths(text: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    for marker in ["*** Update File: ", "*** Add File: ", "*** Delete File: "] {
+    for (marker, _) in PATCH_HEADERS {
         let mut rest = text;
         while let Some(i) = rest.find(marker) {
             rest = &rest[i + marker.len()..];
@@ -472,11 +348,10 @@ pub fn patch_paths(text: &str) -> Vec<String> {
 
 // "<first file> patch", from an apply_patch body.
 pub(crate) fn st_patch_summary(patch: &str) -> String {
-    let headers = ["*** Add File: ", "*** Update File: ", "*** Delete File: "];
-    patch
-        .lines()
-        .find_map(|line| headers.iter().find_map(|h| line.strip_prefix(h)))
-        .map_or_else(|| "patch".to_string(), |path| format!("{} patch", path))
+    patch.lines().find_map(patch_header).map_or_else(
+        || "patch".to_string(),
+        |(_, path)| format!("{} patch", path),
+    )
 }
 
 // Normalize a Codex apply_patch envelope into a standard unified diff so
@@ -495,17 +370,20 @@ pub(crate) fn st_apply_patch_to_unified_diff(patch: &str) -> String {
         if line == "*** Begin Patch" || line == "*** End Patch" {
             continue;
         }
-        if let Some(p) = line.strip_prefix("*** Add File: ") {
-            out.push("--- /dev/null".to_string());
-            out.push(format!("+++ b/{}", p));
-        } else if let Some(p) = line.strip_prefix("*** Update File: ") {
-            out.push(format!("--- a/{}", p));
-            out.push(format!("+++ b/{}", p));
-        } else if let Some(p) = line.strip_prefix("*** Delete File: ") {
-            out.push(format!("--- a/{}", p));
-            out.push("+++ /dev/null".to_string());
-        } else {
-            out.push(line.to_string());
+        match patch_header(line) {
+            Some((PatchOp::Add, p)) => {
+                out.push("--- /dev/null".to_string());
+                out.push(format!("+++ b/{}", p));
+            }
+            Some((PatchOp::Update, p)) => {
+                out.push(format!("--- a/{}", p));
+                out.push(format!("+++ b/{}", p));
+            }
+            Some((PatchOp::Delete, p)) => {
+                out.push(format!("--- a/{}", p));
+                out.push("+++ /dev/null".to_string());
+            }
+            None => out.push(line.to_string()),
         }
     }
     out.join("\n")
@@ -613,6 +491,42 @@ tools.exec_command({cmd:"git rev-parse HEAD; sed -n '50,60p' src-tauri/src/lib.r
         let (cmds, _) =
             shell_call(r#"{"command":["bash","-lc","tail -n 3 src-tauri/src/lib.rs"]}"#);
         assert_eq!(cmds, vec!["tail -n 3 src-tauri/src/lib.rs"]);
+    }
+
+    // `shell_call` reads a script the way the Transcript does.
+    #[test]
+    fn shell_call_reads_windows_shell_command_calls() {
+        let raw = r#"await tools.shell_command({command: "git status", workdir: "C:\\r"});"#;
+        assert_eq!(shell_call(raw).0, ["git status"]);
+    }
+
+    #[test]
+    fn shell_call_decodes_escapes() {
+        let raw = r#"await tools.exec_command({cmd: "printf 'a\tb' \x41 \ud83d\ude00"});"#;
+        assert_eq!(shell_call(raw).0, ["printf 'a\tb' A \u{1F600}"]);
+    }
+
+    #[test]
+    fn shell_call_ignores_cmd_outside_a_shell_call() {
+        let raw = r#"const note = "cmd:'rm -rf x'"; await tools.other({cmd: "no"});"#;
+        assert_eq!(shell_call(raw).0, [raw]);
+    }
+
+    #[test]
+    fn backtick_commands_show_unless_they_substitute() {
+        let fixed = "await tools.exec_command({cmd:`rg \\`x\\` .\nls`});";
+        assert_eq!(st_codex_exec_cmds(fixed), ["rg `x` .\nls"]);
+        let raw = "await tools.exec_command({cmd: String.raw`printf 'a\\n'`});";
+        assert_eq!(st_codex_exec_cmds(raw), ["printf 'a\\n'"]);
+        assert!(st_codex_exec_cmds("await tools.exec_command({cmd:`ls ${dir}`});").is_empty());
+    }
+
+    #[test]
+    fn a_backtick_command_is_not_listed_beside_one_the_script_works_out() {
+        let script = "tools.exec_command({cmd:`ls`}); tools.exec_command({cmd:`cat ${f}`});";
+        assert!(st_codex_exec_cmds(script).is_empty());
+        let script = "tools.exec_command({cmd:\"pwd\"}); tools.exec_command({cmd:`ls`}); tools.exec_command(c);";
+        assert_eq!(st_codex_exec_cmds(script), ["pwd"]);
     }
 
     #[test]

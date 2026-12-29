@@ -4656,6 +4656,16 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     )
 }
 
+/// One rule for all four agents: no MCP tool writes worklist.json. The guard
+/// would have to guess the resulting file from the tool's input, and an
+/// append's text read as the whole board.
+fn mcp_worklist_write_body(root: &Path, tool_name: &str) -> String {
+    format!(
+        "{tool_name} blocked: {worklist} can't be changed through an MCP tool. Edit it with your own file-editing tool (for Codex, apply_patch), so the guard can check the result. To change an item's status or remove it, use /__worklist/mutate.",
+        worklist = state_rel(root, WORKLIST_LEAF)
+    )
+}
+
 fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
     let ti = tool_input(payload);
     let cwd = payload_cwd(payload);
@@ -4707,18 +4717,13 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
     let mut violations: Vec<String> = Vec::new();
     for rel in candidates.iter().cloned() {
         if is_worklist_rel(&project_root, &rel) {
-            let body = format!(
-                "{tool} blocked: edits to {worklist} must use Write/Edit (so the guard can validate prunes, the version bump, and inline prose) or /__worklist/mutate for mechanical transitions.",
-                tool = tool_name,
-                worklist = state_rel(&project_root, WORKLIST_LEAF)
-            );
             return deny_msg(
                 "mcp-worklist-write",
                 rel.clone(),
                 tool_name,
                 &rel,
                 &cwd_s,
-                &body,
+                &mcp_worklist_write_body(&project_root, tool_name),
             );
         }
         if subagent_worklist_write_denied(&project_root, Some(&rel), &agent_id) {
@@ -5702,33 +5707,6 @@ fn patch_removes_worklist_items(cwd: &Path, patch: &str) -> Vec<(String, String)
     out
 }
 
-/// Codex `_worklist_new_content_from_tool_input` (the MCP surface).
-fn worklist_new_content_from_tool_input(cwd: &Path, tool_input: &Value) -> Option<String> {
-    let old_content = current_worklist_text(cwd);
-    let obj = tool_input.as_object()?;
-    for key in ["content", "text"] {
-        if let Some(v) = obj.get(key).and_then(|v| v.as_str()) {
-            return Some(v.to_string());
-        }
-    }
-    if let Some(edits) = obj.get("edits").and_then(|v| v.as_array()) {
-        let mut new_content = old_content;
-        for edit in edits {
-            let e = edit.as_object()?;
-            let old_text = e.get("oldText").and_then(|v| v.as_str())?;
-            let new_text = e.get("newText").and_then(|v| v.as_str())?;
-            new_content = new_content.replacen(old_text, new_text, 1);
-        }
-        return Some(new_content);
-    }
-    let old_text = obj.get("old_string").and_then(|v| v.as_str());
-    let new_text = obj.get("new_string").and_then(|v| v.as_str());
-    if let (Some(o), Some(n)) = (old_text, new_text) {
-        return Some(old_content.replacen(o, n, 1));
-    }
-    None
-}
-
 // --- codex deny messages -----------------------------------------------------
 
 /// The reason code for those violations, as the Claude policy names them.
@@ -6262,55 +6240,16 @@ fn codex_mcp_branch(
         trace_mcp_write_verb_no_candidates(root, "codex-rs", tool_name);
         return codex_allow("mcp-no-candidate-paths", "-");
     }
-    let touches_worklist = candidates.iter().any(|rel| is_worklist_rel(root, rel));
-    if touches_worklist && tool_input.is_object() {
-        let Some(new_content) = worklist_new_content_from_tool_input(root, tool_input) else {
-            return codex_deny(
-                "mcp-worklist-write",
-                &format!(
-                    "{} blocked: worklist edits that advance status or prune items must \
-use `/__worklist/mutate`. For direct authoring/refinement edits, use a write/edit \
-shape whose resulting content the guard can inspect.",
-                    tool_name
-                ),
-                "-",
-            );
-        };
-        if let Some(bad) = worklist_items_violating_draft_only(&new_content) {
-            if !bad.is_empty() {
-                return codex_deny(
-                    draft_only_reason(&bad),
-                    &worklist_validation_error(&bad, tool_name),
-                    "-",
-                );
-            }
-        }
-        let old_text = current_worklist_text(root);
-        let (removed, status_changed) = worklist_state_changes(
-            &codex_items_by_id(&old_text),
-            &codex_items_by_id(&new_content),
+    if let Some(rel) = candidates.iter().find(|rel| is_worklist_rel(root, rel)) {
+        return codex_deny(
+            "mcp-worklist-write",
+            &mcp_worklist_write_body(root, tool_name),
+            rel,
         );
-        if !removed.is_empty() || !status_changed.is_empty() {
-            return codex_deny(
-                "mechanical-worklist-change",
-                &mechanical_worklist_change_error(&removed, &status_changed, tool_name),
-                "-",
-            );
-        }
-        let (old_has, old_version) = worklist_version_from_text(&old_text);
-        let (new_has, new_version) = worklist_version_from_text(&new_content);
-        if old_has && (!new_has || new_version != old_version + 1) {
-            return codex_deny(
-                "stale-worklist-version",
-                &stale_worklist_version_error(old_version, new_version, new_has, tool_name),
-                "-",
-            );
-        }
     }
     let mut violations: Vec<String> = Vec::new();
     for rel in candidates.iter().cloned() {
-        if is_worklist_rel(root, &rel)
-            || is_worklist_draft(root, &rel)
+        if is_worklist_draft(root, &rel)
             || is_worklist_citation(root, &rel)
             || is_decision_candidates_list(root, &rel)
             || is_coordination_file(root, &rel)
@@ -9020,7 +8959,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "mcp-worklist-write");
         assert_eq!(
             body_of(&v),
-            "mcp__fs__write_file blocked: edits to .bram/worklist.json must use Write/Edit (so the guard can validate prunes, the version bump, and inline prose) or /__worklist/mutate for mechanical transitions."
+            mcp_worklist_write_body(&root, "mcp__fs__write_file")
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -10220,33 +10159,6 @@ request (route=None, nonce=None, age=0s)"
             v.reason
         );
 
-        // Unlike the Claude guard, a worklist.json write via MCP is validated
-        // rather than denied outright.
-        let v = decide(
-            &root,
-            "mcp__filesystem__write_file",
-            serde_json::json!({
-                "path": root.join(WORKLIST_REL).to_string_lossy(),
-                "content": serde_json::json!({
-                    "version": 1,
-                    "items": [{"id": "i1", "status": "proposed", "files": ["app/x.txt"]}]
-                }).to_string(),
-            }),
-        );
-        assert_eq!(
-            (v.decision.as_str(), v.reason.as_str()),
-            ("allow", "passed-checks")
-        );
-
-        // No inspectable content -> the mutate-route denial.
-        let v = decide(
-            &root,
-            "mcp__filesystem__write_file",
-            serde_json::json!({"path": root.join(WORKLIST_REL).to_string_lossy()}),
-        );
-        assert_eq!(v.decision, "deny");
-        assert!(v.reason.starts_with("mcp-worklist-write"), "{}", v.reason);
-
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -10806,15 +10718,35 @@ mod guard_gap_tests {
     const PROVIDERS: [&str; 4] = ["claude-rs", "codex-rs", "opencode-rs", "antigravity-rs"];
 
     #[test]
-    fn an_empty_mcp_write_cannot_wipe_the_board() {
-        let root = project("board-empty");
+    fn no_mcp_tool_writes_the_board() {
+        let root = project("board-mcp");
         let path = root.join(WORKLIST_REL).to_string_lossy().into_owned();
+        let item = json!({"id": "i1", "status": "proposed", "files": ["app/a.txt"]});
+        // A board every other check would pass.
+        let good = json!({"version": 2, "items": [item]}).to_string();
         for provider in PROVIDERS {
-            for content in ["", "  \n"] {
-                let input = json!({"path": path, "content": content});
-                let v = decide(provider, &root, "mcp__fs__write_file", input);
-                assert_eq!(v.decision, "deny", "{provider} {content:?}");
+            for (tool, input) in [
+                ("write_file", json!({"path": path, "content": good})),
+                ("write_file", json!({"path": path, "content": ""})),
+                ("append_file", json!({"path": path, "content": good})),
+                (
+                    "edit_file",
+                    json!({"path": path, "edits": [{"oldText": "absent", "newText": "x"}]}),
+                ),
+                ("write_file", json!({"path": path})),
+            ] {
+                let v = decide(provider, &root, &format!("mcp__fs__{tool}"), input);
+                assert_eq!(
+                    (v.decision.as_str(), v.reason.as_str()),
+                    ("deny", "mcp-worklist-write"),
+                    "{provider} {tool}"
+                );
+                assert!(v.message.contains("apply_patch"), "{}", v.message);
             }
+            let draft = root.join(".bram/worklist-drafts/i1.md");
+            let input = json!({"path": draft.to_string_lossy(), "content": "# Before"});
+            let v = decide(provider, &root, "mcp__fs__write_file", input);
+            assert_eq!(v.decision, "allow", "{provider} draft: {}", v.message);
         }
         let _ = std::fs::remove_dir_all(&root);
     }

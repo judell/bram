@@ -28,6 +28,18 @@ pub(crate) struct ShellLine {
     pub(crate) operator_ends: Vec<usize>,
     /// Each `for` loop's variable with a value it takes.
     pub(crate) loop_values: Vec<(String, String)>,
+    /// Set when `read_unparsed` guessed the commands. The guard must not
+    /// judge a line by a guess.
+    pub(crate) unread: Option<Unread>,
+}
+
+/// Why the grammar's tree for a line wasn't used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Unread {
+    /// The grammar found an error in it.
+    Error,
+    /// Too deep to walk (`MAX_DEPTH`), or still joining lines after `MAX_PARSES`.
+    TooComplex,
 }
 
 #[derive(Debug)]
@@ -105,7 +117,7 @@ impl ShellWord {
 
 impl ShellRedirect {
     /// `>&2` and `2>&1` name a descriptor, not a file.
-    fn writes_file(&self) -> bool {
+    pub(crate) fn writes_file(&self) -> bool {
         self.op.contains('>') && !self.op.ends_with('&')
     }
 }
@@ -134,12 +146,13 @@ fn read_shell_uncached(command: &str) -> ShellLine {
     // that merely begins with `E`, and reads the rest of the body as commands
     // without reporting an error.
     let text = mask_heredoc_bodies(&unix_lines(command));
-    let tree = parse_bash(&text);
+    let (mut trees, unread) = bash_trees(&text);
     let line = ShellLine {
         text,
+        unread,
         ..Default::default()
     };
-    let Some(tree) = tree else {
+    let Some(tree) = trees.pop().filter(|_| unread.is_none()) else {
         return read_unparsed(line);
     };
     let mut reader = TreeReader {
@@ -159,30 +172,41 @@ const MAX_DEPTH: usize = 200;
 /// Recorded commands need 2 at most.
 const MAX_PARSES: usize = 5;
 
-/// The line's tree; None when any of it can't be read, or it's too deep.
-fn parse_bash(text: &str) -> Option<tree_sitter::Tree> {
+/// The library's readings of a line. The grammar can take two lines for one
+/// command (`ls | head -5`, then `echo x 2>&1`); each further tree has such
+/// lines apart, and the last is right. With an `Unread`, none of them is.
+pub(crate) fn bash_trees(text: &str) -> (Vec<tree_sitter::Tree>, Option<Unread>) {
+    let mut trees = Vec::new();
     let mut parser = tree_sitter::Parser::new();
-    parser
+    if parser
         .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .ok()?;
+        .is_err()
+    {
+        return (trees, Some(Unread::Error));
+    }
     let mut source = text.to_string();
     for _ in 0..MAX_PARSES {
-        let tree = parser.parse(&source, None)?;
-        if tree.root_node().has_error() || too_deep(&tree) {
-            return None;
+        let Some(tree) = parser
+            .parse(&source, None)
+            .filter(|tree| !tree.root_node().has_error())
+        else {
+            return (trees, Some(Unread::Error));
+        };
+        if too_deep(&tree) {
+            break;
         }
-        // The grammar can take two lines for one command (`ls | head -5`, then
-        // `echo x 2>&1`). A `;` means the same there and can't be misread.
         let mut joins = Vec::new();
         joined_lines(tree.root_node(), &source, &mut joins);
+        trees.push(tree);
         if joins.is_empty() {
-            return Some(tree);
+            return (trees, None);
         }
+        // A `;` means the same there and can't be misread.
         for at in joins {
             source.replace_range(at..at + 1, ";");
         }
     }
-    None
+    (trees, Some(Unread::TooComplex))
 }
 
 fn too_deep(tree: &tree_sitter::Tree) -> bool {
@@ -1179,6 +1203,14 @@ mod tests {
             ["cat a.md", "echo ==", "ls | wc"]
         );
         assert_eq!(st_bash_command_words("cat <<E\nx\nE\ngrep 'x"), "cat, grep");
+    }
+
+    #[test]
+    fn a_line_says_when_its_commands_are_a_guess() {
+        assert_eq!(read_shell("echo x; ls").unread, None);
+        assert_eq!(read_shell("echo ==; ls").unread, Some(Unread::Error));
+        let deep = format!("{}ls", "ls && ".repeat(500));
+        assert_eq!(read_shell(&deep).unread, Some(Unread::TooComplex));
     }
 
     #[test]

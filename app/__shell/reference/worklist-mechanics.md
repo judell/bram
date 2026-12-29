@@ -1222,6 +1222,10 @@ disqualifies the issue-only worklist exemption. Deny reasons:
   2,500 characters, measured with the signature block removed) with no
   other `<details>` fold. The signature's own expander doesn't count as
   the fold.
+- `forge-line-too-complex` — the forge write sits on a line with too many
+  nested or chained commands to check: about 65 `$(…)` inside each other,
+  or about 200 commands joined by `&&`. A signed post is refused there
+  too. Run the forge write as a command of its own.
 - `forge-sha-unresolved:<sha>` — a full 40-hex SHA in the body, or the
   signature's optional `Commit:` bullet (`+dirty` stripped), doesn't
   resolve in this repository. Fails open if git can't run.

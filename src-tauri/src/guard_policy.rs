@@ -7,6 +7,7 @@
 // - A reason starting `no-trace:` is an allow for a call the policy has nothing
 //   to say about (not a write, or outside a managed project).
 
+use crate::shell_text::{bash_trees, read_shell, Unread};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -789,21 +790,21 @@ fn first_word(text: &str) -> String {
 
 /// The commands on a shell line, however deep in lists, loops or `$(…)`. Each
 /// comes with its code: the same text with quoted spans and substitutions
-/// blanked. None when the line isn't readable as bash (PowerShell, a quote
-/// left open).
-fn shell_commands(command: &str) -> Option<Vec<(String, String)>> {
-    let mut parser = tree_sitter::Parser::new();
-    parser
-        .set_language(&tree_sitter_bash::LANGUAGE.into())
-        .ok()?;
-    let tree = parser.parse(command, None)?;
-    if tree.root_node().has_error() {
-        return None;
+/// blanked. Empty when the line isn't readable as bash (PowerShell, a quote
+/// left open); an error when it's too complex.
+///
+/// `read_shell`'s words don't say which part was quoted, nor whose a redirect
+/// after a list is, and a post is judged by both, so this walks the tree. Where
+/// two lines can read as one command, both readings are here.
+fn shell_commands(command: &str) -> Result<Vec<(String, String)>, Unread> {
+    let (trees, unread) = bash_trees(command);
+    if unread == Some(Unread::TooComplex) {
+        return Err(Unread::TooComplex);
     }
     let mut out = Vec::new();
-    let mut stack = vec![tree.root_node()];
+    // Last tree and last child first, so commands come off in line order.
+    let mut stack: Vec<_> = trees.iter().rev().map(|t| t.root_node()).collect();
     while let Some(node) = stack.pop() {
-        // Last child first, so commands come off in line order.
         let children: Vec<_> = node.children(&mut node.walk()).collect();
         stack.extend(children.into_iter().rev());
         if node.kind() != "command" {
@@ -830,7 +831,7 @@ fn shell_commands(command: &str) -> Option<Vec<(String, String)>> {
         }
         out.push((text, code));
     }
-    Some(out)
+    Ok(out)
 }
 
 /// A node's text without its quoted spans and substitutions.
@@ -864,22 +865,17 @@ fn writes_to_forge(text: &str, code: &str) -> bool {
 /// The text each forge write on the line is judged by: its own command, so no
 /// other command's body or signature counts for it. The whole line when it
 /// can't be read, or when no one command reads as the write.
-fn forge_commands(command: &str) -> Vec<String> {
+fn forge_commands(command: &str) -> Result<Vec<String>, Unread> {
     let masked = mask_heredoc_bodies(command);
     if !is_forge_write(&masked) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let own: Vec<String> = shell_commands(&masked)
-        .unwrap_or_default()
+    let own: Vec<String> = shell_commands(&masked)?
         .into_iter()
         .filter(|(text, code)| writes_to_forge(text, code))
         .map(|(text, _)| text)
         .collect();
-    if own.is_empty() {
-        vec![masked]
-    } else {
-        own
-    }
+    Ok(if own.is_empty() { vec![masked] } else { own })
 }
 
 fn push_cmd(command: &str) -> bool {
@@ -1785,83 +1781,8 @@ pub(crate) fn mask_heredoc_bodies(command: &str) -> String {
 /// apparent shape. Reporting it as-is would be exactly the "guessed path"
 /// the invariant above forbids.
 fn bash_target_is_untrustworthy(token: &str) -> bool {
-    token.contains('$') || token.contains('`')
-}
-
-/// `redirect_targets`'s unquoted-token scan stops at whitespace, `>`, and
-/// `&`, but not at a bare `;` or `|` -- so a target directly followed by a
-/// separator with no space (`> out.txt;`, `>out.txt|wc`) reads the
-/// separator as part of the path. An unescaped `;`/`|`/`&` outside quotes
-/// always ends a shell word, so cutting the token there is not a guess --
-/// it is what the shell itself would do. Applied uniformly to every
-/// extracted token (quoted targets containing these characters literally
-/// are rare enough, and outside this project's file names entirely, that
-/// the tradeoff favors the common unquoted case).
-fn tractable_target_token(raw: &str) -> Option<String> {
-    let end = raw.find([';', '|', '&']).unwrap_or(raw.len());
-    let trimmed = raw[..end].trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-/// `tee`'s positional file arguments: everything after the bare word `tee`
-/// up to the next command separator, skipping flags (`-a`, `--append`, ...)
-/// and the lone `-` stdin/stdout marker, which names no file. Quote-aware in
-/// the same style as `redirect_targets` below.
-fn tee_targets(command: &str) -> Vec<String> {
-    let c: Vec<char> = command.chars().collect();
-    let mut out = Vec::new();
-    let mut i = 0usize;
-    while i < c.len() {
-        if !at_boundary(&c, i) {
-            i += 1;
-            continue;
-        }
-        let Some(j) = lit(&c, i, "tee") else {
-            i += 1;
-            continue;
-        };
-        if !word_end(&c, j) {
-            i += 1;
-            continue;
-        }
-        let mut p = j;
-        loop {
-            p = ws0(&c, p);
-            if p >= c.len() || matches!(c[p], ';' | '&' | '|' | '`' | '(' | ')' | '\n') {
-                break;
-            }
-            if matches!(c[p], '\'' | '"') {
-                let q = c[p];
-                let start = p + 1;
-                let mut e = start;
-                while e < c.len() && c[e] != q {
-                    e += 1;
-                }
-                let tok: String = c[start..e].iter().collect();
-                p = if e < c.len() { e + 1 } else { e };
-                if !tok.is_empty() {
-                    out.push(tok);
-                }
-                continue;
-            }
-            let start = p;
-            while p < c.len()
-                && !c[p].is_whitespace()
-                && !matches!(c[p], ';' | '&' | '|' | '`' | '(' | ')')
-            {
-                p += 1;
-            }
-            let tok: String = c[start..p].iter().collect();
-            if tok.is_empty() {
-                break;
-            }
-            if tok != "-" && !tok.starts_with('-') {
-                out.push(tok);
-            }
-        }
-        i = if p > j { p } else { j + 1 };
-    }
-    out
+    // `> >(cmd)` names a process, not a file.
+    token.contains(['$', '`']) || token.starts_with(">(")
 }
 
 /// The outcome of trying to extract Bash write targets from a command that
@@ -1878,32 +1799,29 @@ enum BashWriteTarget {
 }
 
 fn bash_write_targets(command: &str) -> BashWriteTarget {
-    // Heredoc BODY text is masked first so a `>` (or the word `tee`) that
-    // merely appears inside a heredoc's payload -- example shell snippets in
-    // a commit message draft, say -- is never misread as a real redirect.
-    // Same body/command split `mask_heredoc_bodies` already performs for the
-    // signature/SHA scanners; see its own comment above.
-    let masked = mask_heredoc_bodies(command);
-    let mut out: Vec<String> = Vec::new();
-    let mut saw_untrustworthy = false;
-    for raw in redirect_targets(&masked)
-        .into_iter()
-        .chain(tee_targets(&masked))
-    {
-        let Some(t) = tractable_target_token(&raw) else {
-            continue;
-        };
-        if bash_target_is_untrustworthy(&t) {
-            saw_untrustworthy = true;
-            continue;
-        }
-        out.push(t);
-    }
-    if saw_untrustworthy || out.is_empty() {
+    let line = read_shell(command);
+    if line.unread.is_some() {
         return BashWriteTarget::Unknown;
     }
-    let mut seen: HashSet<String> = HashSet::new();
-    out.retain(|p| seen.insert(p.clone()));
+    let mut out: Vec<String> = Vec::new();
+    for c in &line.commands {
+        let redirects = c.redirects.iter().filter(|r| r.writes_file());
+        let tee = c.words.iter().skip_while(|w| w.text != "tee").skip(1);
+        for target in redirects
+            .map(|r| &r.target)
+            .chain(tee.filter(|w| !w.text.starts_with('-')))
+        {
+            if bash_target_is_untrustworthy(&target.text) {
+                return BashWriteTarget::Unknown;
+            }
+            if !target.text.is_empty() && !out.contains(&target.text) {
+                out.push(target.text.clone());
+            }
+        }
+    }
+    if out.is_empty() {
+        return BashWriteTarget::Unknown;
+    }
     BashWriteTarget::Paths(out)
 }
 
@@ -2174,7 +2092,7 @@ fn session_url_verdict(command: &str, cwd: &Path) -> (&'static str, String) {
     if let Some(p) = git_commit_message_file_arg(command) {
         paths.push(p);
     }
-    for part in forge_commands(command) {
+    for part in forge_commands(command).unwrap_or_default() {
         paths.extend(body_file_arg(&part));
         paths.extend(input_file_arg(&part));
     }
@@ -4595,7 +4513,14 @@ fn forge_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
             ),
         ));
     }
-    for write in forge_commands(command) {
+    let Ok(writes) = forge_commands(command) else {
+        return Some((
+            "forge-line-too-complex".to_string(),
+            "This command line has too many nested or chained commands to check the forge write on it.\nRun the forge write as a command of its own."
+                .to_string(),
+        ));
+    };
+    for write in writes {
         if let Some(refusal) = forge_body_refusal(&write, cwd) {
             return Some(refusal);
         }
@@ -6828,6 +6753,9 @@ mod guard_policy_tests {
         assert!(bash_unknown("echo hi > \"$OUT\""));
         assert!(bash_unknown("echo hi > $OUT"));
         assert!(bash_unknown("echo hi > \"$(mktemp)\""));
+        assert!(bash_unknown("echo hi > >(cat)"));
+        // Nor can a line the grammar can't read.
+        assert!(bash_unknown("echo ==; echo hi > out.txt"));
         assert!(bash_unknown("echo hi | tee \"$OUT\""));
     }
 
@@ -11456,6 +11384,55 @@ mod guard_gap_tests {
             );
         }
         assert!(gh_body_at_match("gh issue view 5; other --body @x").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_forge_write_on_a_line_the_reader_struggles_with_is_still_checked() {
+        let root = project("hard-lines");
+        let signed = "Jon's Claude (main thread, Opus 5) speaking from the Bram project (github.com/o/r):\n\nBody text";
+        std::fs::write(root.join("x.md"), signed).unwrap();
+        let refused = |command: &str| forge_refusal(command, &root).map(|(reason, _)| reason);
+        let (post, ok) = (
+            "gh issue comment 6 --body unsigned",
+            "gh issue comment 5 -F x.md",
+        );
+        for command in [
+            // The grammar can't read these, so they are judged whole.
+            format!("echo ==; {post}"),
+            format!("$x = @{{ a = 1 }}; {post}"),
+            format!("{post}; echo it's"),
+            // The library reads the two lines as one command.
+            format!("ls | head -5\n{post} 2>&1"),
+            format!("{ok} | ls | head -5\ngh issue comment 6 >f --body unsigned >g"),
+            // Quoting and substitutions around the command's name.
+            format!("`true`{post}; {ok}"),
+            format!("X=$'a\\'' {post}$'b\\''; {ok}"),
+            // To bash the CR is part of the line.
+            format!("gh issue comment 6 \r --body unsigned; {ok}"),
+        ] {
+            assert_eq!(
+                refused(&command).as_deref(),
+                Some("crossboundary-unsigned"),
+                "{command}"
+            );
+        }
+        for levels in [40, 500, 5_000] {
+            let (open, close) = ("$(".repeat(levels), ")".repeat(levels));
+            for command in [
+                format!("echo {open}ls{close}; {post}; {ok}"),
+                format!("echo {open}{post}{close}; {ok}"),
+                format!("{}{post}; {ok}", "ls && ".repeat(levels)),
+            ] {
+                let want = if levels < 200 {
+                    "crossboundary-unsigned"
+                } else {
+                    "forge-line-too-complex"
+                };
+                assert_eq!(refused(&command).as_deref(), Some(want), "{levels}");
+            }
+        }
+        assert_eq!(refused(&format!("{}ls", "ls && ".repeat(500))), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

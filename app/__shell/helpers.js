@@ -4813,7 +4813,7 @@ window.__bramDelegatedLabel = function (b) {
   return String(b.description || b.agentType || b.agentId || "subagent");
 };
 
-// "A subagent (<label>) has <id>; …" for the tooltips and the gate-bar line.
+// "A subagent (<label>) is holding <id>; …" for the tooltips and the gate-bar line.
 // Codex and Antigravity children unlock nothing by stopping: their parent
 // hands the work back, and until then a finished child still holds the item.
 // Empty when the selection touches no binding.
@@ -4835,7 +4835,7 @@ window.__bramDelegatedWhy = function (claim, sel, roster) {
       ? window.__bramDelegatedDeferralLine(bs[0].deferral, label, id, window.__bramDelegatedStoppableIn(bs[0], roster))
       : "";
     if (deferral) return deferral;
-    return "A subagent (" + label + ") has " + id +
+    return "A subagent (" + label + ") is holding " + id +
       "; it unlocks when that work is handed back.";
   }
   var stuck = bs.some(function (b) { return b.deferral && b.deferral.stalled; });
@@ -4850,7 +4850,7 @@ window.__bramDelegatedWhy = function (claim, sel, roster) {
     return held.join(", ") + " (" + label + ")";
   });
   var stoppable = bs.some(function (b) { return window.__bramDelegatedStoppableIn(b, roster); });
-  return bs.length + " subagents have these: " + parts.join("; ") +
+  return bs.length + " subagents are holding these: " + parts.join("; ") +
     ". Each item unlocks when its work is handed back." +
     (stuck
       ? " One is waiting on a command it left running that hasn't moved in a while. " +

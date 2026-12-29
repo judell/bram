@@ -1,51 +1,17 @@
 //! Readers for git's printed output: quoted paths and diff text.
 
-// Added for the library switch that follows; the import keeps it declared as used.
-use gix_quote as _;
-
 // A path as git prints it in line-based output (status, --numstat,
 // --name-only, `diff --git` headers), as its real name. Git wraps a name in
 // quotes and escapes it when it holds a quote, a backslash, a control
 // character or, by default (core.quotePath), any non-ASCII byte: `café.txt`
 // is printed as `"caf\303\251.txt"`. An unquoted name comes back as it is.
 pub(crate) fn git_unquote_path(printed: &str) -> String {
-    let Some(inner) = printed
-        .strip_prefix('"')
-        .and_then(|rest| rest.strip_suffix('"'))
-    else {
-        return printed.to_string();
-    };
-    let bytes = inner.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' || i + 1 == bytes.len() {
-            out.push(bytes[i]);
-            i += 1;
-            continue;
-        }
-        let octal = bytes
-            .get(i + 1..i + 4)
-            .and_then(|d| std::str::from_utf8(d).ok())
-            .and_then(|d| u8::from_str_radix(d, 8).ok());
-        if let Some(byte) = octal {
-            out.push(byte);
-            i += 4;
-            continue;
-        }
-        out.push(match bytes[i + 1] {
-            b'a' => 7,
-            b'b' => 8,
-            b't' => b'\t',
-            b'n' => b'\n',
-            b'v' => 11,
-            b'f' => 12,
-            b'r' => b'\r',
-            other => other,
-        });
-        i += 2;
+    match gix_quote::ansi_c::undo(printed.into()) {
+        // Only when the quoting spans the whole text: broken quoting stays as
+        // git printed it.
+        Ok((name, used)) if used == printed.len() => String::from_utf8_lossy(&name).into_owned(),
+        _ => printed.to_string(),
     }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 // The new-side path of a `diff --git ` header, given what follows that
@@ -184,6 +150,15 @@ mod tests {
             "docs/café.txt"
         );
         assert_eq!(git_unquote_path(r#""a \"b\"\t\\c""#), "a \"b\"\t\\c");
+        for broken in [
+            r#""open"#,
+            r#""a" -> "b""#,
+            r#""bad \q""#,
+            r#""end\""#,
+            "\"",
+        ] {
+            assert_eq!(git_unquote_path(broken), broken);
+        }
         assert_eq!(
             diff_header_new_path("a/x b/y b/x b/y").as_deref(),
             Some("x b/y")

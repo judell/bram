@@ -180,6 +180,20 @@ already pinned as a fixture (Jon, 2026-11-25). A passing unit test is not a
 substitute for seeing the change work, and a draft's verification plan says
 which demo steps show it.
 
+### Show screenshots in the Transcript
+
+When you have screenshots of a change, show them in the reply itself, not
+behind links (Jon, 2026-12-29: "here are screenshots -> show them here!").
+
+- **Copy them into the project folder,** under `.bram/shots/<item id>/`,
+  which git ignores, and name each file in the reply. The Transcript shows
+  the pictures a turn names only when they're inside the project; for one in
+  a scratch folder it shows nothing.
+- **Crop to what changed,** with before above after, each labeled. The
+  Transcript limits a picture's height, so a whole window is too small to read.
+- **They don't replace Jon's look** at the change itself, on a demo or in the
+  pane.
+
 ### Justify the line count
 
 This is the after-the-fact half of the seeded ladder in

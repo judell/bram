@@ -45507,9 +45507,10 @@ const REPO_STARTUP_GREETING: &str = "Hello, this is Bram. I just woke up in a re
 // session" banner is asking. The pane offers one choice at a time, so the
 // button these copies name waits behind that banner; the greeting points at
 // the banner first (Jon, 2026-12-08: "the message should tell you to click
-// start a new session").
-const REPO_STARTUP_GREETING_AFTER_SETUP: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before, and Setup is done. Click Start a new session at the top of this pane so I load its instructions. Then you can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
-const FOLDER_STARTUP_GREETING_NEW_REPO_AFTER_SETUP: &str = "Hello, this is Bram. This repository is brand new, and Setup is done. Click Start a new session at the top of this pane so I load its instructions. Then its first job is its first commit: click First commit and I'll propose it as a Worklist item for you to approve. You can also just ask me to look around.";
+// start a new session"). "Once it appears": the banner has no button until the
+// launch names the agent.
+const REPO_STARTUP_GREETING_AFTER_SETUP: &str = "Hello, this is Bram. I just woke up in a repo that I haven't seen before, and Setup is done. Click Start a new session at the top of this pane once it appears, so I load its instructions. Then you can ask me to look around, or click Orient me for a guided tour: an overview and architecture diagrams of this repo, with every claim cited to the code.";
+const FOLDER_STARTUP_GREETING_NEW_REPO_AFTER_SETUP: &str = "Hello, this is Bram. This repository is brand new, and Setup is done. Click Start a new session at the top of this pane once it appears, so I load its instructions. Then its first job is its first commit: click First commit and I'll propose it as a Worklist item for you to approve. You can also just ask me to look around.";
 // freestyle-mode-host (decision 2026-11-22): the first wake in a folder with
 // no mode chosen yet. The chooser at the top of the pane is the next step;
 // Orient me appears only after the workflow choice, in a repo that already
@@ -106355,9 +106356,10 @@ struct WorktreeEntry {
     path: String,
     state: WorktreeState,
     staged: bool,
-    /// The old name of a rename. The pane sends only `path`, so the commit
-    /// looks the old one up here to record its removal.
-    #[serde(skip)]
+    /// The old name of a rename. The pane prints it in the commit dialog's
+    /// commands but sends only `path`, so the commit looks it up here to
+    /// record its removal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     renamed_from: Option<String>,
 }
 
@@ -106898,6 +106900,10 @@ mod git_tab_tests {
         let entries = git_worktree_status(&dir).unwrap().entries;
         assert_eq!(entries[0].path, "new.txt");
         assert_eq!(entries[0].state, WorktreeState::Renamed);
+        // The pane is sent the old name, and no such field for other files.
+        let sent = serde_json::to_value(&entries).unwrap();
+        assert_eq!(sent[0]["renamedFrom"], "base.txt");
+        assert!(sent[1].get("renamedFrom").is_none(), "{sent}");
         git_tab_commit(&dir, &["new.txt".to_string()], "Rename").unwrap();
         let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
         assert_eq!(tree, "new.txt\n");

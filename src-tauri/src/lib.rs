@@ -35054,11 +35054,174 @@ fn git_push_stderr_is_nonff(stderr: &str) -> bool {
 }
 
 #[cfg(test)]
+mod autostash_left_tests {
+    use super::{autostash_entry_count, autostash_left, git_in, AutostashLeft};
+    use std::path::{Path, PathBuf};
+
+    fn g(dir: &Path, args: &[&str]) -> String {
+        git_in(dir, None, args).unwrap_or_else(|e| panic!("git {args:?}: {e}"))
+    }
+
+    fn set_up_identity(dir: &Path) {
+        g(dir, &["config", "user.name", "t"]);
+        g(dir, &["config", "user.email", "t@example.invalid"]);
+        g(dir, &["config", "core.autocrlf", "false"]);
+    }
+
+    // A clone that is behind its local bare remote by a change to b.txt, with
+    // an autostash of the user's own already in the list.
+    fn behind(name: &str) -> (PathBuf, PathBuf) {
+        let base = std::env::temp_dir().join(format!("bram-stash-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        g(&base, &["init", "-q", "--bare", "-b", "main", "remote.git"]);
+        for clone in ["mine", "theirs"] {
+            g(&base, &["clone", "-q", "remote.git", clone]);
+            set_up_identity(&base.join(clone));
+        }
+        let (mine, theirs) = (base.join("mine"), base.join("theirs"));
+        g(&mine, &["checkout", "-q", "-B", "main"]);
+        std::fs::create_dir_all(mine.join("sub")).unwrap();
+        for file in ["a.txt", "b.txt", "sub/c.txt"] {
+            std::fs::write(mine.join(file), "one\n").unwrap();
+        }
+        g(&mine, &["add", "-A"]);
+        g(&mine, &["commit", "-qm", "start"]);
+        g(&mine, &["push", "-qu", "origin", "main"]);
+        g(&theirs, &["pull", "-q", "origin", "main"]);
+        g(&theirs, &["checkout", "-q", "-B", "main", "origin/main"]);
+        std::fs::write(theirs.join("b.txt"), "theirs\n").unwrap();
+        g(&theirs, &["commit", "-qam", "remote change"]);
+        g(&theirs, &["push", "-q", "origin", "main"]);
+        std::fs::write(mine.join("a.txt"), "an older one\n").unwrap();
+        g(&mine, &["stash", "push", "-q", "-m", "autostash"]);
+        (base, mine)
+    }
+
+    // The git commands of Pull (`@{u}`) and of Push's auto-rebase
+    // (`origin/main`, with a local commit to replay).
+    fn rebase(dir: &Path, push: bool) -> (usize, bool) {
+        if push {
+            std::fs::write(dir.join("local.txt"), "local\n").unwrap();
+            g(dir, &["add", "local.txt"]);
+            g(dir, &["commit", "-qm", "local change"]);
+        }
+        g(dir, &["fetch", "-q", "origin"]);
+        let before = autostash_entry_count(dir);
+        let upstream = if push { "origin/main" } else { "@{u}" };
+        let ok = git_in(dir, None, &["rebase", "--autostash", upstream]).is_ok();
+        (before, ok)
+    }
+
+    // Takes the index while git reapplies: the last hook before that is
+    // post-rewrite when commits are replayed, post-checkout when none are.
+    fn hold_index_at_reapply(dir: &Path, push: bool) {
+        let name = if push {
+            "post-rewrite"
+        } else {
+            "post-checkout"
+        };
+        let hook = dir.join(".git/hooks").join(name);
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\n: > \"$(git rev-parse --git-dir)/index.lock\"\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+
+    #[test]
+    fn conflicting_reapply_is_a_conflict() {
+        for push in [false, true] {
+            let (base, mine) = behind(&format!("conflict-{push}"));
+            std::fs::write(mine.join("b.txt"), "mine\n").unwrap();
+            let (before, ok) = rebase(&mine, push);
+            assert!(ok, "git exits 0 on a conflicting reapply");
+            assert_eq!(autostash_left(&mine, before, ok), AutostashLeft::Conflicted);
+            // A project that is a subfolder, with the conflict outside it.
+            let sub = mine.join("sub");
+            assert_eq!(autostash_left(&sub, before, ok), AutostashLeft::Conflicted);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn a_linked_worktree_is_asked_about_its_own_index() {
+        let (base, mine) = behind("linked");
+        g(
+            &mine,
+            &["worktree", "add", "-q", "-b", "side", "../linked", "main"],
+        );
+        let linked = base.join("linked");
+        g(&linked, &["branch", "-q", "-u", "origin/main"]);
+        std::fs::write(linked.join("b.txt"), "mine\n").unwrap();
+        let (before, ok) = rebase(&linked, false);
+        assert_eq!(
+            autostash_left(&linked, before, ok),
+            AutostashLeft::Conflicted
+        );
+        // The stash list is shared; the conflict is not.
+        assert_eq!(autostash_left(&mine, before, ok), AutostashLeft::Parked);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn clean_reapply_leaves_nothing() {
+        for push in [false, true] {
+            let (base, mine) = behind(&format!("clean-{push}"));
+            std::fs::write(mine.join("a.txt"), "mine\n").unwrap();
+            let (before, ok) = rebase(&mine, push);
+            assert!(ok);
+            assert_eq!(autostash_left(&mine, before, ok), AutostashLeft::Nothing);
+            assert_eq!(
+                std::fs::read_to_string(mine.join("a.txt")).unwrap(),
+                "mine\n"
+            );
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    #[test]
+    fn held_index_parks_the_changes() {
+        for push in [false, true] {
+            let (base, mine) = behind(&format!("held-{push}"));
+            std::fs::write(mine.join("a.txt"), "mine\n").unwrap();
+            hold_index_at_reapply(&mine, push);
+            let (before, ok) = rebase(&mine, push);
+            assert!(ok);
+            assert_eq!(autostash_left(&mine, before, ok), AutostashLeft::Parked);
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+
+    // Conflicts that were there first stop the rebase before it stashes.
+    #[test]
+    fn an_earlier_conflict_is_not_a_stash_conflict() {
+        let (base, mine) = behind("earlier");
+        g(&mine, &["checkout", "-qb", "side"]);
+        std::fs::write(mine.join("a.txt"), "side\n").unwrap();
+        g(&mine, &["commit", "-qam", "side"]);
+        g(&mine, &["checkout", "-q", "main"]);
+        std::fs::write(mine.join("a.txt"), "main\n").unwrap();
+        g(&mine, &["commit", "-qam", "main"]);
+        assert!(git_in(&mine, None, &["merge", "side"]).is_err());
+        g(&mine, &["merge", "--quit"]);
+        let (before, ok) = rebase(&mine, false);
+        assert!(!ok);
+        assert_eq!(autostash_left(&mine, before, ok), AutostashLeft::Nothing);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
+
+#[cfg(test)]
 mod git_push_output_tests {
     use super::{
-        bram_trace_push_output, git_output_autostash_conflicted, git_output_is_index_lock_busy,
-        git_push_stderr_is_missing_upstream, git_push_stderr_is_nonff, git_trace_excerpt,
-        GitPushOutput,
+        bram_trace_push_output, git_output_is_index_lock_busy, git_push_stderr_is_missing_upstream,
+        git_push_stderr_is_nonff, git_trace_excerpt, GitPushOutput,
     };
 
     // issue-383: the scratch-clone repro's actual shape — a multi-line
@@ -35161,16 +35324,6 @@ mod git_push_output_tests {
         ));
         assert!(!git_output_is_index_lock_busy(
             "error: could not apply 61d3807... local"
-        ));
-    }
-
-    #[test]
-    fn autostash_conflict_detected_from_success_output() {
-        assert!(git_output_autostash_conflicted(
-            "Created autostash: 7b747b9\nFast-forward\nApplying autostash resulted in conflicts.\nYour changes are safe in the stash.\n"
-        ));
-        assert!(!git_output_autostash_conflicted(
-            "Created autostash: 7b747b9\nFast-forward\nApplied autostash.\n"
         ));
     }
 
@@ -36040,13 +36193,6 @@ fn git_output_is_index_lock_busy(text: &str) -> bool {
         || text.contains("cannot lock ref")
 }
 
-// Git exits 0 when a rebase succeeds but reapplying the autostash conflicts:
-// it leaves conflict markers in the working tree and keeps the stash. The
-// output text is the only signal (verified on git 2.48.1).
-fn git_output_autostash_conflicted(text: &str) -> bool {
-    text.contains("Applying autostash resulted in conflicts")
-}
-
 fn git_trace_excerpt(text: &str) -> String {
     text.trim()
         .chars()
@@ -36092,11 +36238,42 @@ const AUTOSTASH_PARKED_ADVICE: &str = "your uncommitted changes weren't reapplie
 
 // `git stash list` entries git itself parks there when it can't reapply an
 // autostash, for any reason. Comparing the count before and after is the
-// reliable signal; git's wording varies by cause (conflict, held lock).
-fn autostash_entry_count<R: tauri::Runtime>(app: &AppHandle<R>) -> usize {
-    git_run(app, &["stash", "list"])
+// reliable signal, and leaves the user's older entries out of it.
+fn autostash_entry_count(root: &Path) -> usize {
+    git_in(root, None, &["stash", "list"])
         .map(|s| s.lines().filter(|l| l.ends_with(": autostash")).count())
         .unwrap_or(0)
+}
+
+// What a `rebase --autostash` left of the user's uncommitted changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AutostashLeft {
+    // Back in the files, or there were none.
+    Nothing,
+    // In the stash, and reapplying them left conflicts in the files.
+    Conflicted,
+    // In the stash only.
+    Parked,
+}
+
+// Call after the rebase has exited, with the count from before it. Git's words
+// for a failed reapply differ by version and language, so the index says
+// whether there is a conflict. Only a rebase that finished counts: one that
+// stopped has its own message.
+fn autostash_left(root: &Path, before: usize, rebased: bool) -> AutostashLeft {
+    if autostash_entry_count(root) <= before {
+        return AutostashLeft::Nothing;
+    }
+    // From the top: `ls-files` lists only what's under its directory, and the
+    // project can be a subfolder of the repository.
+    let conflicted = rebased
+        && git_in(root, None, &["rev-parse", "--show-toplevel"])
+            .is_ok_and(|top| unsettled_conflict(Path::new(top.trim_end()), &[]).is_some());
+    if conflicted {
+        AutostashLeft::Conflicted
+    } else {
+        AutostashLeft::Parked
+    }
 }
 
 fn rebase_in_progress<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
@@ -36113,7 +36290,7 @@ fn rebase_in_progress<R: tauri::Runtime>(app: &AppHandle<R>) -> bool {
 struct AutostashRebase {
     ok: bool,
     text: String,
-    autostash_retained: bool,
+    autostash: AutostashLeft,
     // The rebase failed and Bram couldn't abort it (the synthetic test hit
     // this with the index locked: `rebase --abort` fatals with "could not
     // move back"), so the repo is left mid-rebase.
@@ -36126,14 +36303,14 @@ impl AutostashRebase {
         if self.rebase_stuck {
             msg.push_str("\n\nA rebase is still in progress: Bram couldn't abort it. Run `git rebase --abort`.");
         }
-        if self.autostash_retained {
+        if self.autostash != AutostashLeft::Nothing {
             msg.push_str("\n\nGit saved your uncommitted changes in the stash (`git stash list`). If `git status` shows them missing from your files, run `git stash pop`; if they're still there, the stash entry is a spare copy you can drop.");
         }
         msg
     }
 
     fn retained_advice(&self) -> &'static str {
-        if git_output_autostash_conflicted(&self.text) {
+        if self.autostash == AutostashLeft::Conflicted {
             AUTOSTASH_RETAINED_ADVICE
         } else {
             AUTOSTASH_PARKED_ADVICE
@@ -36165,7 +36342,8 @@ fn rebase_with_autostash<R: tauri::Runtime>(
         Ok(guard) => guard,
         Err(error) => error.into_inner(),
     };
-    let before = autostash_entry_count(app);
+    let root = project_root(Some(app)).unwrap_or_default();
+    let before = autostash_entry_count(&root);
     let out = {
         let fetch = if fetch_first {
             Some(git_run_capture_lock_retry(
@@ -36206,8 +36384,8 @@ fn rebase_with_autostash<R: tauri::Runtime>(
         }
         rebase_stuck = rebase_in_progress(app);
     }
-    let autostash_retained =
-        autostash_entry_count(app) > before || (out.ok && git_output_autostash_conflicted(&text));
+    let autostash = autostash_left(&root, before, out.ok);
+    let autostash_retained = autostash != AutostashLeft::Nothing;
     if bram_trace_enabled() {
         let line = if out.ok {
             format!(
@@ -36231,7 +36409,7 @@ fn rebase_with_autostash<R: tauri::Runtime>(
     AutostashRebase {
         ok: out.ok,
         text,
-        autostash_retained,
+        autostash,
         rebase_stuck,
     }
 }
@@ -36289,7 +36467,7 @@ fn auto_rebase_and_push<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Option<
             rebase.failure_message()
         ));
     }
-    let autostash_retained = rebase.autostash_retained;
+    let autostash_retained = rebase.autostash != AutostashLeft::Nothing;
     let push_args: &[&str] = &["push"];
     let out = git_run_capture_both(app, push_args);
     trace_git_push_result(app, "rebase", push_args, &branch, &out);
@@ -36323,7 +36501,7 @@ fn pull_rebase_with_autostash<R: tauri::Runtime>(
         return Err(rebase.failure_message());
     }
     Ok(PullRebaseOutcome {
-        autostash_retained: rebase.autostash_retained,
+        autostash_retained: rebase.autostash != AutostashLeft::Nothing,
         advice: rebase.retained_advice(),
     })
 }

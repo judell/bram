@@ -781,6 +781,107 @@ fn git_verb_start(c: &[char], i: usize) -> Option<usize> {
     Some(j)
 }
 
+/// The first shell word of `text`, so `x.md;` names `x.md`.
+fn first_word(text: &str) -> String {
+    let c = chars(text);
+    c[..shell_word_end(&c, 0)].iter().collect()
+}
+
+/// The commands on a shell line, however deep in lists, loops or `$(…)`. Each
+/// comes with its code: the same text with quoted spans and substitutions
+/// blanked. None when the line isn't readable as bash (PowerShell, a quote
+/// left open).
+fn shell_commands(command: &str) -> Option<Vec<(String, String)>> {
+    let mut parser = tree_sitter::Parser::new();
+    parser
+        .set_language(&tree_sitter_bash::LANGUAGE.into())
+        .ok()?;
+    let tree = parser.parse(command, None)?;
+    if tree.root_node().has_error() {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(node) = stack.pop() {
+        // Last child first, so commands come off in line order.
+        let children: Vec<_> = node.children(&mut node.walk()).collect();
+        stack.extend(children.into_iter().rev());
+        if node.kind() != "command" {
+            continue;
+        }
+        let mut parts = vec![node];
+        // Words after a redirect are still arguments (`2>&1 --body x`), but
+        // the grammar keeps them with the redirect.
+        if let Some(outer) = node.parent().filter(|p| p.kind() == "redirected_statement") {
+            for redirect in outer.children_by_field_name("redirect", &mut outer.walk()) {
+                if redirect.kind() == "heredoc_redirect" {
+                    parts.extend(redirect.children_by_field_name("argument", &mut redirect.walk()));
+                } else {
+                    parts.push(redirect);
+                }
+            }
+        }
+        let (mut text, mut code) = (String::new(), String::new());
+        for part in parts {
+            text.push_str(&command[part.byte_range()]);
+            text.push(' ');
+            code.push_str(&unquoted(part, command));
+            code.push(' ');
+        }
+        out.push((text, code));
+    }
+    Some(out)
+}
+
+/// A node's text without its quoted spans and substitutions.
+fn unquoted(node: tree_sitter::Node, command: &str) -> String {
+    match node.kind() {
+        "string"
+        | "raw_string"
+        | "ansi_c_string"
+        | "command_substitution"
+        | "process_substitution" => " ".to_string(),
+        _ if node.child_count() == 0 => command[node.byte_range()].to_string(),
+        _ => {
+            let mut out = String::new();
+            let mut at = node.start_byte();
+            for child in node.children(&mut node.walk()) {
+                out.push_str(&command[at..child.start_byte()]);
+                out.push_str(&unquoted(child, command));
+                at = child.end_byte();
+            }
+            out + &command[at..node.end_byte()]
+        }
+    }
+}
+
+/// Whether this command itself writes to a forge: quoted prose naming `gh`
+/// doesn't count.
+fn writes_to_forge(text: &str, code: &str) -> bool {
+    cmd_word(&chars(code), &["gh", "glab"]) && is_forge_write(text)
+}
+
+/// The text each forge write on the line is judged by: its own command, so no
+/// other command's body or signature counts for it. The whole line when it
+/// can't be read, or when no one command reads as the write.
+fn forge_commands(command: &str) -> Vec<String> {
+    let masked = mask_heredoc_bodies(command);
+    if !is_forge_write(&masked) {
+        return Vec::new();
+    }
+    let own: Vec<String> = shell_commands(&masked)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(text, code)| writes_to_forge(text, code))
+        .map(|(text, _)| text)
+        .collect();
+    if own.is_empty() {
+        vec![masked]
+    } else {
+        own
+    }
+}
+
 fn push_cmd(command: &str) -> bool {
     let c = chars(command);
     (0..c.len())
@@ -1522,7 +1623,16 @@ fn gh_body_at_match(command: &str) -> Option<String> {
             if j >= c.len() || !c[j].is_whitespace() {
                 continue;
             }
-            for k in j..c.len() {
+            // Where this `gh` command ends on the line.
+            let mut end = j;
+            loop {
+                let word = ws0(&c, end);
+                end = shell_word_end(&c, word);
+                if end == word {
+                    break;
+                }
+            }
+            for k in j..end {
                 let Some(m) = lit(&c, k, "--body") else {
                     continue;
                 };
@@ -1935,7 +2045,8 @@ fn forge_positional_body_file(command: &str) -> Option<String> {
     if !file_backed {
         return None;
     }
-    let token = command.split_whitespace().last()?.trim_matches(['\'', '"']);
+    let word = first_word(command.split_whitespace().last()?);
+    let token = word.trim_matches(['\'', '"']);
     (!token.is_empty() && !token.starts_with('-')).then(|| normalize_body_file_path(token))
 }
 
@@ -2026,14 +2137,16 @@ fn git_commit_message_file_arg(command: &str) -> Option<String> {
     let toks: Vec<&str> = command.split_whitespace().collect();
     for (i, t) in toks.iter().enumerate() {
         if (*t == "-F" || *t == "--file") && i + 1 < toks.len() {
-            let v = toks[i + 1].trim_matches(|ch: char| ch == '"' || ch == '\'');
+            let word = first_word(toks[i + 1]);
+            let v = word.trim_matches(|ch: char| ch == '"' || ch == '\'');
             if !v.is_empty() {
                 return Some(v.to_string());
             }
         }
         if let Some(v) = t.strip_prefix("--file=") {
             return Some(
-                v.trim_matches(|ch: char| ch == '"' || ch == '\'')
+                first_word(v)
+                    .trim_matches(|ch: char| ch == '"' || ch == '\'')
                     .to_string(),
             );
         }
@@ -2061,11 +2174,9 @@ fn session_url_verdict(command: &str, cwd: &Path) -> (&'static str, String) {
     if let Some(p) = git_commit_message_file_arg(command) {
         paths.push(p);
     }
-    if let Some(p) = body_file_arg(command) {
-        paths.push(p);
-    }
-    if let Some(p) = input_file_arg(command) {
-        paths.push(p);
+    for part in forge_commands(command) {
+        paths.extend(body_file_arg(&part));
+        paths.extend(input_file_arg(&part));
     }
     for p in paths {
         if p == "-" {
@@ -2113,23 +2224,9 @@ fn body_file_arg(command: &str) -> Option<String> {
             } else {
                 continue;
             };
-            // Value runs to the matching quote when it opens with one
-            // (quoted paths may contain spaces), else to whitespace.
-            let mut e = k;
-            if e < c.len() && matches!(c[e], '\'' | '"') {
-                let q = c[e];
-                e += 1;
-                while e < c.len() && c[e] != q {
-                    e += 1;
-                }
-                if e < c.len() {
-                    e += 1;
-                }
-            } else {
-                while e < c.len() && !c[e].is_whitespace() {
-                    e += 1;
-                }
-            }
+            // The value is one shell word: quoted paths may contain spaces
+            // and separators.
+            let e = shell_word_end(&c, k);
             if e > k {
                 let raw: String = c[k..e].iter().collect();
                 if flag == "-F" {
@@ -2174,10 +2271,7 @@ fn input_file_arg(command: &str) -> Option<String> {
         } else {
             continue;
         };
-        let mut e = k;
-        while e < c.len() && !c[e].is_whitespace() {
-            e += 1;
-        }
+        let e = shell_word_end(&c, k);
         if e > k {
             let raw: String = c[k..e].iter().collect();
             return Some(normalize_body_file_path(&raw));
@@ -4416,21 +4510,8 @@ fn claude_decision_inner(caller: &str, payload: &Value) -> ShadowVerdict {
     write_edit_branch(caller, payload, &tool_name)
 }
 
-/// The checks on what a command publishes (forge bodies, commit messages), for
-/// every provider: the refusal's reason code and text. They ask nothing about a
-/// Worklist, so each policy runs them before it looks for a project: signatures
-/// are required in every repo (conventions.md, 'Signing agent-authored forge
-/// artifacts').
-fn forge_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
-    if let Some(matched) = gh_body_at_match(command) {
-        return Some((
-            "gh-body-at-antipattern".to_string(),
-            format!(
-                "gh --body takes a literal string, not stdin or a file reference.\nUse --body-file - (stdin) or --body-file <path> instead.\nDetected: {}",
-                matched
-            ),
-        ));
-    }
+/// The body checks for one forge write (`forge_commands`).
+fn forge_body_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
     let (cb_verdict, cb_detail) = crossboundary_signature_verdict(command, cwd);
     // #331: an unreadable named body is still denied (fail-open would defeat
     // the check), but it is a DIFFERENT failure from an unsigned body and
@@ -4495,6 +4576,29 @@ fn forge_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
             format!("forge-sha-unpushed:{}", sha_detail),
             forge_sha_unpushed_message(&sha_detail),
         ));
+    }
+    None
+}
+
+/// The checks on what a command publishes (forge bodies, commit messages), for
+/// every provider: the refusal's reason code and text. They ask nothing about a
+/// Worklist, so each policy runs them before it looks for a project: signatures
+/// are required in every repo (conventions.md, 'Signing agent-authored forge
+/// artifacts').
+fn forge_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
+    if let Some(matched) = gh_body_at_match(command) {
+        return Some((
+            "gh-body-at-antipattern".to_string(),
+            format!(
+                "gh --body takes a literal string, not stdin or a file reference.\nUse --body-file - (stdin) or --body-file <path> instead.\nDetected: {}",
+                matched
+            ),
+        ));
+    }
+    for write in forge_commands(command) {
+        if let Some(refusal) = forge_body_refusal(&write, cwd) {
+            return Some(refusal);
+        }
     }
     let (su_verdict, su_where) = session_url_verdict(command, cwd);
     if su_verdict == "deny" {
@@ -11307,6 +11411,51 @@ mod guard_gap_tests {
             json!([{"id": "i1", "status": "proposed", "files": ["app/n.ipynb"]}]),
         );
         assert_eq!(edit("app/n.ipynb").decision, "allow");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_forge_write_is_judged_by_its_own_command() {
+        let root = project("own-command");
+        let signed = "Jon's Claude (main thread, Opus 5) speaking from the Bram project (github.com/o/r):\n\nBody text";
+        std::fs::write(root.join("x.md"), signed).unwrap();
+        std::fs::write(root.join("a;b.md"), signed).unwrap();
+        std::fs::write(root.join("bare.md"), "no signature").unwrap();
+        let refused = |command: &str| forge_refusal(command, &root).map(|(reason, _)| reason);
+        for command in [
+            "gh issue comment 5 --body-file x.md; echo done".to_string(),
+            "gh issue comment 5 --body-file x.md&& echo done".to_string(),
+            "(gh issue comment 5 --body-file x.md)".to_string(),
+            "url=$(gh issue comment 5 -F x.md); echo $url".to_string(),
+            "gh issue comment 5 --body-file 'a;b.md' 2>&1 | tail -1".to_string(),
+            "gh issue comment 5 --body-file \"a;b.md\"; echo".to_string(),
+            "gh gist create x.md; echo done".to_string(),
+            format!("git commit -m \"unsigned\" && gh issue comment 5 --body \"{signed}\""),
+            format!("gh issue comment 5 --body \"{signed}\" && git commit -m \"unsigned\""),
+            "git commit -m \"then gh issue comment\" && gh issue comment 5 -F x.md".to_string(),
+            "# it's posted below\ngh issue comment 5 -F x.md".to_string(),
+        ] {
+            assert_eq!(refused(&command), None, "{command}");
+        }
+        for command in [
+            format!("git commit -m \"{signed}\" && gh issue comment 5 --body unsigned"),
+            format!("git commit -m \"{signed}\"; gh issue comment 5 -b \"unsigned\""),
+            "gh issue comment 5 -F x.md && gh issue comment 6 --body unsigned".to_string(),
+            "gh issue comment 6 --body unsigned\ngh issue comment 5 -F x.md".to_string(),
+            "gh issue comment 5 -F x.md; gh issue comment 6 -F bare.md".to_string(),
+            "u=$(gh issue comment 5 -F x.md; gh issue comment 6 --body unsigned)".to_string(),
+            "u=\"$(gh issue create --body unsigned)\"".to_string(),
+            "gh issue comment 5 -F x.md; `gh issue comment 6 --body unsigned`".to_string(),
+            "gh issue comment 5 -F x.md; gh issue comment 6 2>&1 --body unsigned".to_string(),
+            "gh issue comment 5 -F x.md; gh issue comment 6 <<EOF --body unsigned\nEOF".to_string(),
+        ] {
+            assert_eq!(
+                refused(&command).as_deref(),
+                Some("crossboundary-unsigned"),
+                "{command}"
+            );
+        }
+        assert!(gh_body_at_match("gh issue view 5; other --body @x").is_none());
         let _ = std::fs::remove_dir_all(&root);
     }
 }

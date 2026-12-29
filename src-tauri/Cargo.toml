@@ -43,6 +43,10 @@ flate2 = { version = "=1.1.9", default-features = false, features = ["miniz_oxid
 rusqlite = { version = "0.40.1", features = ["bundled"] }
 time = { version = "0.3.54", features = ["parsing"] }
 uuid = { version = "1", features = ["v4"] }
+# guard-signature-body-arguments: the guard reads a shell line's commands with
+# a real grammar instead of splitting it by hand.
+tree-sitter = "0.25"
+tree-sitter-bash = "0.25"
 
 # issue-403-dock-badge: draw each instance's Dock icon with its project's name
 # on a strip in its project color (NSApplication.setApplicationIconImage).

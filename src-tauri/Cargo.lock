@@ -322,6 +322,8 @@ dependencies = [
  "tauri-plugin-window-state",
  "time",
  "tiny_http",
+ "toml 0.9.12+spec-1.1.0",
+ "toml_parser",
  "tree-sitter",
  "tree-sitter-bash",
  "tree-sitter-javascript",

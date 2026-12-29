@@ -55,6 +55,10 @@ gix-quote = "0.10"
 # URL escapes and base64 (text_codecs.rs). Both already in Cargo.lock.
 percent-encoding = "2"
 base64 = "0.22"
+# Codex's config.toml: whether it reads, and which `#` is a comment. Both
+# already in Cargo.lock.
+toml = "0.9"
+toml_parser = "1.1"
 
 # issue-403-dock-badge: draw each instance's Dock icon with its project's name
 # on a strip in its project color (NSApplication.setApplicationIconImage).

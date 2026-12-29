@@ -67298,23 +67298,13 @@ mod seed_currency_check_tests {
     }
 }
 
+// The file reads, and Setup would leave its instructions as they are: Bram's
+// block is current, or rightly left out beside the user's own.
 fn codex_instr_block_current(config_path: &Path) -> bool {
-    let expected = format!(
-        "{start}\ndeveloper_instructions = {body}\n{end}",
-        start = ENHANCE_CODEX_INSTR_MARKER_START,
-        end = ENHANCE_CODEX_INSTR_MARKER_END,
-        body = toml_basic_string(ENHANCE_CODEX_GATE_PROSE),
-    );
-    let Ok(disk) = std::fs::read_to_string(config_path) else {
-        return false;
-    };
-    extract_marker_block(
-        &disk,
-        ENHANCE_CODEX_INSTR_MARKER_START,
-        ENHANCE_CODEX_INSTR_MARKER_END,
-    )
-    .map(|slice| slice == expected)
-    .unwrap_or(false)
+    std::fs::read_to_string(config_path).is_ok_and(|disk| {
+        toml::from_str::<toml::Table>(&disk).is_ok()
+            && codex_config_with_instructions(&disk).is_ok_and(|next| next == disk)
+    })
 }
 
 // Fewer events than Claude registers: Codex asks the user to review
@@ -67487,7 +67477,7 @@ fn codex_hooks_state_key(line: &str) -> Option<&str> {
 // Bram's own hooks as `(event, group)`. A group counts that event's tables
 // from the top of the file, so the user's hooks above Bram's block move it.
 fn codex_bram_hook_groups(config: &str) -> Vec<(&'static str, usize)> {
-    let Ok(Some(block)) = managed_block_range(
+    let Ok(Some(block)) = toml_block_range(
         config,
         ENHANCE_CODEX_TOML_MARKER_START,
         ENHANCE_CODEX_TOML_MARKER_END,
@@ -67565,7 +67555,8 @@ fn strip_disabled_bram_hook_flags(config: &str, config_path: &Path) -> String {
     let ours = codex_bram_hook_groups(config);
     let mut out: Vec<&str> = Vec::new();
     let mut in_bram_state = false;
-    for line in config.lines() {
+    // Each line keeps its own ending: a CRLF file stays CRLF.
+    for line in config.split_inclusive('\n') {
         let t = line.trim();
         if t.starts_with('[') {
             in_bram_state = codex_hooks_state_key(t).map_or(false, |k| {
@@ -67576,11 +67567,7 @@ fn strip_disabled_bram_hook_flags(config: &str, config_path: &Path) -> String {
         }
         out.push(line);
     }
-    let mut joined = out.join("\n");
-    if config.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
+    out.concat()
 }
 
 #[cfg(test)]
@@ -67788,13 +67775,14 @@ fn codex_hook_block_current(config_path: &Path, guard_link: Option<&Path>) -> bo
     if !codex_disabled_bram_hooks(&disk, config_path).is_empty() {
         return false;
     }
-    extract_marker_block(
+    toml_block_range(
         &disk,
         ENHANCE_CODEX_TOML_MARKER_START,
         ENHANCE_CODEX_TOML_MARKER_END,
     )
-    .map(|slice| normalize_codex_hook_block_for_currentness(slice) == expected)
-    .unwrap_or(false)
+    .ok()
+    .flatten()
+    .is_some_and(|range| normalize_codex_hook_block_for_currentness(&disk[range]) == expected)
 }
 
 #[cfg(test)]
@@ -71694,6 +71682,32 @@ fn install_codex_config(
             return Ok(());
         }
     };
+    // Codex won't start on a config it can't read, so none is written.
+    if let Err(added) = toml::from_str::<toml::Table>(&new_content) {
+        let why = match toml::from_str::<toml::Table>(&existing) {
+            Err(theirs) => {
+                let line = theirs
+                    .span()
+                    .map_or(1, |span| existing[..span.start].matches('\n').count() + 1);
+                format!("not valid TOML, line {line}: {}", theirs.message())
+            }
+            Ok(_) => format!(
+                "Bram's settings can't be added beside yours: {}",
+                added.message()
+            ),
+        };
+        skipped.push(format!(
+            "{} ({why}; left untouched. Fix it, {SETUP_AGAIN})",
+            config_path.display()
+        ));
+        return Ok(());
+    }
+    if codex_own_instructions(&new_content).is_some() {
+        skipped.push(format!(
+            "{} (you set developer_instructions yourself, so Setup left Bram's out and Codex won't get them from this file; it still reads AGENTS.md. To use Bram's, remove yours, {SETUP_AGAIN})",
+            config_path.display()
+        ));
+    }
     // issue-443: switch Bram's own hooks back on if Codex recorded them off.
     let disabled = codex_disabled_bram_hooks(&existing, config_path);
     if !disabled.is_empty() {
@@ -71757,7 +71771,12 @@ fn codex_config_with_hooks(
             s
         }
         None if cleaned.trim().is_empty() => format!("{}\n", block),
-        None => format!("{}\n\n{}\n", cleaned.trim_end(), block),
+        // After the user's text as it stands, line endings and all.
+        None if cleaned.ends_with("\n\n") || cleaned.ends_with("\n\r\n") => {
+            format!("{cleaned}{block}\n")
+        }
+        None if cleaned.ends_with('\n') => format!("{cleaned}\n{block}\n"),
+        None => format!("{cleaned}\n\n{block}\n"),
     })
 }
 
@@ -71773,6 +71792,11 @@ fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
         ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
         ENHANCE_CODEX_LEGACY_INSTR_MARKER_END,
     )?;
+    // TOML takes a key once: beside the user's own, Bram's block is left out
+    // (and one an earlier Setup added goes).
+    if codex_own_instructions(&cleaned).is_some() {
+        return strip_marker_block(&cleaned, start, end);
+    }
     let block = format!(
         "{start}\ndeveloper_instructions = {body}\n{end}",
         body = toml_basic_string(ENHANCE_CODEX_GATE_PROSE),
@@ -71786,27 +71810,80 @@ fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
         None if cleaned.trim().is_empty() => format!("{}\n", block),
         // Prepend at top of file. developer_instructions is a top-level scalar
         // and TOML requires those before any [section] table.
-        None => format!("{}\n\n{}", block, cleaned.trim_start_matches('\n')),
+        None => {
+            // A byte-order mark stays first.
+            let rest = cleaned.trim_start_matches('\u{feff}');
+            let bom = &cleaned[..cleaned.len() - rest.len()];
+            format!("{bom}{block}\n\n{}", rest.trim_start_matches('\n'))
+        }
     })
 }
 
+// The top-level `developer_instructions` the user set themselves: the one
+// outside Bram's blocks. None too when the rest doesn't read as TOML.
+fn codex_own_instructions(config: &str) -> Option<toml::Value> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        developer_instructions: Option<toml::Value>,
+    }
+    let rest = strip_marker_block(
+        config,
+        ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
+        ENHANCE_CODEX_LEGACY_INSTR_MARKER_END,
+    )
+    .and_then(|text| {
+        strip_marker_block(
+            &text,
+            ENHANCE_CODEX_INSTR_MARKER_START,
+            ENHANCE_CODEX_INSTR_MARKER_END,
+        )
+    })
+    .ok()?;
+    toml::from_str::<Config>(&rest).ok()?.developer_instructions
+}
+
+// Bram's markers are comments, so a `#` inside one of the user's strings is
+// hidden (same length, so ranges still fit) before looking for them.
 fn toml_block_range(
     content: &str,
     start: &str,
     end: &str,
 ) -> Result<Option<std::ops::Range<usize>>, String> {
-    managed_block_range(content, start, end).map_err(|_| {
+    use toml_parser::lexer::TokenKind as Kind;
+    let mut seen = content.as_bytes().to_vec();
+    for token in toml_parser::Source::new(content).lex() {
+        if matches!(
+            token.kind(),
+            Kind::BasicString | Kind::LiteralString | Kind::MlBasicString | Kind::MlLiteralString
+        ) {
+            for byte in &mut seen[token.span().start()..token.span().end()] {
+                if *byte == b'#' {
+                    *byte = b'_';
+                }
+            }
+        }
+    }
+    let seen = String::from_utf8_lossy(&seen);
+    managed_block_range(&seen, start, end).map_err(|_| {
         format!("a line `{start}` has no `{end}` line after it; left untouched. Put that line back at the end of Bram's block, then run Setup again")
     })
 }
 
+// Removes the block with its line ending. At the top of the file the blank
+// line Setup put under it goes too, which leaves the user's bytes as they were.
 fn strip_marker_block(content: &str, start: &str, end: &str) -> Result<String, String> {
     let mut result = content.to_string();
     while let Some(range) = toml_block_range(&result, start, end)? {
-        // Also consume the trailing newline if present, so we don't leave a blank line.
+        let head = result[..range.start]
+            .trim_start_matches('\u{feff}')
+            .is_empty();
         let mut cut_to = range.end;
-        if result.as_bytes().get(cut_to) == Some(&b'\n') {
-            cut_to += 1;
+        for _ in 0..if head { 2 } else { 1 } {
+            let rest = &result[cut_to..];
+            cut_to += ["\r\n", "\n"]
+                .iter()
+                .find(|eol| rest.starts_with(*eol))
+                .map_or(0, |eol| eol.len());
         }
         result.replace_range(range.start..cut_to, "");
     }
@@ -71872,6 +71949,124 @@ mod codex_config_install_tests {
         ));
         assert!(codex_instr_block_current(&path));
         assert!(install(&path).0.is_empty());
+    }
+
+    // Runs Setup twice on `text`: the second run changes nothing.
+    fn set_up(name: &str, text: &str) -> (String, Vec<String>) {
+        let path = test_scratch(name).join(".codex/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, text).unwrap();
+        let (_, skipped) = install(&path);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(install(&path).0.is_empty(), "second run wrote: {after:?}");
+        (after, skipped)
+    }
+
+    fn own_notices(skipped: &[String]) -> usize {
+        skipped
+            .iter()
+            .filter(|s| s.contains("you set developer_instructions yourself"))
+            .count()
+    }
+
+    #[test]
+    fn a_users_developer_instructions_are_never_doubled() {
+        for (i, text) in [
+            "developer_instructions = \"mine\"\nmodel = \"gpt\"\n",
+            "model = \"gpt\"\ndeveloper_instructions = \"mine\"\n\n[mcp_servers.fs]\ncommand = \"fs\"\n",
+            "\"developer_instructions\" = \"mine\"\n",
+            "'developer_instructions' = 'mine'\r\nmodel = \"gpt\"\r\n",
+            "\u{feff}developer_instructions = \"mine\"\n",
+            "developer_instructions = \"\"\"\n# bram-instructions:start\ndeveloper_instructions = \"x\"\n# bram-instructions:end\n# bram:start\n\"\"\"\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (after, skipped) = set_up(&format!("codex-own-{i}"), text);
+            assert!(after.starts_with(text), "{after:?}");
+            assert!(!after[text.len()..].contains("developer_instructions"));
+            assert!(toml::from_str::<toml::Table>(&after).is_ok(), "{after:?}");
+            assert_eq!(own_notices(&skipped), 1, "{skipped:?}");
+            let root = Path::new("/nowhere");
+            assert_eq!(setup_notices(&skipped, root).len(), 1, "{skipped:?}");
+        }
+    }
+
+    #[test]
+    fn the_same_name_that_is_not_the_setting_still_gets_brams_block() {
+        for (i, text) in [
+            "[profiles.x]\ndeveloper_instructions = \"mine\"\n",
+            "model = \"\"\"\ndeveloper_instructions = \"x\"\n# bram-instructions:start\n# bram-instructions:end\n\"\"\"\n",
+            "# developer_instructions = \"off\"\n",
+            "\u{feff}model = \"gpt\"\r\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (after, skipped) = set_up(&format!("codex-not-own-{i}"), text);
+            assert!(after.contains(text.trim_start_matches('\u{feff}').trim_end()));
+            assert!(after.trim_start_matches('\u{feff}').starts_with(ENHANCE_CODEX_INSTR_MARKER_START));
+            assert!(toml::from_str::<toml::Table>(&after).is_ok(), "{after:?}");
+            assert_eq!(own_notices(&skipped), 0, "{skipped:?}");
+        }
+    }
+
+    #[test]
+    fn a_config_an_earlier_setup_broke_is_repaired() {
+        let block = format!(
+            "{ENHANCE_CODEX_INSTR_MARKER_START}\ndeveloper_instructions = {}\n{ENHANCE_CODEX_INSTR_MARKER_END}",
+            toml_basic_string(ENHANCE_CODEX_GATE_PROSE)
+        );
+        for (i, theirs) in [
+            "developer_instructions = \"mine\"\n\n[a]\nb = 1\n",
+            "model = \"gpt\"\r\ndeveloper_instructions = \"mine\"\r\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            // As the old Setup left it: its hook block after, its
+            // instructions above.
+            let link = Path::new("/Users/x/.bram/bram-guard");
+            let hooks = codex_hook_toml_block(Some(link)).unwrap();
+            let rest = format!("{}\n\n{hooks}\n", theirs.trim_end());
+            let broken = format!("{block}\n\n{rest}");
+            assert!(toml::from_str::<toml::Table>(&broken).is_err());
+            let (after, _) = set_up(&format!("codex-repair-{i}"), &broken);
+            assert_eq!(after, rest);
+            assert!(toml::from_str::<toml::Table>(&after).is_ok(), "{after:?}");
+        }
+    }
+
+    #[test]
+    fn a_config_that_is_not_valid_toml_is_never_written() {
+        for (i, text) in [
+            "model = \"gpt\n",
+            "developer_instructions = \"mine\"\n[a\n",
+            "model = \"a\"\nmodel = \"b\"\n",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (after, skipped) = set_up(&format!("codex-invalid-{i}"), text);
+            assert_eq!(after, text);
+            assert_eq!(skipped.len(), 1, "{skipped:?}");
+            assert!(skipped[0].contains("not valid TOML, line "), "{skipped:?}");
+            assert!(skipped[0].contains(SETUP_AGAIN));
+        }
+    }
+
+    #[test]
+    fn switching_a_hook_back_on_keeps_crlf() {
+        let config = Path::new("/Users/x/.codex/config.toml");
+        let block = codex_hook_toml_block(Some(Path::new("/Users/x/.bram/bram-guard"))).unwrap();
+        let text = format!(
+            "{block}\n[hooks.state.\"/Users/x/.codex/config.toml:pre_tool_use:0:0\"]\nenabled = false\nx = 1\n"
+        )
+        .replace('\n', "\r\n");
+        assert_eq!(
+            strip_disabled_bram_hook_flags(&text, config),
+            text.replace("enabled = false\r\n", "")
+        );
     }
 }
 
@@ -85938,15 +86133,31 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
                     rows.push(codex_config_missing_row(signal, wanted));
                 } else {
                     let current = codex_instr_block_current(&path);
+                    let own = std::fs::read_to_string(&path)
+                        .ok()
+                        .and_then(|text| codex_own_instructions(&text));
+                    let (level, state, detail) = match own {
+                        _ if !current => (
+                            "warn",
+                            "stale",
+                            "developer_instructions absent or stale — run Setup",
+                        ),
+                        Some(_) => (
+                            "none",
+                            "user-set",
+                            "You set developer_instructions yourself, so Bram's aren't added",
+                        ),
+                        None => (
+                            "ok",
+                            "current",
+                            "developer_instructions block matches current gate prose",
+                        ),
+                    };
                     rows.push(json!({
                         "signal": signal,
-                        "level": if current { "ok" } else { "warn" },
-                        "state": if current { "current" } else { "stale" },
-                        "detail": if current {
-                            "developer_instructions block matches current gate prose"
-                        } else {
-                            "developer_instructions absent or stale — run Setup"
-                        },
+                        "level": level,
+                        "state": state,
+                        "detail": detail,
                         "seen": seen,
                     }));
                 }

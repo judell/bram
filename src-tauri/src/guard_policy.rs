@@ -4494,7 +4494,7 @@ fn read_enforcement(path: &Path) -> Result<Option<String>, ()> {
 /// Per-repo pause of Worklist coverage enforcement for Claude. Reads
 /// `worklist.enforcement` in the order Settings writes it: Bram's
 /// `.bram/settings.json` when the state folder exists and the file holds the
-/// key, else the first of `.bram.json` / `.xmlui-desktop.json` that exists.
+/// key, else `.bram.json` when it exists.
 /// Any read or parse error in a file that exists, or any other value, means
 /// enforcement stays on.
 pub fn claude_enforcement_paused(cwd: &Path) -> bool {
@@ -4511,13 +4511,8 @@ pub fn claude_enforcement_paused(cwd: &Path) -> bool {
             }
         }
     }
-    for name in [".bram.json", ".xmlui-desktop.json"] {
-        let path = root.join(name);
-        if path.exists() {
-            return matches!(read_enforcement(&path), Ok(Some(v)) if v == "paused");
-        }
-    }
-    false
+    let path = root.join(".bram.json");
+    path.exists() && matches!(read_enforcement(&path), Ok(Some(v)) if v == "paused")
 }
 
 /// Context text handed to Claude at SessionStart / UserPromptSubmit while

@@ -241,8 +241,7 @@ That means Setup is provider-symmetric in what it installs: choosing Workflow wi
 `app/__shell/conventions.md` is the canonical project convention file.
 It governs Claude, Codex, OpenCode and Antigravity in different ways:
 
-- **Claude: direct prompt binding plus enforcement.** Setup copies that file to `.claude/bram-conventions.md`, adds an `@`-import block to `CLAUDE.md`, and registers the `bram-guard` PreToolUse hook. A new Claude session therefore reads the conventions file directly and is also mechanically blocked from unsafe worklist edits. Existing projects with the legacy `.claude/xmlui-desktop-conventions.md` path are migrated to the new name on the next Setup run.
-- **Codex: repo-local AGENTS.md plus native hook enforcement.** Setup writes a marked Bram block into repo-root `AGENTS.md`, installs top-level `developer_instructions` in `~/.codex/config.toml`, and registers the Codex Worklist guard as a native `PreToolUse` hook. Codex launches also receive the same concise Worklist guidance as a startup seed. The app reinforces that with the shared local authorization record in `resources/.worklist-authorization.json` and the watcher-revert fallback as defense in depth.
+- **Claude: direct prompt binding plus enforcement.** Setup copies that file to `.claude/bram-conventions.md`, adds an `@`-import block to `CLAUDE.md`, and registers the `bram-guard` PreToolUse hook. A new Claude session therefore reads the conventions file directly and is also mechanically blocked from unsafe worklist edits.- **Codex: repo-local AGENTS.md plus native hook enforcement.** Setup writes a marked Bram block into repo-root `AGENTS.md`, installs top-level `developer_instructions` in `~/.codex/config.toml`, and registers the Codex Worklist guard as a native `PreToolUse` hook. Codex launches also receive the same concise Worklist guidance as a startup seed. The app reinforces that with the shared local authorization record in `resources/.worklist-authorization.json` and the watcher-revert fallback as defense in depth.
 - **OpenCode: an `instructions` entry plus plugin enforcement.** Setup adds the conventions to the `instructions` list in `.opencode/opencode.json`, which OpenCode loads every session, and seeds the plugin described above as the Worklist guard.
 - **Antigravity: always-on rules plus hook enforcement.** Setup cuts the conventions into always-on rules (`.agents/rules/bram-conventions-<n>.md`, each under agy's 24,000-byte rule limit), which agy loads every session, and registers the hook group described above as the Worklist guard.
 
@@ -270,7 +269,7 @@ The guard has no runtime dependencies: no Python, no interpreter on PATH. If `~/
 
 ## Configuration
 
-`.bram.json` at project root is the primary config file. Legacy `.xmlui-desktop.json` is still accepted as a compatibility alias from Bram's prior name.
+`.bram.json` at project root is the primary config file.
 
 ### Startup
 
@@ -518,8 +517,7 @@ The agent pane continues to load from Bram's internal
 loopback server regardless of this setting.
 
 The app-under-test does not need to be an XMLUI app — `.bram.json`
-is Bram's own config file, separate from XMLUI's `config.json`. Legacy
-`.xmlui-desktop.json` remains supported.
+is Bram's own config file, separate from XMLUI's `config.json`.
 
 #### URL parameters
 

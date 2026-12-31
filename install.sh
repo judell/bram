@@ -15,20 +15,16 @@
 #   7. Prints PATH advice if the install dir isn't on PATH.
 #
 # Override the release tag with BRAM_VERSION=v1.2.3 (default: latest).
-# Legacy XMLUI_DESKTOP_VERSION is also accepted.
 # Override the download base URL with BRAM_BASE_URL=https://example.com
-# Legacy XMLUI_DESKTOP_BASE_URL is also accepted.
 # (useful for local dry-runs against a python -m http.server).
 
 set -euo pipefail
 
-VERSION="${BRAM_VERSION:-${XMLUI_DESKTOP_VERSION:-latest}}"
+VERSION="${BRAM_VERSION:-latest}"
 REPO="judell/bram"
 
 if [[ -n "${BRAM_BASE_URL:-}" ]]; then
   BASE_URL="${BRAM_BASE_URL}"
-elif [[ -n "${XMLUI_DESKTOP_BASE_URL:-}" ]]; then
-  BASE_URL="${XMLUI_DESKTOP_BASE_URL}"
 elif [[ "${VERSION}" == "latest" ]]; then
   BASE_URL="https://github.com/${REPO}/releases/latest/download"
 else
@@ -100,7 +96,7 @@ echo "SHA256 verified."
 echo "Extracting…"
 tar -xzf "${ARTIFACT_PATH}" -C "${TMP}"
 
-BIN="$(find "${TMP}" -type f \( -name bram -o -name xmlui-desktop \) | head -n 1)"
+BIN="$(find "${TMP}" -type f -name bram | head -n 1)"
 if [[ -z "${BIN}" ]]; then
   echo "Bram install: bram binary not found in archive" >&2
   exit 1

@@ -117,7 +117,6 @@ const { invoke, Channel } = window.__TAURI__.core;
 })();
 
 const TERM_FONT_KEY = "bram.terminal.fontSize";
-const LEGACY_TERM_FONT_KEY = "xmlui-desktop.terminal.fontSize";
 const TERM_FONT_MIN = 8;
 const TERM_FONT_MAX = 32;
 const TERM_FONT_DEFAULT = 13;
@@ -127,12 +126,7 @@ const clampFontSize = (n) =>
 
 const readSavedFontSize = () => {
   try {
-    const raw = parseInt(
-      localStorage.getItem(TERM_FONT_KEY) ??
-        localStorage.getItem(LEGACY_TERM_FONT_KEY) ??
-        "",
-      10,
-    );
+    const raw = parseInt(localStorage.getItem(TERM_FONT_KEY) ?? "", 10);
     return Number.isFinite(raw) ? clampFontSize(raw) : TERM_FONT_DEFAULT;
   } catch {
     return TERM_FONT_DEFAULT;
@@ -520,8 +514,7 @@ document
   // terminal-open-at-startup-setting: the Settings tab's "Terminal open at
   // startup" switch (window.__bramSetTerminalOpenAtStartup in helpers.js)
   // owns "bram.terminal.openAtStartup"; the toolbar toggle is session-only.
-  // The retired bram.terminal.hidden / xmlui-desktop.terminal.hidden keys
-  // are not read.
+  // The retired bram.terminal.hidden key is not read.
   const btn = document.getElementById("toggle-terminal");
   if (!btn) return;
   let dismissedSuspiciousEpisode = "";

@@ -860,7 +860,7 @@ legitimately disagree — a fact that was itself a bug for a while.
 and key on `core_installed` (the worklist authorization file plus
 per-provider hook registration). `firstRun` asks whether this project
 has ever been managed at all. Before 2026-08-20 `firstRun` keyed only
-on `.bram.json` / `.xmlui-desktop.json` — the *settings* files, written
+on `.bram.json` — the *settings* file, written
 when a setting is first saved and never by Setup — so a successful
 Setup left the "Bram is starting for the first time in this repo"
 banner up, with the banner's own text claiming Setup writes

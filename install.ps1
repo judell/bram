@@ -7,12 +7,10 @@ param(
 $ErrorActionPreference = "Stop"
 
 if (-not $Version) {
-  $Version = if ($env:BRAM_VERSION) { $env:BRAM_VERSION } elseif ($env:XMLUI_DESKTOP_VERSION) { $env:XMLUI_DESKTOP_VERSION } else { "latest" }
+  $Version = if ($env:BRAM_VERSION) { $env:BRAM_VERSION } else { "latest" }
 }
 if (-not $BaseUrl -and $env:BRAM_BASE_URL) {
   $BaseUrl = $env:BRAM_BASE_URL
-} elseif (-not $BaseUrl -and $env:XMLUI_DESKTOP_BASE_URL) {
-  $BaseUrl = $env:XMLUI_DESKTOP_BASE_URL
 }
 
 $Repo = "judell/bram"
@@ -117,7 +115,7 @@ try {
   Write-Host "Extracting..."
   Expand-Archive -LiteralPath $ArtifactPath -DestinationPath $TempDir -Force
 
-  $Binary = Get-ChildItem -Path $TempDir -Include "bram.exe","xmlui-desktop.exe" -File -Recurse | Select-Object -First 1
+  $Binary = Get-ChildItem -Path $TempDir -Include "bram.exe" -File -Recurse | Select-Object -First 1
   if (-not $Binary) {
     throw "Bram install: bram.exe not found in archive."
   }

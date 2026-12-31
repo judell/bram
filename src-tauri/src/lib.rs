@@ -316,7 +316,7 @@ struct ActiveProjectState(Mutex<PathBuf>);
 // `right_pane` is always a `/__project/` URL on TARGET_ORIGIN, whatever the
 // project configuration. `handle_target_scheme` proxies it to
 // `right_pane_upstream` (loopback default, or external dev server when
-// `.bram.json` (or legacy `.xmlui-desktop.json`) declares one), so the pane's
+// `.bram.json` declares one), so the pane's
 // origin is isolated from the shell's. The one exception is the
 // `__project/__error` page, which loads from the shell origin.
 //
@@ -353,8 +353,7 @@ struct PaneUrls {
     loopback_origin: String,
 }
 
-// Project-level config read from .bram.json at the project root, with
-// legacy .xmlui-desktop.json accepted as a migration alias. Distinct
+// Project-level config read from .bram.json at the project root. Distinct
 // from XMLUI's own config.json (the app-under-test isn't necessarily
 // an XMLUI app). All fields optional.
 #[derive(Default, Clone, serde::Deserialize)]
@@ -5972,9 +5971,9 @@ fn git_run_allow_exit<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> O
 
 // Update-availability check. Fetched once from GitHub at first request and
 // cached for the process lifetime — repeat hits are cheap and we don't
-// want to thrash the API's 60/hr anonymous limit. `XMLUI_DESKTOP_FAKE_CURRENT`
+// want to thrash the API's 60/hr anonymous limit. `BRAM_FAKE_CURRENT`
 // substitutes the env value for CARGO_PKG_VERSION so the banner UI can be
-// exercised ahead of an actual release: `XMLUI_DESKTOP_FAKE_CURRENT=0.0.1 cargo run`.
+// exercised ahead of an actual release: `BRAM_FAKE_CURRENT=0.0.1 cargo run`.
 #[derive(serde::Serialize, Clone)]
 struct AppInfo {
     current: String,
@@ -6684,7 +6683,7 @@ static PTY_MENU_SUPPRESSED: OnceLock<Mutex<Option<DismissedMenu>>> = OnceLock::n
 static PTY_MENU_HELD: OnceLock<Mutex<Option<std::time::Instant>>> = OnceLock::new();
 
 // The loopback HTTP server's port, captured at setup. Used to inject
-// XMLUI_DESKTOP_PORT into the PTY child's environment so the agent can
+// BRAM_PORT into the PTY child's environment so the agent can
 // reach /__worklist/resolve and other /__* routes without rediscovering
 // the random port each turn.
 static LOOPBACK_PORT: OnceLock<u16> = OnceLock::new();
@@ -17867,7 +17866,7 @@ mod single_esc_soft_end_tests {
 }
 
 fn fetch_app_info() -> AppInfo {
-    let current = first_nonempty_env(&["BRAM_FAKE_CURRENT", "XMLUI_DESKTOP_FAKE_CURRENT"])
+    let current = first_nonempty_env(&["BRAM_FAKE_CURRENT"])
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
 
     // curl ships on macOS / Linux / Windows 10+; avoids pulling in an HTTP
@@ -17993,9 +17992,9 @@ mod app_info_retry_tests {
 // Testability is part of the contract: BRAM_BASE_URL / BRAM_VERSION in
 // Bram's environment are passed through to the script (and govern the
 // script-fetch URL itself), so the whole chain can be pointed at a local
-// `python3 -m http.server` dry-run; BRAM_FAKE_CURRENT /
-// XMLUI_DESKTOP_FAKE_CURRENT (fetch_app_info) makes the real published
-// release count as an update without cutting a new one.
+// `python3 -m http.server` dry-run; BRAM_FAKE_CURRENT (fetch_app_info)
+// makes the real published release count as an update without cutting a
+// new one.
 
 #[derive(Clone, serde::Serialize)]
 struct SelfUpdateStatus {
@@ -18066,7 +18065,7 @@ fn self_update_tail(text: &str) -> Vec<String> {
 // install scripts honor — one URL logic for the script fetch and the script
 // run, so a dry-run server sees the entire chain.
 fn self_update_base_url(tag: &str) -> String {
-    first_nonempty_env(&["BRAM_BASE_URL", "XMLUI_DESKTOP_BASE_URL"])
+    first_nonempty_env(&["BRAM_BASE_URL"])
         .unwrap_or_else(|| format!("https://github.com/judell/bram/releases/download/{}", tag))
 }
 
@@ -18088,7 +18087,7 @@ fn handle_self_update_start<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'st
         }
     }
     let info = get_app_info();
-    let tag = match first_nonempty_env(&["BRAM_VERSION", "XMLUI_DESKTOP_VERSION"])
+    let tag = match first_nonempty_env(&["BRAM_VERSION"])
         .or_else(|| info.latest.as_ref().map(|l| format!("v{}", l)))
     {
         Some(t) => t,
@@ -22495,7 +22494,6 @@ fn pty_spawn(
     }
     if let Some(p) = LOOPBACK_PORT.get() {
         command.env("BRAM_PORT", p.to_string());
-        command.env("XMLUI_DESKTOP_PORT", p.to_string());
     }
     // Per-session menu-route token: the launched agent (and the menu hook it
     // spawns) inherits BRAM_MENU_TOKEN; the /__menu/permission route requires
@@ -31437,7 +31435,7 @@ fn pty_resize(cols: u16, rows: u16, state: State<'_, AppState>) -> Result<(), St
         .map_err(|e| e.to_string())
 }
 
-// --- Project-server (.bram.json / legacy .xmlui-desktop.json) -------------
+// --- Project-server (.bram.json) ------------------------------------------
 
 // Last (path, content-digest) announced by load_project_config, so an
 // unchanged config is not re-announced on every call. See the comment at the
@@ -31446,22 +31444,15 @@ static LAST_PROJECT_CONFIG_LOGGED: std::sync::Mutex<Option<(String, u64)>> =
     std::sync::Mutex::new(None);
 
 // The merged settings view (judell/bram#469 0.8.4): `.bram/settings.json`
-// (personal, written by Bram) over the first of `.bram.json` /
-// `.xmlui-desktop.json` (possibly tracked, team keys like `server.*`). Deep
+// (personal, written by Bram) over `.bram.json` (possibly tracked, team keys
+// like `server.*`). Deep
 // merge, settings.json wins; root-only keys still apply. Returns the root
 // path (for logging), the merged value, and a digest of both files' bytes.
 // settings.json is consulted only once `.bram/` exists (before the move there
 // is none, and a settings write never creates the folder).
 fn merged_project_config(root: &Path) -> Option<(PathBuf, serde_json::Value, u64)> {
-    let mut path = root.join(".bram.json");
-    let mut root_bytes = None;
-    for rel in [".bram.json", ".xmlui-desktop.json"] {
-        if let Ok(bytes) = std::fs::read(root.join(rel)) {
-            path = root.join(rel);
-            root_bytes = Some(bytes);
-            break;
-        }
-    }
+    let path = root.join(".bram.json");
+    let root_bytes = std::fs::read(&path).ok();
     let settings_bytes = bram_state_dir_exists(root)
         .then(|| std::fs::read(bram_state_dir(root).join("settings.json")).ok())
         .flatten();
@@ -32721,8 +32712,7 @@ fn emit_settings_changed<R: tauri::Runtime>(app: &AppHandle<R>, settings: &serde
 }
 
 fn is_project_config_path(path: &Path) -> bool {
-    path.file_name()
-        .map_or(false, |n| n == ".bram.json" || n == ".xmlui-desktop.json")
+    path.file_name().map_or(false, |n| n == ".bram.json")
         || (path.file_name().is_some_and(|n| n == "settings.json")
             && path
                 .parent()
@@ -32799,15 +32789,7 @@ fn settings_target_path(root: &Path) -> PathBuf {
     if bram_state_dir_exists(root) {
         return bram_state_dir(root).join("settings.json");
     }
-    let bram = root.join(".bram.json");
-    if bram.exists() {
-        return bram;
-    }
-    let legacy = root.join(".xmlui-desktop.json");
-    if legacy.exists() {
-        return legacy;
-    }
-    bram
+    root.join(".bram.json")
 }
 
 fn write_settings_to_config(root: &Path, update: &serde_json::Value) -> Result<(), String> {
@@ -33696,8 +33678,8 @@ fn wait_for_port(port: u16, total_ms: u64) -> bool {
     false
 }
 
-// Reconcile Bram's runtime state with .bram.json, or the legacy
-// .xmlui-desktop.json alias, after the file changes on disk. Kills the prior
+// Reconcile Bram's runtime state with .bram.json after the file changes on
+// disk. Kills the prior
 // project-server child only when its command/cwd/port no longer match the
 // file; otherwise we keep the running process and just refresh path/query.
 // Always updates PaneUrlsState and emits right-pane-reload so main.js
@@ -45616,14 +45598,9 @@ fn run_index_buckets<R: tauri::Runtime>(
 /// Issues has no local signal (remote GitHub state), so it stays a poll: the
 /// thread's `recv_timeout` fires it every 60s. Passes are change-token gated,
 /// so a redundant enqueue is a cheap no-op.
-// True when `dir` is an acknowledged Bram project. Both names, matching the
-// existing detection at the .bram.json / .xmlui-desktop.json call site: a repo
-// managed under the legacy name is still managed, and claiming otherwise would
-// both fire the first-run notice on it and hold its indexing.
+// True when `dir` holds Bram's root settings file.
 fn has_project_settings(dir: &Path) -> bool {
-    [".bram.json", ".xmlui-desktop.json"]
-        .iter()
-        .any(|n| dir.join(n).exists())
+    dir.join(".bram.json").exists()
 }
 
 // search-hold-release-on-setup: "has the user acknowledged this project?"
@@ -48731,8 +48708,8 @@ fn companion_show_target_app(
     field
 }
 
-// The two files, read apart: the committed root (.bram.json, or the legacy
-// .xmlui-desktop.json) and this computer's .bram/settings.json.
+// The two files, read apart: the committed root (.bram.json) and this
+// computer's .bram/settings.json.
 fn companion_config_files(root: &Path) -> (serde_json::Value, serde_json::Value) {
     let read = |p: PathBuf| {
         std::fs::read(&p)
@@ -48740,10 +48717,7 @@ fn companion_config_files(root: &Path) -> (serde_json::Value, serde_json::Value)
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
     };
     let empty = || serde_json::Value::Object(serde_json::Map::new());
-    let root_cfg = [".bram.json", ".xmlui-desktop.json"]
-        .iter()
-        .find_map(|rel| read(root.join(rel)))
-        .unwrap_or_else(empty);
+    let root_cfg = read(root.join(".bram.json")).unwrap_or_else(empty);
     let local_cfg = bram_state_dir_exists(root)
         .then(|| read(bram_state_dir(root).join("settings.json")))
         .flatten()
@@ -65356,12 +65330,9 @@ fn local_file_preview_language(path: &std::path::Path) -> &'static str {
 // Markers used to identify the Bram block inside a project's CLAUDE.md and
 // AGENTS.md. The block contains the imported/embedded worklist guidance;
 // future runs of run_enhance replace what's between the markers without
-// disturbing surrounding content. Legacy xmlui-desktop markers are still
-// recognized and migrated to the Bram marker pair on the next Setup run.
+// disturbing surrounding content.
 const ENHANCE_MARKER_START: &str = "<!-- bram:start -->";
 const ENHANCE_MARKER_END: &str = "<!-- bram:end -->";
-const ENHANCE_LEGACY_MARKER_START: &str = "<!-- xmlui-desktop:start -->";
-const ENHANCE_LEGACY_MARKER_END: &str = "<!-- xmlui-desktop:end -->";
 const ENHANCE_SIDECAR_REL: &str = ".claude/bram-conventions.md";
 // agents-md-block-agent-neutral: the `AGENTS.md` block and its template keep
 // their Codex names, but every AGENTS.md reader loads the block: Codex,
@@ -65391,8 +65362,6 @@ const ENHANCE_CODEX_CONFIG_REL: &str = ".codex/config.toml";
 // config.toml so re-runs can replace it without disturbing surrounding entries.
 const ENHANCE_CODEX_TOML_MARKER_START: &str = "# bram:start";
 const ENHANCE_CODEX_TOML_MARKER_END: &str = "# bram:end";
-const ENHANCE_CODEX_LEGACY_TOML_MARKER_START: &str = "# xmlui-desktop:start";
-const ENHANCE_CODEX_LEGACY_TOML_MARKER_END: &str = "# xmlui-desktop:end";
 // developer_instructions is a top-level scalar in config.toml. TOML requires
 // top-level keys to come BEFORE any [section] table, so this block lives at
 // the head of the file in its own marker. Verified via `codex debug
@@ -65402,8 +65371,6 @@ const ENHANCE_CODEX_LEGACY_TOML_MARKER_END: &str = "# xmlui-desktop:end";
 // prose now instead of a per-turn UserPromptSubmit injection.
 const ENHANCE_CODEX_INSTR_MARKER_START: &str = "# bram-instructions:start";
 const ENHANCE_CODEX_INSTR_MARKER_END: &str = "# bram-instructions:end";
-const ENHANCE_CODEX_LEGACY_INSTR_MARKER_START: &str = "# xmlui-desktop-instructions:start";
-const ENHANCE_CODEX_LEGACY_INSTR_MARKER_END: &str = "# xmlui-desktop-instructions:end";
 const CLAUDE_CURL_ALLOW_PATTERNS: &[&str] = &[
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__worklist*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__worklist*)",
@@ -66860,8 +66827,6 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     let claude_md = proj.join("CLAUDE.md");
     let sidecar = proj.join(ENHANCE_SIDECAR_REL);
     let codex_agents = proj.join(ENHANCE_CODEX_AGENTS_REL);
-    // A legacy marker counts as stale, as for AGENTS.md: the next Setup
-    // migrates it.
     let claude_md_has_marker = std::fs::read_to_string(&claude_md)
         .map(|s| {
             s.contains(ENHANCE_MARKER_START)
@@ -66878,7 +66843,6 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     let codex_agents_has_marker = std::fs::read_to_string(&codex_agents)
         .map(|s| {
             s.contains(ENHANCE_MARKER_START)
-                || s.contains(ENHANCE_LEGACY_MARKER_START)
                 || (is_source_repo && agents_md_has_worklist_gate_intro(&s))
         })
         .unwrap_or(false);
@@ -67931,8 +67895,8 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     // one — it has no vocabulary for "you did not mean to be here" (observed
     // 2026-08-18: the tint changed and was read past).
     let root = project_root(Some(app));
-    // `has_project_settings` tests for `.bram.json` / `.xmlui-desktop.json`,
-    // which are the SETTINGS files -- written when a setting is first saved,
+    // `has_project_settings` tests for `.bram.json`,
+    // which is the SETTINGS file -- written when a setting is first saved,
     // never by Setup. On its own it made the "first time in this repo" banner
     // survive a successful Setup on every new project (found 2026-08-20 by
     // scripts/setup-harness.sh; same shape as #211, and the banner's own text
@@ -69535,8 +69499,8 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             ENHANCE_MARKER_START, ENHANCE_SIDECAR_REL, ENHANCE_MARKER_END
         );
         // A diverged existing block (a user edit inside the markers) is left
-        // alone unless Setup runs with force; legacy markers migrate and a
-        // marker-less file gets a pure append (issue #173,
+        // alone unless Setup runs with force; a marker-less file gets a pure
+        // append (issue #173,
         // setup-marker-append-existing-agents-md). issue-396: see the planner.
         apply_instruction_file_plan(
             app,
@@ -70084,8 +70048,6 @@ fn codex_home_wanted(
             [
                 ENHANCE_CODEX_TOML_MARKER_START,
                 ENHANCE_CODEX_INSTR_MARKER_START,
-                ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
-                ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
             ]
             .iter()
             .any(|marker| text.contains(marker))
@@ -71473,11 +71435,7 @@ fn codex_config_with_hooks(
         ENHANCE_CODEX_TOML_MARKER_START,
         ENHANCE_CODEX_TOML_MARKER_END,
     );
-    let cleaned = strip_marker_block(
-        &strip_disabled_bram_hook_flags(existing, config_path),
-        ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
-        ENHANCE_CODEX_LEGACY_TOML_MARKER_END,
-    )?;
+    let cleaned = strip_disabled_bram_hook_flags(existing, config_path);
     let Some(block) = block else {
         return strip_marker_block(&cleaned, start, end);
     };
@@ -71505,35 +71463,28 @@ fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
         ENHANCE_CODEX_INSTR_MARKER_START,
         ENHANCE_CODEX_INSTR_MARKER_END,
     );
-    // Strip managed legacy blocks so setup replaces them with the Bram block
-    // instead of creating duplicate top-level `developer_instructions` keys.
-    let cleaned = strip_marker_block(
-        existing,
-        ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
-        ENHANCE_CODEX_LEGACY_INSTR_MARKER_END,
-    )?;
     // TOML takes a key once: beside the user's own, Bram's block is left out
     // (and one an earlier Setup added goes).
-    if codex_own_instructions(&cleaned).is_some() {
-        return strip_marker_block(&cleaned, start, end);
+    if codex_own_instructions(existing).is_some() {
+        return strip_marker_block(existing, start, end);
     }
     let block = format!(
         "{start}\ndeveloper_instructions = {body}\n{end}",
         body = toml_basic_string(ENHANCE_CODEX_GATE_PROSE),
     );
-    Ok(match toml_block_range(&cleaned, start, end)? {
+    Ok(match toml_block_range(existing, start, end)? {
         Some(range) => {
-            let mut s = cleaned;
+            let mut s = existing.to_string();
             s.replace_range(range, &block);
             s
         }
-        None if cleaned.trim().is_empty() => format!("{}\n", block),
+        None if existing.trim().is_empty() => format!("{}\n", block),
         // Prepend at top of file. developer_instructions is a top-level scalar
         // and TOML requires those before any [section] table.
         None => {
             // A byte-order mark stays first.
-            let rest = cleaned.trim_start_matches('\u{feff}');
-            let bom = &cleaned[..cleaned.len() - rest.len()];
+            let rest = existing.trim_start_matches('\u{feff}');
+            let bom = &existing[..existing.len() - rest.len()];
             format!("{bom}{block}\n\n{}", rest.trim_start_matches('\n'))
         }
     })
@@ -71548,16 +71499,9 @@ fn codex_own_instructions(config: &str) -> Option<toml::Value> {
     }
     let rest = strip_marker_block(
         config,
-        ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
-        ENHANCE_CODEX_LEGACY_INSTR_MARKER_END,
+        ENHANCE_CODEX_INSTR_MARKER_START,
+        ENHANCE_CODEX_INSTR_MARKER_END,
     )
-    .and_then(|text| {
-        strip_marker_block(
-            &text,
-            ENHANCE_CODEX_INSTR_MARKER_START,
-            ENHANCE_CODEX_INSTR_MARKER_END,
-        )
-    })
     .ok()?;
     toml::from_str::<Config>(&rest).ok()?.developer_instructions
 }
@@ -71637,12 +71581,6 @@ mod codex_config_install_tests {
             assert!(full.contains(end));
             cases.push(full.replace(&format!("{end}\n"), "").into_bytes());
         }
-        for start in [
-            ENHANCE_CODEX_LEGACY_TOML_MARKER_START,
-            ENHANCE_CODEX_LEGACY_INSTR_MARKER_START,
-        ] {
-            cases.push(format!("{start}\n{MINE}").into_bytes());
-        }
         for bytes in cases {
             std::fs::write(&path, &bytes).unwrap();
             let (wrote, skipped) = install(&path);
@@ -71698,6 +71636,9 @@ mod codex_config_install_tests {
             "'developer_instructions' = 'mine'\r\nmodel = \"gpt\"\r\n",
             "\u{feff}developer_instructions = \"mine\"\n",
             "developer_instructions = \"\"\"\n# bram-instructions:start\ndeveloper_instructions = \"x\"\n# bram-instructions:end\n# bram:start\n\"\"\"\n",
+            // Under comments that aren't Bram's markers, as in a block an
+            // earlier app wrote: the text is the user's.
+            "# old-instructions:start\ndeveloper_instructions = \"old\"\n# old-instructions:end\n\n[mcp_servers.fs]\ncommand = \"fs\"\n",
         ]
         .into_iter()
         .enumerate()
@@ -71793,36 +71734,29 @@ mod codex_config_install_tests {
 // issue-396-setup-never-shrinks-instruction-files: the managed-block merge,
 // typed so an unterminated start marker can never mean "replace to the end of
 // the file". The old `unwrap_or(existing.len())` did exactly that: a CLAUDE.md
-// mentioning `<!-- bram:start -->` in prose, or holding a legacy start marker
-// whose end was lost, was truncated from the marker on -- the whole file when
-// the marker sat on line 1, which is #396's observed shape.
+// mentioning `<!-- bram:start -->` in prose, or holding a start marker whose
+// end was lost, was truncated from the marker on -- the whole file when the
+// marker sat on line 1, which is #396's observed shape.
 #[derive(Debug, PartialEq)]
 enum ManagedBlockMerge {
-    Replaced { content: String, legacy: bool },
+    Replaced(String),
     Appended(String),
     Unterminated { at: usize },
 }
 
 fn merge_managed_block(existing: &str, block: &str) -> ManagedBlockMerge {
-    for (start, end, legacy) in [
-        (ENHANCE_MARKER_START, ENHANCE_MARKER_END, false),
-        (ENHANCE_LEGACY_MARKER_START, ENHANCE_LEGACY_MARKER_END, true),
-    ] {
-        match managed_block_range(existing, start, end) {
-            Ok(Some(range)) => {
-                let mut s = existing.to_string();
-                s.replace_range(range, block);
-                return ManagedBlockMerge::Replaced { content: s, legacy };
-            }
-            Ok(None) => {}
-            Err(at) => return ManagedBlockMerge::Unterminated { at },
+    match managed_block_range(existing, ENHANCE_MARKER_START, ENHANCE_MARKER_END) {
+        Ok(Some(range)) => {
+            let mut s = existing.to_string();
+            s.replace_range(range, block);
+            return ManagedBlockMerge::Replaced(s);
         }
+        Ok(None) => {}
+        Err(at) => return ManagedBlockMerge::Unterminated { at },
     }
     // Only a mention in the text: skipped, as a lost block would be.
-    for start in [ENHANCE_MARKER_START, ENHANCE_LEGACY_MARKER_START] {
-        if let Some(at) = existing.find(start) {
-            return ManagedBlockMerge::Unterminated { at };
-        }
+    if let Some(at) = existing.find(ENHANCE_MARKER_START) {
+        return ManagedBlockMerge::Unterminated { at };
     }
     if existing.is_empty() {
         ManagedBlockMerge::Appended(format!("{}\n", block))
@@ -71832,25 +71766,21 @@ fn merge_managed_block(existing: &str, block: &str) -> ManagedBlockMerge {
 }
 
 // The text a Setup write must never change: everything outside the managed
-// block (either marker pair), with only the whitespace that joins it to the
-// block normalized away. An unterminated block has no well-defined outside,
-// so it returns None and the caller refuses.
+// block, with only the whitespace that joins it to the block normalized away.
+// An unterminated block has no well-defined outside, so it returns None and
+// the caller refuses.
 fn outside_managed_block(content: &str) -> Option<String> {
-    for (start, end) in [
-        (ENHANCE_MARKER_START, ENHANCE_MARKER_END),
-        (ENHANCE_LEGACY_MARKER_START, ENHANCE_LEGACY_MARKER_END),
-    ] {
-        if let Some(range) = managed_block_range(content, start, end).ok()? {
-            let before = content[..range.start].trim_end();
-            let after = content[range.end..].trim();
-            return Some(if before.is_empty() || after.is_empty() {
-                format!("{}{}", before, after)
-            } else {
-                format!("{}\n{}", before, after)
-            });
-        }
-    }
-    Some(content.trim_end().to_string())
+    let block = managed_block_range(content, ENHANCE_MARKER_START, ENHANCE_MARKER_END).ok()?;
+    let Some(range) = block else {
+        return Some(content.trim_end().to_string());
+    };
+    let before = content[..range.start].trim_end();
+    let after = content[range.end..].trim();
+    Some(if before.is_empty() || after.is_empty() {
+        format!("{}{}", before, after)
+    } else {
+        format!("{}\n{}", before, after)
+    })
 }
 
 // What Setup will do to one instruction file (CLAUDE.md / AGENTS.md). Pure:
@@ -71897,14 +71827,7 @@ fn plan_instruction_file(
             };
         }
         ManagedBlockMerge::Appended(c) => (c, "appended"),
-        ManagedBlockMerge::Replaced {
-            content,
-            legacy: true,
-        } => (content, "migrated"),
-        ManagedBlockMerge::Replaced {
-            content,
-            legacy: false,
-        } => {
+        ManagedBlockMerge::Replaced(content) => {
             if content != text && !refresh_existing_block {
                 return InstructionFilePlan::Skip {
                     reason: format!("managed block diverged; your edit to it was kept. To take Bram's version, delete the block, {SETUP_AGAIN}"),
@@ -93705,7 +93628,7 @@ fn worklist_mirror_signature<R: tauri::Runtime>(app: &AppHandle<R>) -> String {
         .ok()
         .and_then(|name| name.split_whitespace().next().map(str::to_string))
         .unwrap_or_else(|| "The owner".to_string());
-    let version = first_nonempty_env(&["BRAM_FAKE_CURRENT", "XMLUI_DESKTOP_FAKE_CURRENT"])
+    let version = first_nonempty_env(&["BRAM_FAKE_CURRENT"])
         .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string());
     let (os, machine) = local_machine_identity();
     let dir_name = root
@@ -123499,8 +123422,7 @@ mod untracked_undeclared_tests {
 mod instruction_file_plan_tests {
     use super::{
         merge_managed_block, outside_managed_block, plan_instruction_file, InstructionFilePlan,
-        ManagedBlockMerge, ENHANCE_LEGACY_MARKER_END, ENHANCE_LEGACY_MARKER_START,
-        ENHANCE_MARKER_END, ENHANCE_MARKER_START,
+        ManagedBlockMerge, ENHANCE_MARKER_END, ENHANCE_MARKER_START,
     };
 
     fn block() -> String {
@@ -123605,16 +123527,6 @@ mod instruction_file_plan_tests {
         ));
     }
 
-    // Unterminated LEGACY marker: same protection.
-    #[test]
-    fn unterminated_legacy_marker_is_skipped() {
-        let existing = format!("{}{}\nold\n", USER, ENHANCE_LEGACY_MARKER_START);
-        assert!(matches!(
-            plan_instruction_file(Some(existing.as_bytes()), &block(), true),
-            InstructionFilePlan::Skip { .. }
-        ));
-    }
-
     // The tripwire itself: user text outside the block is compared, and only
     // the joining whitespace is normalized.
     #[test]
@@ -123627,7 +123539,7 @@ mod instruction_file_plan_tests {
     }
 
     // Unchanged behaviour: create, append, refresh, force-gated divergence,
-    // legacy migration, and no-op.
+    // and no-op.
     #[test]
     fn missing_file_is_created_with_the_block() {
         assert_eq!(
@@ -123667,24 +123579,6 @@ mod instruction_file_plan_tests {
             plan_instruction_file(Some(stale.as_bytes()), &block(), false),
             InstructionFilePlan::Skip { .. }
         ));
-    }
-
-    #[test]
-    fn legacy_block_migrates_and_keeps_user_text() {
-        let legacy = format!(
-            "{}\n{}\n@old.md\n{}\n",
-            USER.trim_end(),
-            ENHANCE_LEGACY_MARKER_START,
-            ENHANCE_LEGACY_MARKER_END
-        );
-        match plan_instruction_file(Some(legacy.as_bytes()), &block(), false) {
-            InstructionFilePlan::Write { content, outcome } => {
-                assert_eq!(outcome, "migrated");
-                assert!(content.starts_with(USER.trim_end()));
-                assert!(!content.contains(ENHANCE_LEGACY_MARKER_START));
-            }
-            other => panic!("legacy must migrate: {:?}", other),
-        }
     }
 
     #[test]

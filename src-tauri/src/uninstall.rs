@@ -52,7 +52,6 @@ const LEGACY_FILES: &[&str] = &[
     ".claude/hooks/claude-worklist-guard.py",
     ".claude/hooks/claude-permission-menu-hook.py",
     ".claude/hooks/proposal-guard.py",
-    ".claude/xmlui-desktop-conventions.md",
 ];
 /// Folders Setup may have made; removed after the rest only when empty.
 const MAYBE_EMPTY_DIRS: &[&str] = &[
@@ -563,13 +562,7 @@ fn plan_repo_files(ctx: &mut Ctx) {
         }
     }
     // Instruction files: the text between Bram's markers.
-    let pairs = [
-        (crate::ENHANCE_MARKER_START, crate::ENHANCE_MARKER_END),
-        (
-            crate::ENHANCE_LEGACY_MARKER_START,
-            crate::ENHANCE_LEGACY_MARKER_END,
-        ),
-    ];
+    let pairs = [(crate::ENHANCE_MARKER_START, crate::ENHANCE_MARKER_END)];
     for rel in ["CLAUDE.md", crate::ENHANCE_CODEX_AGENTS_REL] {
         let Some(text) = read_or_keep(ctx, rel) else {
             continue;

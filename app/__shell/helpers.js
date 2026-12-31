@@ -20491,7 +20491,6 @@ try {
 // same size.
 (function () {
   var APP_FONT_KEY = "bram.app.fontSize";
-  var LEGACY_APP_FONT_KEY = "xmlui-desktop.app.fontSize";
   var APP_FONT_MIN = 10;
   var APP_FONT_MAX = 28;
   var APP_FONT_DEFAULT = 16;
@@ -20520,12 +20519,7 @@ try {
 
   window.getAppFontSize = function () {
     try {
-      var raw = parseInt(
-        localStorage.getItem(APP_FONT_KEY) ||
-          localStorage.getItem(LEGACY_APP_FONT_KEY) ||
-          "",
-        10
-      );
+      var raw = parseInt(localStorage.getItem(APP_FONT_KEY) || "", 10);
       return isFinite(raw) ? clampAppFontSize(raw) : APP_FONT_DEFAULT;
     } catch (e) {
       return APP_FONT_DEFAULT;

@@ -318,7 +318,7 @@ jobs:
           # pre-releases. A user copying the install one-liner from a
           # specific release page expects that release's binaries, not
           # whatever happens to be the latest stable. Bake the tag in.
-          sed -i "s|:-latest}}|:-${TAG}}}|" repo/install.sh
+          sed -i "s|:-latest}|:-${TAG}}|" repo/install.sh
           sed -i "s|else { \"latest\" }|else { \"${TAG}\" }|" repo/install.ps1
           echo "::group::install.sh VERSION line"
           grep '^VERSION=' repo/install.sh

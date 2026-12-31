@@ -40,6 +40,11 @@ Evidence and Alternatives are folded: the reader comes for the question, the dec
 
 ## Index
 
+- [2026-12-31 — The `xmlui-desktop` name is fully retired in 1.0](2026-12-31-xmlui-desktop-name-retired.md)
+- [2026-12-31 — Session groups move out of the system cache folder, with a simple move and light checking](2026-12-31-session-groups-leave-the-cache-folder.md)
+- [2026-12-31 — Bram ships no skills: `loose-ends` is removed, not extended to every agent](2026-12-31-no-bundled-skills.md)
+- [2026-12-31 — Git tab commits run the project's hooks and signing](2026-12-31-git-tab-commits-run-hooks.md)
+- [2026-12-31 — Answering No to an agent's prompt withdraws the turn's Worklist approval](2026-12-31-any-no-withdraws-the-approval.md)
 - [2026-12-28 — Before writing a custom parser, research prior art and prove it is necessary](2026-12-28-prove-a-custom-parser.md)
 - [2026-12-28 — No agent writes the Worklist file through an MCP tool](2026-12-28-no-mcp-worklist-writes.md)
 - [2026-12-19 — Antigravity's questions are read from the screen, and only one single-choice question gets a card](2026-12-19-antigravity-questions-read-from-the-screen.md)

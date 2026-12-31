@@ -49530,7 +49530,7 @@ fn read_session<R: tauri::Runtime>(
     std::fs::read(&session.path).map_err(|e| e.to_string())
 }
 
-// Remove a session's JSONL file. Validates the id is a safe filename
+// Remove a session and its subagents' transcripts. Validates the id is a safe filename
 // (alphanumeric + hyphen, same as read_session) and resolves the path
 // via sessions_for_provider so we never touch anything outside the
 // session dirs.
@@ -49572,7 +49572,9 @@ fn delete_session<R: tauri::Runtime>(
         antigravity_delete_conversation(&dir, id)?;
         let _ = std::fs::remove_file(&session.path);
     } else {
-        std::fs::remove_file(&session.path).map_err(|e| e.to_string())?;
+        let home = home_dir().ok_or("no HOME or USERPROFILE")?;
+        let codex_sessions = home.join(".codex").join("sessions");
+        delete_transcript_files(provider, id, &session.path, &codex_sessions)?;
     }
     // A deleted session can't be resumed, so its pairs end with it: a
     // partner switch then finds no partner instead of resuming a ghost.
@@ -49581,6 +49583,84 @@ fn delete_session<R: tauri::Runtime>(
     }
     emit_replayable_signal(app, "sessions-list-changed");
     Ok(b"{\"ok\":true}".to_vec())
+}
+
+// Claude's and Codex's sessions are files. A session's subagents go with it, as
+// OpenCode's and Antigravity's do: Claude keeps them (and long tool output) in
+// a folder named by the session's id beside its transcript, and Codex writes
+// each as a rollout naming its parent. The session's own file goes last, so a
+// failure leaves its row there to delete again.
+fn delete_transcript_files(
+    provider: SessionProvider,
+    id: &str,
+    transcript: &Path,
+    codex_sessions: &Path,
+) -> Result<(), String> {
+    let removed = |result: std::io::Result<()>, path: &Path| match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("remove {}: {}", path.display(), e))
+        }
+        _ => Ok(()),
+    };
+    if provider == SessionProvider::Claude {
+        let dir = transcript.with_file_name(id);
+        removed(std::fs::remove_dir_all(&dir), &dir)?;
+    }
+    if provider == SessionProvider::Codex {
+        let mut parents = vec![id.to_string()];
+        while let Some(parent) = parents.pop() {
+            for (child, path, _) in codex_child_rollouts_in(codex_sessions, &parent) {
+                removed(std::fs::remove_file(&path), &path)?;
+                parents.push(child);
+            }
+        }
+    }
+    std::fs::remove_file(transcript).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod delete_transcript_files_tests {
+    use super::{delete_transcript_files, SessionProvider};
+
+    #[test]
+    fn a_deleted_sessions_subagents_go_with_it() {
+        let root = std::env::temp_dir().join(format!("bram-delete-{}", uuid::Uuid::new_v4()));
+        let write = |rel: &str, text: &str| {
+            let path = root.join(rel);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+            path
+        };
+        let gone = write("claude/s1.jsonl", "{}\n");
+        let agent = write("claude/s1/subagents/agent-a.jsonl", "{}\n");
+        let kept = [
+            write("claude/s2.jsonl", "{}\n"),
+            write("claude/s2/subagents/agent-b.jsonl", "{}\n"),
+        ];
+        let sessions = root.join("codex");
+        delete_transcript_files(SessionProvider::Claude, "s1", &gone, &sessions).unwrap();
+        assert!(!gone.exists() && !agent.exists() && !root.join("claude/s1").exists());
+
+        let rollout = |id: &str, parent: &str| {
+            let child = format!(
+                r#","thread_source":"subagent","parent_thread_id":"{parent}","agent_path":"/root/x""#
+            );
+            write(
+                &format!("codex/2026/12/28/rollout-2026-12-28T10-00-00-{id}.jsonl"),
+                &format!(
+                    r#"{{"timestamp":"2026-12-28T10:00:00Z","type":"session_meta","payload":{{"id":"{id}","cwd":"/p"{}}}}}"#,
+                    if parent.is_empty() { "" } else { &child }
+                ),
+            )
+        };
+        let [main, child, grandchild] =
+            [("a1", ""), ("b1", "a1"), ("c1", "b1")].map(|(i, p)| rollout(i, p));
+        let others = [rollout("a2", ""), rollout("b2", "a2")];
+        delete_transcript_files(SessionProvider::Codex, "a1", &main, &sessions).unwrap();
+        assert!(!main.exists() && !child.exists() && !grandchild.exists());
+        assert!(kept.iter().chain(&others).all(|p| p.exists()));
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }
 
 // opencode-session-delete: `opencode session delete <id>` (OpenCode 2.1.4,

@@ -39765,17 +39765,28 @@ fn antigravity_child_finished_via(
 // A message from another conversation, as agy writes it into a
 // SYSTEM_MESSAGE: `[Message] timestamp=… sender=<id> priority=… content=<text>`.
 // The parent's brief to its child arrives this way (the child's step 0), and
-// the child's report to the parent. A sender with a `/` is a background task
+// the child's report to the parent. Returns who sent it and the text. A sender with a `/` is a background task
 // of the conversation itself, and `sender=system` is a system notice; both
 // stay notes.
-fn antigravity_message_from_conversation(text: &str) -> Option<&str> {
+fn antigravity_message_from_conversation(text: &str) -> Option<(&str, &str)> {
     let rest = text.trim_start().strip_prefix("[Message]")?;
     let sender = rest.split(" sender=").nth(1)?.split_whitespace().next()?;
     if sender.is_empty() || sender.contains('/') || sender.eq_ignore_ascii_case("system") {
         return None;
     }
     rest.split_once("content=")
-        .map(|(_, content)| content.trim())
+        .map(|(_, content)| (sender, content.trim()))
+}
+
+// What a subagent is called in the call that starts it: its role, else its
+// type. The compact log writes each argument as a JSON string.
+fn antigravity_subagent_name(args: &serde_json::Value) -> String {
+    ["Role", "TypeName"]
+        .iter()
+        .filter_map(|key| args.get(key)?.as_str())
+        .map(|text| serde_json::from_str(text).unwrap_or_else(|_| text.to_string()))
+        .find(|name| !name.trim().is_empty())
+        .unwrap_or_default()
 }
 
 fn antigravity_timestamp_ms(value: &str) -> i64 {
@@ -39967,6 +39978,10 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
     let mut unknown = Vec::new();
     // One GENERIC record follows each call of a response, in order.
     let mut pending_tool_results = std::collections::VecDeque::new();
+    // The conversation whose message opened this one, when it's a subagent's.
+    let mut opened_by = None;
+    let mut at_start = true;
+    let mut subagent_names = std::collections::HashMap::new();
     let mut emit = |record: serde_json::Value| -> Result<(), String> {
         output.push_str(&serde_json::to_string(&record).map_err(|e| e.to_string())?);
         output.push('\n');
@@ -39984,6 +39999,7 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
             .get("created_at")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
+        let first = std::mem::replace(&mut at_start, false);
         match kind {
             "USER_INPUT" => {
                 pending_tool_results.clear();
@@ -40038,7 +40054,7 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
                         let questions = (name == "ask_question").then(|| args["questions"].clone());
                         pending_tool_results.push_back((
                             tool_id,
-                            name == "invoke_subagent",
+                            (name == "invoke_subagent").then(|| antigravity_subagent_name(&args)),
                             questions,
                         ));
                     }
@@ -40067,7 +40083,10 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
                     let child = text
                         .split_once("\"conversationId\":")
                         .and_then(|(_, rest)| rest.split('"').nth(1))
-                        .filter(|_| spawned);
+                        .filter(|_| spawned.is_some());
+                    if let (Some(child), Some(name)) = (child, spawned.clone()) {
+                        subagent_names.insert(child.to_string(), name);
+                    }
                     let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":answers.as_deref().unwrap_or(text),"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR"),"agentId":child});
                     emit(
                         serde_json::json!({"type":"user","message":{"role":"user","content":[result]},"timestamp":stamp}),
@@ -40079,13 +40098,31 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
             "SYSTEM_MESSAGE" => {
                 let text = record.get("content").and_then(|v| v.as_str()).unwrap_or("");
                 let inner = antigravity_system_message(text);
-                // Another conversation's message is speech: a child's first
-                // turn is its parent's brief, and a parent hears its child's
-                // report. Everything else agy says to itself stays a note.
-                if let Some(message) = antigravity_message_from_conversation(inner) {
-                    emit(
-                        serde_json::json!({"type":"user","message":{"role":"user","content":message},"timestamp":stamp}),
-                    )?;
+                // The conversation that opened this one speaks as its user: a
+                // child's first turn is its parent's brief. Any other is a
+                // subagent reporting, in the shape Claude records another
+                // agent's message (st_peer_note_turn). Everything else agy
+                // says to itself stays a note.
+                if let Some((sender, message)) = antigravity_message_from_conversation(inner) {
+                    if first {
+                        opened_by = Some(sender.to_string());
+                    }
+                    if opened_by.as_deref() == Some(sender) {
+                        emit(
+                            serde_json::json!({"type":"user","message":{"role":"user","content":message},"timestamp":stamp}),
+                        )?;
+                    } else {
+                        emit(serde_json::json!({
+                            "type": "attachment", "timestamp": stamp,
+                            "attachment": {
+                                "type": "queued_command",
+                                "origin": {
+                                    "kind": "peer", "handback": true, "handbackReportText": message,
+                                    "from": sender, "name": subagent_names.get(sender),
+                                },
+                            },
+                        }))?;
+                    }
                 } else {
                     emit(antigravity_note(inner, &stamp))?;
                 }
@@ -40118,8 +40155,9 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // v5: keep `sender=system` notices as notes rather than user speech;
 // v6: an MCP call under its server and tool, and a call's subagent; v7: every
 // change of a multi-change edit. v6 and v7 were made on separate branches; v8
-// is the first with both.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v8";
+// is the first with both; v9: a subagent's report as another agent's message,
+// not a user turn.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v9";
 const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions",
     "antigravity-sessions-v2",
@@ -40128,6 +40166,7 @@ const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions-v5",
     "antigravity-sessions-v6",
     "antigravity-sessions-v7",
+    "antigravity-sessions-v8",
 ];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
@@ -40659,6 +40698,42 @@ mod antigravity_transcript_tests {
         let _ = std::fs::remove_file(export);
     }
 
+    // The same message shape both ways: the parent hears a report, and the
+    // child is given its task.
+    #[test]
+    fn a_report_is_a_note_in_the_parent_and_the_task_is_the_childs_user_turn() {
+        let report = COMPLETION_RECORDS.lines().nth(1).unwrap();
+        let spawn = include_str!(
+            "../../docs/agent-specimens/antigravity/subagent-parent-spawn-records.jsonl"
+        );
+        // The compact log writes an argument as a JSON string.
+        let quoted = spawn.replace(
+            r#""Role":"Trace and memoize xmlui-final-note-render-pass""#,
+            r#""Role":"\"Trace and memoize xmlui-final-note-render-pass\"""#,
+        );
+        assert_ne!(quoted, spawn);
+        let role = " (Trace and memoize xmlui-final-note-render-pass)";
+        let user = r#"{"type":"USER_INPUT","content":"Go"}"#;
+        for (before, name) in [(spawn, role), (quoted.as_str(), role), ("", "")] {
+            let source = format!("{user}\n{}\n{report}\n", before.trim_end());
+            let (jsonl, unknown) = antigravity_transcript_jsonl(PARENT_ID, &source).unwrap();
+            assert!(unknown.is_empty());
+            let turns = st_parse_lines_to_turns(&jsonl);
+            assert_eq!(turns.iter().filter(|t| t["role"] == "user").count(), 1);
+            let note = turns.last().unwrap();
+            assert_eq!(note["role"], "system");
+            assert_eq!(note["peer"], true);
+            assert_eq!(note["from"], CHILD_ID);
+            let text = note["text"].as_str().unwrap();
+            let label = format!("Report from subagent{name}: **Outcome: ");
+            assert!(text.starts_with(&label), "{text}");
+        }
+        let (jsonl, _) = antigravity_transcript_jsonl(CHILD_ID, CHILD_RECORDS).unwrap();
+        let turns = st_parse_lines_to_turns(&jsonl);
+        assert_eq!(turns[0]["role"], "user");
+        assert!(!turns.iter().any(|t| t["peer"] == true));
+    }
+
     #[test]
     fn a_1_4_12_export_still_names_no_model() {
         let source =
@@ -40674,12 +40749,12 @@ mod antigravity_transcript_tests {
     }
 
     #[test]
-    fn a_task_notice_stays_a_note_and_a_message_from_a_conversation_is_speech() {
+    fn a_task_notice_is_not_a_message_from_a_conversation() {
         assert_eq!(
             super::antigravity_message_from_conversation(
                 "[Message] timestamp=t sender=abc-123 priority=MESSAGE_PRIORITY_HIGH content=Do the thing\n\nwith care"
             ),
-            Some("Do the thing\n\nwith care")
+            Some(("abc-123", "Do the thing\n\nwith care"))
         );
         assert_eq!(
             super::antigravity_message_from_conversation(
@@ -53761,8 +53836,7 @@ fn st_peer_note_turn(att: &serde_json::Value) -> Option<serde_json::Value> {
     let name = origin
         .get("name")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.is_empty())
-        .unwrap_or("agent");
+        .filter(|s| !s.is_empty());
     let handback = origin.get("handback").and_then(|v| v.as_bool()) == Some(true);
     let body = origin
         .get("handbackReportText")
@@ -53777,10 +53851,10 @@ fn st_peer_note_turn(att: &serde_json::Value) -> Option<serde_json::Value> {
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("");
-    let label = if handback {
-        format!("Report from subagent ({})", name)
-    } else {
-        format!("Message from {}", name)
+    let label = match name {
+        Some(name) if handback => format!("Report from subagent ({})", name),
+        None if handback => "Report from subagent".to_string(),
+        _ => format!("Message from {}", name.unwrap_or("agent")),
     };
     let display = st_cap_chars(
         &if first.is_empty() {
@@ -53795,7 +53869,7 @@ fn st_peer_note_turn(att: &serde_json::Value) -> Option<serde_json::Value> {
         "notification": true,
         "peer": true,
         "from": origin.get("from").and_then(|v| v.as_str()).unwrap_or(""),
-        "name": name,
+        "name": name.unwrap_or("agent"),
         "text": display,
         "entries": [ { "kind": "text", "text": body } ],
         "images": [],

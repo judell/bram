@@ -101,7 +101,8 @@ false completion. Keep that rule for the new providers:
   `send_message` to its parent, and the parent's transcript gets a
   `SYSTEM_MESSAGE` whose text carries `sender=<child id>`
   (`antigravity_parent_heard_from`); the parent wakes to running on it with no
-  user turn. The summaries row's `status` is run state, not completion: it
+  user turn. The Transcript shows it as a quiet note, "Report from subagent
+  (its role)", as it does Claude's and OpenCode's. The summaries row's `status` is run state, not completion: it
   read idle mid-turn while the child waited on a background task. After the
   report it reads idle with `not_fully_idle` 0, which the roster traces as
   corroboration (`op=agy-row-disagrees` when it doesn't agree) and never uses

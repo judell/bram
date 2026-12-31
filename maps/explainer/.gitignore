@@ -1,0 +1,3 @@
+.journal.jsonl
+.server.log*
+.history.db*

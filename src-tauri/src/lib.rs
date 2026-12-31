@@ -65455,8 +65455,14 @@ const CLAUDE_CURL_ALLOW_PATTERNS: &[&str] = &[
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__worklist*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__worklist*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST * \"http://127.0.0.1*__worklist*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issue*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__enhance*)",
+    // The read routes by name: `__issue*` and `__enhance*` would also approve
+    // /__issue/comment (a forge post) and /__enhance/run (Setup), both GETs.
+    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issue?number=*)",
+    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issues*)",
+    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__enhance/status*)",
+    // The project search every agent is told to make first. All of its routes
+    // (/__search, /__search/doc, /__search-index-status) only read.
+    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__search*)",
     // suggest-fresh-session: the convention reads GET /__settings (the
     // `sessions` switches) and posts to /__sessions/suggest. The POST entries
     // name that one route, not `__sessions*`, so a later POST route under
@@ -65464,6 +65470,11 @@ const CLAUDE_CURL_ALLOW_PATTERNS: &[&str] = &[
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__settings*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__sessions/suggest*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST * \"http://127.0.0.1*__sessions/suggest*)",
+];
+// Broader patterns earlier Setups wrote; the merge takes them out.
+const CLAUDE_CURL_RETIRED_ALLOW_PATTERNS: &[&str] = &[
+    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issue*)",
+    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__enhance*)",
 ];
 // Compact high-priority gate prose embedded in the Bram binary. Keep detailed
 // lifecycle rules in app/__shell/conventions.md to avoid drift.
@@ -65822,8 +65833,11 @@ fn merge_claude_curl_allowlist_into_settings(settings_path: &Path) -> Result<boo
             let Some(s) = entry.as_str() else {
                 return true;
             };
-            !(s.starts_with("Bash(curl -sS")
-                && (s.contains("__worklist") || s.contains("__iterate") || s.contains("__enhance")))
+            !CLAUDE_CURL_RETIRED_ALLOW_PATTERNS.contains(&s)
+                && !(s.starts_with("Bash(curl -sS")
+                    && (s.contains("__worklist")
+                        || s.contains("__iterate")
+                        || s.contains("__enhance")))
         });
         let mut changed = allow_arr.len() != before;
         for pattern in CLAUDE_CURL_ALLOW_PATTERNS {
@@ -66100,6 +66114,64 @@ mod guard_shadow_registration_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_file(&path).unwrap();
         assert!(merge_claude_curl_allowlist_into_settings(&path).unwrap());
+    }
+
+    // Setup's allowlist approves the issue and Setup-status reads, not the
+    // forge post or the Setup run beside them, and takes out the broad
+    // entries an earlier Setup wrote without touching the user's own.
+    #[test]
+    fn the_curl_allowlist_leaves_out_state_changing_gets() {
+        const CURL: &str = "curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1";
+        fn matches(pattern: &str, text: &str) -> bool {
+            match pattern.split_once('*') {
+                None => pattern == text,
+                Some((head, rest)) => text.strip_prefix(head).map_or(false, |t| {
+                    (0..=t.len())
+                        .filter(|i| t.is_char_boundary(*i))
+                        .any(|i| matches(rest, &t[i..]))
+                }),
+            }
+        }
+        let broad =
+            ["__issue*", "__enhance*"].map(|r| format!("Bash({CURL} \"http://127.0.0.1*{r})"));
+        let path = temp_settings("curl-allow", None);
+        let body = serde_json::json!({
+            "permissions": { "allow": [broad[0], "Bash(make test)", broad[1]] }
+        });
+        std::fs::write(&path, body.to_string()).unwrap();
+        assert!(merge_claude_curl_allowlist_into_settings(&path).unwrap());
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        let allow: Vec<&str> = v["permissions"]["allow"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e.as_str())
+            .collect();
+        assert!(allow.contains(&"Bash(make test)"));
+        let allowed = |route: &str| {
+            let command = format!("Bash({CURL} \"http://127.0.0.1:61455/{route}\")");
+            allow.iter().any(|p| matches(p, &command))
+        };
+        // Resolving a recorded click is the agent's own call.
+        let own = "__worklist/resolve";
+        for route in STATE_CHANGING_GET_PATHS.iter().filter(|r| **r != own) {
+            assert!(!allowed(&format!("{route}?number=5&body=hi")), "{route}");
+        }
+        assert!(!allowed("__issue-close-queue/withdraw"));
+        for route in [
+            "__issue?number=5",
+            "__issues?limit=20",
+            "__issues/status?numbers=5",
+            "__enhance/status",
+            "__search?q=spinner&limit=20",
+            "__search/doc?id=5",
+            "__search-index-status",
+            "__worklist/resolve",
+        ] {
+            assert!(allowed(route), "{route}");
+        }
+        assert!(!merge_claude_curl_allowlist_into_settings(&path).unwrap());
     }
 
     // A registration carrying another home folder's link (a copied project, a

@@ -227,8 +227,7 @@ scanned for:
   `:12569`);
 - **The Codex hooks-trust prompt** (above);
 - **Agent boot evidence**, to release sends held for a fresh CLI
-  (`agent_boot_evidence_scan`, `:37700`);
-- **Terminal-modal mode bytes**, observe-only (`term_modal_scan`, `:37913`).
+  (`agent_boot_evidence_scan`, `:37700`).
 
 ## Busy, idle and turn end
 

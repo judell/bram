@@ -15827,8 +15827,6 @@ fn pty_menu_update<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
     agent_boot_evidence_scan(app, chunk);
     // shell-reports-prompt-and-exit-status: the shell's own prompt/exec edges.
     shell_marker_scan(app, chunk);
-    // issue-305 (observe-only): track terminal-modal mode bytes.
-    term_modal_scan(app, chunk);
     // codex-trust-menu-arm-until-settled: boot-prompt classification arms
     // on the chunk's own content ALONE. The first field test showed the
     // working-phase guard reading boot-transient state at chunk time and
@@ -22816,10 +22814,6 @@ fn pty_spawn(
                 // split-paste-cr-and-submit-nudge: composer-stuck self-heal
                 // rides the same ticker as the send-gate flush.
                 maybe_submit_nudge(&app_for_throughput);
-                // issue-305 phase 2a: the response-absence observer rides it
-                // too — same ~300ms cadence, and it reads the PTY tail only
-                // when a send is actually inside its 2-4s window.
-                maybe_would_notice(&app_for_throughput);
                 for transition in reveal_floor.step(&input) {
                     trace_reveal_floor_transition(
                         &app_for_throughput,
@@ -57864,13 +57858,6 @@ struct SendLedgerEntry {
     // split-paste-cr-and-submit-nudge: one CR nudge per entry when the
     // composer-stuck signature is seen (unlanded + payload in tail).
     nudged: bool,
-    // issue-305 phase 2a (response-absence observer): when this entry's
-    // would-notice fired (unix ms; 0 = never fired). Doubles as the
-    // once-per-send latch and as the anchor a later landing measures
-    // `settled_after_ms` against — a timestamp rather than a bool for the
-    // same reason stale_terminal_input_cell holds one: the retraction has
-    // to know WHEN, not merely whether.
-    would_notice_at_ms: i64,
     // strand-forensics-queue-wait-accounting: was a turn open at inject?
     // True means the CLI will queue this send until the turn ends — its
     // landed line then reports queue_wait_ms so honest queue-wait latency
@@ -57897,8 +57884,9 @@ const SEND_LEDGER_CAP: usize = 50;
 //
 // 341 `settled_after_ms` measurements were pulled from
 // `resources/bram-traces/bram-trace-*.log.gz` over 2026-08-29..2026-09-14,
-// almost all on `op=would-notice-retracted` lines — sends the ledger would
-// have called stranded had the bound been shorter than 120s. Distribution
+// almost all on `op=would-notice-retracted` lines (written by an observer
+// that has since been removed) — sends the ledger would have called stranded
+// had the bound been shorter than 120s. Distribution
 // (ms): p50 917 | p75 2,763 | p90 9,430 | p95 23,293 | p99 48,884 |
 // p99.5 54,810 | max 451,893 | mean 5,405.
 //
@@ -58368,9 +58356,8 @@ fn send_ledger_needle(entry: &SendLedgerEntry) -> String {
 // sitting in the CLI composer (text rendered, submitting CR not taken).
 // Whitespace-collapsed and quote-flattened because the CLI re-wraps and
 // re-quotes what it renders; 24 chars is long enough to be specific and
-// short enough to survive the composer's own wrapping. Shared by the three
-// readers of this signal: the strand scene capture, the submit nudge, and
-// the issue-305 response-absence observer.
+// short enough to survive the composer's own wrapping. Shared by the readers
+// of this signal, among them the strand scene capture and the submit nudge.
 fn send_ledger_tail_fragment(preview: &str) -> String {
     preview
         .split_whitespace()
@@ -59033,7 +59020,6 @@ mod send_ledger_queued_send_tests {
             menu_at_inject: false,
             ms_since_pty_out_at_inject: -1,
             nudged: false,
-            would_notice_at_ms: 0,
             turn_open_at_inject: turn_open,
             restored: false,
             landed_late: false,
@@ -60585,215 +60571,6 @@ mod agent_boot_evidence_tests {
     }
 }
 
-// issue-305, phase 1 (OBSERVE-ONLY): terminal-modal-state tracker. A
-// full-screen TUI overlay (Claude Code's /artifacts picker was the live
-// specimen) announces itself in-band by enabling mouse tracking
-// (?1000/?1002/?1003, with ?1006 as encoding) and/or pushing the kitty
-// keyboard protocol (CSI > flags u) — modes the ordinary composer has no
-// need for, per Mary's #305 capture. This tracker only OBSERVES: it
-// traces enter/exit transitions and stamps a companion line beside any
-// pane send injected while modal state is live, so the soak can show
-// whether the signal separates overlays from composer traffic. Per the
-// design intent set on #305, the graduation target is a
-// terminal-attention-style reveal notice, never a send hold or any
-// keystroke interception. Combined enables (?1000;1002h) are not parsed
-// — the specimen re-asserts modes individually; noted, not covered.
-const TERM_MODAL_MOUSE_BITS: [(u32, &[u8], &[u8]); 4] = [
-    (1 << 0, b"\x1b[?1000h", b"\x1b[?1000l"),
-    (1 << 1, b"\x1b[?1002h", b"\x1b[?1002l"),
-    (1 << 2, b"\x1b[?1003h", b"\x1b[?1003l"),
-    (1 << 3, b"\x1b[?1006h", b"\x1b[?1006l"),
-];
-const TERM_MODAL_KITTY_BIT: u32 = 1 << 4;
-// ?1006 is encoding-only and the kitty bit alone can be composer-normal;
-// "modal" needs a reporting mouse mode or the kitty push.
-const TERM_MODAL_ACTIVE_MASK: u32 = (1 << 0) | (1 << 1) | (1 << 2) | TERM_MODAL_KITTY_BIT;
-
-static TERM_MODAL_BITS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-fn term_modal_carry_cell() -> &'static Mutex<Vec<u8>> {
-    static CELL: OnceLock<Mutex<Vec<u8>>> = OnceLock::new();
-    CELL.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-// Pure transition core so tests need no statics: apply one chunk's mode
-// bytes to the current bits. Returns (new_bits, alt_screen_exited).
-fn term_modal_apply(bits: u32, buf: &[u8]) -> (u32, bool) {
-    let mut bits = bits;
-    let contains = |needle: &[u8]| buf.windows(needle.len()).any(|w| w == needle);
-    for (bit, enable, disable) in TERM_MODAL_MOUSE_BITS {
-        // Last occurrence wins when a chunk carries both (redraw churn).
-        let e = buf
-            .windows(enable.len())
-            .rposition(|w| w == enable)
-            .map(|p| p as i64)
-            .unwrap_or(-1);
-        let d = buf
-            .windows(disable.len())
-            .rposition(|w| w == disable)
-            .map(|p| p as i64)
-            .unwrap_or(-1);
-        if e > d {
-            bits |= bit;
-        } else if d > e {
-            bits &= !bit;
-        }
-    }
-    // Kitty push: CSI > digits u. Pop: CSI < u. Depth is not modeled —
-    // any push arms, the pop clears (the specimen emits "\x1b[<u\x1b[>5u"
-    // as a pop-then-push re-assert, which lands armed, correctly).
-    let mut kitty_last: i64 = -1;
-    let mut kitty_on = bits & TERM_MODAL_KITTY_BIT != 0;
-    let mut i = 0;
-    while i + 3 <= buf.len() {
-        if &buf[i..i + 2] == b"\x1b[" {
-            let rest = &buf[i + 2..];
-            if rest.first() == Some(&b'>') {
-                let digits: usize = rest[1..].iter().take_while(|c| c.is_ascii_digit()).count();
-                if digits > 0 && rest.get(1 + digits) == Some(&b'u') {
-                    kitty_last = i as i64;
-                    kitty_on = true;
-                }
-            } else if rest.starts_with(b"<u") {
-                if i as i64 > kitty_last {
-                    kitty_on = false;
-                }
-                kitty_last = i as i64;
-            }
-        }
-        i += 1;
-    }
-    if kitty_on {
-        bits |= TERM_MODAL_KITTY_BIT;
-    } else {
-        bits &= !TERM_MODAL_KITTY_BIT;
-    }
-    // Leaving the alternate screen means the whole TUI surface is gone —
-    // clear everything (CLI exit, session rotation's interrupt path).
-    let alt_exit = contains(b"\x1b[?1049l");
-    if alt_exit {
-        bits = 0;
-    }
-    (bits, alt_exit)
-}
-
-fn term_modal_active() -> bool {
-    TERM_MODAL_BITS.load(std::sync::atomic::Ordering::Relaxed) & TERM_MODAL_ACTIVE_MASK != 0
-}
-
-fn term_modal_scan<R: tauri::Runtime>(app: &AppHandle<R>, chunk: &[u8]) {
-    let mut buf: Vec<u8> = Vec::with_capacity(chunk.len() + 16);
-    if let Ok(mut carry) = term_modal_carry_cell().lock() {
-        buf.extend_from_slice(&carry);
-        buf.extend_from_slice(chunk);
-        let keep = buf.len().min(15);
-        *carry = buf[buf.len() - keep..].to_vec();
-    } else {
-        buf.extend_from_slice(chunk);
-    }
-    let old = TERM_MODAL_BITS.load(std::sync::atomic::Ordering::Relaxed);
-    let (new, alt_exit) = term_modal_apply(old, &buf);
-    if new == old {
-        return;
-    }
-    TERM_MODAL_BITS.store(new, std::sync::atomic::Ordering::Relaxed);
-    let was = old & TERM_MODAL_ACTIVE_MASK != 0;
-    let is = new & TERM_MODAL_ACTIVE_MASK != 0;
-    if was == is {
-        return;
-    }
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "term-modal",
-            &format!(
-                "op={} bits={:#07b} reason={}",
-                if is { "enter" } else { "exit" },
-                new,
-                if alt_exit {
-                    "alt-screen-exit"
-                } else {
-                    "mode-bytes"
-                }
-            ),
-        );
-    }
-}
-
-// The observe-only correlation: one companion line per pane send injected
-// while modal state is live, joinable to the send-forensics inject line by
-// id — no ledger-schema change. Mirrored to the always-on forensics file
-// so default-settings installs contribute to the soak.
-fn term_modal_trace_at_inject<R: tauri::Runtime>(app: &AppHandle<R>, id: &str) {
-    let bits = TERM_MODAL_BITS.load(std::sync::atomic::Ordering::Relaxed);
-    let line = format!("op=term-modal-at-inject id={} bits={:#07b}", id, bits);
-    append_strand_forensics_line(app, &line);
-    if bram_trace_enabled() {
-        append_bram_trace_line(
-            app,
-            "term-modal",
-            &format!("op=at-inject id={} bits={:#07b}", id, bits),
-        );
-    }
-}
-
-#[cfg(test)]
-mod term_modal_tests {
-    use super::{term_modal_apply, TERM_MODAL_ACTIVE_MASK, TERM_MODAL_KITTY_BIT};
-
-    fn active(bits: u32) -> bool {
-        bits & TERM_MODAL_ACTIVE_MASK != 0
-    }
-
-    #[test]
-    fn mouse_enables_arm_and_disables_clear() {
-        // The #305 specimen's exact re-assert burst.
-        let (bits, _) = term_modal_apply(0, b"\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h");
-        assert!(active(bits));
-        let (bits, _) = term_modal_apply(bits, b"\x1b[?1000l\x1b[?1002l\x1b[?1003l");
-        // 1006 is encoding-only; it never counts as modal by itself.
-        assert!(!active(bits));
-    }
-
-    #[test]
-    fn last_occurrence_wins_within_a_chunk() {
-        let (bits, _) = term_modal_apply(0, b"\x1b[?1000h redraw \x1b[?1000l");
-        assert!(!active(bits));
-        let (bits, _) = term_modal_apply(0, b"\x1b[?1000l redraw \x1b[?1000h");
-        assert!(active(bits));
-    }
-
-    #[test]
-    fn kitty_push_arms_and_pop_clears() {
-        // Specimen order: pop then push ("\x1b[<u\x1b[>5u") lands armed.
-        let (bits, _) = term_modal_apply(0, b"\x1b[<u\x1b[>5u");
-        assert!(bits & TERM_MODAL_KITTY_BIT != 0 && active(bits));
-        let (bits, _) = term_modal_apply(bits, b"\x1b[<u");
-        assert!(!active(bits));
-    }
-
-    #[test]
-    fn alt_screen_exit_clears_everything() {
-        let (bits, _) = term_modal_apply(0, b"\x1b[?1003h\x1b[>5u");
-        assert!(active(bits));
-        let (bits, alt) = term_modal_apply(bits, b"tail\x1b[?1049lprompt$ ");
-        assert!(alt && bits == 0);
-    }
-
-    #[test]
-    fn split_sequences_join_via_caller_carry() {
-        // The scan wrapper carries 15 bytes between chunks; apply itself
-        // sees the joined buffer, so a mid-sequence split must simply not
-        // false-arm on either fragment alone.
-        let (bits, _) = term_modal_apply(0, b"\x1b[?10");
-        assert!(!active(bits));
-        let (bits, _) = term_modal_apply(bits, b"03h");
-        assert!(!active(bits), "fragments alone must not arm");
-        let (bits, _) = term_modal_apply(0, b"\x1b[?1003h");
-        assert!(active(bits), "joined buffer arms");
-    }
-}
-
 // The last non-empty line of ANSI-stripped terminal text, trailing
 // whitespace trimmed.
 fn last_nonempty_trimmed_line(text: &str) -> &str {
@@ -62296,179 +62073,6 @@ fn maybe_submit_nudge<R: tauri::Runtime>(app: &AppHandle<R>) {
     }
 }
 
-// issue-305 phase 2a: the response-absence observer. A pane send typed
-// into a full-screen terminal overlay is consumed silently — no composer
-// echo, no user turn — and today the user learns of it only when the
-// strand machinery reports a loss a minute later, framed as loss. Phase 1's
-// `term-modal` tracker established that the overlay's OWN tell is
-// platform-specific (Claude Code's `/artifacts` picker emits neither
-// mouse-tracking nor kitty-keyboard bytes on macOS), so this observer keys
-// on ABSENCE instead — platform-neutral by construction: shortly after a
-// send, neither the payload's echo in the PTY tail nor a landed user turn
-// means the terminal is somewhere else right now.
-//
-// OBSERVE-ONLY: one trace line per send. No notice, no hold, no change to
-// any send path. `term_modal` rides along so the soak can report how often
-// the phase-1 signal and this one agree — the phase-2b reveal notice is
-// only worth building on the signal that fires where the other cannot.
-const WOULD_NOTICE_MIN_MS: i64 = 2_000;
-const WOULD_NOTICE_MAX_MS: i64 = 4_000;
-
-// The decision, pure. `resolved` = the ledger has already settled this
-// entry (landed, or stranded by an Esc sweep) — either way there is
-// nothing to notice. `fragment_in_tail` = the payload is visibly sitting
-// in the composer, which proves the send REACHED the CLI: that is the
-// composer-stuck case, owned by the submit nudge, not an absence.
-//
-// The window is bounded on both sides. Before ~2s an ordinary send has not
-// had time to echo or land, so absence carries no information; after ~4s
-// absence stops being fresh evidence and the later instruments own the
-// case (the submit nudge at 5s, then the strand grace). The ticker samples
-// this window ~7 times at TICK_MS, and the entry latches on the first
-// qualifying sample — so the two nominal observations at ~2s and ~4s are
-// covered by one bounded window that fires at the earliest evidence
-// instead of at two discrete instants a 300ms ticker cannot hit exactly.
-fn would_notice_decision(
-    elapsed_ms: i64,
-    resolved: bool,
-    fragment_in_tail: bool,
-    already_latched: bool,
-) -> bool {
-    !already_latched
-        && !resolved
-        && !fragment_in_tail
-        && elapsed_ms >= WOULD_NOTICE_MIN_MS
-        && elapsed_ms <= WOULD_NOTICE_MAX_MS
-}
-
-#[cfg(test)]
-mod would_notice_decision_tests {
-    use super::{would_notice_decision, WOULD_NOTICE_MAX_MS, WOULD_NOTICE_MIN_MS};
-
-    #[test]
-    fn would_notice_fires_when_neither_echo_nor_landing_is_present() {
-        assert!(would_notice_decision(
-            WOULD_NOTICE_MIN_MS,
-            false,
-            false,
-            false
-        ));
-        assert!(would_notice_decision(3_000, false, false, false));
-        assert!(would_notice_decision(
-            WOULD_NOTICE_MAX_MS,
-            false,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn would_notice_never_fires_twice_for_one_send() {
-        assert!(!would_notice_decision(3_000, false, false, true));
-    }
-
-    #[test]
-    fn would_notice_skips_a_resolved_send() {
-        assert!(!would_notice_decision(3_000, true, false, false));
-    }
-
-    #[test]
-    fn would_notice_skips_a_payload_visible_in_the_tail() {
-        // Composer-stuck, not terminal-elsewhere: the send reached the CLI
-        // and the submit nudge owns the case.
-        assert!(!would_notice_decision(3_000, false, true, false));
-    }
-
-    #[test]
-    fn would_notice_does_not_fire_before_the_window() {
-        assert!(!would_notice_decision(0, false, false, false));
-        assert!(!would_notice_decision(
-            WOULD_NOTICE_MIN_MS - 1,
-            false,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn would_notice_does_not_fire_after_the_window() {
-        assert!(!would_notice_decision(
-            WOULD_NOTICE_MAX_MS + 1,
-            false,
-            false,
-            false
-        ));
-    }
-}
-
-fn maybe_would_notice<R: tauri::Runtime>(app: &AppHandle<R>) {
-    let now = unix_now_ms();
-    // Bound the work before touching the PTY tail: only entries whose age
-    // is inside the window can decide anything, and the ledger is capped at
-    // SEND_LEDGER_CAP. Everything the decision needs is copied out here so
-    // the tail read and the trace happen outside the ledger lock.
-    // Tuple fields: (id, injected_at_ms, preview, menu_at_inject, resolved,
-    // latched) — destructured under the same names in the loop below.
-    let candidates: Vec<(String, i64, String, bool, bool, bool)> = match send_ledger_cell().lock() {
-        Ok(ledger) => ledger
-            .iter()
-            .filter(|e| {
-                let elapsed = now - e.injected_at_ms;
-                elapsed >= WOULD_NOTICE_MIN_MS && elapsed <= WOULD_NOTICE_MAX_MS
-            })
-            .map(|e| {
-                (
-                    e.id.clone(),
-                    e.injected_at_ms,
-                    e.preview.clone(),
-                    e.menu_at_inject,
-                    e.state != "injected",
-                    e.would_notice_at_ms != 0,
-                )
-            })
-            .collect(),
-        Err(_) => return,
-    };
-    if candidates.is_empty() {
-        return;
-    }
-    let tail = pty_tail_snippet(400);
-    let term_modal = term_modal_active();
-    for (id, injected_at_ms, preview, menu_at_inject, resolved, latched) in candidates {
-        let frag = send_ledger_tail_fragment(&preview);
-        let fragment_in_tail = !frag.trim().is_empty() && tail.contains(frag.trim());
-        let elapsed = now - injected_at_ms;
-        if !would_notice_decision(elapsed, resolved, fragment_in_tail, latched) {
-            continue;
-        }
-        // Latch BEFORE tracing so a failing trace cannot loop the line, and
-        // re-check under the lock so a concurrent latch wins exactly once.
-        let took_latch = match send_ledger_cell().lock() {
-            Ok(mut ledger) => match ledger.iter_mut().find(|e| e.id == id) {
-                Some(e) if e.would_notice_at_ms == 0 => {
-                    e.would_notice_at_ms = now;
-                    true
-                }
-                _ => false,
-            },
-            Err(_) => false,
-        };
-        if !took_latch {
-            continue;
-        }
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "send-ledger",
-                &format!(
-                    "op=would-notice id={} at_ms_after_inject={} term_modal={} menu_at_inject={}",
-                    id, elapsed, term_modal, menu_at_inject
-                ),
-            );
-        }
-    }
-}
-
 // Record a send at injection time (called from write_pty_turn_intent with
 // the exact PTY payload).
 // issue-372: the strand grace is not a clock. Every call site of
@@ -62601,17 +62205,11 @@ fn record_outbound_send<R: tauri::Runtime>(app: &AppHandle<R>, payload: &str) {
         menu_at_inject,
         ms_since_pty_out_at_inject: ms_since_pty_out,
         nudged: false,
-        would_notice_at_ms: 0,
         turn_open_at_inject,
         restored: false,
         landed_late: false,
         last_unresolved_reason: "",
     };
-    // issue-305 (observe-only): a send racing a live terminal modal gets a
-    // companion line, joinable to the inject breadcrumb by id.
-    if term_modal_active() {
-        term_modal_trace_at_inject(app, &entry.id);
-    }
     if bram_trace_enabled() {
         append_bram_trace_line(
             app,
@@ -62965,19 +62563,6 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                         None => "",
                     },
                 ));
-                // issue-305 phase 2a: this send's absence was transient — it
-                // landed after all, so the would-notice is withdrawn. These
-                // ARE the observer's false-positive rate: frequent or long
-                // retractions mean the window opens too early, and phase 2b
-                // must not surface a notice the transcript disproves seconds
-                // later.
-                if entry.would_notice_at_ms > 0 {
-                    transitions.push(format!(
-                        "op=would-notice-retracted id={} settled_after_ms={}",
-                        entry.id,
-                        now - entry.would_notice_at_ms,
-                    ));
-                }
                 // strand-forensics-queue-wait-accounting: how much of
                 // elapsed_ms was spent queued behind the prior open turn
                 // (inject time to that turn's detected completion). -1 =
@@ -63127,14 +62712,6 @@ fn update_send_ledger_from_slice<R: tauri::Runtime>(
                     entry.state = "injected";
                     entry.resolved_at_ms = 0;
                     entry.injected_at_ms = now;
-                    // issue-305 phase 2a: the retry is a fresh send for the
-                    // response-absence observer. Leaving the latch set would
-                    // both suppress the retry's own would-notice and make any
-                    // later retraction measure `settled_after_ms` from the
-                    // ORIGINAL notice — across the whole strand grace, which
-                    // would poison the false-positive rate the retraction
-                    // metric exists to report.
-                    entry.would_notice_at_ms = 0;
                     entry.turn_open_at_inject = turn.open;
                     entry.jsonl_offset_at_inject = session_text.len() as u64;
                     forensics.push(format!("op=auto-resend id={}", entry.id));
@@ -79593,13 +79170,12 @@ fn claude_jsonl_is_genuine_user_message(entry: &serde_json::Value) -> bool {
     if claude_jsonl_record_is_notification(entry) {
         return false;
     }
-    // isMeta records are CLI machinery, not human input. The 2026-07-20
-    // audit of 33 would-end fires found 9 false fires, all the same class:
+    // isMeta records are CLI machinery, not human input. A 2026-07-20
+    // audit found the class that matters here:
     // Read-tool image results write an `isMeta:true` companion user record
     // with STRING content ("[Image: original 3212x704, displayed at…]"),
-    // which the string arm below would otherwise accept. Every true
-    // positive in the audit (interrupts, typed messages, approvals,
-    // continuation summaries) has isMeta unset.
+    // which the string arm below would otherwise accept. Interrupts, typed
+    // messages, approvals and continuation summaries all have isMeta unset.
     if entry.get("isMeta").and_then(|v| v.as_bool()) == Some(true) {
         return false;
     }
@@ -79618,101 +79194,6 @@ fn claude_jsonl_is_genuine_user_message(entry: &serde_json::Value) -> bool {
         }
         _ => false,
     }
-}
-
-// Observe-only (jsonl-turn-end-user-after-permission): true when the JSONL tail
-// has a genuine user message (not a tool_result) AFTER the last assistant
-// record, and that assistant is non-final (no end_turn). This is the
-// interrupt/takeover signature: the user spoke after a pending permission, so
-// the turn is over and any latched menu should clear — but the completion
-// detector currently ignores user records and reports non-final-assistant,
-// pinning the menu. Instrument first; graduate to ending the turn after a soak.
-// issue-259: what the detector saw when it fired, so a fire self-classifies
-// in the trace instead of being reconstructed by correlating against proxies
-// that cannot see interrupts touching no worklist state. An audit of the
-// 420-fire post-reset corpus matched only 30% to an interrupt signal within
-// 5s; correlation cannot settle the graduation criterion, so the detector
-// states its own evidence. Classification only — never user text.
-#[derive(Default)]
-struct WouldEndEvidence {
-    fires: bool,
-    stop_reason: String,
-    user_shape: &'static str,
-    user_records: usize,
-    gap_lines: usize,
-}
-
-// Bram injects user turns itself: every approved:/drop:/iterate:/
-// skip-worklist: payload and every message-agent send lands as a genuine
-// user record trailing a non-final assistant one, indistinguishable from an
-// interrupt under this predicate. Labelling the shape makes that countable.
-fn claude_jsonl_user_shape(entry: &serde_json::Value) -> &'static str {
-    let text = match entry.get("message").and_then(|m| m.get("content")) {
-        Some(serde_json::Value::String(s)) => s.clone(),
-        Some(serde_json::Value::Array(blocks)) => blocks
-            .iter()
-            .find(|b| b.get("type").and_then(|v| v.as_str()) == Some("text"))
-            .and_then(|b| b.get("text").and_then(|v| v.as_str()))
-            .unwrap_or("")
-            .to_string(),
-        _ => String::new(),
-    };
-    let head = text.trim_start();
-    const INJECTED: [&str; 6] = [
-        "approved:",
-        "drop:",
-        "iterate:",
-        "skip-worklist:",
-        "talk:",
-        "voice:",
-    ];
-    if INJECTED.iter().any(|p| head.starts_with(p)) {
-        "injected"
-    } else if head.is_empty() {
-        "unknown"
-    } else {
-        "typed"
-    }
-}
-
-fn claude_jsonl_user_after_nonfinal_assistant(content: &str) -> WouldEndEvidence {
-    let mut ev = WouldEndEvidence {
-        user_shape: "unknown",
-        ..Default::default()
-    };
-    let mut saw_user_message = false;
-    for line in content.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        ev.gap_lines += 1;
-        let Ok(entry) = serde_json::from_str::<serde_json::Value>(trimmed) else {
-            continue;
-        };
-        match entry.get("type").and_then(|v| v.as_str()) {
-            Some("assistant") => {
-                let stop = entry
-                    .get("message")
-                    .and_then(|m| m.get("stop_reason"))
-                    .and_then(|v| v.as_str());
-                ev.stop_reason = stop.unwrap_or("none").to_string();
-                ev.fires = saw_user_message && stop != Some("end_turn");
-                return ev;
-            }
-            Some("user") if claude_jsonl_is_genuine_user_message(&entry) => {
-                if !saw_user_message {
-                    // the record adjacent to the assistant one is the
-                    // interesting shape; earlier ones are just counted
-                    ev.user_shape = claude_jsonl_user_shape(&entry);
-                }
-                saw_user_message = true;
-                ev.user_records += 1;
-            }
-            _ => {}
-        }
-    }
-    ev
 }
 
 // Timestamp (ms) of the most recent `type=assistant` record in a Claude
@@ -80337,10 +79818,9 @@ mod notification_turn_boundary_tests {
         assert_eq!(stats.notifications_skipped, 1);
     }
 
-    // The observe-only would-end evidence shares the predicate, so it stops
-    // counting completion reports as user records.
+    // A completion report is not a genuine user message; a typed one is.
     #[test]
-    fn the_would_end_evidence_shares_the_rule() {
+    fn a_notification_is_not_a_genuine_user_message() {
         let rec: serde_json::Value =
             serde_json::from_str(&notification_record("2026-08-22T18:49:00.000Z", COMPLETED))
                 .unwrap();
@@ -81182,27 +80662,6 @@ fn check_jsonl_for_turn_end<R: tauri::Runtime>(app: &AppHandle<R>, path: &std::p
         });
         if provider == JsonlCompletionProvider::Claude && decision.reason == "non-final-assistant" {
             agent_status_set_claude_jsonl_working(app, file_mtime_ms, decision.reason);
-            // jsonl-turn-end-user-after-permission (observe-only): flag the
-            // interrupt signature — a real user message trailing the non-final
-            // assistant — where a future fix would end the turn and clear the
-            // pinned menu. No behavior change yet. Subagent transcripts
-            // (agent-*.jsonl) are excluded: no human types into them, so the
-            // takeover signature is meaningless there (3 of the 2026-07-20
-            // audit's 33 fires were this class).
-            if bram_trace_enabled() && !basename.starts_with("agent-") {
-                let ev = claude_jsonl_user_after_nonfinal_assistant(&content);
-                if ev.fires {
-                    append_bram_trace_line(
-                        app,
-                        "jsonl-turn-end",
-                        &format!(
-                            "op=would-end reason=user-after-assistant path={} \
-                             stop_reason={} user_shape={} user_records={} gap_lines={}",
-                            basename, ev.stop_reason, ev.user_shape, ev.user_records, ev.gap_lines
-                        ),
-                    );
-                }
-            }
         }
         if provider == JsonlCompletionProvider::Codex && should_set_codex_jsonl_working(&decision) {
             // retry-banner-codex-opencode: a new Codex task retires the
@@ -88622,7 +88081,7 @@ mod pty_menu_tests {
 #[cfg(test)]
 mod turn_completion_tests {
     use super::{
-        claude_jsonl_completion_decision, claude_jsonl_user_after_nonfinal_assistant,
+        claude_jsonl_completion_decision, claude_jsonl_is_genuine_user_message,
         codex_jsonl_completion_decision, codex_killed_turn_suppresses_jsonl_working,
         codex_latest_user_message_ts_ms, codex_session_has_real_user_activity,
         is_own_subagent_transcript_path, is_subagent_transcript_path,
@@ -88721,47 +88180,34 @@ mod turn_completion_tests {
         assert_eq!(decision.reason, "non-final-assistant");
     }
 
-    #[test]
-    fn user_message_after_nonfinal_assistant_is_flagged() {
-        // Interrupt/takeover: assistant tool_use, then a real user message.
-        let content = concat!(
-            r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#,
-            "\n",
-            r#"{"type":"user","message":{"content":"did not mean tab"}}"#,
-            "\n",
-        );
-        assert!(claude_jsonl_user_after_nonfinal_assistant(content).fires);
+    fn is_genuine_user_record(record: &str) -> bool {
+        claude_jsonl_is_genuine_user_message(&serde_json::from_str(record).unwrap())
     }
 
     #[test]
-    fn tool_result_after_assistant_is_not_flagged() {
-        // Normal mid-turn: assistant tool_use, then a tool_result user record —
-        // must NOT be flagged (the guard that keeps a real fix from ending
-        // live turns).
-        let content = concat!(
-            r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#,
-            "\n",
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
-            "\n",
-        );
-        assert!(!claude_jsonl_user_after_nonfinal_assistant(content).fires);
+    fn a_typed_message_is_a_genuine_user_message() {
+        assert!(is_genuine_user_record(
+            r#"{"type":"user","message":{"content":"did not mean tab"}}"#
+        ));
     }
 
     #[test]
-    fn ismeta_image_companion_after_assistant_is_not_flagged() {
+    fn a_tool_result_is_not_a_genuine_user_message() {
+        // Normal mid-turn: assistant tool_use, then a tool_result user record.
+        assert!(!is_genuine_user_record(
+            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#
+        ));
+    }
+
+    #[test]
+    fn an_ismeta_image_companion_is_not_a_genuine_user_message() {
         // The 2026-07-20 audit's false-positive class: a Read-tool image
         // result writes an isMeta:true user record with STRING content
         // beside the tool_result. String content would pass the genuine
         // check; the isMeta exclusion must reject it.
-        let content = concat!(
-            r#"{"type":"assistant","message":{"stop_reason":"tool_use","content":[{"type":"tool_use"}]}}"#,
-            "\n",
-            r#"{"type":"user","isMeta":true,"message":{"content":"[Image: original 3212x704, displayed at 2000x438.]"}}"#,
-            "\n",
-            r#"{"type":"user","message":{"content":[{"type":"tool_result","content":"ok"}]}}"#,
-            "\n",
-        );
-        assert!(!claude_jsonl_user_after_nonfinal_assistant(content).fires);
+        assert!(!is_genuine_user_record(
+            r#"{"type":"user","isMeta":true,"message":{"content":"[Image: original 3212x704, displayed at 2000x438.]"}}"#
+        ));
     }
 
     #[test]
@@ -89564,7 +89010,6 @@ mod session_turn_tests {
             menu_at_inject: false,
             ms_since_pty_out_at_inject: -1,
             nudged: false,
-            would_notice_at_ms: 0,
             turn_open_at_inject: false,
             restored: false,
             landed_late: false,

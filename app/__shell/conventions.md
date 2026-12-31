@@ -277,6 +277,12 @@ it, say so in one line, and stop**.
 - **Ids.** `issue-<N>-<slug>` for an item from one issue, a bare
   descriptive slug otherwise, the `reminder-` prefix for reminders.
   **Refer to items by id, never by ordinal.**
+- **List items in Worklist order.** Whenever you name two or more items for
+  the user to tick, start, commit or drop, in chat or in a plan step, put them
+  in the order the Worklist shows, top to bottom. Read the order from
+  `worklist.json` when you write the list: the user can drag rows. If the
+  work has to happen in another order, say so in words or use separate plan
+  steps; within each group, keep Worklist order.
 - **Keep `files` current;** don't `grep -n` `worklist.json` (it is one
   line); don't update `after` on every iterate.
 - Prose length and edit-size guidance → read `.claude/bram-reference/worklist-mechanics.md` (§Authoring detail).

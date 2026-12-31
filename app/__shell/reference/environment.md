@@ -348,7 +348,8 @@ https://github.com/judell/bram/blob/main/docs/forge-adapter.md
 starts with "which build is this?", which is unanswerable after the
 fact. Two cheap lookups: the `<!-- bram vX.Y.Z -->` marker on the first
 line of `.claude/bram-conventions.md` (stamped by Setup at seed time), or
-the version field of `GET /__app-info` on the loopback port. If neither
+the `version` field of `.bram/.bram-port.json`, which the running
+instance records and any agent can read. If neither
 is available — an old seed, no running instance — say so in the report
 rather than omitting the version silently.
 
@@ -524,8 +525,9 @@ Shape:
 ```
 
 - `<Agent>` is `Claude`, `Codex`, `OpenCode` or `Antigravity`.
-- `Bram` is Bram's version, from `GET /__app-info` (`current`); a
-  leading `v` is fine. Without a reachable instance, use the
+- `Bram` is Bram's version, the `version` field of
+  `.bram/.bram-port.json`; a
+  leading `v` is fine. Where no instance has recorded one, use the
   `<!-- bram vX.Y.Z -->` marker on the first line of
   `.claude/bram-conventions.md`; if neither, write `unknown`, never a
   guess. Prefer the live value: a long-running session's imported copy

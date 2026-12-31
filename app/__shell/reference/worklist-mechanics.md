@@ -1216,8 +1216,9 @@ disqualifies the issue-only worklist exemption. Deny reasons:
   own build when none is recorded). The deny names both versions. The value
   usually came from context (the `@`-imported conventions marker or
   memory) rather than the live instance, so it can be older or newer
-  than the instance; read `GET /__app-info` for the live version. A
-  signature with **no** version is still allowed.
+  than the instance; sign with the version the deny states, which
+  `.bram/.bram-port.json` holds. A signature with **no** version is still
+  allowed.
 - `long-forge-body-unfolded` — a long body (over 30 non-blank lines or
   2,500 characters, measured with the signature block removed) with no
   other `<details>` fold. The signature's own expander doesn't count as

@@ -2888,6 +2888,13 @@ fn stale_signature_version_message(signed: &str, expected: &ExpectedVersion) -> 
             expected.version
         )
     };
+    // Any agent can read the sidecar, so this needs no per-provider wording.
+    let held = if expected.source == "running instance" {
+        " (`.bram/.bram-port.json` holds that version),"
+    } else {
+        ""
+    };
+    let fix = format!("Sign with \"Bram {}\"{held}", expected.version);
     format!(
         "This forge write is signed \"Bram {}\" but {}.\n\
 A wrong version is worse than an absent one: it looks like provenance and \
@@ -2895,9 +2902,8 @@ sends triage at the wrong build (judell/bram#343, #362).\n\
 Usually the value came from context, the `<!-- bram vX.Y.Z -->` marker in the \
 `@`-imported `.claude/bram-conventions.md` or memory, rather than from the live \
 instance.\n\
-Re-read `GET /__app-info` on the loopback port for the live version, fix the \
-signature, and retry.",
-        signed, basis
+{} and retry.",
+        signed, basis, fix
     )
 }
 
@@ -4450,7 +4456,9 @@ pub fn shadow_worklist_decision(provider: &str, payload: &Value) -> Option<Shado
 /// `policy_provider` picks the policy (`guard.rs` folds `opencode-rs`
 /// and `antigravity-rs` into `claude-rs`); `caller` is the real provider,
 /// which the Claude policy's observe-only `would-deny` breadcrumbs name
-/// (judell/bram#512). `None` means `policy_provider` has no policy.
+/// (judell/bram#512). The caller, not the policy, also decides how a refusal
+/// words the way forward (`uses_intent_file`). `None` means `policy_provider`
+/// has no policy.
 pub fn shadow_worklist_decision_for(
     policy_provider: &str,
     caller: &str,
@@ -4458,7 +4466,7 @@ pub fn shadow_worklist_decision_for(
 ) -> Option<ShadowVerdict> {
     match policy_provider {
         "claude-rs" => Some(claude_decision(caller, payload)),
-        "codex-rs" => Some(codex_decision(payload)),
+        "codex-rs" => Some(codex_decision(caller, payload)),
         _ => None,
     }
 }
@@ -4748,6 +4756,15 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
             );
         }
     }
+    // As in `codex_bash_branch`: a command that also names the drafts folder
+    // is taken as draft work.
+    if command.contains(WORKLIST_INTENT_LEAF)
+        && !command.contains(&state_rel(&project_root, WORKLIST_DRAFTS_LEAF))
+    {
+        if let Some(body) = intent_pending_refusal(caller, &project_root, "Bash") {
+            return deny_msg("intent-pending", "-", "Bash", &preview, &cwd_s, &body);
+        }
+    }
     if command.contains(&state_rel(&project_root, WORKLIST_DRAFTS_LEAF))
         || command.contains(".worklist-intent.json")
     {
@@ -4812,9 +4829,18 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
 /// One rule for all four agents: no MCP tool writes worklist.json. The guard
 /// would have to guess the resulting file from the tool's input, and an
 /// append's text read as the whole board.
-fn mcp_worklist_write_body(root: &Path, tool_name: &str) -> String {
+fn mcp_worklist_write_body(root: &Path, tool_name: &str, caller: &str) -> String {
+    let route = if uses_intent_file(caller) {
+        format!(
+            "use {}. {}",
+            worklist_mutate_route(caller),
+            worklist_mutate_example(caller, r#"{"op":"prune","ids":["item-id"]}"#)
+        )
+    } else {
+        "use /__worklist/mutate.".to_string()
+    };
     format!(
-        "{tool_name} blocked: {worklist} can't be changed through an MCP tool. Edit it with your own file-editing tool (for Codex, apply_patch), so the guard can check the result. To change an item's status or remove it, use /__worklist/mutate.",
+        "{tool_name} blocked: {worklist} can't be changed through an MCP tool. Edit it with your own file-editing tool (for Codex, apply_patch), so the guard can check the result. To change an item's status or remove it, {route}",
         worklist = state_rel(root, WORKLIST_LEAF)
     )
 }
@@ -4876,7 +4902,7 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
                 tool_name,
                 &rel,
                 &cwd_s,
-                &mcp_worklist_write_body(&project_root, tool_name),
+                &mcp_worklist_write_body(&project_root, tool_name, caller),
             );
         }
         if subagent_worklist_write_denied(&project_root, Some(&rel), &agent_id) {
@@ -4899,6 +4925,18 @@ fn mcp_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVerdict {
                 &cwd_s,
                 SUBAGENT_LIFECYCLE_BODY,
             );
+        }
+        if state_leaf(&project_root, &rel) == Some(WORKLIST_INTENT_LEAF) {
+            if let Some(body) = intent_pending_refusal(caller, &project_root, tool_name) {
+                return deny_msg(
+                    "intent-pending",
+                    rel.clone(),
+                    tool_name,
+                    &rel,
+                    &cwd_s,
+                    &body,
+                );
+            }
         }
         if !is_lifecycle_path(&project_root, &rel) {
             if let Some(w) = active_withdrawn_approval(&project_root) {
@@ -5009,6 +5047,19 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
             &hook_cwd,
             SUBAGENT_LIFECYCLE_BODY,
         );
+    }
+
+    if state_leaf(&project_root, &rel) == Some(WORKLIST_INTENT_LEAF) {
+        if let Some(body) = intent_pending_refusal(caller, &project_root, tool_name) {
+            return deny_msg(
+                "intent-pending",
+                rel.clone(),
+                tool_name,
+                &rel,
+                &hook_cwd,
+                &body,
+            );
+        }
     }
 
     let worklist_rel = state_rel(&project_root, WORKLIST_LEAF);
@@ -5133,7 +5184,11 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
             return allow("worklist-author", rel);
         }
         let mut lines = vec![
-            format!("Blocked: mechanical worklist state changes must go through `POST /__worklist/mutate`, not a direct edit to `{}`.", worklist_rel),
+            format!(
+                "Blocked: mechanical worklist state changes must go through {}, not a direct edit to `{}`.",
+                worklist_mutate_route(caller),
+                worklist_rel
+            ),
             "  - Direct worklist edits are for proposing items or refining their prose during iterate.".to_string(),
             "  - Use mutate for `prune` and `advance` after a verified `drop:` / `approved:` turn.".to_string(),
         ];
@@ -5155,7 +5210,10 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
                 .join(", ");
             lines.push(format!("  - Status changes: {}", detail));
         }
-        lines.push("  - Example: curl -4 -sS -X POST -d '{\"op\":\"prune\",\"ids\":[\"item-id\"]}' http://127.0.0.1:$(cat .bram/.bram-port)/__worklist/mutate".to_string());
+        lines.push(format!(
+            "  - {}",
+            worklist_mutate_example(caller, r#"{"op":"prune","ids":["item-id"]}"#)
+        ));
         return deny_msg(
             "mechanical-worklist-change",
             rel,
@@ -5222,7 +5280,7 @@ fn write_edit_branch(caller: &str, payload: &Value, tool_name: &str) -> ShadowVe
 //   a reconstructed post-patch file.
 // - **The `.worklist-intent.json` coordination channel** (#130) plus its
 //   pending/stale gate. (Antigravity uses the channel too, through the Claude
-//   policy, which has no such gate.)
+//   policy, which applies the same gate to it: `intent_pending_refusal`.)
 // - **`.bram/worklist-citations/` is an exemption of its own** here; the
 //   Claude policy has it among its lifecycle prefixes.
 // - **Subagent gates ahead of the branches** (codex-patch-subagent-rules).
@@ -5379,7 +5437,48 @@ fn codex_items_by_id(content: &str) -> Vec<(String, Value)> {
     out
 }
 
-// --- pending-intent gate (#130, no Claude counterpart) -----------------------
+// --- pending-intent gate (#130) ----------------------------------------------
+
+/// Codex and Antigravity reach Bram by writing `.worklist-intent.json`: their
+/// sandboxes block loopback. Claude and OpenCode call it directly. This goes by
+/// the caller, not the policy: OpenCode's `patch` is judged by the Codex policy
+/// and Antigravity by the Claude one.
+fn uses_intent_file(caller: &str) -> bool {
+    matches!(caller, "codex-rs" | "antigravity-rs")
+}
+
+/// How a refusal names the mutate route to `caller`.
+fn worklist_mutate_route(caller: &str) -> &'static str {
+    if uses_intent_file(caller) {
+        "a `worklist-mutate` request in `.bram/.worklist-intent.json`"
+    } else {
+        "`POST /__worklist/mutate`"
+    }
+}
+
+/// An example mutate call `caller` can make; `body` is the route's JSON body.
+fn worklist_mutate_example(caller: &str, body: &str) -> String {
+    if uses_intent_file(caller) {
+        format!(
+            "Example: write .bram/.worklist-intent.json as {{\"nonce\":\"<unique>\",\"route\":\"worklist-mutate\",\"body\":{body}}}, then read .bram/.worklist-result.json."
+        )
+    } else {
+        format!(
+            "Example: curl -4 -sS -X POST -d '{body}' http://127.0.0.1:$(cat .bram/.bram-port)/__worklist/mutate"
+        )
+    }
+}
+
+/// The pending-request gate as the Claude policy applies it: to Antigravity
+/// only, since that policy also judges Claude and OpenCode. `None` lets the
+/// write through, over a stale request included.
+fn intent_pending_refusal(caller: &str, root: &Path, tool_label: &str) -> Option<String> {
+    if !uses_intent_file(caller) {
+        return None;
+    }
+    let (verdict, detail) = intent_write_verdict(root);
+    (verdict == "deny").then(|| intent_pending_message(tool_label, &detail))
+}
 
 #[derive(Debug, Clone, PartialEq)]
 enum IntentDetail {
@@ -5902,12 +6001,14 @@ fn mechanical_worklist_change_error(
     removed: &[(String, String)],
     status_changed: &[(String, String, String)],
     tool_name: &str,
+    caller: &str,
 ) -> String {
     let mut lines = vec![
         format!(
             "{} blocked: mechanical worklist state changes must go through \
-`POST /__worklist/mutate`, not a direct edit to `.bram/worklist.json`.",
-            tool_name
+{}, not a direct edit to `.bram/worklist.json`.",
+            tool_name,
+            worklist_mutate_route(caller)
         ),
         "Direct worklist edits are for proposing items or refining prose during iterate."
             .to_string(),
@@ -5930,12 +6031,10 @@ fn mechanical_worklist_change_error(
             .join(", ");
         lines.push(format!("Status changes: {}", detail));
     }
-    lines.push(
-        "Example: curl -4 -sS -X POST -d \
-'{\"op\":\"advance\",\"ids\":[\"item-id\"],\"status\":\"applied\"}' \
-http://127.0.0.1:$(cat .bram/.bram-port)/__worklist/mutate"
-            .to_string(),
-    );
+    lines.push(worklist_mutate_example(
+        caller,
+        r#"{"op":"advance","ids":["item-id"],"status":"applied"}"#,
+    ));
     lines.join("\n")
 }
 
@@ -5971,7 +6070,8 @@ and other agents or the /__worklist/mutate route.",
 
 // --- the codex pipeline -------------------------------------------------------
 
-fn codex_decision(payload: &Value) -> ShadowVerdict {
+/// The Codex policy. `caller` is Codex, or OpenCode for its `patch` tool.
+fn codex_decision(caller: &str, payload: &Value) -> ShadowVerdict {
     let cwd = payload_cwd(payload);
     let tool_name = str_field(payload, "tool_name");
     let ti = tool_input(payload);
@@ -5999,7 +6099,7 @@ fn codex_decision(payload: &Value) -> ShadowVerdict {
     }
     let mut verdict = codex_allow("passed-checks", "-");
     for root in &roots {
-        verdict = codex_decision_in(root, &cwd, payload, &tool_name, &ti);
+        verdict = codex_decision_in(root, &cwd, caller, payload, &tool_name, &ti);
         if verdict.decision == "deny" {
             break;
         }
@@ -6017,6 +6117,7 @@ fn codex_target_root(base: &Path, target: &str) -> Option<PathBuf> {
 fn codex_decision_in(
     root: &Path,
     base: &Path,
+    caller: &str,
     payload: &Value,
     tool_name: &str,
     ti: &Value,
@@ -6029,13 +6130,13 @@ fn codex_decision_in(
         }
     }
     if tool_name == "apply_patch" {
-        return codex_apply_patch_branch(root, base, ti, &covered);
+        return codex_apply_patch_branch(root, base, caller, ti, &covered);
     }
     if tool_name == "Bash" {
         return codex_bash_branch(root, base, ti, &covered);
     }
     if tool_name.starts_with("mcp__") {
-        return codex_mcp_branch(root, tool_name, ti, &covered);
+        return codex_mcp_branch(root, caller, tool_name, ti, &covered);
     }
     codex_allow("passed-checks", "-")
 }
@@ -6136,6 +6237,7 @@ fn codex_target(rel: &str) -> String {
 fn codex_apply_patch_branch(
     root: &Path,
     base: &Path,
+    caller: &str,
     tool_input: &Value,
     covered: &HashSet<String>,
 ) -> ShadowVerdict {
@@ -6189,7 +6291,12 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 if !removed.is_empty() || !status_changed.is_empty() {
                     return codex_deny(
                         "mechanical-worklist-change",
-                        &mechanical_worklist_change_error(&removed, &status_changed, "apply_patch"),
+                        &mechanical_worklist_change_error(
+                            &removed,
+                            &status_changed,
+                            "apply_patch",
+                            caller,
+                        ),
                         &trace_target,
                     );
                 }
@@ -6213,7 +6320,7 @@ move it away. Change it in place with an `*** Update File` hunk.",
                 if !removed.is_empty() {
                     return codex_deny(
                         "mechanical-worklist-change",
-                        &mechanical_worklist_change_error(&removed, &[], "apply_patch"),
+                        &mechanical_worklist_change_error(&removed, &[], "apply_patch", caller),
                         &trace_target,
                     );
                 }
@@ -6370,6 +6477,7 @@ tab; an agent push is allowed only in the 10-minute window after a gate commit \
 
 fn codex_mcp_branch(
     root: &Path,
+    caller: &str,
     tool_name: &str,
     tool_input: &Value,
     covered: &HashSet<String>,
@@ -6396,12 +6504,22 @@ fn codex_mcp_branch(
     if let Some(rel) = candidates.iter().find(|rel| is_worklist_rel(root, rel)) {
         return codex_deny(
             "mcp-worklist-write",
-            &mcp_worklist_write_body(root, tool_name),
+            &mcp_worklist_write_body(root, tool_name, caller),
             rel,
         );
     }
     let mut violations: Vec<String> = Vec::new();
     for rel in candidates.iter().cloned() {
+        if state_leaf(root, &rel) == Some(WORKLIST_INTENT_LEAF) {
+            let (verdict, detail) = intent_write_verdict(root);
+            if verdict == "deny" {
+                return codex_deny(
+                    "intent-pending",
+                    &intent_pending_message(tool_name, &detail),
+                    &codex_target(&rel),
+                );
+            }
+        }
         if is_worklist_draft(root, &rel)
             || is_worklist_citation(root, &rel)
             || is_decision_candidates_list(root, &rel)
@@ -7433,7 +7551,11 @@ mod guard_policy_tests {
         assert!(msg.contains("0.6.7"), "{msg}");
         assert!(msg.contains(current), "{msg}");
         assert!(msg.contains("guard's build"), "{msg}");
-        assert!(msg.contains("/__app-info"), "{msg}");
+        // No instance recorded a version, so the sidecar isn't cited.
+        assert!(
+            msg.ends_with(&format!("Sign with \"Bram {current}\" and retry.")),
+            "{msg}"
+        );
 
         let _ = std::fs::remove_dir_all(&td);
     }
@@ -8950,7 +9072,7 @@ mod guard_policy_tests {
         let body = body_of(&v);
         assert!(body.contains("0.0.1-stale"), "{body}");
         assert!(body.contains(current), "{body}");
-        assert!(body.contains("/__app-info"), "{body}");
+        assert!(body.ends_with(" and retry."), "{body}");
 
         // The correct version is NOT denied for this reason — proving the
         // tripwire discriminates rather than firing on every signed write.
@@ -9115,7 +9237,7 @@ mod guard_policy_tests {
         assert_eq!(v.reason, "mcp-worklist-write");
         assert_eq!(
             body_of(&v),
-            mcp_worklist_write_body(&root, "mcp__fs__write_file")
+            mcp_worklist_write_body(&root, "mcp__fs__write_file", "claude-rs")
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -11788,5 +11910,216 @@ mod guard_gap_tests {
         }
         assert_eq!(refused(&format!("{}ls", "ls && ".repeat(500))), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+// guard-fits-the-request-file: the pending-request gate and the route a
+// refusal names, for all four callers.
+#[cfg(test)]
+mod request_file_tests {
+    use super::*;
+
+    const CALLERS: [&str; 4] = ["claude-rs", "codex-rs", "opencode-rs", "antigravity-rs"];
+    const HELD: &str = r#"{"nonce":"n1","route":"worklist-commit","body":{}}"#;
+
+    fn managed(name: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("bram-request-file-{}-{}", name, std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("app")).expect("create scratch dir");
+        crate::guard_policy::test_make_state_dir(&root).unwrap();
+        std::fs::write(root.join(AUTH_REL), "{}").unwrap();
+        root
+    }
+
+    /// The policy `guard.rs` gives each caller's call.
+    fn decide(
+        caller: &str,
+        root: &Path,
+        tool: &str,
+        input: Value,
+        agent_id: &str,
+    ) -> ShadowVerdict {
+        let policy = match (caller, tool) {
+            ("codex-rs", _) | ("opencode-rs", "apply_patch") => "codex-rs",
+            _ => "claude-rs",
+        };
+        let mut payload = serde_json::json!({
+            "tool_name": tool,
+            "tool_input": input,
+            "cwd": root.to_string_lossy(),
+        });
+        if !agent_id.is_empty() {
+            payload["agent_id"] = agent_id.into();
+        }
+        shadow_worklist_decision_for(policy, caller, &payload).unwrap()
+    }
+
+    /// Each way `caller` can write the request file.
+    fn intent_writes(caller: &str, root: &Path) -> Vec<(&'static str, Value)> {
+        let path = root
+            .join(WORKLIST_INTENT_REL)
+            .to_string_lossy()
+            .into_owned();
+        let shell = serde_json::json!({"command": "echo '{}' > .bram/.worklist-intent.json"});
+        let mcp = serde_json::json!({"path": path, "content": "{}"});
+        let mut out = vec![("Bash", shell), ("mcp__fs__write_file", mcp)];
+        if caller == "codex-rs" {
+            let patch =
+                "*** Begin Patch\n*** Add File: .bram/.worklist-intent.json\n+{}\n*** End Patch";
+            out.push(("apply_patch", serde_json::json!({ "command": patch })));
+        } else {
+            out.push((
+                "Write",
+                serde_json::json!({"file_path": path, "content": "{}"}),
+            ));
+            out.push((
+                "Edit",
+                serde_json::json!({"file_path": path, "old_string": "n1", "new_string": "n2"}),
+            ));
+        }
+        out
+    }
+
+    #[test]
+    fn a_pending_request_is_protected_for_the_callers_that_use_the_file() {
+        for caller in CALLERS {
+            let root = managed(&format!("pending-{caller}"));
+            let intent = root.join(WORKLIST_INTENT_REL);
+            std::fs::write(&intent, HELD).unwrap();
+            let protected = matches!(caller, "codex-rs" | "antigravity-rs");
+            for (tool, input) in intent_writes(caller, &root) {
+                let v = decide(caller, &root, tool, input, "");
+                if protected {
+                    assert_eq!(v.reason, "intent-pending", "{caller} {tool}");
+                    assert!(
+                        v.message.contains("(route=worklist-commit, nonce=n1, age="),
+                        "{}",
+                        v.message
+                    );
+                } else {
+                    assert_eq!(v.decision, "allow", "{caller} {tool}: {}", v.reason);
+                }
+            }
+            // Reads stay allowed.
+            for (tool, input) in [
+                (
+                    "Bash",
+                    serde_json::json!({"command": "cat .bram/.worklist-intent.json"}),
+                ),
+                (
+                    "mcp__fs__read_file",
+                    serde_json::json!({"path": intent.to_string_lossy()}),
+                ),
+            ] {
+                let v = decide(caller, &root, tool, input, "");
+                assert_eq!(v.decision, "allow", "{caller} {tool}: {}", v.reason);
+            }
+            // A subagent's lifecycle call is refused as that first.
+            let commit = format!("echo '{HELD}' > .bram/.worklist-intent.json");
+            let v = decide(
+                caller,
+                &root,
+                "Bash",
+                serde_json::json!({ "command": commit }),
+                "agent-7",
+            );
+            assert_eq!(v.reason, "subagent-lifecycle-call", "{caller}");
+            // A request past the limit can be replaced.
+            std::fs::File::options()
+                .write(true)
+                .open(&intent)
+                .and_then(|f| f.set_modified(std::time::UNIX_EPOCH))
+                .unwrap();
+            for (tool, input) in intent_writes(caller, &root) {
+                let v = decide(caller, &root, tool, input, "");
+                assert_eq!(v.decision, "allow", "{caller} {tool}: {}", v.reason);
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_worklist_state_refusal_names_a_route_the_caller_has() {
+        let old = r#"{"version":1,"items":[{"id":"a","status":"proposed","files":["app/x"]}]}"#;
+        let new = r#"{"version":2,"items":[]}"#;
+        for caller in CALLERS {
+            let root = managed(&format!("route-{caller}"));
+            let wl = root.join(WORKLIST_REL);
+            std::fs::write(&wl, format!("{old}\n")).unwrap();
+            let path = wl.to_string_lossy().into_owned();
+            let patch = format!(
+                "*** Begin Patch\n*** Update File: {WORKLIST_REL}\n@@\n-{old}\n+{new}\n*** End Patch\n"
+            );
+            let mut calls = vec![(
+                "mcp__fs__write_file",
+                serde_json::json!({ "path": path }),
+                "mcp-worklist-write",
+            )];
+            if matches!(caller, "codex-rs" | "opencode-rs") {
+                calls.push((
+                    "apply_patch",
+                    serde_json::json!({ "command": patch }),
+                    "mechanical-worklist-change",
+                ));
+            }
+            if caller != "codex-rs" {
+                calls.push((
+                    "Write",
+                    serde_json::json!({"file_path": path, "content": new}),
+                    "mechanical-worklist-change",
+                ));
+            }
+            for (tool, input, reason) in calls {
+                let v = decide(caller, &root, tool, input, "");
+                assert_eq!(v.reason, reason, "{caller} {tool}");
+                let msg = &v.message;
+                if matches!(caller, "codex-rs" | "antigravity-rs") {
+                    assert!(
+                        msg.contains("write .bram/.worklist-intent.json as {\"nonce\":\"<unique>\",\"route\":\"worklist-mutate\",\"body\":{\"op\":"),
+                        "{msg}"
+                    );
+                    assert!(!msg.contains("curl"), "{msg}");
+                    assert!(!msg.contains("/__worklist/"), "{msg}");
+                } else {
+                    assert!(msg.contains("/__worklist/mutate"), "{msg}");
+                    assert!(!msg.contains(WORKLIST_INTENT_LEAF), "{msg}");
+                    if reason == "mechanical-worklist-change" {
+                        assert!(msg.contains("Example: curl -4 -sS -X POST"), "{msg}");
+                    }
+                }
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_wrong_signature_version_is_answered_from_the_sidecar() {
+        let command = "gh issue comment 5 --repo judell/bram --body \"Jon's Claude (Bram 0.0.1, main thread, Opus 5, macOS, Tuck) speaking from the Bram project (github.com/judell/bram):\n\nBody.\"";
+        for caller in CALLERS {
+            let root = managed(&format!("version-{caller}"));
+            std::fs::write(
+                root.join(".bram").join(".bram-port.json"),
+                r#"{"version":"9.9.9"}"#,
+            )
+            .unwrap();
+            let v = decide(
+                caller,
+                &root,
+                "Bash",
+                serde_json::json!({ "command": command }),
+                "",
+            );
+            assert_eq!(v.reason, "crossboundary-stale-version:0.0.1", "{caller}");
+            assert!(
+                v.message.ends_with(
+                    "Sign with \"Bram 9.9.9\" (`.bram/.bram-port.json` holds that version), and retry."
+                ),
+                "{}",
+                v.message
+            );
+            assert!(!v.message.contains("/__app-info"), "{}", v.message);
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 }

@@ -1652,19 +1652,15 @@ fn done(text: &str) -> serde_json::Value {
     serde_json::json!({"status": "completed", "content": [{"type": "text", "text": text}]})
 }
 
-fn activity(f: &ParsedFile) -> (Vec<(&str, u64, bool)>, Vec<&str>, Vec<&str>) {
-    (
-        f.reads
-            .iter()
-            .map(|r| (r.path.as_str(), r.bytes, r.via_shell))
-            .collect(),
-        f.writes.iter().map(|w| w.path.as_str()).collect(),
-        f.searches.iter().map(|s| s.kind.as_str()).collect(),
-    )
+fn activity(f: &ParsedFile) -> Vec<(&str, u64, bool)> {
+    f.reads
+        .iter()
+        .map(|r| (r.path.as_str(), r.bytes, r.via_shell))
+        .collect()
 }
 
 #[test]
-fn an_opencode_session_records_what_it_read_wrote_and_searched() {
+fn an_opencode_session_records_what_it_read() {
     let oc = opencode_db();
     oc_row(&oc, "u1", "user", 1, serde_json::json!({"text": "go"}));
     let rows = [
@@ -1712,15 +1708,11 @@ fn an_opencode_session_records_what_it_read_wrote_and_searched() {
     for f in [&direct[0], ledger.load(None)[0].as_ref()] {
         assert_eq!(
             activity(f),
-            (
-                vec![
-                    ("/r/a.md", 5, false),
-                    ("b.md", 3, true),
-                    ("/r/c.rs", 21, false)
-                ],
-                vec!["/r/d.rs", "e.rs"],
-                vec!["grep"],
-            )
+            vec![
+                ("/r/a.md", 5, false),
+                ("b.md", 3, true),
+                ("/r/c.rs", 21, false)
+            ]
         );
         assert_eq!(f.reads[1].cwd.as_deref(), Some("/r/docs"));
         assert_eq!((f.calls.len(), f.turns.len(), f.compactions), (6, 1, 1));
@@ -1877,7 +1869,7 @@ fn agy_step_takes_the_last_selection_at_or_before_it() {
 }
 
 #[test]
-fn an_antigravity_transcript_records_what_it_read_wrote_and_where_it_compacted() {
+fn an_antigravity_transcript_records_what_it_read_and_where_it_compacted() {
     let rec = |step: u64, kind: &str, more: serde_json::Value| {
         let mut r = serde_json::json!({"step_index": step, "type": kind, "status": "DONE",
             "created_at": format!("2026-12-15T20:34:{step:02}Z")});
@@ -1933,11 +1925,7 @@ fn an_antigravity_transcript_records_what_it_read_wrote_and_where_it_compacted()
     let check = |f: &ParsedFile| {
         assert_eq!(
             activity(f),
-            (
-                vec![("/r/a.md", 5, false), ("/r/c.md", 3, true)],
-                vec!["/r/b.md"],
-                vec![],
-            )
+            vec![("/r/a.md", 5, false), ("/r/c.md", 3, true)]
         );
         assert_eq!((f.calls.len(), f.turns.len(), f.compactions), (3, 1, 1));
     };
@@ -2711,26 +2699,10 @@ fn suggest_resolved_view_wire_shape() {
     assert_eq!(codex["kind"], "window");
 }
 
-// --- handoff-recovery-instrument ------------------------------------------
+// --- reads, user turns and the version 4 re-read -----------------------------
 
 #[test]
-fn shell_search_kind_tells_history_from_tree_from_a_file_grep() {
-    let k = |c: &str| shell_search_kind(c);
-    assert_eq!(
-        k("curl -4 -sS \"http://127.0.0.1:1/__search?q=x&limit=5\""),
-        Some("history".into())
-    );
-    assert_eq!(k("rg -n 'foo' src"), Some("tree".into()));
-    assert_eq!(k("rg foo"), Some("tree".into()));
-    assert_eq!(k("grep -rn foo ."), Some("tree".into()));
-    assert_eq!(k("git grep -n foo"), Some("tree".into()));
-    assert_eq!(k("rg -n foo src/lib.rs"), None, "a named file is a read");
-    assert_eq!(k("grep -n foo a.rs b.rs"), None);
-    assert_eq!(k("cat x.md"), None);
-}
-
-#[test]
-fn claude_edits_shell_writes_searches_and_turns_are_recorded_and_errors_are_not_writes() {
+fn claude_reads_and_user_turns_are_recorded() {
     // One record per line: the parser reads a transcript line by line, so the
     // two long records are concatenated from pieces.
     let assistant_line = [
@@ -2773,33 +2745,6 @@ fn claude_edits_shell_writes_searches_and_turns_are_recorded_and_errors_are_not_
     ]
     .join("\n");
     let pf = parse_claude_text(&lines, "s", Thread::Main, None);
-    let writes: Vec<(&str, &str)> = pf
-        .writes
-        .iter()
-        .map(|w| (w.key.as_str(), w.path.as_str()))
-        .collect();
-    assert_eq!(
-        writes,
-        [
-            ("tu1#w0", "/r/a.rs"),
-            ("tu2#w0", "/r/b.md"),
-            ("tu4#w0", "/r/d.toml"),
-            ("tu4#w1", "/tmp/out.json"),
-            ("tu8#w0", "/r/nb.ipynb"),
-        ],
-        "the failed Edit (tu3) wrote nothing"
-    );
-    assert_eq!(pf.writes[0].cwd.as_deref(), Some("/r"));
-    let searches: Vec<(&str, &str)> = pf
-        .searches
-        .iter()
-        .map(|s| (s.key.as_str(), s.kind.as_str()))
-        .collect();
-    assert_eq!(
-        searches,
-        [("tu5#s", "grep"), ("tu6#s", "history"), ("tu7#s", "tree")],
-        "a Grep of one file (tu9) is a read, not a search"
-    );
     // The pathless Grep and the shell commands still credit their reads.
     assert!(pf
         .reads
@@ -2815,7 +2760,7 @@ fn claude_edits_shell_writes_searches_and_turns_are_recorded_and_errors_are_not_
 }
 
 #[test]
-fn codex_patches_quoted_in_exec_and_as_their_own_tool_are_writes_and_task_starts_are_turns() {
+fn codex_exec_reads_are_credited_and_task_starts_are_turns() {
     let lines = [
         CX_META.to_string(),
         CX_CTX.to_string(),
@@ -2832,388 +2777,16 @@ fn codex_patches_quoted_in_exec_and_as_their_own_tool_are_writes_and_task_starts
     ]
     .join("\n");
     let pf = parse_codex_text(&lines, "fallback");
-    let writes: Vec<(&str, &str)> = pf
-        .writes
-        .iter()
-        .map(|w| (w.key.as_str(), w.path.as_str()))
-        .collect();
-    assert_eq!(writes, [("c1#w0", "/r/src/x.rs"), ("c2#w0", "/r/new.md")]);
     assert!(
         pf.reads.iter().any(|r| r.path == "src/x.rs" && r.via_shell),
         "the exec's read still counts"
     );
-    let searches: Vec<&str> = pf.searches.iter().map(|s| s.kind.as_str()).collect();
-    assert_eq!(searches, ["history"]);
     assert_eq!(pf.turns.len(), 2);
     assert_eq!(pf.turns[0].key, "t2");
 }
 
-fn write_snapshot(root: &Path, ms: i64, json: &str) {
-    let dir = root.join(".bram").join("worklist-history");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join(format!("{ms}.json")), json).unwrap();
-}
-
 #[test]
-fn handoff_blocks_sort_reads_find_the_first_edit_on_any_thread_and_tell_fresh_from_continued_and_resumed(
-) {
-    let dir = ledger_dir("handoff");
-    let root = dir.to_string_lossy().into_owned();
-    write_snapshot(&dir, 50, r#"{"items":[{"id":"a","files":["src/a.rs"]}]}"#);
-    // b is declared only in a snapshot after its start: the scan goes forward.
-    write_snapshot(
-        &dir,
-        5000,
-        r#"{"items":[{"id":"a","files":["src/a.rs"]},{"id":"b","files":["docs/"]}]}"#,
-    );
-    let abs = |p: &str| format!("{root}/{p}");
-    let read = |at: i64, path: &str, bytes: u64| ReadEvent {
-        key: format!("r{at}"),
-        path: path.to_string(),
-        bytes,
-        at_ms: at,
-        ..Default::default()
-    };
-    let write = |at: i64, path: &str| WriteEvent {
-        key: format!("w{at}"),
-        path: path.to_string(),
-        at_ms: at,
-        cwd: None,
-    };
-    let s1_main = Arc::new(ParsedFile {
-        provider: "claude",
-        session_id: "s1".into(),
-        thread: Some(Thread::Main),
-        calls: vec![
-            raw(100, "m", 1000, 800, 1),
-            raw(110, "m", 1100, 800, 1),
-            raw(150, "m", 1200, 800, 1),
-            raw(200, "m", 1300, 800, 1),
-            raw(300, "m", 1400, 800, 1),
-            raw(350, "m", 1500, 800, 1),
-        ],
-        reads: vec![
-            read(102, &abs("src/a.rs"), 10),
-            read(120, ".bram/worklist-drafts/a.md", 20),
-            read(130, "/Users/x/.claude/projects/foo.jsonl", 30),
-            read(140, &abs("src/other.rs"), 40),
-            read(170, &abs("src/late.rs"), 50),
-            read(310, &abs("docs/readme.md"), 60),
-        ],
-        writes: vec![
-            write(125, ".bram/worklist.json"),
-            write(160, &abs("src/a.rs")),
-        ],
-        searches: vec![SearchEvent {
-            key: "s135".into(),
-            kind: "history".into(),
-            at_ms: 135,
-        }],
-        turns: vec![
-            TurnEvent {
-                key: "t100".into(),
-                at_ms: 100,
-            },
-            TurnEvent {
-                key: "t145".into(),
-                at_ms: 145,
-            },
-            TurnEvent {
-                key: "t180".into(),
-                at_ms: 180,
-            },
-        ],
-        ..Default::default()
-    });
-    let s1_sub = Arc::new(ParsedFile {
-        provider: "claude",
-        session_id: "s1".into(),
-        thread: Some(Thread::Subagent),
-        agent_id: Some("ag1".into()),
-        calls: vec![raw(315, "m", 500, 0, 1)],
-        writes: vec![write(320, &abs("docs/x.md"))],
-        ..Default::default()
-    });
-    let s2_main = Arc::new(ParsedFile {
-        provider: "claude",
-        session_id: "s2".into(),
-        thread: Some(Thread::Main),
-        calls: vec![raw(500, "m", 900, 0, 1), raw(520, "m", 950, 0, 1)],
-        ..Default::default()
-    });
-    let win = |from: i64, to: i64, id: &str| ClaimWindow {
-        from_ms: from,
-        to_ms: to,
-        kind: "approved".into(),
-        ids: vec![id.into()],
-    };
-    let report = build_report(
-        ReportInput {
-            root: &root,
-            files: vec![s1_main, s1_sub, s2_main],
-            windows: Some(vec![
-                win(105, 250, "a"),
-                win(290, 400, "b"),
-                win(490, 600, "a"),
-            ]),
-            ..Default::default()
-        },
-        &mut NoSpans,
-    );
-    let s1 = report
-        .sessions
-        .iter()
-        .find(|s| s.id == "s1" && s.thread == Thread::Main)
-        .unwrap();
-    let a = s1.items.iter().find(|i| i.id == "a").unwrap();
-    let h = a.handoff.as_ref().expect("main-thread item has a handoff");
-    assert_eq!(h.start, "fresh");
-    assert!(h.fresh);
-    assert_eq!(h.prior_items, 0);
-    assert_eq!(h.start_ms, 110);
-    assert_eq!(h.context_at_start, 1100);
-    assert_eq!(
-        h.window_from_ms, 100,
-        "a fresh start counts from the session's first call"
-    );
-    assert_eq!(h.pre_start_calls, 1);
-    assert_eq!(h.declared_files, ["src/a.rs"]);
-    assert_eq!(h.declared_source, Some(50));
-    assert_eq!(
-        h.first_edit_ms,
-        Some(160),
-        "the worklist write at 125 is not an edit"
-    );
-    assert_eq!(h.first_edit_path.as_deref(), Some("src/a.rs"));
-    assert!(!h.no_edit);
-    assert!(!h.compacted_before);
-    let e = &h.to_first_edit;
-    assert_eq!(e.calls, 3);
-    assert_eq!(
-        e.user_turns, 1,
-        "the turn at the window's start is not handed back; the one at 180 is after the edit"
-    );
-    assert_eq!(e.declared_reads, ReadPile { n: 1, bytes: 10 });
-    assert_eq!(e.carrier_reads, ReadPile { n: 1, bytes: 20 });
-    assert_eq!(e.other_reads.n, 2);
-    assert_eq!(e.other_reads.bytes, 70);
-    assert_eq!(
-        e.other_reads.paths,
-        ["/Users/x/.claude/projects/foo.jsonl", "src/other.rs"],
-        "a read outside the root keeps its raw path"
-    );
-    assert_eq!(e.searches, 1);
-    assert_eq!(e.search_kinds.get("history"), Some(&1));
-    let f = h
-        .from_start
-        .as_ref()
-        .expect("a fresh start also counts from its Start");
-    assert_eq!(f.calls, 2, "110 and 150");
-    assert_eq!(f.user_turns, 1);
-    assert_eq!(
-        f.declared_reads,
-        ReadPile::default(),
-        "the read at 102 came before Start"
-    );
-    assert_eq!(f.carrier_reads, ReadPile { n: 1, bytes: 20 });
-    assert_eq!(f.other_reads.n, 2);
-
-    let b = s1.items.iter().find(|i| i.id == "b").unwrap();
-    let h = b.handoff.as_ref().unwrap();
-    assert_eq!(h.start, "continued");
-    assert!(!h.fresh);
-    assert_eq!(h.prior_items, 1);
-    assert_eq!(h.window_from_ms, 300);
-    assert_eq!(h.pre_start_calls, 0);
-    assert_eq!(h.declared_files, ["docs"]);
-    assert_eq!(h.declared_source, Some(5000));
-    assert!(
-        h.from_start.is_none(),
-        "a continued start's window is its Start"
-    );
-    assert_eq!(
-        h.first_edit_ms,
-        Some(320),
-        "the subagent's write is the first edit"
-    );
-    assert_eq!(h.first_edit_path.as_deref(), Some("docs/x.md"));
-    assert_eq!(h.to_first_edit.calls, 1);
-    assert_eq!(
-        h.to_first_edit.declared_reads,
-        ReadPile { n: 1, bytes: 60 },
-        "a directory entry covers the files under it"
-    );
-
-    let s2 = report
-        .sessions
-        .iter()
-        .find(|s| s.id == "s2" && s.thread == Thread::Main)
-        .unwrap();
-    let h = s2.items[0].handoff.as_ref().unwrap();
-    assert_eq!(h.start, "resumed", "an earlier session credited the item");
-    assert!(h.fresh);
-    assert!(h.no_edit);
-    assert_eq!(h.first_edit_ms, None);
-    assert_eq!(
-        h.to_first_edit.calls, 2,
-        "no edit: the window runs to the item's last credited call"
-    );
-    assert_eq!(
-        h.declared_source,
-        Some(50),
-        "the newest snapshot at or before the start"
-    );
-    assert_eq!(h.context_at_start, 900);
-
-    let sub = report
-        .sessions
-        .iter()
-        .find(|s| s.thread == Thread::Subagent)
-        .unwrap();
-    assert!(sub.items.iter().all(|i| i.handoff.is_none()));
-    let v = serde_json::to_value(a).unwrap();
-    let mut keys: Vec<&str> = v["handoff"]
-        .as_object()
-        .unwrap()
-        .keys()
-        .map(|k| k.as_str())
-        .collect();
-    keys.sort();
-    assert_eq!(
-        keys,
-        [
-            "compactedBefore",
-            "contextAtStart",
-            "declaredFiles",
-            "declaredSource",
-            "firstEditMs",
-            "firstEditPath",
-            "fresh",
-            "fromStart",
-            "noEdit",
-            "preStartCalls",
-            "priorItems",
-            "start",
-            "startMs",
-            "toFirstEdit",
-            "windowFromMs"
-        ]
-    );
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn handoff_start_is_the_first_call_inside_an_approved_window() {
-    let dir = ledger_dir("handoff-start");
-    let root = dir.to_string_lossy().into_owned();
-    let main = |id: &str, calls: Vec<RawCall>| {
-        Arc::new(ParsedFile {
-            provider: "claude",
-            session_id: id.into(),
-            thread: Some(Thread::Main),
-            calls,
-            ..Default::default()
-        })
-    };
-    let win_kind = |from: i64, to: i64, kind: &str, id: &str| ClaimWindow {
-        from_ms: from,
-        to_ms: to,
-        kind: kind.into(),
-        ids: vec![id.into()],
-    };
-    let report = build_report(
-        ReportInput {
-            root: &root,
-            files: vec![
-                // a: feedback only for x; an empty approved window for y.
-                main(
-                    "a",
-                    vec![raw(100, "m", 1000, 0, 1), raw(110, "m", 1000, 0, 1)],
-                ),
-                // b: approved start of x and y; z starts.
-                main(
-                    "b",
-                    vec![raw(500, "m", 1000, 0, 1), raw(520, "m", 1000, 0, 1)],
-                ),
-                // c: z resumed.
-                main("c", vec![raw(900, "m", 1000, 0, 1)]),
-                main("e", vec![raw(700, "m", 1000, 0, 1)]),
-                main("d", vec![raw(300, "m", 1000, 0, 1)]),
-            ],
-            windows: Some(vec![
-                win_kind(90, 120, "iterate", "x"),
-                win_kind(200, 250, "approved", "y"),
-                win_kind(290, 310, "approved", "z"),
-                win_kind(490, 530, "approved", "x"),
-                win_kind(690, 730, "approved", "y"),
-                win_kind(890, 950, "approved", "z"),
-            ]),
-            ..Default::default()
-        },
-        &mut NoSpans,
-    );
-    let sess = |id: &str| {
-        report
-            .sessions
-            .iter()
-            .find(|s| s.id == id && s.thread == Thread::Main)
-            .unwrap()
-    };
-    let handoff = |sid: &str, item: &str| {
-        sess(sid)
-            .items
-            .iter()
-            .find(|i| i.id == item)
-            .and_then(|i| i.handoff.as_ref())
-    };
-    assert!(
-        handoff("a", "x").is_none(),
-        "feedback does not start an item"
-    );
-    assert!(
-        handoff("a", "y").is_none(),
-        "an approved window with no call"
-    );
-    assert_eq!(handoff("b", "x").unwrap().start, "fresh");
-    assert_eq!(handoff("e", "y").unwrap().start, "fresh");
-    assert_eq!(handoff("b", "x").unwrap().start_ms, 500);
-    assert_eq!(handoff("d", "z").unwrap().start, "fresh");
-    assert_eq!(handoff("c", "z").unwrap().start, "resumed");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn a_compaction_before_the_start_is_flagged() {
-    let main = session(
-        "s1",
-        Thread::Main,
-        vec![
-            raw(100, "m", 400_000, 0, 1),
-            raw(110, "m", 120_000, 0, 1),
-            raw(150, "m", 130_000, 0, 1),
-        ],
-    );
-    let report = build_report(
-        ReportInput {
-            root: "/r",
-            files: vec![main],
-            windows: Some(vec![ClaimWindow {
-                from_ms: 140,
-                to_ms: 200,
-                kind: "approved".into(),
-                ids: vec!["a".into()],
-            }]),
-            ..Default::default()
-        },
-        &mut NoSpans,
-    );
-    let h = report.sessions[0].items[0].handoff.as_ref().unwrap();
-    assert!(h.compacted_before);
-    assert_eq!(h.start, "fresh");
-}
-
-#[test]
-fn a_v4_ledger_is_reread_once_for_writes_and_turns_and_a_second_pass_stores_nothing_twice() {
+fn a_v4_ledger_is_reread_once_for_turns_and_a_second_pass_stores_nothing_twice() {
     let dir = ledger_dir("v5");
     let src = claude_source(&dir);
     append(
@@ -3229,12 +2802,9 @@ fn a_v4_ledger_is_reread_once_for_writes_and_turns_and_a_second_pass_stores_noth
     {
         let mut ledger = Ledger::open(&db).unwrap();
         let st = ledger.ingest_sources(&[src.clone()], None);
-        assert_eq!(st.events_inserted, 3, "one write, one search, one turn");
+        assert_eq!(st.events_inserted, 1, "one turn");
         // Back to what v4 left: the rows, but no events.
-        ledger
-            .conn
-            .execute_batch("DELETE FROM writes; DELETE FROM searches; DELETE FROM turns;")
-            .unwrap();
+        ledger.conn.execute_batch("DELETE FROM turns;").unwrap();
         ledger.conn.pragma_update(None, "user_version", 4).unwrap();
     }
     let mut ledger = Ledger::open(&db).unwrap();
@@ -3248,9 +2818,7 @@ fn a_v4_ledger_is_reread_once_for_writes_and_turns_and_a_second_pass_stores_noth
     );
     let st = ledger.ingest_sources(&[src.clone()], None);
     assert_eq!(st.calls_inserted, 0, "the calls were already stored");
-    assert_eq!(st.events_inserted, 3);
-    assert_eq!(count(&ledger, "writes"), 1);
-    assert_eq!(count(&ledger, "searches"), 1);
+    assert_eq!(st.events_inserted, 1);
     assert_eq!(count(&ledger, "turns"), 1);
     let st = ledger.ingest_sources(&[src.clone()], None);
     assert_eq!(st.unchanged, 1);
@@ -3259,255 +2827,6 @@ fn a_v4_ledger_is_reread_once_for_writes_and_turns_and_a_second_pass_stores_noth
     let text = std::fs::read_to_string(src.path()).unwrap();
     let direct = parse_claude_text(&text, "sess1", Thread::Main, None);
     let loaded = ledger.load(None);
-    assert_eq!(loaded[0].writes, direct.writes);
-    assert_eq!(loaded[0].searches, direct.searches);
     assert_eq!(loaded[0].turns, direct.turns);
-    assert_eq!(loaded[0].writes[0].key, "tu1#w0");
     let _ = std::fs::remove_dir_all(&dir);
-}
-
-// session-orientation-instrument: the per-session block, from claim windows.
-fn orientation_report(
-    windows: Option<Vec<ClaimWindow>>,
-    edit_in_sub: bool,
-) -> (Report, Orientation) {
-    let write = |at: i64| WriteEvent {
-        key: format!("w{at}"),
-        path: "/r/src/a.rs".into(),
-        at_ms: at,
-        cwd: None,
-    };
-    let read = |at: i64, path: &str| ReadEvent {
-        key: format!("r{at}"),
-        path: path.into(),
-        bytes: 10,
-        at_ms: at,
-        ..Default::default()
-    };
-    let turn = |at: i64| TurnEvent {
-        key: format!("t{at}"),
-        at_ms: at,
-    };
-    let main = Arc::new(ParsedFile {
-        provider: "claude",
-        session_id: "s".into(),
-        thread: Some(Thread::Main),
-        calls: vec![
-            raw(100, "m", 1000, 0, 1),
-            raw(150, "m", 1100, 0, 1),
-            raw(300, "m", 1200, 0, 1),
-        ],
-        reads: vec![
-            read(110, "/r/src/b.rs"),
-            read(120, "/r/.bram/worklist.json"),
-            read(130, "/Users/x/.claude/foo.jsonl"),
-        ],
-        writes: if edit_in_sub {
-            vec![]
-        } else {
-            vec![write(250)]
-        },
-        searches: vec![SearchEvent {
-            key: "s1".into(),
-            kind: "grep".into(),
-            at_ms: 140,
-        }],
-        turns: vec![turn(100), turn(120), turn(180), turn(220), turn(280)],
-        ..Default::default()
-    });
-    let sub = Arc::new(ParsedFile {
-        provider: "claude",
-        session_id: "s".into(),
-        thread: Some(Thread::Subagent),
-        agent_id: Some("ag".into()),
-        calls: vec![raw(200, "m", 500, 0, 1)],
-        writes: if edit_in_sub {
-            vec![write(250)]
-        } else {
-            vec![]
-        },
-        ..Default::default()
-    });
-    let report = build_report(
-        ReportInput {
-            root: "/r",
-            files: vec![main, sub],
-            windows,
-            ..Default::default()
-        },
-        &mut NoSpans,
-    );
-    let main_row = report
-        .sessions
-        .iter()
-        .find(|s| s.thread == Thread::Main)
-        .unwrap();
-    let sub_row = report
-        .sessions
-        .iter()
-        .find(|s| s.thread == Thread::Subagent)
-        .unwrap();
-    assert!(sub_row.orientation.is_none(), "subagent rows carry none");
-    assert!(main_row.items.is_empty(), "the block needs no items");
-    let o = main_row
-        .orientation
-        .clone()
-        .expect("every main row has one");
-    (report, o)
-}
-
-fn owin(from: i64, to: i64, kind: &str) -> ClaimWindow {
-    ClaimWindow {
-        from_ms: from,
-        to_ms: to,
-        kind: kind.into(),
-        ids: vec![],
-    }
-}
-
-#[test]
-fn orientation_freestyle_has_no_windows_and_every_turn_before_start() {
-    let (_, o) = orientation_report(Some(vec![]), false);
-    assert_eq!(o.mode, "freestyle");
-    assert_eq!(o.start_ms, None);
-    assert_eq!(o.first_call_ms, 100);
-    assert_eq!(o.context_at_first_call, 1000);
-    assert_eq!(o.first_edit_ms, Some(250));
-    assert_eq!(o.first_edit_path.as_deref(), Some("src/a.rs"));
-    assert_eq!(o.first_edit_thread.as_deref(), Some("main"));
-    assert!(!o.no_edit);
-    assert!(!o.claim_open_at_report);
-    let t = &o.to_first_edit;
-    assert_eq!(t.calls, 2, "main-thread calls at 100 and 150");
-    // turns after 100 and up to 250: 120, 180, 220
-    assert_eq!((t.turns_before_start, t.turns_after_start), (3, 0));
-    assert_eq!(t.project_reads.n, 1);
-    assert_eq!(t.project_reads.paths, vec!["src/b.rs".to_string()]);
-    assert_eq!(t.carrier_reads.n, 1);
-    assert_eq!(t.outside_reads.paths, vec!["/Users/x/.claude/foo.jsonl"]);
-    assert_eq!(t.searches, 1);
-    assert_eq!(t.search_kinds.get("grep"), Some(&1));
-}
-
-#[test]
-fn orientation_workflow_counts_a_window_opened_before_the_first_call() {
-    // Approved before the first call, closed after the edit.
-    let (_, o) = orientation_report(Some(vec![owin(50, 400, "approved")]), true);
-    assert_eq!(o.mode, "workflow");
-    assert_eq!(o.start_ms, Some(50));
-    assert_eq!(o.first_edit_thread.as_deref(), Some("subagent"));
-    assert!(!o.claim_open_at_report);
-    assert_eq!(
-        (
-            o.to_first_edit.turns_before_start,
-            o.to_first_edit.turns_after_start
-        ),
-        (0, 3)
-    );
-    // Start inside the span splits the turns there.
-    let (_, o) = orientation_report(Some(vec![owin(150, 400, "approved")]), false);
-    assert_eq!(o.mode, "workflow");
-    assert_eq!(o.start_ms, Some(150));
-    assert_eq!(
-        (
-            o.to_first_edit.turns_before_start,
-            o.to_first_edit.turns_after_start
-        ),
-        (1, 2)
-    );
-}
-
-#[test]
-fn orientation_item_then_chat_when_the_window_closed_before_the_edit() {
-    let (_, o) = orientation_report(Some(vec![owin(130, 200, "approved")]), false);
-    assert_eq!(o.mode, "item-then-chat");
-    assert_eq!(o.start_ms, Some(130));
-}
-
-#[test]
-fn orientation_flags_an_open_claim_and_does_not_guess_without_windows() {
-    let (_, o) = orientation_report(Some(vec![owin(130, 131, "approved")]), false);
-    assert!(o.claim_open_at_report);
-    let (_, o) = orientation_report(None, false);
-    assert_eq!(o.mode, "unknown");
-}
-
-#[test]
-fn plausible_write_target_rejects_size_words() {
-    for bad in ["1.2KB", "3.4MB", "12kb", "0", "src/1.2KB.txt"] {
-        assert!(!plausible_write_target(bad), "{bad}");
-    }
-    for good in [
-        "lib.rs",
-        "Main.xmlui",
-        ".gitignore",
-        "a/b",
-        "~/x/y.md",
-        "src/.env",
-    ] {
-        assert!(plausible_write_target(good), "{good}");
-    }
-}
-
-#[test]
-fn windows_spelled_write_paths_are_plausible_and_resolve() {
-    assert!(plausible_write_target(r"C:\Users\x\proj\src\a.rs"));
-    assert!(plausible_write_target(r"\\?\C:\proj\a.rs"));
-    assert!(plausible_write_target("src/a.rs"));
-    assert!(!plausible_write_target("1.2KB"));
-    let writes = vec![SessionWrite {
-        at_ms: 160,
-        path: r"C:\proj\src\a.rs".to_string(),
-        cwd: None,
-        thread: Thread::Main,
-    }];
-    let got = first_project_edit(&writes, 0, "C:\\proj", None);
-    assert_eq!(
-        got.map(|(at, p, _)| (at, p)),
-        Some((160, "src/a.rs".to_string()))
-    );
-}
-
-#[test]
-fn folder_mode_info_reads_the_marker_then_the_record() {
-    let state = ledger_dir("fm-state");
-    let root = ledger_dir("fm-root");
-    std::fs::create_dir_all(root.join(".bram")).unwrap();
-    std::fs::write(root.join(".bram/.worklist-authorization.json"), "{}").unwrap();
-    let _env = crate::guard_policy::USER_STATE_ENV
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
-    std::env::set_var("BRAM_USER_STATE_DIR", &state);
-    let marker = folder_mode_info(&root).unwrap();
-    let key = crate::folder_mode_key(&root);
-    let body = serde_json::json!({
-        "folders": { key: { "mode": "freestyle", "chosenAtMs": 123 } }
-    });
-    std::fs::write(state.join("folders.json"), body.to_string()).unwrap();
-    let record = folder_mode_info(&root).unwrap();
-    std::fs::remove_file(root.join(".bram/.worklist-authorization.json")).unwrap();
-    let neither_state = ledger_dir("fm-empty");
-    std::fs::remove_file(state.join("folders.json")).unwrap();
-    let undecided = folder_mode_info(&root).unwrap();
-    std::env::remove_var("BRAM_USER_STATE_DIR");
-    drop(neither_state);
-    assert_eq!(
-        (
-            marker.mode.as_str(),
-            marker.basis.as_str(),
-            marker.chosen_at_ms
-        ),
-        ("workflow", "marker", None)
-    );
-    assert_eq!(
-        (
-            record.mode.as_str(),
-            record.basis.as_str(),
-            record.chosen_at_ms
-        ),
-        ("freestyle", "record", Some(123))
-    );
-    assert_eq!(undecided.basis, "undecided");
-    let _ = std::fs::remove_dir_all(&state);
-    let _ = std::fs::remove_dir_all(&root);
 }

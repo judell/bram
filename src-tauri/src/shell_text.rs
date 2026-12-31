@@ -1,4 +1,4 @@
-//! Readers for shell command lines: words, steps, stages, targets.
+//! Readers for shell command lines: words, steps, targets.
 //!
 //! `read_shell` is the one reader. The functions below it ask it for a line's
 //! commands and keep only their own choices.
@@ -13,7 +13,6 @@ use tree_sitter::Node;
 
 use crate::guard_policy::mask_heredoc_bodies;
 use crate::st_capped_markdown;
-use crate::token_accounting::plausible_write_target;
 use crate::windows_shell::unwrap_windows_shell_command;
 
 /// A shell line, read. Ranges are byte offsets into `text`.
@@ -951,28 +950,6 @@ pub(crate) fn task_data_file(text: &str) -> Option<String> {
     })
 }
 
-/// The command line split into statements (`;`, `&&`, `||`, newline), each
-/// into pipeline stages (`|`), each into words with quotes resolved.
-/// Redirections and leading `VAR=value`s are dropped; the commands inside
-/// `$(…)` come last.
-pub(crate) fn shell_stages(cmd: &str) -> Vec<Vec<Vec<String>>> {
-    let shell = read_shell(cmd);
-    let mut stmts: Vec<Vec<Vec<String>>> = Vec::new();
-    let (line, inner): (Vec<_>, Vec<_>) = shell
-        .commands
-        .iter()
-        .filter(|c| !c.words.is_empty())
-        .partition(|c| c.place == Place::Line);
-    for c in line.into_iter().chain(inner) {
-        let words = c.words.iter().map(|w| w.text.clone()).collect();
-        match stmts.last_mut() {
-            Some(stmt) if c.link == Link::Pipe => stmt.push(words),
-            _ => stmts.push(vec![words]),
-        }
-    }
-    stmts
-}
-
 /// The absolute folder a command moved to (`cd /abs/dir && ...`).
 pub(crate) fn shell_dir(cmds: &[String], workdir: Option<String>) -> Option<String> {
     let mut dir = workdir;
@@ -986,53 +963,6 @@ pub(crate) fn shell_dir(cmds: &[String], workdir: Option<String>) -> Option<Stri
         }
     }
     dir
-}
-
-/// The files a shell command line writes: redirect targets (`>`, `>>`, `&>`),
-/// `sed -i` and `tee` files, `cp`/`mv` destinations, `rm` targets. A command
-/// may both read and write; this reads nothing about the reads.
-pub fn shell_write_targets(cmd: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    let mut push = |w: &str| {
-        let w = w.trim_matches(',');
-        if plausible_write_target(w) {
-            let w = w.strip_prefix("./").unwrap_or(w).to_string();
-            if !out.contains(&w) {
-                out.push(w);
-            }
-        }
-    };
-    let shell = read_shell(cmd);
-    for c in &shell.commands {
-        let flag = |a: &str| a.starts_with('-');
-        // `-i ''` (BSD sed) leaves an empty word.
-        let files = || c.args().filter(|a| !flag(a) && !a.is_empty());
-        match c.words.first().map_or("", |w| &w.text) {
-            "tee" | "rm" => files().for_each(&mut push),
-            "cp" | "mv" if files().count() >= 2 => files().last().into_iter().for_each(&mut push),
-            "sed" if c.args().any(|a| a.starts_with("-i") || a == "--in-place") => {
-                // The expression is the first word, unless `-e` (or `-f`)
-                // carries it.
-                let carried = |a: &str| matches!(a, "-e" | "-f");
-                let mut expression = !c.args().any(carried);
-                let mut previous = "";
-                for a in c.args() {
-                    let is_file = !flag(a) && !a.is_empty() && !carried(previous);
-                    if is_file && !std::mem::take(&mut expression) {
-                        push(a);
-                    }
-                    previous = a;
-                }
-            }
-            _ => {}
-        }
-    }
-    for redirect in shell.commands.iter().flat_map(|c| &c.redirects) {
-        if redirect.writes_file() {
-            push(&redirect.target.text);
-        }
-    }
-    out
 }
 
 const SHELL_READERS: [&str; 10] = [
@@ -1203,48 +1133,6 @@ mod tests {
         assert!(shell_named_files("cargo build --manifest-path src-tauri/Cargo.toml").is_empty());
     }
 
-    #[test]
-    fn heredoc_text_is_not_a_file_written() {
-        assert_eq!(
-            shell_write_targets("git commit -F - <<'EOF'\nrm docs/old.md\na > b.length\nEOF"),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            shell_write_targets("cat > notes.md <<EOF\nmv a.rs b.rs\nEOF\nrm c.md"),
-            ["c.md", "notes.md"]
-        );
-    }
-
-    #[test]
-    fn shell_write_targets_find_redirects_sed_tee_and_moves_and_skip_devices() {
-        let w = |c: &str| shell_write_targets(c);
-        assert_eq!(w("echo x > /tmp/out.json"), ["/tmp/out.json"]);
-        assert_eq!(w("cat a.txt >> notes.md 2>&1"), ["notes.md"]);
-        assert_eq!(w("sed -i '' 's/a/b/' /r/d.toml"), ["/r/d.toml"]);
-        assert_eq!(w("sed -i -e 's/a/b/' x.rs y.rs"), ["x.rs", "y.rs"]);
-        assert_eq!(w("jq . in.json | tee -a /tmp/log.txt"), ["/tmp/log.txt"]);
-        assert_eq!(w("cp src/a.rs /tmp/backup/a.rs"), ["/tmp/backup/a.rs"]);
-        assert_eq!(w("rm -f docs/old.md"), ["docs/old.md"]);
-        assert!(w("cargo test 2>&1 | head").is_empty());
-        assert!(w("grep -n 'x -> y' lib.rs > /dev/null").is_empty());
-        assert!(
-            w("echo \"$OUT\" > $FILE").is_empty(),
-            "shell expansion is not a file"
-        );
-        assert!(w("sed -n '1,5p' a.rs").is_empty(), "sed without -i reads");
-        assert!(
-            w("grep -n 'if n > 0' lib.rs").is_empty(),
-            "a quoted > is not a redirect"
-        );
-        assert!(w("jq '.[] | select(.n > 5000)' x.json").is_empty());
-        assert!(w("awk '$1 > 200' f.txt | head").is_empty());
-        assert!(
-            w("echo x > deadline").is_empty(),
-            "no slash or extension: not taken for a file"
-        );
-        assert_eq!(w("printf '%s' \"a > b\" > out.txt"), ["out.txt"]);
-    }
-
     // Where tree-sitter-bash misreads or can't read a line; a new version of
     // it is checked here.
     #[test]
@@ -1252,17 +1140,11 @@ mod tests {
         // Its heredoc ends at a body line that only begins with the tag.
         let cmd = "cat > a.md <<'E'\n    Extra rm b.md\nE\nls";
         assert_eq!(st_bash_command_words(cmd), "cat, ls");
-        assert_eq!(shell_write_targets(cmd), ["a.md"]);
         assert_eq!(
             st_bash_markdown_heredoc(cmd).unwrap().1,
             "    Extra rm b.md"
         );
-        // It splits a word at the second `$`, and gives a redirect the
-        // arguments after it.
-        assert_eq!(
-            shell_stages("cp $a/$b.md 2>&1 c.md"),
-            [[["cp", "$a/$b.md", "c.md"]]]
-        );
+        // It splits a word at the second `$`.
         assert_eq!(st_bash_command_words("f=$a/$b.md; ls $f"), "ls");
         // It takes these two lines for one `head`.
         assert_eq!(
@@ -1278,26 +1160,36 @@ mod tests {
     }
 
     #[test]
-    fn a_line_says_when_its_commands_are_a_guess() {
-        assert_eq!(read_shell("echo x; ls").unread, None);
-        assert_eq!(read_shell("echo ==; ls").unread, Some(Unread::Error));
-        let deep = format!("{}ls", "ls && ".repeat(500));
-        assert_eq!(read_shell(&deep).unread, Some(Unread::TooComplex));
-    }
-
-    #[test]
-    fn windows_paths_keep_their_backslashes() {
+    fn words_and_redirects_keep_windows_paths_and_skip_heredoc_text() {
+        let targets = |cmd: &str| -> Vec<String> {
+            let line = read_shell(cmd);
+            let redirects = line.commands.iter().flat_map(|c| &c.redirects);
+            redirects
+                .filter(|r| r.writes_file())
+                .map(|r| r.target.text.clone())
+                .collect()
+        };
         for cmd in [
             r"Get-Content C:\x\a.md > C:\x\b.md",
             // Not bash: read by the fallback.
             r"if (Test-Path C:\x) { Get-Content a.md > C:\x\b.md }",
         ] {
-            assert_eq!(shell_write_targets(cmd), [r"C:\x\b.md"], "{cmd}");
+            assert_eq!(targets(cmd), [r"C:\x\b.md"], "{cmd}");
         }
+        let rm = read_shell(r"rm C:\x\a.md");
+        assert_eq!(rm.commands[0].words[1].text, r"C:\x\a.md");
         assert_eq!(
-            shell_write_targets("rm /c/Users/x/a.md"),
-            ["/c/Users/x/a.md"]
+            targets("cat > notes.md <<EOF\na > b.length\nEOF\nls > c.md"),
+            ["notes.md", "c.md"]
         );
+    }
+
+    #[test]
+    fn a_line_says_when_its_commands_are_a_guess() {
+        assert_eq!(read_shell("echo x; ls").unread, None);
+        assert_eq!(read_shell("echo ==; ls").unread, Some(Unread::Error));
+        let deep = format!("{}ls", "ls && ".repeat(500));
+        assert_eq!(read_shell(&deep).unread, Some(Unread::TooComplex));
     }
 
     #[test]

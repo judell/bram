@@ -321,31 +321,6 @@ pub(crate) fn diff_patch_paths(patch: &str) -> Vec<String> {
     paths
 }
 
-/// The Codex `apply_patch` file lines in `text`, raw or quoted inside an
-/// `exec` script (where the patch's newlines are the two characters `\n`).
-pub fn patch_paths(text: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for (marker, _) in PATCH_HEADERS {
-        let mut rest = text;
-        while let Some(i) = rest.find(marker) {
-            rest = &rest[i + marker.len()..];
-            let end = rest
-                .find("\\n")
-                .into_iter()
-                .chain(rest.find('\n'))
-                .chain(rest.find('"'))
-                .min()
-                .unwrap_or(rest.len());
-            let path = rest[..end].trim();
-            if !path.is_empty() && !out.iter().any(|p| p == path) {
-                out.push(path.to_string());
-            }
-            rest = &rest[end..];
-        }
-    }
-    out
-}
-
 // "<first file> patch", from an apply_patch body.
 pub(crate) fn st_patch_summary(patch: &str) -> String {
     patch.lines().find_map(patch_header).map_or_else(
@@ -527,14 +502,5 @@ tools.exec_command({cmd:"git rev-parse HEAD; sed -n '50,60p' src-tauri/src/lib.r
         assert!(st_codex_exec_cmds(script).is_empty());
         let script = "tools.exec_command({cmd:\"pwd\"}); tools.exec_command({cmd:`ls`}); tools.exec_command(c);";
         assert_eq!(st_codex_exec_cmds(script), ["pwd"]);
-    }
-
-    #[test]
-    fn patch_paths_read_raw_and_exec_quoted_patches() {
-        let raw = "*** Begin Patch\n*** Update File: /r/x.rs\n@@\n-a\n+b\n*** Add File: /r/new.md\n+hi\n*** End Patch";
-        assert_eq!(patch_paths(raw), ["/r/x.rs", "/r/new.md"]);
-        let quoted = r#"text(await tools.apply_patch("*** Begin Patch\n*** Delete File: docs/old.md\n*** End Patch"));"#;
-        assert_eq!(patch_paths(quoted), ["docs/old.md"]);
-        assert!(patch_paths("no patch here").is_empty());
     }
 }

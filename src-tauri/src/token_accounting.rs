@@ -43,10 +43,9 @@
 //! Uncached tokens per call (the prompt processing a server with no prompt
 //! cache would do) is `context - cacheRead` for every provider.
 
-use crate::codex_script::patch_paths;
 pub use crate::codex_script::shell_call;
 use crate::rust_test_blocks::test_spans;
-use crate::shell_text::{shell_dir, shell_named_files, shell_stages, shell_write_targets};
+use crate::shell_text::{shell_dir, shell_named_files};
 use serde::de::{IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -187,34 +186,6 @@ pub struct ReadEvent {
     pub cwd: Option<String>,
 }
 
-/// A file the agent wrote (handoff-recovery-instrument): a Claude Edit, Write,
-/// MultiEdit or NotebookEdit whose result was not an error (OpenCode's and
-/// Antigravity's edit tools, too), a shell command
-/// that writes a named file, or one file line of an `apply_patch`. The
-/// ledger stores every write; whether it counts as an edit of the project is
-/// decided at report time, from the resolved path.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct WriteEvent {
-    /// `<tool call id>#w<n>`: unique within its source; the ledger's key.
-    pub key: String,
-    pub path: String,
-    pub at_ms: i64,
-    /// The session's working directory when the write happened.
-    pub cwd: Option<String>,
-}
-
-/// A search of the project's history or tree (handoff-recovery-instrument):
-/// `history` for a command hitting `/__search?`, `grep` for a Claude Grep with
-/// no path (or the session's folder), `tree` for `rg` or `grep -r` with no
-/// file argument.
-#[derive(Clone, Debug, PartialEq, Default)]
-pub struct SearchEvent {
-    /// `<tool call id>#s`: unique within its source; the ledger's key.
-    pub key: String,
-    pub kind: String,
-    pub at_ms: i64,
-}
-
 /// A turn the user sent (handoff-recovery-instrument): a Claude `user` record
 /// with text and no tool result, less what the agent did not hand back
 /// (`isCompactSummary`, `isMeta`, an interruption, a task notification, a
@@ -236,8 +207,6 @@ pub struct ParsedFile {
     pub label: Option<String>,
     pub calls: Vec<RawCall>,
     pub reads: Vec<ReadEvent>,
-    pub writes: Vec<WriteEvent>,
-    pub searches: Vec<SearchEvent>,
     pub turns: Vec<TurnEvent>,
     pub unreadable: usize,
     pub compactions: usize,
@@ -345,10 +314,6 @@ struct Block {
     text: Option<String>,
     #[serde(default)]
     content: Option<Box<Content>>,
-    /// A tool result that failed: an Edit whose result is an error wrote
-    /// nothing.
-    #[serde(default)]
-    is_error: Option<bool>,
 }
 
 impl Block {
@@ -372,9 +337,6 @@ struct ToolInput {
     command: Option<String>,
     #[serde(default)]
     output_mode: Option<String>,
-    /// NotebookEdit names its file here.
-    #[serde(default)]
-    notebook_path: Option<String>,
     /// The folder an OpenCode shell call runs in.
     #[serde(default)]
     workdir: Option<String>,
@@ -577,152 +539,17 @@ enum PendingTool {
     },
     GrepContent {
         default_path: Option<String>,
-        /// A Grep with no path, or the session's folder: a search of the tree
-        /// as well as a read of what it returns.
-        search: bool,
     },
-    GrepFiles {
-        search: bool,
-    },
+    GrepFiles {},
     Shell {
         files: Vec<String>,
         /// The folder the command ran in when it says so (`cd /abs && ...`,
         /// Codex's `workdir`).
         dir: Option<String>,
-        /// Files the command writes (`sed -i`, `tee`, a redirect target, a
-        /// `cp`/`mv` destination, `rm`), and the file lines of a Codex
-        /// `apply_patch` quoted in the call.
-        writes: Vec<String>,
-        /// `history`, `tree`, or None when the command searches nothing.
-        search: Option<String>,
     },
-    /// A Claude Edit, Write, MultiEdit or NotebookEdit.
-    Edit {
-        path: String,
-    },
-}
-
-/// True for a word that can name a file to write: it has a letter and a `/`
-/// or an extension (so `0`, `deadline` and `s` from code quoted in a command
-/// are not files), no shell expansion, not a flag, not a device. The last
-/// path segment must be a dotfile (`.env`) or have a letter before its first
-/// dot (`lib.rs`), and the word must not be a size (`1.2KB`, `3.4MB`, `12kb`):
-/// a size word quoted in a command is not a file (session-orientation-instrument).
-/// A Windows spelling is folded first (`\` to `/`, a leading `\\?\` dropped), so
-/// `C:\proj\a.rs` passes (handoff-start-is-begun's release follow-up, item
-/// token-accounting-write-paths-windows).
-pub(crate) fn plausible_write_target(w: &str) -> bool {
-    let w = w.trim_matches(|c| c == '"' || c == '\'').replace('\\', "/");
-    let w = w.strip_prefix("//?/").unwrap_or(&w);
-    let last = w.rsplit('/').next().unwrap_or(w);
-    let named = last.starts_with('.')
-        || last
-            .split('.')
-            .next()
-            .is_some_and(|stem| stem.chars().any(|c| c.is_ascii_alphabetic()));
-    !w.is_empty()
-        && named
-        && !is_size_word(w)
-        && !w.starts_with('-')
-        && !w.starts_with("/dev/")
-        && !w.starts_with('&')
-        && !w.contains('$')
-        && !w.contains('*')
-        && !w.contains('`')
-        && w.chars().any(|c| c.is_ascii_alphabetic())
-        && (w.contains('/') || w.contains('.') || w.starts_with('~'))
-        && w.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '/' | '.' | '_' | '-' | '~' | '#' | '+' | '@' | ':')
-        })
-}
-
-/// `^\d+(\.\d+)?[KMGkmg]?[Bb]$`: `1.2KB`, `3.4MB`, `12kb`.
-fn is_size_word(w: &str) -> bool {
-    let Some(body) = w.strip_suffix(['B', 'b']) else {
-        return false;
-    };
-    let body = body
-        .strip_suffix(['K', 'M', 'G', 'k', 'm', 'g'])
-        .unwrap_or(body);
-    let (int, frac) = match body.split_once('.') {
-        Some((i, f)) => (i, Some(f)),
-        None => (body, None),
-    };
-    let digits = |s: &str| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit());
-    digits(int) && frac.is_none_or(digits)
-}
-
-/// What a shell command searches, if anything: `history` for the project's
-/// search route, `tree` for `rg` or `grep -r`/`-R` with no file argument.
-pub fn shell_search_kind(cmd: &str) -> Option<String> {
-    if cmd.contains("/__search?") {
-        return Some("history".into());
-    }
-    for stmt in shell_stages(cmd) {
-        for words in stmt {
-            let Some(first) = words.first() else { continue };
-            let args: Vec<&str> = words[1..].iter().map(String::as_str).collect();
-            let recursive = match first.as_str() {
-                "rg" => true,
-                "grep" => args.iter().any(|a| {
-                    a.starts_with('-')
-                        && !a.starts_with("--")
-                        && (a.contains('r') || a.contains('R'))
-                        || *a == "--recursive"
-                }),
-                "git" => args.first() == Some(&"grep"),
-                _ => false,
-            };
-            if !recursive {
-                continue;
-            }
-            let args: Vec<&str> = if first == "git" {
-                args[1..].to_vec()
-            } else {
-                args
-            };
-            // Positional words after the flags: the pattern, then any paths.
-            let mut positional: Vec<&str> = Vec::new();
-            let mut skip_next = false;
-            for a in &args {
-                if skip_next {
-                    skip_next = false;
-                    continue;
-                }
-                if matches!(
-                    *a,
-                    "-e" | "-g"
-                        | "--glob"
-                        | "-t"
-                        | "--type"
-                        | "-m"
-                        | "--max-count"
-                        | "-A"
-                        | "-B"
-                        | "-C"
-                        | "--include"
-                        | "--exclude"
-                ) {
-                    skip_next = true;
-                    continue;
-                }
-                if a.starts_with('-') && a.len() > 1 {
-                    continue;
-                }
-                positional.push(a);
-            }
-            let paths = &positional[1.min(positional.len())..];
-            let files_named = paths.iter().any(|p| {
-                let name = p.rsplit('/').next().unwrap_or(p);
-                name.contains('.') && !name.ends_with('.') && *p != "."
-            });
-            if !positional.is_empty() && !files_named {
-                return Some("tree".into());
-            }
-        }
-    }
-    None
+    /// No longer registered. Kept so a parser state saved with a waiting
+    /// edit call still loads.
+    Edit {},
 }
 
 fn is_lib_rs(path: &str) -> bool {
@@ -816,188 +643,72 @@ fn key_reads(reads: &mut [ReadEvent], tool_call_id: &str) {
     }
 }
 
-/// A shell call waiting for its result. `raw` is
-/// the call's text as recorded (for Claude the command itself; for Codex the
-/// exec script or JSON the commands were decoded from), where a quoted
-/// `apply_patch` or the search route shows even when the decoding missed it.
-/// None when the call reads, writes and searches nothing.
+/// A shell call waiting for its result. None when the call reads nothing.
 fn shell_pending(
     files: Vec<String>,
     cmds: Vec<String>,
     workdir: Option<String>,
-    raw: &str,
 ) -> Option<PendingTool> {
     let dir = shell_dir(&cmds, workdir);
-    let mut writes = patch_paths(raw);
-    for c in cmds.iter().map(String::as_str).chain(std::iter::once(raw)) {
-        for w in shell_write_targets(c) {
-            if !writes.contains(&w) {
-                writes.push(w);
-            }
-        }
-    }
-    let search = cmds
-        .iter()
-        .map(String::as_str)
-        .chain(std::iter::once(raw))
-        .find_map(shell_search_kind);
-    if files.is_empty() && writes.is_empty() && search.is_none() {
+    if files.is_empty() {
         return None;
     }
-    Some(PendingTool::Shell {
-        files,
-        dir,
-        writes,
-        search,
-    })
+    Some(PendingTool::Shell { files, dir })
 }
 
 /// The call a tool result will credit, from the tool's name and input in
 /// Claude's vocabulary (what `opencode_tool_as_claude` and
-/// `antigravity_translate_tool_call` give). None for a tool that reads,
-/// writes and searches nothing.
-fn pending_for(name: &str, input: &ToolInput, cwd: Option<&str>) -> Option<PendingTool> {
+/// `antigravity_translate_tool_call` give). None for a tool that reads
+/// nothing.
+fn pending_for(name: &str, input: &ToolInput) -> Option<PendingTool> {
     match name {
         "Read" => input
             .file_path
             .clone()
             .map(|path| PendingTool::Read { path }),
-        "Grep" => {
-            let path = input.path.clone();
-            // No path, or the session's own folder: the whole tree.
-            let search = match &path {
-                None => true,
-                Some(p) => {
-                    let p = p.trim_end_matches('/');
-                    p == "." || Some(p) == cwd.map(|c| c.trim_end_matches('/'))
-                }
-            };
-            Some(match input.output_mode.as_deref() {
-                Some("content") => PendingTool::GrepContent {
-                    default_path: path,
-                    search,
-                },
-                _ => PendingTool::GrepFiles { search },
-            })
-        }
+        "Grep" => Some(match input.output_mode.as_deref() {
+            Some("content") => PendingTool::GrepContent {
+                default_path: input.path.clone(),
+            },
+            _ => PendingTool::GrepFiles {},
+        }),
         "Bash" => {
             let cmd = input.command.as_deref()?;
             shell_pending(
                 shell_named_files(cmd),
                 vec![cmd.to_string()],
                 input.workdir.clone(),
-                cmd,
             )
         }
-        "Edit" | "Write" | "MultiEdit" => input
-            .file_path
-            .clone()
-            .map(|path| PendingTool::Edit { path }),
-        "NotebookEdit" => input
-            .notebook_path
-            .clone()
-            .map(|path| PendingTool::Edit { path }),
         _ => None,
     }
 }
 
-/// An `apply_patch` call that is its own tool: its text is the patch.
-fn patch_pending(patch: &str) -> Option<PendingTool> {
-    let writes = patch_paths(patch);
-    (!writes.is_empty()).then(|| PendingTool::Shell {
-        files: Vec::new(),
-        dir: None,
-        writes,
-        search: None,
-    })
-}
-
-/// What one tool result produced, besides reads.
+/// What one tool result produced.
 #[derive(Default)]
 struct Credited {
     reads: Vec<ReadEvent>,
-    writes: Vec<WriteEvent>,
-    searches: Vec<SearchEvent>,
 }
 
 impl Credited {
     fn is_empty(&self) -> bool {
-        self.reads.is_empty() && self.writes.is_empty() && self.searches.is_empty()
+        self.reads.is_empty()
     }
 
     fn append(&mut self, more: Credited) {
         self.reads.extend(more.reads);
-        self.writes.extend(more.writes);
-        self.searches.extend(more.searches);
     }
 }
 
-/// Key the events of one tool result `<id>#<n>`, `<id>#w<n>`, `<id>#s`.
+/// Key the events of one tool result `<id>#<n>`.
 fn key_credited(c: &mut Credited, tool_call_id: &str) {
     key_reads(&mut c.reads, tool_call_id);
-    for (i, w) in c.writes.iter_mut().enumerate() {
-        w.key = format!("{tool_call_id}#w{i}");
-    }
-    for s in c.searches.iter_mut() {
-        s.key = format!("{tool_call_id}#s");
-    }
 }
 
-/// Credit one tool result. `failed` is the result reporting an error: the
-/// reads still count (the text came back), the writes do not.
-fn credit_result(
-    pending: &PendingTool,
-    text: &str,
-    at_ms: i64,
-    cwd: Option<&str>,
-    failed: bool,
-) -> Credited {
+/// Credit one tool result. A result reporting an error still counts: the
+/// text came back.
+fn credit_result(pending: &PendingTool, text: &str, at_ms: i64, cwd: Option<&str>) -> Credited {
     let mut c = Credited::default();
-    let cwd_s = cwd.map(str::to_string);
-    match pending {
-        PendingTool::Edit { path } => {
-            if !failed {
-                c.writes.push(WriteEvent {
-                    key: String::new(),
-                    path: path.clone(),
-                    at_ms,
-                    cwd: cwd_s.clone(),
-                });
-            }
-        }
-        PendingTool::GrepContent { search: true, .. } | PendingTool::GrepFiles { search: true } => {
-            c.searches.push(SearchEvent {
-                key: String::new(),
-                kind: "grep".into(),
-                at_ms,
-            });
-        }
-        PendingTool::Shell {
-            writes,
-            search,
-            dir,
-            ..
-        } => {
-            if !failed {
-                for w in writes {
-                    c.writes.push(WriteEvent {
-                        key: String::new(),
-                        path: w.clone(),
-                        at_ms,
-                        cwd: dir.clone().or_else(|| cwd_s.clone()),
-                    });
-                }
-            }
-            if let Some(kind) = search {
-                c.searches.push(SearchEvent {
-                    key: String::new(),
-                    kind: kind.clone(),
-                    at_ms,
-                });
-            }
-        }
-        _ => {}
-    }
     credit_reads(pending, text, at_ms, cwd, &mut c.reads);
     c
 }
@@ -1011,7 +722,7 @@ fn credit_reads(
 ) {
     let cwd = cwd.map(str::to_string);
     match pending {
-        PendingTool::Edit { .. } => {}
+        PendingTool::Edit {} => {}
         PendingTool::Read { path } => {
             let lines = if is_lib_rs(path) {
                 read_result_lines(text)
@@ -1039,7 +750,7 @@ fn credit_reads(
                 });
             }
         }
-        PendingTool::GrepFiles { .. } => {
+        PendingTool::GrepFiles {} => {
             for line in text.split('\n') {
                 let l = line.trim();
                 if l.is_empty()
@@ -1058,7 +769,7 @@ fn credit_reads(
                 });
             }
         }
-        PendingTool::Shell { files, dir, .. } => {
+        PendingTool::Shell { files, dir } => {
             if files.is_empty() {
                 return;
             }
@@ -1114,8 +825,6 @@ pub struct ClaudeParser {
     pub calls: Vec<RawCall>,
     idx: HashMap<String, usize>,
     pub reads: Vec<ReadEvent>,
-    pub writes: Vec<WriteEvent>,
-    pub searches: Vec<SearchEvent>,
     pub turns: Vec<TurnEvent>,
     pub unreadable: usize,
     pub compactions: usize,
@@ -1253,7 +962,7 @@ impl ClaudeParser {
         };
         let none = ToolInput::default();
         let input = b.input.as_ref().unwrap_or(&none);
-        let pending = pending_for(name, input, self.cwd.as_deref());
+        let pending = pending_for(name, input);
         if let Some(p) = pending {
             self.pending.insert(id.clone(), p);
         }
@@ -1284,17 +993,9 @@ impl ClaudeParser {
                         };
                         if let Some(p) = self.pending.remove(id) {
                             let result = b.content.as_ref().map(|c| c.text()).unwrap_or_default();
-                            let mut c = credit_result(
-                                &p,
-                                &result,
-                                at_ms,
-                                self.cwd.as_deref(),
-                                b.is_error == Some(true),
-                            );
+                            let mut c = credit_result(&p, &result, at_ms, self.cwd.as_deref());
                             key_credited(&mut c, id);
                             self.reads.extend(c.reads);
-                            self.writes.extend(c.writes);
-                            self.searches.extend(c.searches);
                         }
                     } else if b.kind.as_deref() == Some("text") {
                         if let Some(t) = &b.text {
@@ -1359,8 +1060,6 @@ impl ClaudeParser {
             agent_id: agent,
             calls: self.calls,
             reads: self.reads,
-            writes: self.writes,
-            searches: self.searches,
             turns: self.turns,
             unreadable: self.unreadable,
             compactions: self.compactions,
@@ -1399,8 +1098,6 @@ pub fn parse_claude_text(
 pub struct CodexParser {
     pub calls: Vec<RawCall>,
     pub reads: Vec<ReadEvent>,
-    pub writes: Vec<WriteEvent>,
-    pub searches: Vec<SearchEvent>,
     pub turns: Vec<TurnEvent>,
     pub unreadable: usize,
     pub compactions: usize,
@@ -1592,13 +1289,6 @@ impl CodexParser {
                     .or(p.arguments.as_ref())
                     .map(|c| c.text())
                     .unwrap_or_default();
-                // `apply_patch` as its own tool: its text is the patch.
-                if name == "apply_patch" {
-                    if let Some(pend) = patch_pending(&text) {
-                        self.pending.insert(id, pend);
-                    }
-                    return;
-                }
                 if !CODEX_SHELL_TOOLS.contains(&name) {
                     return;
                 }
@@ -1614,24 +1304,16 @@ impl CodexParser {
                         }
                     }
                 }
-                if let Some(pend) = shell_pending(files, cmds, workdir, &text) {
+                if let Some(pend) = shell_pending(files, cmds, workdir) {
                     self.pending.insert(id, pend);
                 }
             }
             Some("function_call_output") | Some("custom_tool_call_output") => {
                 if let Some(pend) = self.pending.remove(&id) {
                     let text = p.output.as_ref().map(|c| c.text()).unwrap_or_default();
-                    // The record has no error flag; a patch that didn't apply
-                    // says so on a line of its own. A command that exits
-                    // non-zero may still have written its file.
-                    let failed = text
-                        .lines()
-                        .any(|l| l.starts_with("apply_patch verification failed"));
-                    let mut c = credit_result(&pend, &text, at_ms, self.cwd.as_deref(), failed);
+                    let mut c = credit_result(&pend, &text, at_ms, self.cwd.as_deref());
                     key_credited(&mut c, &id);
                     self.reads.extend(c.reads);
-                    self.writes.extend(c.writes);
-                    self.searches.extend(c.searches);
                 }
             }
             _ => {}
@@ -1701,8 +1383,6 @@ impl CodexParser {
             label: self.nickname,
             calls: self.calls,
             reads: self.reads,
-            writes: self.writes,
-            searches: self.searches,
             turns: self.turns,
             unreadable: self.unreadable,
             compactions: self.compactions,
@@ -1804,15 +1484,10 @@ fn opencode_activity(d: &serde_json::Value, at_ms: i64, cwd: &str) -> Credited {
             _ => continue,
         };
         let raw = &state["input"];
-        let pending = if name == "patch" {
-            patch_pending(raw["patchText"].as_str().unwrap_or(""))
-        } else {
-            let (shown, input) = crate::opencode_tool_as_claude(name, raw);
-            let mut input: ToolInput = serde_json::from_value(input).unwrap_or_default();
-            input.workdir = raw["workdir"].as_str().map(str::to_string);
-            pending_for(&shown, &input, Some(cwd))
-        };
-        let Some(pending) = pending else {
+        let (shown, input) = crate::opencode_tool_as_claude(name, raw);
+        let mut input: ToolInput = serde_json::from_value(input).unwrap_or_default();
+        input.workdir = raw["workdir"].as_str().map(str::to_string);
+        let Some(pending) = pending_for(&shown, &input) else {
             continue;
         };
         let text = if failed {
@@ -1823,7 +1498,7 @@ fn opencode_activity(d: &serde_json::Value, at_ms: i64, cwd: &str) -> Credited {
         };
         let done = p.pointer("/time/completed").and_then(|t| t.as_i64());
         let done = done.unwrap_or(at_ms);
-        let mut c = credit_result(&pending, &text, done, Some(cwd), failed);
+        let mut c = credit_result(&pending, &text, done, Some(cwd));
         if name == "grep" {
             c.reads = opencode_grep_reads(&text, done, cwd);
         }
@@ -1950,8 +1625,6 @@ pub fn opencode_parse(conn: &rusqlite::Connection, root: &Path) -> Vec<ParsedFil
             agent_id: ident.agent_id,
             calls: read.calls,
             reads: read.activity.reads,
-            writes: read.activity.writes,
-            searches: read.activity.searches,
             turns: read.turns,
             unreadable: read.unreadable,
             compactions: read.compactions,
@@ -2002,8 +1675,6 @@ struct AgyRecord {
     cache_read_tokens: Option<AgyNum>,
     #[serde(default)]
     output_tokens: Option<AgyNum>,
-    #[serde(default)]
-    status: serde_json::Value,
     #[serde(default)]
     content: serde_json::Value,
     #[serde(default)]
@@ -2341,7 +2012,7 @@ fn fetch_antigravity(
                         let (shown, input) =
                             crate::antigravity_translate_tool_call(name, &c["args"]);
                         let input: ToolInput = serde_json::from_value(input).unwrap_or_default();
-                        pending_for(&shown, &input, None)
+                        pending_for(&shown, &input)
                     })
                     .collect();
                 let Ok(mut c) = agy_record_call(&r) else {
@@ -2361,8 +2032,7 @@ fn fetch_antigravity(
                 let pending = st.agy_pending.pop_front().flatten();
                 if let (Some(p), Some(step)) = (pending, step) {
                     let text = r.content.as_str().unwrap_or("");
-                    let failed = r.status.as_str() == Some("ERROR");
-                    let mut c = credit_result(&p, text, at_ms, None, failed);
+                    let mut c = credit_result(&p, text, at_ms, None);
                     key_credited(&mut c, &step.to_string());
                     done.append(c);
                 }
@@ -2402,8 +2072,6 @@ fn fetch_antigravity(
         quota: None,
         calls,
         reads: done.reads,
-        writes: done.writes,
-        searches: done.searches,
         turns,
     };
     (fetched, points)
@@ -2423,8 +2091,6 @@ pub fn parse_antigravity_text(
         agent_id: f.ident.agent_id,
         calls: f.calls,
         reads: f.reads,
-        writes: f.writes,
-        searches: f.searches,
         turns: f.turns,
         unreadable: f.state.unreadable,
         compactions: f.state.compactions,
@@ -2660,96 +2326,6 @@ pub struct ItemRow {
     pub context: u64,
     pub output: u64,
     pub peak_context: u64,
-    /// Main-thread rows only: what the session did to get ready to edit
-    /// (handoff-recovery-instrument).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub handoff: Option<Handoff>,
-}
-
-/// Reads of one kind between a start and the first edit.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct ReadPile {
-    pub n: u64,
-    pub bytes: u64,
-}
-
-/// The recovery: reads of files the item did not declare, with their paths
-/// (project-relative, or raw when outside the root).
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct OtherReads {
-    pub n: u64,
-    pub bytes: u64,
-    pub paths: Vec<String>,
-}
-
-/// What happened between the counting window's start and the first edit.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ToFirstEdit {
-    /// Main-thread calls in the window.
-    pub calls: u64,
-    /// Turns the user sent inside the window (the agent handed back).
-    pub user_turns: u64,
-    /// Reads of the item's declared files (a directory entry covers what is
-    /// under it).
-    pub declared_reads: ReadPile,
-    /// Reads under `.bram/`: the draft, the worklist, the feedback. The
-    /// carrier itself, neither declared nor recovery.
-    pub carrier_reads: ReadPile,
-    pub other_reads: OtherReads,
-    pub searches: u64,
-    /// `history`, `grep`, `tree`: how many of each.
-    pub search_kinds: BTreeMap<String, u64>,
-}
-
-/// One item's start in one session (handoff-recovery-instrument): how the
-/// session stood when the item's work began here, what the draft had declared,
-/// and what the session read, searched and asked before its first edit.
-///
-/// The unit is the (item, session) pair: an item worked in two sessions has a
-/// block in each. `start` is `fresh` (no earlier item in this session and the
-/// item never credited before), `resumed` (no earlier item here, but an
-/// earlier session credited the item: a handoff), or `continued` (an earlier
-/// item in this session). For a fresh or resumed start the counting window
-/// opens at the session's first call, because the brief names the item and the
-/// orientation before Start is the recovery; for a continued start it opens at
-/// the item's first credited call. The first edit is the first write on any
-/// thread of the session that resolves to a project path outside `.bram/`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Handoff {
-    /// The item's first credited main-thread call in this session.
-    pub start_ms: i64,
-    pub start: String,
-    /// No other item was credited earlier in this session.
-    pub fresh: bool,
-    /// The session compacted before the start (a call's context fell under
-    /// half the previous call's, from over 100k): the window was rebuilt from
-    /// a summary nobody reviewed.
-    pub compacted_before: bool,
-    pub prior_items: usize,
-    pub context_at_start: u64,
-    /// Where counting begins: the session's first call for a fresh or resumed
-    /// start, `startMs` for a continued one.
-    pub window_from_ms: i64,
-    /// Calls between `windowFromMs` and `startMs`.
-    pub pre_start_calls: u64,
-    /// The item's `files` in the newest worklist-history snapshot at or before
-    /// the start that lists it.
-    pub declared_files: Vec<String>,
-    /// That snapshot's time, or null when none lists the item.
-    pub declared_source: Option<i64>,
-    pub first_edit_ms: Option<i64>,
-    pub first_edit_path: Option<String>,
-    /// No edit in this session: `toFirstEdit` runs to the item's last credited
-    /// call here instead.
-    pub no_edit: bool,
-    /// Counted from `windowFromMs`.
-    pub to_first_edit: ToFirstEdit,
-    /// The same counts from `startMs`, when the window opened earlier (a fresh
-    /// or resumed start); null when the two coincide. This is the like-for-like
-    /// comparison with a continued start, whose window opens at its Start.
-    pub from_start: Option<ToFirstEdit>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2784,87 +2360,6 @@ pub struct SessionRow {
     /// Main thread only: calls per turn and per active hour; null below
     /// two calls (and for subagent rows).
     pub pace: Option<Pace>,
-    /// Main-thread rows only: how the session got ready to edit, and whether
-    /// it ran under a claim window (session-orientation-instrument).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub orientation: Option<Orientation>,
-}
-
-/// Reads of one kind with their paths.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-pub struct PathedReads {
-    pub n: u64,
-    pub bytes: u64,
-    pub paths: Vec<String>,
-}
-
-/// The folder's recorded mode, read once per report: a present-tense fact
-/// about the folder, not what held when a session ran. `basis` is `record`
-/// (`folders.json` has an entry, whose `chosenAtMs` is carried), `marker` (no
-/// record, but `.bram/.worklist-authorization.json` exists, so workflow) or
-/// `undecided`.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct FolderModeInfo {
-    pub mode: String,
-    pub basis: String,
-    pub chosen_at_ms: Option<i64>,
-}
-
-/// What a session did between its first call and its first project edit,
-/// and under which mode (session-orientation-instrument).
-///
-/// `mode` comes from claim windows, never from per-call attribution (an open
-/// claim reads 1 ms wide at report time, so the live session's calls would
-/// read as chat). The span is `[firstCallMs, end]`, `end` being the first edit
-/// or, with none, the session's last call. A window overlaps the span when
-/// `from <= end && to >= firstCallMs`, so windows opened before the first call
-/// (a handoff start) count. `workflow`: a window of any kind contains the
-/// first edit (or, with no edit, the last call) and an approved window
-/// overlaps the span; when only `drop`/`iterate` windows overlap, it is still
-/// `workflow` and `startMs` stays null. `freestyle`: no window touches the
-/// span. `item-then-chat`: windows overlap the span but none contains the
-/// edit. `unknown`: the claim ledger could not be read, never guessed.
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Orientation {
-    pub first_call_ms: i64,
-    pub context_at_first_call: u64,
-    pub mode: String,
-    pub folder_mode: Option<FolderModeInfo>,
-    /// The first approved claim window overlapping the span.
-    pub start_ms: Option<i64>,
-    pub first_edit_ms: Option<i64>,
-    pub first_edit_path: Option<String>,
-    /// `main` or `subagent`.
-    pub first_edit_thread: Option<String>,
-    pub no_edit: bool,
-    /// A compaction at or before the end of the span.
-    pub compacted_before: bool,
-    /// A window overlapping the span is still open (it reads 1 ms wide), so
-    /// the mode of this row is not settled: readings skip it.
-    pub claim_open_at_report: bool,
-    pub to_first_edit: OrientationToFirstEdit,
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct OrientationToFirstEdit {
-    /// Main-thread calls in the span.
-    pub calls: u64,
-    /// Turns handed back after the first call and at or before `startMs`
-    /// (all of them when `startMs` is null): the gate's own exchange is in
-    /// this count.
-    pub turns_before_start: u64,
-    pub turns_after_start: u64,
-    /// Under the root, outside `.bram/`.
-    pub project_reads: PathedReads,
-    /// Under `.bram/`.
-    pub carrier_reads: ReadPile,
-    /// Elsewhere; raw paths kept.
-    pub outside_reads: PathedReads,
-    pub searches: u64,
-    pub search_kinds: BTreeMap<String, u64>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -3077,27 +2572,6 @@ pub struct ReportInput<'a> {
     pub conventions_bytes: BTreeMap<String, u64>,
     /// The user's home folder, to expand `~` in a read's path.
     pub home: Option<String>,
-    /// The folder's recorded mode, for each session's `orientation`.
-    pub folder_mode: Option<FolderModeInfo>,
-}
-
-/// The folder's mode as the host would resolve it, with its basis.
-fn folder_mode_info(root: &Path) -> Option<FolderModeInfo> {
-    let record = crate::folder_mode_record(root);
-    let has_marker = crate::resource_relative_path(root, crate::WORKLIST_AUTH_REL).exists();
-    let state = crate::resolve_folder_mode(record.as_ref().map(|r| r.mode), has_marker);
-    let basis = if record.is_some() {
-        "record"
-    } else if has_marker {
-        "marker"
-    } else {
-        "undecided"
-    };
-    Some(FolderModeInfo {
-        mode: state.as_str().to_string(),
-        basis: basis.to_string(),
-        chosen_at_ms: record.map(|r| r.chosen_at_ms),
-    })
 }
 
 /// Nearest-rank percentile of an ascending slice: the value at rank
@@ -3135,21 +2609,6 @@ pub fn attribute(windows: &[ClaimWindow], at_ms: i64) -> Attribution {
 /// not stop at the first hit; the backward scan is bounded at 64 windows
 /// (a call is rarely inside more than a few) to stay cheap on ~1000 windows
 /// times ~50k calls.
-fn approved_items_at(windows: &[ClaimWindow], at_ms: i64) -> Vec<String> {
-    let upto = windows.partition_point(|w| w.from_ms <= at_ms);
-    let mut out: Vec<String> = Vec::new();
-    for w in windows[..upto].iter().rev().take(64) {
-        if w.kind == "approved" && at_ms <= w.to_ms {
-            for id in &w.ids {
-                if !out.contains(id) {
-                    out.push(id.clone());
-                }
-            }
-        }
-    }
-    out
-}
-
 fn normalize_path(path: &str, root: &str) -> String {
     let prefix = format!("{}/", root.trim_end_matches('/'));
     let p = path.strip_prefix(&prefix).unwrap_or(path);
@@ -3293,42 +2752,6 @@ pub fn build_report(input: ReportInput, spans: &mut dyn SpanSource) -> Report {
     let mut elsewhere_paths: std::collections::HashSet<String> = Default::default();
     let mut cwd_unknown_reads = 0u64;
 
-    // handoff-recovery-instrument: what the whole record says before the
-    // per-session loop. An item's earliest main-thread call inside an
-    // approved claim window anywhere tells a resumed start from a fresh one
-    // (feedback `iterate` and `drop` windows do not start an item;
-    // handoff-start-is-begun); a session's writes on every thread
-    // (subagents edit too) find the first edit.
-    let mut item_first_ms: HashMap<String, i64> = HashMap::new();
-    let mut session_writes: HashMap<(String, String), Vec<SessionWrite>> = HashMap::new();
-    for pf in &input.files {
-        let Some(thread) = pf.thread else { continue };
-        for w in pf.writes.iter().filter(|w| w.at_ms >= since) {
-            session_writes
-                .entry((pf.provider.to_string(), pf.session_id.clone()))
-                .or_default()
-                .push(SessionWrite {
-                    at_ms: w.at_ms,
-                    path: w.path.clone(),
-                    cwd: w.cwd.clone(),
-                    thread,
-                });
-        }
-        if thread != Thread::Main {
-            continue;
-        }
-        for c in pf.calls.iter().filter(|c| c.at_ms >= since) {
-            for id in approved_items_at(&windows, c.at_ms) {
-                let e = item_first_ms.entry(id).or_insert(c.at_ms);
-                *e = (*e).min(c.at_ms);
-            }
-        }
-    }
-    for w in session_writes.values_mut() {
-        w.sort_by_key(|w| w.at_ms);
-    }
-    let mut snapshots = Snapshots::new(Path::new(input.root));
-
     for pf in &input.files {
         let Some(thread) = pf.thread else { continue };
         if let Some((prov, id)) = &input.session_filter {
@@ -3438,14 +2861,12 @@ pub fn build_report(input: ReportInput, spans: &mut dyn SpanSource) -> Report {
             compactions: pf.compactions,
             stretches: Vec::new(),
             pace: None,
-            orientation: None,
         };
         let mut items: BTreeMap<String, ItemRow> = BTreeMap::new();
         let mut chat_calls = 0f64;
         let (mut chat_ctx, mut chat_out) = (0f64, 0f64);
         let mut item_ctx: BTreeMap<String, f64> = BTreeMap::new();
         let mut item_out: BTreeMap<String, f64> = BTreeMap::new();
-        let mut attrs: Vec<Attribution> = Vec::with_capacity(calls.len());
         for c in &calls {
             row.context.total += c.context;
             row.context.peak = row.context.peak.max(c.context);
@@ -3499,7 +2920,6 @@ pub fn build_report(input: ReportInput, spans: &mut dyn SpanSource) -> Report {
                     chat_out += c.output as f64;
                 }
             }
-            attrs.push(attribution.clone());
             if input.include_calls {
                 readings.push(CallReading {
                     provider: pf.provider.to_string(),
@@ -3537,37 +2957,6 @@ pub fn build_report(input: ReportInput, spans: &mut dyn SpanSource) -> Report {
             accumulate_models(&mut model_acc, pf.provider, &pf.session_id, &calls);
             row.stretches = stretches(&calls, &windows);
             row.pace = pace_of(&calls.iter().map(|c| c.at_ms).collect::<Vec<_>>());
-            let writes = session_writes
-                .get(&(pf.provider.to_string(), pf.session_id.clone()))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            row.orientation = Some(session_orientation(
-                &calls,
-                pf,
-                since,
-                writes,
-                input.windows.as_deref(),
-                input.root,
-                input.home.as_deref(),
-                input.folder_mode.clone(),
-            ));
-            if !row.items.is_empty() {
-                let mut blocks = item_handoffs(
-                    &calls,
-                    &attrs,
-                    pf,
-                    since,
-                    writes,
-                    &item_first_ms,
-                    &windows,
-                    input.root,
-                    input.home.as_deref(),
-                    &mut snapshots,
-                );
-                for it in row.items.iter_mut() {
-                    it.handoff = blocks.remove(&it.id);
-                }
-            }
         }
         sessions.push(row);
     }
@@ -3649,405 +3038,6 @@ pub fn build_report(input: ReportInput, spans: &mut dyn SpanSource) -> Report {
         calls: input.include_calls.then_some(readings),
         ms: started.elapsed().as_millis(),
     }
-}
-
-// --- handoff recovery (handoff-recovery-instrument) -------------------------
-
-/// A write on any thread of a session, for finding an item's first edit.
-struct SessionWrite {
-    at_ms: i64,
-    path: String,
-    cwd: Option<String>,
-    /// The thread of the file the write came from.
-    thread: Thread,
-}
-
-/// The first write at or after `from_ms` that lands in the project outside
-/// `.bram/` and names a plausible file: its time, project-relative path and
-/// thread. `writes` is sorted by time.
-fn first_project_edit(
-    writes: &[SessionWrite],
-    from_ms: i64,
-    root: &str,
-    home: Option<&str>,
-) -> Option<(i64, String, Thread)> {
-    writes
-        .iter()
-        .filter(|w| w.at_ms >= from_ms && plausible_write_target(&w.path))
-        .find_map(|w| {
-            let (resolved, _) = resolve_read_path(&w.path, w.cwd.as_deref(), root, home);
-            match resolved {
-                Resolved::Project(p) if !is_carrier_path(&p) => Some((w.at_ms, p, w.thread)),
-                _ => None,
-            }
-        })
-}
-
-/// The `orientation` block of one main-thread session (see [`Orientation`]).
-/// `windows` is the claim ledger's windows (None when it could not be read).
-#[allow(clippy::too_many_arguments)]
-fn session_orientation(
-    calls: &[&RawCall],
-    pf: &ParsedFile,
-    since: i64,
-    writes: &[SessionWrite],
-    windows: Option<&[ClaimWindow]>,
-    root: &str,
-    home: Option<&str>,
-    folder_mode: Option<FolderModeInfo>,
-) -> Orientation {
-    let first_call_ms = calls.iter().map(|c| c.at_ms).min().unwrap_or(0);
-    let last_call_ms = calls.iter().map(|c| c.at_ms).max().unwrap_or(0);
-    let first_edit = first_project_edit(writes, first_call_ms, root, home);
-    let end = first_edit.as_ref().map(|e| e.0).unwrap_or(last_call_ms);
-    let ws = windows.unwrap_or(&[]);
-    let overlapping: Vec<&ClaimWindow> = ws
-        .iter()
-        .filter(|w| w.from_ms <= end && w.to_ms >= first_call_ms)
-        .collect();
-    let start_ms = overlapping
-        .iter()
-        .filter(|w| w.kind == "approved")
-        .map(|w| w.from_ms)
-        .min();
-    let claim_open_at_report = overlapping.iter().any(|w| w.to_ms == w.from_ms + 1);
-    let mode = if windows.is_none() {
-        "unknown"
-    } else if overlapping.is_empty() {
-        "freestyle"
-    } else if overlapping
-        .iter()
-        .any(|w| w.from_ms <= end && end <= w.to_ms)
-    {
-        "workflow"
-    } else {
-        "item-then-chat"
-    };
-    let compacted_before = calls
-        .windows(2)
-        .any(|w| w[0].context > 100_000 && w[1].context < w[0].context / 2 && w[1].at_ms <= end);
-    let in_span = |t: i64| first_call_ms <= t && t <= end;
-    let mut tfe = OrientationToFirstEdit {
-        calls: calls.iter().filter(|c| in_span(c.at_ms)).count() as u64,
-        ..Default::default()
-    };
-    for t in pf
-        .turns
-        .iter()
-        .filter(|t| t.at_ms > first_call_ms && t.at_ms <= end)
-    {
-        if start_ms.is_none_or(|s| t.at_ms <= s) {
-            tfe.turns_before_start += 1;
-        } else {
-            tfe.turns_after_start += 1;
-        }
-    }
-    for s in pf.searches.iter().filter(|s| in_span(s.at_ms)) {
-        tfe.searches += 1;
-        *tfe.search_kinds.entry(s.kind.clone()).or_default() += 1;
-    }
-    for r in pf
-        .reads
-        .iter()
-        .filter(|r| r.at_ms >= since && in_span(r.at_ms))
-    {
-        let (resolved, _) = resolve_read_path(&r.path, r.cwd.as_deref(), root, home);
-        let (pile, path) = match resolved {
-            Resolved::Project(p) if is_carrier_path(&p) => {
-                tfe.carrier_reads.n += 1;
-                tfe.carrier_reads.bytes += r.bytes;
-                continue;
-            }
-            Resolved::Project(p) => (&mut tfe.project_reads, p),
-            Resolved::Elsewhere => (&mut tfe.outside_reads, r.path.clone()),
-        };
-        pile.n += 1;
-        pile.bytes += r.bytes;
-        if !pile.paths.contains(&path) {
-            pile.paths.push(path);
-        }
-    }
-    Orientation {
-        first_call_ms,
-        context_at_first_call: calls.first().map(|c| c.context).unwrap_or(0),
-        mode: mode.to_string(),
-        folder_mode,
-        start_ms,
-        first_edit_ms: first_edit.as_ref().map(|e| e.0),
-        first_edit_path: first_edit.as_ref().map(|e| e.1.clone()),
-        first_edit_thread: first_edit.as_ref().map(|e| {
-            match e.2 {
-                Thread::Main => "main",
-                Thread::Subagent => "subagent",
-            }
-            .to_string()
-        }),
-        no_edit: first_edit.is_none(),
-        compacted_before,
-        claim_open_at_report,
-        to_first_edit: tfe,
-    }
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct SnapshotItem {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    files: Vec<String>,
-    /// The older single-file spelling.
-    #[serde(default)]
-    file: Option<String>,
-}
-
-#[derive(Debug, Default, Deserialize)]
-struct Snapshot {
-    #[serde(default)]
-    items: Vec<SnapshotItem>,
-}
-
-/// The worklist-history snapshots (`<state>/worklist-history/<ms>.json`),
-/// read one at a time as items ask what they declared at their start, and
-/// kept for the report's lifetime.
-pub struct Snapshots {
-    dir: PathBuf,
-    /// Snapshot times, ascending; read once.
-    names: Option<Vec<i64>>,
-    /// Snapshot time -> item id -> declared files; None for an unreadable file.
-    cache: HashMap<i64, Option<HashMap<String, Vec<String>>>>,
-}
-
-/// How many snapshots either side of the start are searched for the item.
-const SNAPSHOT_SCAN: usize = 80;
-
-impl Snapshots {
-    pub fn new(root: &Path) -> Self {
-        Snapshots {
-            dir: root.join(".bram").join("worklist-history"),
-            names: None,
-            cache: HashMap::new(),
-        }
-    }
-
-    fn names(&mut self) -> &[i64] {
-        if self.names.is_none() {
-            let mut v: Vec<i64> = std::fs::read_dir(&self.dir)
-                .ok()
-                .into_iter()
-                .flatten()
-                .flatten()
-                .filter_map(|e| {
-                    let name = e.file_name().to_string_lossy().into_owned();
-                    name.strip_suffix(".json")?.parse::<i64>().ok()
-                })
-                .collect();
-            v.sort_unstable();
-            self.names = Some(v);
-        }
-        self.names.as_deref().unwrap_or(&[])
-    }
-
-    fn load(&mut self, ms: i64) -> &Option<HashMap<String, Vec<String>>> {
-        let dir = self.dir.clone();
-        self.cache.entry(ms).or_insert_with(|| {
-            let text = std::fs::read_to_string(dir.join(format!("{ms}.json"))).ok()?;
-            let snap: Snapshot = serde_json::from_str(&text).ok()?;
-            Some(
-                snap.items
-                    .into_iter()
-                    .map(|it| {
-                        let mut files = it.files;
-                        if let Some(f) = it.file {
-                            if !files.contains(&f) {
-                                files.push(f);
-                            }
-                        }
-                        let files = files
-                            .into_iter()
-                            .map(|f| {
-                                f.replace('\\', "/")
-                                    .trim_start_matches("./")
-                                    .trim_end_matches('/')
-                                    .to_string()
-                            })
-                            .filter(|f| !f.is_empty())
-                            .collect();
-                        (it.id, files)
-                    })
-                    .collect(),
-            )
-        })
-    }
-
-    /// The files `id` declared in the newest snapshot at or before `at_ms`
-    /// that lists it (then the oldest after it), with that snapshot's time.
-    pub fn declared(&mut self, id: &str, at_ms: i64) -> (Vec<String>, Option<i64>) {
-        let names = self.names().to_vec();
-        let split = names.partition_point(|n| *n <= at_ms);
-        let before = names[..split].iter().rev().take(SNAPSHOT_SCAN);
-        let after = names[split..].iter().take(SNAPSHOT_SCAN);
-        for ms in before.chain(after) {
-            if let Some(map) = self.load(*ms) {
-                if let Some(files) = map.get(id) {
-                    return (files.clone(), Some(*ms));
-                }
-            }
-        }
-        (Vec::new(), None)
-    }
-}
-
-/// Whether a project-relative path is one of (or under) the declared entries.
-fn declared_covers(declared: &[String], path: &str) -> bool {
-    declared
-        .iter()
-        .any(|d| path == d || path.starts_with(&format!("{d}/")))
-}
-
-/// Bram's own state folder: the draft, the worklist, the feedback. Reads of it
-/// are the carrier; writes to it are not edits of the project.
-fn is_carrier_path(path: &str) -> bool {
-    path == ".bram" || path.starts_with(".bram/")
-}
-
-/// The `handoff` block of every item that started on this main thread: its
-/// first call inside an approved claim window naming it. A session whose only
-/// windows for an item are feedback (`iterate`), `drop`, or empty approved
-/// ones gets no row (handoff-start-is-begun).
-#[allow(clippy::too_many_arguments)]
-fn item_handoffs(
-    calls: &[&RawCall],
-    attrs: &[Attribution],
-    pf: &ParsedFile,
-    since: i64,
-    writes: &[SessionWrite],
-    item_first_ms: &HashMap<String, i64>,
-    windows: &[ClaimWindow],
-    root: &str,
-    home: Option<&str>,
-    snapshots: &mut Snapshots,
-) -> HashMap<String, Handoff> {
-    let mut out: HashMap<String, Handoff> = HashMap::new();
-    let Some(session_first_ms) = calls.iter().map(|c| c.at_ms).min() else {
-        return out;
-    };
-    // Compactions, by the same rule `stretches` uses.
-    let compactions: Vec<i64> = calls
-        .windows(2)
-        .filter(|w| w[0].context > 100_000 && w[1].context < w[0].context / 2)
-        .map(|w| w[1].at_ms)
-        .collect();
-    // Each item's start: its first call inside an approved window, and what
-    // came before.
-    let mut seen: Vec<String> = Vec::new();
-    let mut starts: Vec<(String, usize)> = Vec::new();
-    for (i, c) in calls.iter().enumerate() {
-        for id in approved_items_at(windows, c.at_ms) {
-            if !seen.contains(&id) {
-                starts.push((id.clone(), i));
-                seen.push(id);
-            }
-        }
-    }
-    let credited = |i: usize, id: &str| matches!(&attrs[i], Attribution::Items(ids) if ids.iter().any(|x| x == id));
-    for (id, start_idx) in starts {
-        let start_ms = calls[start_idx].at_ms;
-        let prior_items = seen.iter().position(|s| *s == id).unwrap_or(0);
-        let fresh = prior_items == 0;
-        let resumed = item_first_ms.get(&id).is_some_and(|m| *m < start_ms);
-        let start = if !fresh {
-            "continued"
-        } else if resumed {
-            "resumed"
-        } else {
-            "fresh"
-        };
-        let window_from = if fresh { session_first_ms } else { start_ms };
-        let (declared_files, declared_source) = snapshots.declared(&id, start_ms);
-        // The first edit: a write on any thread, from the window's start, that
-        // lands in the project outside `.bram/`.
-        let first_edit =
-            first_project_edit(writes, window_from, root, home).map(|(t, p, _)| (t, p));
-        let last_credited = (0..calls.len())
-            .rev()
-            .find(|i| credited(*i, &id))
-            .map(|i| calls[i].at_ms)
-            .unwrap_or(start_ms);
-        let end = first_edit.as_ref().map(|e| e.0).unwrap_or(last_credited);
-        // Count the window [from, end]: the turn at `from` itself opened it,
-        // so turns count only after it.
-        let count = |from: i64| -> ToFirstEdit {
-            let in_window = |t: i64| t >= from && t <= end;
-            let mut tfe = ToFirstEdit {
-                calls: calls.iter().filter(|c| in_window(c.at_ms)).count() as u64,
-                user_turns: pf
-                    .turns
-                    .iter()
-                    .filter(|t| t.at_ms > from && t.at_ms <= end)
-                    .count() as u64,
-                ..Default::default()
-            };
-            for s in pf.searches.iter().filter(|s| in_window(s.at_ms)) {
-                tfe.searches += 1;
-                *tfe.search_kinds.entry(s.kind.clone()).or_default() += 1;
-            }
-            for r in pf
-                .reads
-                .iter()
-                .filter(|r| r.at_ms >= since && in_window(r.at_ms))
-            {
-                let (resolved, _) = resolve_read_path(&r.path, r.cwd.as_deref(), root, home);
-                let (pile, other_path) = match resolved {
-                    Resolved::Project(p) if is_carrier_path(&p) => (&mut tfe.carrier_reads, None),
-                    Resolved::Project(p) if declared_covers(&declared_files, &p) => {
-                        (&mut tfe.declared_reads, None)
-                    }
-                    Resolved::Project(p) => (&mut ReadPile::default(), Some(p)),
-                    Resolved::Elsewhere => (&mut ReadPile::default(), Some(r.path.clone())),
-                };
-                match other_path {
-                    None => {
-                        pile.n += 1;
-                        pile.bytes += r.bytes;
-                    }
-                    Some(p) => {
-                        tfe.other_reads.n += 1;
-                        tfe.other_reads.bytes += r.bytes;
-                        if !tfe.other_reads.paths.contains(&p) {
-                            tfe.other_reads.paths.push(p);
-                        }
-                    }
-                }
-            }
-            tfe
-        };
-        let tfe = count(window_from);
-        let from_start = (window_from != start_ms).then(|| count(start_ms));
-        out.insert(
-            id.clone(),
-            Handoff {
-                start_ms,
-                start: start.to_string(),
-                fresh,
-                compacted_before: compactions.iter().any(|c| *c <= start_ms),
-                prior_items,
-                context_at_start: calls[start_idx].context,
-                window_from_ms: window_from,
-                pre_start_calls: calls
-                    .iter()
-                    .filter(|c| c.at_ms >= window_from && c.at_ms < start_ms)
-                    .count() as u64,
-                declared_files,
-                declared_source,
-                first_edit_ms: first_edit.as_ref().map(|e| e.0),
-                first_edit_path: first_edit.as_ref().map(|e| e.1.clone()),
-                no_edit: first_edit.is_none(),
-                to_first_edit: tfe,
-                from_start,
-            },
-        );
-    }
-    out
 }
 
 #[derive(Default)]
@@ -4482,6 +3472,8 @@ pub fn conventions_bytes(root: &Path) -> BTreeMap<String, u64> {
 /// `open` re-reads every Claude and Codex transcript once so the back
 /// catalogue fills in. v6: the same three tables, reads and compactions for
 /// OpenCode and Antigravity, whose sessions are read again once.
+// Ledgers made before may still hold `writes` and `searches` tables; they are
+// left alone, and no longer created, written or read.
 pub const LEDGER_VERSION: i64 = 6;
 const ATTRIBUTION_SETTLE_MS: i64 = 10 * 60 * 1000;
 
@@ -4568,8 +3560,6 @@ struct Fetched {
     quota: Option<Quota>,
     calls: Vec<RawCall>,
     reads: Vec<ReadEvent>,
-    writes: Vec<WriteEvent>,
-    searches: Vec<SearchEvent>,
     turns: Vec<TurnEvent>,
 }
 
@@ -4587,7 +3577,7 @@ struct StoredSource {
 pub struct IngestStats {
     pub calls_inserted: usize,
     pub reads_inserted: usize,
-    /// Writes, searches and turns stored (handoff-recovery-instrument).
+    /// Turns stored (handoff-recovery-instrument).
     pub events_inserted: usize,
     /// Rows read again and found already stored.
     pub skipped: usize,
@@ -4746,20 +3736,6 @@ impl Ledger {
                 via_shell INTEGER NOT NULL, lines TEXT,
                 cwd TEXT, shell_lines TEXT,
                 UNIQUE (source_key, read_key)
-             );
-             CREATE TABLE IF NOT EXISTS writes (
-                id INTEGER PRIMARY KEY,
-                source_key TEXT NOT NULL, write_key TEXT NOT NULL,
-                provider TEXT NOT NULL, session TEXT NOT NULL, thread TEXT NOT NULL,
-                path TEXT NOT NULL, at_ms INTEGER NOT NULL, cwd TEXT,
-                UNIQUE (source_key, write_key)
-             );
-             CREATE TABLE IF NOT EXISTS searches (
-                id INTEGER PRIMARY KEY,
-                source_key TEXT NOT NULL, search_key TEXT NOT NULL,
-                provider TEXT NOT NULL, session TEXT NOT NULL, thread TEXT NOT NULL,
-                kind TEXT NOT NULL, at_ms INTEGER NOT NULL,
-                UNIQUE (source_key, search_key)
              );
              CREATE TABLE IF NOT EXISTS turns (
                 id INTEGER PRIMARY KEY,
@@ -4972,8 +3948,6 @@ impl Ledger {
                     state,
                     calls,
                     reads: read.activity.reads,
-                    writes: read.activity.writes,
-                    searches: read.activity.searches,
                     turns: read.turns,
                 },
                 now_ms,
@@ -5116,53 +4090,6 @@ impl Ledger {
                     ])
                     .unwrap_or(0);
                 stats.reads_inserted += n;
-                stats.skipped += 1 - n;
-            }
-        }
-        {
-            let Ok(mut ins) = tx.prepare_cached(
-                "INSERT OR IGNORE INTO writes (source_key, write_key, provider, session, thread, \
-                   path, at_ms, cwd) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)",
-            ) else {
-                return;
-            };
-            for w in &f.writes {
-                let n = ins
-                    .execute(rusqlite::params![
-                        f.key,
-                        w.key,
-                        ident.provider.as_str(),
-                        ident.session,
-                        ident.thread.as_str(),
-                        w.path,
-                        w.at_ms,
-                        w.cwd,
-                    ])
-                    .unwrap_or(0);
-                stats.events_inserted += n;
-                stats.skipped += 1 - n;
-            }
-        }
-        {
-            let Ok(mut ins) = tx.prepare_cached(
-                "INSERT OR IGNORE INTO searches (source_key, search_key, provider, session, \
-                   thread, kind, at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",
-            ) else {
-                return;
-            };
-            for s in &f.searches {
-                let n = ins
-                    .execute(rusqlite::params![
-                        f.key,
-                        s.key,
-                        ident.provider.as_str(),
-                        ident.session,
-                        ident.thread.as_str(),
-                        s.kind,
-                        s.at_ms,
-                    ])
-                    .unwrap_or(0);
-                stats.events_inserted += n;
                 stats.skipped += 1 - n;
             }
         }
@@ -5347,49 +4274,6 @@ impl Ledger {
         }
         if let Ok(mut stmt) = self
             .conn
-            .prepare("SELECT source_key, write_key, path, at_ms, cwd FROM writes ORDER BY id")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    WriteEvent {
-                        key: r.get(1)?,
-                        path: r.get(2)?,
-                        at_ms: r.get(3)?,
-                        cwd: r.get(4)?,
-                    },
-                ))
-            }) {
-                for (key, w) in rows.flatten() {
-                    if let Some(pf) = by_key.get_mut(&key) {
-                        pf.writes.push(w);
-                    }
-                }
-            }
-        }
-        if let Ok(mut stmt) = self
-            .conn
-            .prepare("SELECT source_key, search_key, kind, at_ms FROM searches ORDER BY id")
-        {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    SearchEvent {
-                        key: r.get(1)?,
-                        kind: r.get(2)?,
-                        at_ms: r.get(3)?,
-                    },
-                ))
-            }) {
-                for (key, s) in rows.flatten() {
-                    if let Some(pf) = by_key.get_mut(&key) {
-                        pf.searches.push(s);
-                    }
-                }
-            }
-        }
-        if let Ok(mut stmt) = self
-            .conn
             .prepare("SELECT source_key, turn_key, at_ms FROM turns ORDER BY id")
         {
             if let Ok(rows) = stmt.query_map([], |r| {
@@ -5490,8 +4374,6 @@ fn fetch_claude(chunk: &str, start: u64, state: &SourceState, ident: Ident) -> F
         quota: None,
         calls: p.calls,
         reads: p.reads,
-        writes: p.writes,
-        searches: p.searches,
         turns: p.turns,
     }
 }
@@ -5518,8 +4400,6 @@ fn fetch_codex(chunk: &str, start: u64, state: &SourceState, fallback_id: &str) 
         quota: p.quota.clone(),
         calls: std::mem::take(&mut p.calls),
         reads: std::mem::take(&mut p.reads),
-        writes: std::mem::take(&mut p.writes),
-        searches: std::mem::take(&mut p.searches),
         turns: std::mem::take(&mut p.turns),
     }
 }
@@ -5648,7 +4528,6 @@ pub fn run(
                 .unwrap_or_default(),
             conventions_bytes: conventions_bytes(root),
             home: crate::home_dir().map(|h| h.to_string_lossy().into_owned()),
-            folder_mode: folder_mode_info(root),
         },
         &mut spans,
     );

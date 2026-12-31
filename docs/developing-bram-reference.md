@@ -571,71 +571,18 @@ or was written by a newer Bram, the report is built from the files and the
 trace says `[token-accounting] op=ledger-fallback reason=open-failed|newer-schema`.
 `op=ledger` is traced only when a pass stored something.
 
-**Handoff recovery** (`handoff-recovery-instrument`, 2026-11-24). Schema 5
-adds three tables the same parsers fill from records they already walk:
-`writes` (a Claude Edit, Write, MultiEdit or NotebookEdit whose result was not
-an error; a shell command that writes a named file; each file line of a Codex
-`apply_patch`, its own tool or quoted in an `exec` script), `searches`
-(`history` for the `/__search?` route, `grep` for a pathless Grep, `tree` for
-`rg` or `grep -r` with no file) and `turns` (what the user sent: Codex
-`task_started`; a Claude user record with text, less compaction summaries,
-`isMeta` records, interruptions, task notifications and bare system
-reminders). The migration re-reads every Claude and Codex transcript once.
-Schema 6 fills the same tables, and `reads`, for OpenCode (each message's
-`tool` blocks, `user` rows) and Antigravity (each response's tool calls paired
-in order with the `GENERIC` records after it, `USER_INPUT` records), whose
-tool names go through the translators the Transcript uses; it reads their
-sessions again once.
-From them, each `sessions[].items[]` row on a main thread carries a
-`handoff` block: how the session stood when the item's work began *in that
-session* (`fresh`, `resumed` from an earlier session, or `continued` after
-another item; `compactedBefore`), what the draft declared (from the
-worklist-history snapshot at the start), and, up to the first edit on any
-thread of the session, the calls, the turns handed back, reads sorted into
-declared, carrier (`.bram/`) and other, and the searches. Shapes are in
-`apis.md`.
+Ledger schema 5 added the `turns` table (what the user sent) and schema 6
+filled it, and `reads`, for OpenCode and Antigravity.
 
-What it measures is **handoff fidelity, not result quality.** The result it
-follows from (2026-11-24, 216 items since 2026-11-07): rounds of feedback per
-item do not move with how concentrated the session was at Start (rank
-correlation −0.02 / +0.03 / −0.05 within item-size terciles); they move with
-item size (+0.77). So the block asks a narrower question: when a draft is the
-carrier between sessions, what did the next session have to recover anyway?
-`otherReads.paths` says what the draft failed to carry. It is **an instrument,
-not a target**: nothing in the conventions or the guards reads it, and no
-agent is told to read less before editing, because an agent that minimized
-reads would edit unread files and the measure would improve as the work got
-worse. Read it from the CLI:
+**Handoff recovery** (measured 2026-11-24; the instrument has been removed and
+is in `a42ff20c` and `0d12ddfb`). Question: when a draft is what carries work
+between sessions, what does the next session have to recover before its first
+edit? It followed from an earlier result: over 216 items, rounds of feedback
+didn't move with how concentrated the session was at Start (rank correlation
+−0.02 / +0.03 / −0.05 within item-size terciles) but did with item size (+0.77).
 
-```sh
-bram --token-accounting ~/bram --calls \
-  | jq '[.sessions[] | select(.thread=="main") | .items[] | select(.handoff)] | length'
-```
-
-**The start is the approved window** (`handoff-start-is-begun`, 2026-11-24).
-An item's start in a session is its first main-thread call *inside* an
-`approved` claim window naming it. The first build took the start to be the
-first call credited to the item, and credits come from every window kind, so
-an `iterate:` turn on a proposed item read as the item starting there: one
-feedback turn in `b83a76bd` gave `handoff-recovery-instrument` a phantom row
-there whose window ran 2.5 hours to the next edit anyone made, and the
-session that then built it from the draft read `resumed`. `a42ff20c`'s
-reading ("an item resumed from an earlier session recovers four times as
-much") used that rule and is superseded by the table below. A session whose
-only windows for the item are feedback, a drop, or an approved window no
-call fell in (a Start that ran nothing, as in `b83a76bd` at 18:31Z) has no
-row; `resumed` means an earlier session has an approved-window call for the
-item. The ledger records a window's kind, not its gate, so a **Commit** on an
-item the agent pre-marked `applied` is that item's start; and with no
-readable claim ledger there are no handoff rows at all, since the kind lives
-only there. The worklist-history snapshots were considered as the anchor
-(`begunAtMs`) and rejected: the host snapshots only on a new item, a status
-change or a removal, so a bare Start stamp is never snapshotted and 72 of 225
-credited items had none.
-
-Re-read after the change (2026-11-24, 231 blocks on 219 items, 223 Claude and
-8 Codex; the credit rule gave 251 on 225, with 17 `resumed` rows against 8
-now). Edited blocks, counted from Start:
+Findings, 231 blocks on 219 items, edited blocks, counted from an item's start
+in a session (its first call inside an approved claim window):
 
 | start | blocks | other reads, median (mean) | turns handed back, median (mean) | handed back none |
 |---|---|---|---|---|
@@ -643,43 +590,25 @@ now). Edited blocks, counted from Start:
 | continued (another item first) | 187 | 1.0 (6.7) | 0 (1.7) | 132 of 187 |
 | resumed (approved work in an earlier session) | 7 | 10.0 (17.9) | 2 (4.4) | 2 of 7 |
 
-The first reading's shape holds with the phantoms gone: a fresh session
-started from a draft reaches its first edit like a continued one, and the
-items begun in one session and worked in another are the lossy handoff, now
-five times the undeclared reads on seven blocks (`worklist-plain-words-pane`,
-`last-active-only-from-bram-evidence` and Codex's
-`pinned-header-standard-everywhere` read 23 to 64 files first; two of the
-seven read nothing undeclared). Compaction before the start still makes no
-difference (39 blocks, 2.0 other reads median, the same as live windows).
-Script: `read_handoff.py` from the `handoff-recovery-instrument` session, run
-on `bram --token-accounting ~/bram --calls`.
+"Other reads" are reads of files the item didn't declare, outside `.bram/`. A
+fresh session started from a draft reaches its first edit like a continued
+one. Items begun in one session and worked in another are the lossy handoff.
+Compaction before the start made no difference (39 blocks, median 2.0).
 
-**Per session, not per item** (`session-orientation-instrument`, 2026-11-24).
-The per-item block answers the resumed-item question and cannot answer the
-one Jon asked (to what extent a fresh session has less recovery to do in
-workflow mode than in freestyle), because freestyle work credits no item. The
-`orientation` block on every main-thread session row answers that one from
-the same three tables: first call to first project edit on any thread, with
-`mode` inferred as `workflow`, `freestyle` or `item-then-chat`. Three things
-about it are deliberate. **Mode comes from the claim windows, not from the
-attribution of the calls.** An open claim reads 1 ms wide at report time
-(`claims_overlapping`), so a report taken while a session's claim is open
-shows that session's calls as chat; the first hand pass did exactly that and
-classed the session that built the instrument as item-then-chat. The block
-tests windows against the span (including windows opened before the
-session's first call, the handoff start) and flags `claimOpenAtReport` so a
-reading can skip the live row. **Turns are split at Start**
-(`turnsBeforeStart` / `turnsAfterStart`), because in workflow mode the
-propose and triage exchange is inside the count and would otherwise read as
-the agent asking more; the Start turn itself is delivered after the host
-writes the claim, so it is the first turn after Start and a workflow
-session's `turnsAfterStart` floors at 1. **`folderMode` carries its basis.** On this
-machine no folder has a `~/.bram/folders.json` record; this repo is workflow
-by its marker, so the inferred mode is the one that varies and the recorded
-one is a present-tense fact about the folder. The reading is in the item's
-draft; the freestyle sample in this ledger is small (4 to 8 sessions by the
-rule used), and the other project ledgers under `token-ledger/` are where it
-grows.
+**Per session, not per item** (measured 2026-11-24; the instrument has been
+removed and is in `f3957a9b`). Question: does a fresh session have less to
+recover before its first edit in workflow mode than in freestyle? Findings, 34
+sessions with a project edit since 2026-11-07, medians:
+
+| mode | sessions | calls | project reads | searches | turns before Start | turns after Start |
+|---|---|---|---|---|---|---|
+| workflow | 27 | 34 | 37 | 2 | 2 | 1 |
+| item-then-chat | 3 | 40 | 19 | 3 | 1 | 2 |
+| freestyle | 4 | 28 | 49 | 4 | 1 | 0 |
+
+The work before the first edit is about the same size in both modes, and in
+workflow mode roughly a third of it is the gate. Four freestyle sessions is not
+a sample: without one of them the freestyle median of project reads is 38.
 
 **First baseline (2026-11-12, this repo: 247 Claude sessions with 27,545
 calls, 286 Codex rollouts with 24,530):**

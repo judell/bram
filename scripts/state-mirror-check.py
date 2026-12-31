@@ -30,14 +30,14 @@ still disagrees with (or is absent from) the mirror is a real `MISMATCH`.
 Usage:
 
     scripts/state-mirror-check.py --project-root /path/to/project --db /path/to/worklist-state.db
-    scripts/state-mirror-check.py --db ~/Library/Caches/org.xmlui.bram/worklist-state/-Users-jonudell-bram.db
+    scripts/state-mirror-check.py --db ~/'Library/Application Support'/org.xmlui.bram/worklist-state/-Users-jonudell-bram.db
 
 `--project-root` defaults to the current directory. `--db` defaults to a
-best-effort derivation of Bram's own cache-dir convention
-(`<app_cache_dir>/worklist-state/<project-key>.db`, the same project-key
+best-effort derivation of Bram's own local-data-dir convention
+(`<app_local_data_dir>/worklist-state/<project-key>.db`, the same project-key
 encoding `encode_path_for_filename` uses in lib.rs: `/`, `\\`, `:` -> `-`)
 for the current platform. That derivation is a guess, not something this
-script can verify independently of Bram itself — Tauri's app_cache_dir
+script can verify independently of Bram itself — Tauri's app_local_data_dir
 depends on the OS and on the app identifier (`org.xmlui.bram`, from
 src-tauri/tauri.conf.json), and Windows in particular is unconfirmed.
 Pass --db explicitly whenever the default doesn't resolve, or to point at
@@ -72,19 +72,19 @@ def encode_path_for_filename(p: Path) -> str:
     return "".join("-" if c in "/\\:" else c for c in s)
 
 
-def default_cache_dir() -> Path | None:
-    """Best-effort guess at Tauri's app_cache_dir() for this app identifier.
+def default_data_dir() -> Path | None:
+    """Best-effort guess at Tauri's app_local_data_dir() for this app identifier.
     Returns None if the platform isn't recognized — callers should require
     --db in that case."""
     system = platform.system()
     home = Path.home()
     if system == "Darwin":
-        return home / "Library" / "Caches" / APP_IDENTIFIER
+        return home / "Library" / "Application Support" / APP_IDENTIFIER
     if system == "Linux":
         import os
 
-        xdg = os.environ.get("XDG_CACHE_HOME")
-        base = Path(xdg) if xdg else home / ".cache"
+        xdg = os.environ.get("XDG_DATA_HOME")
+        base = Path(xdg) if xdg else home / ".local" / "share"
         return base / APP_IDENTIFIER
     if system == "Windows":
         import os
@@ -97,11 +97,11 @@ def default_cache_dir() -> Path | None:
 
 
 def derive_default_db_path(project_root: Path) -> Path | None:
-    cache_dir = default_cache_dir()
-    if cache_dir is None:
+    data_dir = default_data_dir()
+    if data_dir is None:
         return None
     key = encode_path_for_filename(project_root.resolve())
-    return cache_dir / "worklist-state" / f"{key}.db"
+    return data_dir / "worklist-state" / f"{key}.db"
 
 
 def db_creation_ms(db_path: Path) -> int | None:

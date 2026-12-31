@@ -4407,21 +4407,10 @@ fn fetch_codex(chunk: &str, start: u64, state: &SourceState, fallback_id: &str) 
 // --- entry points -----------------------------------------------------------
 
 /// The state-mirror db for `root`, read-only, without an AppHandle. The path
-/// mirrors `worklist_state_db_path`: the app cache dir (the bundle identifier
-/// under the platform's cache folder), `worklist-state/<project key>.db`.
+/// mirrors `worklist_state_db_path`: `worklist-state/<project key>.db` in the
+/// app's local data dir.
 pub fn state_db_path(root: &Path) -> Option<PathBuf> {
-    let home = crate::home_dir()?;
-    let cache = if cfg!(target_os = "macos") {
-        home.join("Library").join("Caches")
-    } else if cfg!(windows) {
-        std::env::var_os("LOCALAPPDATA").map(PathBuf::from)?
-    } else {
-        std::env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .unwrap_or_else(|| home.join(".cache"))
-    };
-    let dir = cache.join("org.xmlui.bram").join("worklist-state");
+    let dir = local_data_dir()?.join(crate::WORKLIST_STATE_DIR);
     let canonical = root.canonicalize().ok().map(crate::strip_unc_prefix);
     [Some(root.to_path_buf()), canonical]
         .into_iter()

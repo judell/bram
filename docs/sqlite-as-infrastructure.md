@@ -18,8 +18,8 @@ systems should—and should not—depend on each other.
 
 | Role | Location | Owner and writers | Authority | Main readers |
 |---|---|---|---|---|
-| Unified search index | `<app_cache_dir>/search-index/<project-key>.db` | Bram's background indexer | Rebuildable projection | Search, History, issue/session detail caches, Status |
-| Worklist state mirror | `<app_cache_dir>/worklist-state/<project-key>.db` | Bram's lifecycle mirror and item synchronizer | Transitional shadow; lifecycle files remain authoritative | Status, divergence checks, diagnostic tooling |
+| Unified search index | `<app_local_data_dir>/search-index/<project-key>.db` | Bram's background indexer | Rebuildable projection | Search, History, issue/session detail caches, Status |
+| Worklist state mirror | `<app_local_data_dir>/worklist-state/<project-key>.db` | Bram's lifecycle mirror and item synchronizer | Transitional shadow; lifecycle files remain authoritative | Status, divergence checks, diagnostic tooling |
 | Project query database | Project-relative path named by `.bram.json` `db` | The project or an agent using normal file authorization | Whatever authority the project assigns it; never a Bram internal store | Target-app XMLUI through `POST /query` |
 
 The first two databases are private, machine-local Bram state outside the
@@ -399,7 +399,7 @@ to detect and repair interruption.
 stores the entire database as an opaque blob, cannot meaningfully line-diff or
 merge concurrent row changes, and may catch `-wal` or `-shm` sidecars that do
 not form a standalone snapshot. Bram's internal databases therefore live in
-the app cache, not the repository.
+the app's local data folder, not the repository.
 
 Committing SQLite is not categorically forbidden. A project may intentionally
 version a small, closed, deterministic database as a release artifact. Do so

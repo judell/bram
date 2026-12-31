@@ -66888,6 +66888,35 @@ fn managed_block_range(
     }
 }
 
+// Whether Bram's block in CLAUDE.md holds the line that loads Bram's
+// conventions. None: no whole block. The line may have the user's own words
+// around it, as Claude reads an import anywhere in a line.
+fn claude_md_block_has_import(disk: &str) -> Option<bool> {
+    let import = format!("@{ENHANCE_SIDECAR_REL}");
+    extract_marker_block(disk, ENHANCE_MARKER_START, ENHANCE_MARKER_END)
+        .map(|block| block.split_whitespace().any(|word| word == import))
+}
+
+// `text` with that line put back under the block's start marker, and nothing
+// else changed. None when there is no block that lacks it.
+fn restore_claude_md_import(text: &str) -> Option<String> {
+    if claude_md_block_has_import(text) != Some(false) {
+        return None;
+    }
+    let block = managed_block_range(text, ENHANCE_MARKER_START, ENHANCE_MARKER_END).ok()??;
+    let at = block.start + text[block.start..].find('\n')? + 1;
+    let newline = if text[..at].ends_with("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    Some(format!(
+        "{}@{ENHANCE_SIDECAR_REL}{newline}{}",
+        &text[..at],
+        &text[at..]
+    ))
+}
+
 // True when `disk` still carries the worklist-gate intro sentences the source
 // repo's hand-written AGENTS.md opens with.
 const AGENTS_MD_INTRO_WORKLIST_PATH: &str = ".bram/worklist.json";
@@ -66981,7 +67010,8 @@ fn compute_seed_currency_checks<R: tauri::Runtime>(
     let codex_agents = proj.join(ENHANCE_CODEX_AGENTS_REL);
     let claude_md_has_marker = std::fs::read_to_string(&claude_md)
         .map(|s| {
-            s.contains(ENHANCE_MARKER_START)
+            // A block without its import line needs Setup, which restores it.
+            (s.contains(ENHANCE_MARKER_START) && claude_md_block_has_import(&s) != Some(false))
                 || (is_source_repo && claude_md_has_source_repo_import(&s))
         })
         .unwrap_or(false);
@@ -68329,7 +68359,8 @@ mod setup_run_tests {
     fn a_notice_is_a_skip_the_user_can_act_on() {
         let root = Path::new("proj");
         let block = "<!-- bram:start -->\n@a.md\n<!-- bram:end -->";
-        let edited = b"<!-- bram:start -->\n@mine.md\n<!-- bram:end -->\n";
+        let edited =
+            b"<!-- bram:start -->\n@.claude/bram-conventions.md\n@mine.md\n<!-- bram:end -->\n";
         let mut skipped = vec![
             "codex: not installed".to_string(),
             format!(
@@ -71893,12 +71924,18 @@ fn plan_instruction_file(
         }
         ManagedBlockMerge::Appended(c) => (c, "appended"),
         ManagedBlockMerge::Replaced(content) => {
-            if content != text && !refresh_existing_block {
+            if content == text || refresh_existing_block {
+                (content, "refreshed")
+            } else if let Some(restored) = restore_claude_md_import(text) {
+                // Only CLAUDE.md comes here: AGENTS.md's block is always
+                // rewritten. Without this line Claude doesn't load Bram's
+                // conventions, so it goes back; the rest of the edit stays.
+                (restored, "restored-import")
+            } else {
                 return InstructionFilePlan::Skip {
                     reason: format!("managed block diverged; your edit to it was kept. To take Bram's version, delete the block, {SETUP_AGAIN}"),
                 };
             }
-            (content, "refreshed")
         }
     };
     if content == text {
@@ -84319,21 +84356,24 @@ fn agent_coordination_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
         "CLAUDE.md",
         is_source_repo,
         "install the @-import",
-        &format!("Block matches bundle: @{}", ENHANCE_SIDECAR_REL),
-        |disk| {
-            let expected = format!(
-                "{}\n@{}\n{}",
-                ENHANCE_MARKER_START, ENHANCE_SIDECAR_REL, ENHANCE_MARKER_END
-            );
-            marker_block_is(disk, &expected)
-        },
+        &format!("Block loads @{}", ENHANCE_SIDECAR_REL),
+        // Setup keeps an edit made inside this block (issue #173), so what
+        // counts is whether it loads the conventions.
+        |disk| claude_md_block_has_import(disk) == Some(true),
     );
-    // Setup keeps an edit made inside this block (issue #173), so running it
-    // wouldn't clear the row. AGENTS.md's block it always rewrites.
     if claude_md_row["state"] == "stale" {
-        claude_md_row["detail"] =
-            json!("Bram's block was edited, and Setup keeps your edit, so Claude may not load Bram's conventions.");
-        claude_md_row["action"] = json!("Delete Bram's block in CLAUDE.md, then run Setup");
+        let disk = std::fs::read_to_string(proj.join("CLAUDE.md")).unwrap_or_default();
+        if claude_md_block_has_import(&disk).is_some() {
+            claude_md_row["detail"] = json!(format!(
+                "Bram's block lost its line @{ENHANCE_SIDECAR_REL}, so Claude doesn't load Bram's conventions. Setup puts it back."
+            ));
+        } else {
+            // No whole block: Setup can't tell Bram's text from the user's.
+            claude_md_row["detail"] =
+                json!("Bram's block has no end marker, so Setup leaves the file alone.");
+            claude_md_row["action"] =
+                json!("Delete Bram's start marker in CLAUDE.md, then run Setup");
+        }
     }
     rows.push(claude_md_row);
 
@@ -123488,8 +123528,9 @@ mod untracked_undeclared_tests {
 #[cfg(test)]
 mod instruction_file_plan_tests {
     use super::{
-        merge_managed_block, outside_managed_block, plan_instruction_file, InstructionFilePlan,
-        ManagedBlockMerge, ENHANCE_MARKER_END, ENHANCE_MARKER_START,
+        claude_md_block_has_import, merge_managed_block, outside_managed_block,
+        plan_instruction_file, InstructionFilePlan, ManagedBlockMerge, ENHANCE_MARKER_END,
+        ENHANCE_MARKER_START,
     };
 
     fn block() -> String {
@@ -123642,10 +123683,32 @@ mod instruction_file_plan_tests {
         assert!(out.contains("@.claude/bram-conventions.md"));
         assert!(out.contains("trailing notes"));
         assert!(out.starts_with(USER.trim_end()));
-        assert!(matches!(
-            plan_instruction_file(Some(stale.as_bytes()), &block(), false),
-            InstructionFilePlan::Skip { .. }
-        ));
+    }
+
+    // An edit inside the block stays. Only the line that loads the
+    // conventions is put back when it's gone, in the file's line endings.
+    #[test]
+    fn a_lost_import_line_is_put_back_and_nothing_else_changes() {
+        for nl in ["\n", "\r\n"] {
+            let file = |inside: &str| {
+                format!(
+                    "{USER}{ENHANCE_MARKER_START}\n{inside}@mine.md  \n{ENHANCE_MARKER_END}\nafter"
+                )
+                .replace('\n', nl)
+            };
+            let plan = |text: &str| plan_instruction_file(Some(text.as_bytes()), &block(), false);
+            let with_line = file("@.claude/bram-conventions.md\n");
+            for lost in ["", "`@.claude/bram-conventions.md`\n"] {
+                let out = written(plan(&file(lost)));
+                assert_eq!(out, file(&format!("@.claude/bram-conventions.md\n{lost}")));
+                // A second Setup finds the line and keeps the edit.
+                assert!(matches!(plan(&out), InstructionFilePlan::Skip { .. }));
+            }
+            assert!(matches!(plan(&with_line), InstructionFilePlan::Skip { .. }));
+        }
+        let unterminated = format!("{ENHANCE_MARKER_START}\n@mine.md\n");
+        assert_eq!(claude_md_block_has_import(&unterminated), None);
+        assert_eq!(claude_md_block_has_import(USER), None);
     }
 
     #[test]

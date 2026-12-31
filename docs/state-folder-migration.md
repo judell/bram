@@ -84,6 +84,14 @@ Built in two steps, in one item. Step 1 is the held start; step 2 deletes the ol
   - Under a hold, or an issue-448 refusal, the resolver answers `resources/` until Bram's `.bram/` exists (`bram_state_dir_name_held`). The pane reads the held board from there, and a write that slipped past the gate lands where the mover will take it, never in a new `.bram/`. A refused launch keeps its pre-retirement behavior, and never makes a `.bram/` without a marker, which a later launch would read as another tool's.
 - **Evidence.** `setup-harness.sh` scenarios `held_mixed`, `plain_legacy_moves`, `foreign_dot_bram` and `foreign_dot_bram_damaged`: a held start's write is refused with 409, `resources/` stays byte-identical and no `.bram/` appears; a plain board moves.
 
+## 1.0: the move is removed
+
+Point 5 of the decision note is superseded (2026-12-31). Bram no longer looks for its files in `resources/`: a folder of that name is the project's own, and everything above about the startup move, the mixed-folder choice, the holds it produced, `bram --state-dir-plan` and the dry run is history.
+
+- **What stays.** The held start for a `.bram/` that isn't Bram's (`foreign-dot-bram`), Bram's own without its marker (`unmarked-bram`, **Mark it as Bram's**) and one an uninstall left half-deleted (`uninstall-leftover`, **Finish removing it**), decided by `state_hold_obstacle`; the banner's route, `/__state-dir/migrate-relaunch`, under its old name; recognizing `.migrated-from`; making a new `.bram/` with its `*` ignore file first; refusing to read or write another tool's `.bram/` under a hold; and folding an untracked root `.bram.json` into `.bram/settings.json`.
+- **A project last opened before 0.8.4** starts fresh with an empty Worklist, and `resources/` isn't touched. To bring the old state over by hand: quit Bram, delete the new `.bram/`, rename `resources/` to `.bram/`, reopen, and click **Mark it as Bram's**. If `resources/` also holds the project's own files, move only Bram's. A dotfile Bram doesn't name, such as `.gitignore`, makes the renamed folder read as another tool's: delete it first.
+- **Evidence.** `setup-harness.sh` scenarios `legacy_resources_left_alone`, `foreign_dot_bram`, `foreign_dot_bram_damaged` and `unmarked_bram`.
+
 ## Acceptance cases
 
 Four checkouts, each with its own checks, run before and after each release:

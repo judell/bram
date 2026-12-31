@@ -46,7 +46,6 @@ const READ_OK = {
   __bramFooterIndexBucketLabels: "constant",
   __bramTipsRegistry: "constant",
   __bramW2Selection: "fallback only when the selection argument is missing; callers pass w2Sel.value",
-  __bramStateDirPlanLast: "the last non-empty value of the argument itself",
   lastSearchKey: "memo keyed by the arguments",
   lastSearchOut: "memo keyed by the arguments",
   lastRowsKey: "memo keyed by the arguments",

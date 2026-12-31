@@ -955,11 +955,11 @@
       <Text inline="true" fontFamily="$fontFamily-monospace" value="bram" />.
     </Text>
   </VStack>
-  <!-- issue-469-retire-resources: a held start. Bram's files are still in
-       resources/ and the startup move couldn't run, so nothing started (no
-       agent, Setup, port or trace). The words and the button come from
-       window.__bramStateHeld per obstacle; the button is migrate-relaunch
-       (Retry, or Move for a mixed folder). Button `enabled`:
+  <!-- issue-469-retire-resources: a held start. This project's .bram/ isn't
+       one Bram may use as it is, so nothing started (no agent, Setup, port or
+       trace). The words and the button come from window.__bramStateHeld per
+       obstacle; the button is migrate-relaunch (Retry, Mark it as Bram's, or
+       Finish removing it). Button `enabled`:
        https://www.xmlui.org/docs/reference/components/Button -->
   <PushSource
     id="stateHeldAct"
@@ -1138,48 +1138,6 @@
       variant="ghost"
       size="xs"
       onClick="window.__bramLaunchRunDecide('decline')" />
-  </HStack>
-
-  <!-- issue-469-mixed-folder-dialog: resources/ holds files that aren't
-       Bram's (or are tracked), so Bram can't move the folder whole. The
-       answer is written to resources/.state-move and acted on at the next
-       launch, never on click; Not now hides the banner for good (Status
-       offers the move later). Fetched on load; the buttons call
-       window.__bramStateMoveDecide (a plain fetch) and the plan refetches on
-       the host's state-dir-changed push, no polling. Not an APICall: its
-       completion reached the pane ~30 s late on macOS and Windows
-       (issue-469-state-move-pane-fixes). -->
-  <DataSource id="stateMovePlan" url="/__state-dir/plan" />
-  <PushSource id="stateMovePlanEvt" initial="{null}"
-    subscribe="{window.bramSubscribeTauriEvent('state-dir-changed')}" />
-  <ChangeListener listenTo="{stateMovePlanEvt.value &amp;&amp; stateMovePlanEvt.value.tick}"
-    onDidChange="window.__bramRefetchOnLiveEvent(stateMovePlanEvt.value, stateMovePlan)" />
-  <HStack
-    when="{window.__bramStateMoveBanner(stateMovePlan.value, 'show')}"
-    backgroundColor="$color-warn-100"
-    padding="$space-2"
-    gap="$space-3"
-    wrapContent="true"
-    verticalAlignment="center">
-    <Tooltip maxWidth="44ch" markdown="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}">
-      <Text
-        fontSize="$fontSize-sm"
-        value="{window.__bramStateMoveBanner(stateMovePlan.value, 'text')}" />
-    </Tooltip>
-    <SpaceFiller />
-    <Tooltip maxWidth="44ch" markdown="{window.__bramStateMoveBanner(stateMovePlan.value, 'stays')}">
-      <Button
-        when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
-        label="Move Bram's files"
-        size="xs"
-        onClick="window.__bramStateMoveDecide('move')" />
-    </Tooltip>
-    <Button
-      when="{!window.__bramStateMoveBanner(stateMovePlan.value, 'chosen')}"
-      label="Not now"
-      variant="ghost"
-      size="xs"
-      onClick="window.__bramStateMoveDecide('not-now')" />
   </HStack>
 
   <!-- bram-uninstall: after Uninstall, the one thing left is to quit, which

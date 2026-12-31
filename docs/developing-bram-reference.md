@@ -1138,15 +1138,15 @@ an upstream to the disposable instance.
 
 **Layout.** A scenario branch stores the board under `resources/`, the
 0.8.3 layout, so every capture stays valid for both binaries. Hydration
-(`new`, `use`, `reset`, `capture`) moves it into `.bram/` the way the
-mover does: `.gitignore` = `*` first, then the entries, then
-`.migrated-from`, so the demo's binary never runs the mover on it. The
-live port and traces survive in either folder. `capture` reads the board
-from whichever folder is live and writes it back at the `resources/`
-paths, so a board captured in either layout gives the same tree. Pass
-`--legacy-layout` to hydrate the 0.8.3 way and exercise the real mover.
-`reset` and `capture` repeat the active layout; `new` and `use` default
-to `.bram/` (judell/bram#469).
+(`new`, `use`, `reset`, `capture`) moves it into `.bram/`:
+`.gitignore` = `*` first, then the entries, then `.migrated-from`, so a
+binary from 0.8.4 to 0.9.x never moves anything on it. The live port and
+traces survive in either folder. `capture` reads the board from whichever
+folder is live and writes it back at the `resources/` paths, so a board
+captured in either layout gives the same tree. Pass `--legacy-layout` to
+hydrate the 0.8.3 way, a board Bram no longer reads: it starts fresh and
+leaves `resources/` alone. `reset` and `capture` repeat the active layout;
+`new` and `use` default to `.bram/` (judell/bram#469).
 
 ### Switch matrix
 

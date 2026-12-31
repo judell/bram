@@ -407,14 +407,6 @@ test("a Codex MCP tool's rows are a table, like Claude's", () => {
   same(w.__bramFormatToolResult(rows, "exec") === table, false);
 });
 
-test("Status shows the move's dry run only while state is still in resources/", () => {
-  const w = loadHelpers();
-  const dry = (p) => w.__bramStateDirPlanMoved(p, "dryRun");
-  same(dry({ stateDir: "resources", migrated: null }), true);
-  same(dry({ stateDir: ".bram", migrated: null }), false);
-  same(dry({ stateDir: ".bram", migrated: { from: "resources", at: "2026-11-04T00:00:00Z" } }), false);
-});
-
 test("dismissing the Setup banner lets Show my app through, and only that", () => {
   const w = loadHelpers();
   const status = {

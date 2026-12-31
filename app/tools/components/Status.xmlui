@@ -10,21 +10,12 @@
        against a throwaway project when the tab opens and on Refresh; no
        polling (docs/developing-bram.md, Push over polling). -->
   <DataSource id="guardSelftest" url="/__guard/selftest?t={refreshTick}" />
-  <!-- issue-469-status-dry-run: what the 0.8.4 state-folder move would do.
+  <!-- judell/bram#469: the state folder, and why a start was held over it.
        Read-only; refetched on Refresh, no polling. -->
   <DataSource id="stateDirPlan" url="/__state-dir/plan?t={refreshTick}" />
-  <!-- issue-469-mixed-folder-dialog: Status's way back from Not now. The
-       button calls window.__bramStateMoveDecide (a plain fetch); the host
-       pushes state-dir-changed and the plan refetches on it, the PushSource
-       idiom of AlertsPulse.xmlui. Not an APICall: its completion reached the
-       pane ~30 s late (issue-469-state-move-pane-fixes). -->
-  <PushSource id="stateDirPlanEvt" initial="{null}"
-    subscribe="{window.bramSubscribeTauriEvent('state-dir-changed')}" />
-  <ChangeListener listenTo="{stateDirPlanEvt.value &amp;&amp; stateDirPlanEvt.value.tick}"
-    onDidChange="window.__bramRefetchOnLiveEvent(stateDirPlanEvt.value, stateDirPlan)" />
 
   <!-- issue-498-launch-run-command: the way back from Allow or Don't allow.
-       Same plain-fetch + PushSource idiom as the state-move rows above. -->
+       A plain fetch, and the PushSource idiom of AlertsPulse.xmlui. -->
   <DataSource id="launchRunView" url="/__launch-run?t={refreshTick}" />
   <PushSource id="launchRunViewEvt" initial="{null}"
     subscribe="{window.bramSubscribeTauriEvent('launch-run-changed')}" />
@@ -91,9 +82,6 @@
       </Table>
     </VStack>
 
-    <!-- issue-469-status-dry-run: the state folder's plan, formatted by the
-         window.__bramStateDirPlan* helpers. Items, not List: short lists
-         (tracked is capped at 200 by the host). -->
     <VStack when="{window.__bramLaunchRunText(launchRunView.value, 'configured')}" gap="$space-2">
       <Heading level="h3">Launch command</Heading>
       <!-- launch-run-setting: the switch and the command live in Settings. -->
@@ -111,60 +99,11 @@
         <Text fontSize="$fontSize-sm" color="$textColor-secondary" value="{'— ' + statusSectionSubhead('State folder')}" />
       </HStack>
       <VStack when="{statusOpen.includes('state-folder')}" gap="$space-2">
-      <!-- issue-469-leftover-folder-reported: state still in resources/, why,
-           and the relaunch that retries the move. -->
-      <VStack when="{window.__bramStateDirLeftover(stateDirPlan.value, 'show')}" gap="$space-2">
-        <Text when="{!window.__bramStateDirLeftover(stateDirPlan.value, 'warn')}" fontWeight="$fontWeight-bold" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'line')}" />
-        <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'warn')}" fontWeight="$fontWeight-bold" color="$color-warn-700" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'line')}" />
-        <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'why')}" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'why')}" />
-        <Text when="{window.__bramStateDirLeftover(stateDirPlan.value, 'obstacle')}" value="{window.__bramStateDirLeftover(stateDirPlan.value, 'obstacle')}" />
-        <Tooltip maxWidth="44ch" markdown="{window.__bramStateDirLeftover(stateDirPlan.value, 'tip')}">
-          <Button
-            when="{window.__bramStateDirLeftover(stateDirPlan.value, 'offer')}"
-            label="Migrate and relaunch"
-            variant="outlined"
-            size="xs"
-            onClick="window.__bramStateMigrateRelaunch()" />
-        </Tooltip>
-      </VStack>
-      <!-- status-reports-a-completed-move: once moved, say what happened;
-           the dry run below describes a move that is done, so it hides, as it
-           does in a project that started in .bram/. -->
-      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'line')}" />
-      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" value="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'left')}" />
-      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'show')}" value="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'settings')}" />
-      <Text when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'dryRun')}" fontSize="$fontSize-sm" color="$textColor-secondary" value="{stateDirPlan.value.note}" />
-      <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanFolderLine(stateDirPlan.value)}" />
-      <Text value="{window.__bramStateDirPlanLiveClaimLine(stateDirPlan.value)}" />
-      <HStack when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'pending')}" verticalAlignment="center" wrapContent="true" gap="$space-2">
-        <Text value="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'text')}" />
-        <Tooltip maxWidth="44ch" markdown="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'stays')}">
-          <Button
-            when="{window.__bramStateMoveBanner(window.__bramStateDirPlanKept(stateDirPlan.value), 'offer')}"
-            label="Move at next launch"
-            variant="outlined"
-            size="xs"
-            onClick="window.__bramStateMoveDecide('move')" />
-        </Tooltip>
-      </HStack>
-      <VStack when="{window.__bramStateDirPlanMoved(stateDirPlan.value, 'dryRun')}" gap="$space-2">
-        <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'wouldMove')}" />
-        <Items data="{stateDirPlan.value.wouldMove || []}">
-          <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
-        </Items>
-        <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'foreign')}" />
-        <Items data="{stateDirPlan.value.foreign || []}">
-          <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
-        </Items>
-      </VStack>
-      <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'tracked')}" />
-      <Items data="{window.__bramStateDirPlanTrackedPaths(stateDirPlan.value)}">
-        <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
-      </Items>
-      <Text fontWeight="$fontWeight-bold" value="{window.__bramStateDirPlanHeading(stateDirPlan.value, 'nested')}" />
-      <Items data="{stateDirPlan.value.nested || []}">
-        <Text fontSize="$fontSize-sm" value="{window.__bramStateDirPlanRow($item)}" />
-      </Items>
+      <!-- A held start over this project's .bram/: the banner at the top
+           holds the button or the command. -->
+      <Text when="{window.__bramStateDirWarning(stateDirPlan.value)}" fontWeight="$fontWeight-bold" color="$color-warn-700" value="{window.__bramStateDirWarning(stateDirPlan.value)}" />
+      <Text when="{window.__bramStateDirFolderLine(stateDirPlan.value)}" fontWeight="$fontWeight-bold" value="{window.__bramStateDirFolderLine(stateDirPlan.value)}" />
+      <Text when="{window.__bramStateDirSettingsLine(stateDirPlan.value)}" value="{window.__bramStateDirSettingsLine(stateDirPlan.value)}" />
       </VStack>
     </VStack>
 

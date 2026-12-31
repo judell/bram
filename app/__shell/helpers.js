@@ -7706,30 +7706,13 @@ window.__bramProjectFolderIsOk = function (status) {
 };
 
 // issue-469-retire-resources: the held-start banner (projectFolder.kind
-// "state-held"). Bram's files are still in resources/ and the startup move
-// couldn't run, so nothing started. `part` is heading | text | command | then
-// | button. One obstacle code per case, from the host's state_hold_obstacle.
+// "state-held"). This project's .bram/ isn't one Bram may use as it is, so
+// nothing started. `part` is heading | text | command | then | button. One
+// obstacle code per case, from the host's state_hold_obstacle.
 window.__bramStateHeld = function (status, part) {
   var pf = (status && status.projectFolder) || {};
   var ob = pf.obstacle || "";
-  var files = pf.trackedFiles || [];
-  var lead = "Bram keeps its working files in .bram/ now, but this project's are still in resources/, " +
-    "and Bram couldn't move them";
   var cases = {
-    blocked: {
-      text: lead + ": another program had one of them open.",
-      then: "Close any program using files in resources/, then click Retry.",
-    },
-    "tracked-unknown": {
-      text: lead + ": git couldn't say which files it tracks.",
-      then: "Click Retry. If this keeps happening, run git status in the terminal below to see what git reports.",
-    },
-    "tracked-bram-files": {
-      text: lead + ", because git tracks some of them. Bram won't move files git tracks. " +
-        "Run this in the terminal below to stop tracking them (the files stay on disk):",
-      command: files.length ? "git rm --cached -- " + files.join(" ") : "",
-      then: "Then click Retry. Commit that change when you're ready.",
-    },
     "foreign-dot-bram": {
       text: "This project already has a .bram folder, and it belongs to another tool, so Bram won't touch it. " +
         "Rename that folder in the terminal below, for example:",
@@ -7751,29 +7734,15 @@ window.__bramStateHeld = function (status, part) {
         (pf.safekeepingTo ? " Your safekeeping copy is at " + pf.safekeepingTo + "." : ""),
       then: "",
     },
-    mixed: {
-      text: lead + " without asking: resources/ also holds files that aren't Bram's. " +
-        "Bram will move only its own files and leave yours where they are.",
-      then: "",
-    },
-    "live-claim": {
-      text: lead + ": Bram is already open on this project in another window, part-way through a Worklist item.",
-      then: "Quit that Bram (⌘Q on a Mac), then click Retry.",
-    },
-    "staging-left": {
-      text: lead + ": an earlier move stopped part-way, and some of Bram's files are in .bram-moving/.",
-      then: "Move everything in .bram-moving/ back into resources/, delete the empty .bram-moving/, then click Retry.",
-    },
   };
-  cases["rollback-failed"] = cases["staging-left"];
   var c = cases[ob] || {
-    text: lead + " (" + (ob || "unknown reason") + ").",
+    text: "Bram hasn't started on this project (" + (ob || "unknown reason") + ").",
     then: "Click Retry.",
   };
   if (part === "heading") {
     if (ob === "unmarked-bram") return "This project's .bram folder is missing its marker";
     if (ob === "uninstall-leftover") return "Bram couldn't finish removing its folder";
-    return "Bram hasn't started: its files need to move first";
+    return "Bram hasn't started: this project's .bram folder isn't Bram's";
   }
   if (part === "text") return c.text;
   if (part === "command") return c.command || "";
@@ -7781,14 +7750,13 @@ window.__bramStateHeld = function (status, part) {
   if (part === "button") {
     if (ob === "unmarked-bram") return "Mark it as Bram's";
     if (ob === "uninstall-leftover") return "Finish removing it";
-    return ob === "mixed" ? "Move Bram's files and relaunch" : "Retry";
+    return "Retry";
   }
   return "";
 };
 
-// The banner's button: the same migrate-relaunch route as Status's Migrate
-// and relaunch. Under a hold the host relaunches without an offer (Retry), and
-// records the "move" answer first when the folder is mixed.
+// The banner's button: the host marks or finishes removing the folder where
+// that is the obstacle, then relaunches.
 window.__bramStateHeldRelaunch = function () {
   return window.__bramPaneAction("stateHeldRelaunch", "/__state-dir/migrate-relaunch", { method: "POST", body: {} });
 };
@@ -18940,188 +18908,34 @@ window.__bramGuardRoutingLine = function (r) {
   return "The shared link points at " + g.linkTarget + " (another Bram); hooks here are routed to this project's guard: " + g.projectGuard;
 };
 
-// issue-469-status-dry-run: the Status tab's "State folder" section
-// (GET /__state-dir/plan). Nothing moves; these only format the plan.
-// status-reports-a-completed-move: after a move, Status says what happened
-// instead of listing the new folder as "would move". Parts: show, dryRun, line,
-// left, settings.
-window.__bramStateDirPlanMoved = function (p, part) {
-  var m = p && p.migrated;
-  if (part === "show") return !!m;
-  // The dry run is about a folder still to move: not one already moved, nor
-  // one that began as .bram/.
-  if (part === "dryRun") return !!p && !m && p.stateDir !== ".bram";
-  if (!m) return "";
-  if (part === "settings") {
-    // tracked-bram-json-cleanup-offered
-    var rs = p.rootSettings || {};
-    return rs.tracked && rs.dirty
-      ? "The tracked .bram.json differs from HEAD (personal settings an earlier Bram wrote). The agent has been asked to propose moving them to .bram/settings.json."
-      : "";
+// judell/bram#469: the Status tab's "State folder" section
+// (GET /__state-dir/plan). The warning for a start held over this project's
+// .bram/, or "": the banner at the top holds the button.
+window.__bramStateDirWarning = function (p) {
+  if (!p) return "";
+  if (p.uninstallLeftover) {
+    return "Bram was uninstalled from this project, but part of its .bram folder is still here, so Bram hasn't started on this project. Click Finish removing it in the banner at the top.";
   }
-  if (part === "left") {
-    var left = p.leftBehind || [];
-    return left.length ? "Left in resources/: " + left.join(", ") + "." : "";
+  if (p.unmarkedBram) {
+    return "This project's .bram folder looks like Bram's own but is missing its marker, so Bram hasn't started on this project. Click Mark it as Bram's in the banner at the top.";
   }
-  var when = String(m.at || "").replace("T", " ").replace(/:\d\d(\.\d+)?Z$/, " UTC");
-  var how = m.selective ? " (selective)" : (m.how === "demo-hydrate" ? " (demo hydrate)" : "");
-  var from = String(m.from || "").replace(/^.*[\\/]/, "") || "resources";
-  return "Moved from " + from + "/ on " + when + how + ".";
-};
-
-// issue-469-leftover-folder-reported: Status says when Bram's state is still
-// in resources/ (the startup move didn't happen), why, and whether a relaunch
-// can finish it. Reads the host's structured p.startupMove / p.retry only.
-window.__bramStateDirLeftover = function (p, part) {
-  var r = (p && p.retry) || {};
-  if (p && p.uninstallLeftover) {
-    // uninstall-quit-and-hold-fixes: the banner at the top holds the button.
-    if (part === "show" || part === "warn") return true;
-    if (part === "line") {
-      return "Bram was uninstalled from this project, but part of its .bram folder is still here, so Bram hasn't started on this project. Click Finish removing it in the banner at the top.";
-    }
-    return part === "offer" ? false : "";
-  }
-  if (p && p.unmarkedBram) {
-    // judell/bram#522: the banner at the top holds the button.
-    if (part === "show" || part === "warn") return true;
-    if (part === "line") {
-      return "This project's .bram folder looks like Bram's own but is missing its marker, so Bram hasn't started on this project. Click Mark it as Bram's in the banner at the top.";
-    }
-    return part === "offer" ? false : "";
-  }
-  if (p && p.foreignDotBram) {
-    // Warning color is earned here: plain words and a clear action.
-    if (part === "show" || part === "warn") return true;
-    if (part === "line") {
-      return "A folder named .bram/ that isn't Bram's is in the way, so Bram hasn't started on this project. To let Bram move its files, rename that folder and relaunch.";
-    }
-    return part === "offer" ? false : "";
-  }
-  if (part === "warn") return false;
-  if (part === "show") return !!r.leftover;
-  if (!r.leftover) return part === "offer" ? false : "";
-  if (part === "offer") return !!r.offer;
-  if (part === "line") {
-    return "This project's Bram state is still in resources/, an older Bram's folder. Bram won't run on it: it has to move to .bram/ first.";
-  }
-  if (part === "tip") {
-    return "Bram restarts and tries the move again. Another program holding a file open in resources/ can still block it.";
-  }
-  if (part === "obstacle") {
-    var o = {
-      "live-claim": "Finish or release the Worklist item in progress, then try again.",
-      "tracked-unknown": "Fix the git error (try git status here), then try again.",
-      "tracked-bram-files": "Git tracks some of Bram's files in resources/. Remove them from git first (git rm --cached), then try again.",
-      "staging-left": "A previous move left a staging folder behind. It needs a look before Bram moves anything.",
-      "rollback-failed": "A previous move failed and couldn't roll back. Check resources/ and .bram/ by hand before moving."
-    };
-    return r.obstacle ? (o[r.obstacle] || "Not movable yet: " + r.obstacle + ".") : "";
-  }
-  if (part === "why") {
-    var m = p.startupMove;
-    if (!m) return "";
-    if (m.outcome === "blocked") {
-      return "The move at the last launch was blocked: another program had a file open in resources/" +
-        (m.osError ? " (OS error " + m.osError + ")" : "") + ".";
-    }
-    if (m.outcome === "abandoned") {
-      return "The move at the last launch stopped partway (" + m.reason + ") and put everything back.";
-    }
-    if (m.outcome === "selective-failed") {
-      return "The move of Bram's own files stopped at " + m.entry +
-        (m.rolledBack ? " and was rolled back." : "; the rollback failed.");
-    }
-    if (m.outcome === "skipped") {
-      if (m.reason === "declined") return "You chose Not now for the move.";
-      if (m.reason === "live-claim") return "The move at the last launch waited: a Worklist item was mid-work.";
-      if (m.reason === "mixed" || m.reason === "tracked") {
-        return "resources/ also holds files that aren't Bram's, so Bram needs your OK to move only its own.";
-      }
-      if (m.reason === "tracked-unknown") return "Git couldn't say which files it tracks.";
-    }
-    return "";
+  if (p.foreignDotBram) {
+    return "A folder named .bram/ that isn't Bram's is in the way, so Bram hasn't started on this project. To use Bram here, rename that folder and relaunch.";
   }
   return "";
 };
-
-window.__bramStateMigrateRelaunch = function () {
-  return window.__bramPaneAction("state-migrate-relaunch", "/__state-dir/migrate-relaunch", { method: "POST", body: {} });
-};
-
-window.__bramStateDirPlanFolderLine = function (p) {
-  if (!p) return "";
+// Silent under a warning, which already says what's in the folder.
+window.__bramStateDirFolderLine = function (p) {
+  if (!p || window.__bramStateDirWarning(p)) return "";
   return "State folder: " + p.stateDir + (p.stateDirExists ? " (exists)" : " (not created yet)");
 };
-window.__bramStateDirPlanHeading = function (p, key) {
-  if (!p) return "";
-  var labels = { wouldMove: "Would move", foreign: "Foreign", tracked: "Tracked", nested: "Nested" };
-  var n = key === "tracked" ? ((p.tracked || {}).count || 0) : (p[key] || []).length;
-  var more = key === "tracked" && (p.tracked || {}).truncated ? " (first 200 shown)" : "";
-  return (labels[key] || key) + " " + n + more;
-};
-window.__bramStateDirPlanTrackedPaths = function (p) {
-  return ((p && p.tracked) || {}).paths || [];
-};
-window.__bramStateDirPlanRow = function (item) {
-  if (item == null) return "";
-  if (typeof item === "string") return item;
-  if (item.stateDir) return item.path + " (own " + item.stateDir + "/, migrates itself)";
-  if (item.kind) return item.path + " (" + item.kind + ")";
-  return item.name + (item.isDir ? "/" : "");
-};
-window.__bramStateDirPlanLiveClaimLine = function (p) {
-  if (!p) return "";
-  if (!p.liveClaim) return "Live claim: no";
-  var d = p.liveClaimDetail || {};
-  var bits = [];
-  if ((d.claimIds || []).length) bits.push("claim on " + d.claimIds.join(", "));
-  if (d.authorization) bits.push(d.authorization + " authorization open");
-  return "Live claim: yes" + (bits.length ? " (" + bits.join("; ") + ")" : "");
-};
-
-// issue-469-mixed-folder-dialog: the mixed-folder banner (Main.xmlui) and the
-// Status tab's "Move at next launch", from the plan's `pending` / `decision`.
-// Parts: show (banner visible), chosen (Move already chosen), text, stays
-// (tooltip naming what stays), offer (Status button visible), pending.
-// `last` is the decision call's lastResult ({choice, atMs}): the newer of it
-// and the plan's recorded decision wins, so a click changes the banner when
-// its POST returns instead of after the plan refetch, which took 30 s on
-// Windows (issue-469-state-move-pane-fixes; APICall lastResult:
-// https://www.xmlui.org/docs/reference/components/APICall#lastresult).
-window.__bramStateMoveBanner = function (p, part, last) {
-  // status-one-state-move-offer: while the leftover block (__bramStateDirLeftover)
-  // shows, it owns Status's offer; Migrate and relaunch records the same
-  // "move". Only Status reads `pending` / `offer` (Windows found both shown, #488).
-  if (part === "pending") return !!(p && p.pending) && !(p.retry && p.retry.leftover);
-  if (!p || !p.pending) return part === "text" || part === "stays" ? "" : false;
-  // issue-469-retire-resources: a held start's banner owns the question.
-  if (part === "show" && p.stateHold) return false;
-  var recorded = p.decision || {};
-  var latest = last && last.choice && (last.atMs || 0) >= (recorded.atMs || 0) ? last : recorded;
-  var choice = latest.choice || "";
-  if (part === "show") return choice !== "not-now";
-  if (part === "chosen") return choice === "move";
-  if (part === "offer") {
-    var offer = choice !== "move";
-    window.__bramStateMoveTraceOffer(offer, choice);
-    return offer;
-  }
-  if (part === "stays") {
-    var names = (p.foreign || []).map(function (f) { return f.name + (f.isDir ? "/" : ""); });
-    return "Stays in " + p.stateDir + "/: " + (names.join(", ") || "tracked files") + ".";
-  }
-  // state-move-banner-says-why: lead with the reason (Jon, 2026-11-04: "this
-  // release is migrating the resources folder").
-  var why = "Bram 0.8.4 moves its working folder from " + p.stateDir + "/ to .bram/";
-  if (choice === "move") {
-    return why + ". It moves its own files at the next launch; the files that aren't Bram's stay in " +
-      p.stateDir + "/.";
-  }
-  return why + ", which keeps itself out of git. This project's " + p.stateDir +
-    "/ also holds files that aren't Bram's" +
-    (p.pending === "tracked" ? " (or that git tracks)" : "") +
-    ", so Bram will move only its own files, at the next launch. Yours stay where they are.";
+// tracked-bram-json-cleanup-offered: the host queues the note only where
+// Bram's .bram/ exists, so the line says it was asked only there.
+window.__bramStateDirSettingsLine = function (p) {
+  var rs = (p && p.stateDirExists && p.rootSettings) || {};
+  return rs.tracked && rs.dirty
+    ? "The tracked .bram.json differs from HEAD (personal settings an earlier Bram wrote). The agent has been asked to propose moving them to .bram/settings.json."
+    : "";
 };
 
 // pane-buttons-acknowledge-clicks: time an APICall from its beforeRequest to
@@ -19230,27 +19044,9 @@ window.__bramPaneAction = function (name, url, init) {
     });
 };
 
-// The banner's and Status's Move / Not now: a plain fetch, like the subagent
-// Release, instead of an APICall. The host answers in under 1 ms and pushes
-// `state-dir-changed`, on which both surfaces refetch the plan; the APICall
-// path completed ~30 s late in the pane on macOS and Windows
-// (issue-469-state-move-pane-fixes). Traced click and done, with elapsed ms.
-window.__bramStateMoveDecide = function (choice) {
-  var trace = __bramActionTrace("state-move-decide", { choice: choice });
-  trace("click");
-  return window
-    .fetch("/__state-dir/decision", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ choice: choice }),
-    })
-    .then(function (r) { trace("done", { status: r.status }); })
-    .catch(function (e) { trace("failed", { error: String(e) }); });
-};
-
 // issue-498-launch-run-command: the banner's Allow / Don't allow and Status's
-// Ask again. A plain fetch, like __bramStateMoveDecide; the host pushes
-// launch-run-changed and the view refetches on it.
+// Ask again. A plain fetch, like the subagent Release, instead of an APICall;
+// the host pushes launch-run-changed and the view refetches on it.
 //   choice: "allow" (banner Allow, or the Settings switch turned on),
 //   "decline" (banner Don't allow, or the switch turned off).
 //   launch-run-setting; the commands themselves are authored in the repo
@@ -19835,22 +19631,6 @@ window.__bramLaunchRunText = function (view, key) {
     return "Runs " + cmd + " at each launch: " + verdict + "." + last + " Change it in Settings.";
   }
   return "";
-};
-
-// Status's plan, kept across a refetch: a value that is briefly empty while a
-// refetch is in flight (or slow to render) must not hide the Move row, the
-// only way back from Not now (Windows check, 2026-11-04 21:28:36).
-window.__bramStateDirPlanKept = function (value) {
-  if (value && value.stateDir) window.__bramStateDirPlanLast = value;
-  return window.__bramStateDirPlanLast || value || null;
-};
-
-// One pane trace line each time Status's Move button flips, so a
-// disappearance leaves evidence of what the helper saw.
-window.__bramStateMoveTraceOffer = function (offer, choice) {
-  if (window.__bramStateMoveOfferLast === offer) return;
-  window.__bramStateMoveOfferLast = offer;
-  window.__bramIframeTrace("state-move-offer", { offer: offer, choice: choice || null });
 };
 
 window.__bramLandedNote = function (board) {

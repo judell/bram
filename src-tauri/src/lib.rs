@@ -1232,26 +1232,6 @@ fn parse_cli_flags() {
                 }
             }
         }
-        // issue-469: the state-folder dry run without a window, so the
-        // acceptance checkouts (and Windows) can record what the 0.8.4 move
-        // would do with no instance running. Same JSON as /__state-dir/plan.
-        "--state-dir-plan" => {
-            let Some(dir) = args.get(2) else {
-                eprintln!("bram: --state-dir-plan requires a project root path");
-                std::process::exit(1);
-            };
-            let root = Path::new(dir);
-            if !root.is_dir() {
-                eprintln!("bram: {} is not a directory", dir);
-                std::process::exit(1);
-            }
-            let plan = state_dir_plan(root);
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&plan).unwrap_or_else(|_| plan.to_string())
-            );
-            std::process::exit(0);
-        }
         // issue-483-task-candidates-report: the same report as
         // GET /__tasks/candidates, headless.
         "--task-candidates" => {
@@ -18483,12 +18463,6 @@ fn relaunch_self<R: tauri::Runtime>(
     if let Some(root) = project_root(Some(app)) {
         cmd.arg(root);
     }
-    // issue-469-retire-resources: this process still answers on its port for
-    // a moment after the spawn; the child's startup mover must not take it for
-    // another live Bram (startup_live_owner).
-    if let Some(port) = LOOPBACK_PORT.get() {
-        cmd.env(RELAUNCH_PARENT_PORT_ENV, port.to_string());
-    }
     // issue-361: detach the child from this dying process. A bare spawn
     // inherits the controlling terminal, process group, and stdio; for a
     // terminal-launched instance the parent's exit then leaves the child in
@@ -25842,15 +25816,11 @@ fn host_notes_without(notes: Vec<HostNote>, delivered: &[String]) -> Vec<HostNot
 // everything an older pending one did, so queuing replaces. Events (a
 // withdrawn close, one per issue and sha) each carry news and must each be
 // delivered, so they append.
-//   state-folder-moved    fact: where Bram's state lives now
 //   tracked-settings-dirty fact: the settings file's current state
 //   issue-close-withdrawn  event: one per withdrawn close; never merged
 //   doorway-say            fact: the message a page showed, awaiting a reply
 fn host_note_kind_replaces(kind: &str) -> bool {
-    matches!(
-        kind,
-        STATE_MOVED_NOTE_KIND | SETTINGS_NOTE_KIND | DOORWAY_SAY_NOTE_KIND
-    )
+    matches!(kind, SETTINGS_NOTE_KIND | DOORWAY_SAY_NOTE_KIND)
 }
 
 // Pure: the note list after queuing `note`. For a fact kind, pending notes of
@@ -26742,11 +26712,6 @@ fn opencode_instance_launch_command(command: &str, supported: bool) -> String {
 }
 
 fn launch_agent_command<R: tauri::Runtime>(mut launch: AgentLaunch<R>) {
-    // The one funnel every launch passes: a brand-new session never gets the
-    // state-folder-moved correction (it has no earlier turns to correct).
-    if launch.fresh {
-        drop_host_notes_of_kind(&launch.app, STATE_MOVED_NOTE_KIND, "new-session");
-    }
     // setup-banner-survives-reload: a new agent process starts here, so the
     // Setup-complete banner's condition may have cleared; the pane refetches.
     note_agent_launched();
@@ -32278,8 +32243,8 @@ mod agent_startup_policy_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // Before the move a write goes to the root file as today, and never
-    // creates `.bram/` (that would make the mover skip as already-moved).
+    // With no `.bram/` of Bram's a write goes to the root file, and never
+    // creates `.bram/` (unmarked, it would read as another tool's folder).
     #[test]
     fn settings_write_before_move_uses_root_file_and_creates_no_state_dir() {
         let root = split_settings_root("before");
@@ -33012,8 +32977,7 @@ fn bram_port_serves_project(port: u16, proj: &Path) -> Result<bool, String> {
 }
 
 // The port this project's port files record (the plain file, else the
-// metadata's), or None. The owner the publisher probes. The startup mover's
-// live-owner check reads the folder on disk instead (startup_recorded_port).
+// metadata's), or None. The owner the publisher probes.
 fn recorded_bram_port(proj: &Path) -> Option<u16> {
     recorded_bram_port_at(&resource_relative_path(proj, ".bram-port"))
 }
@@ -69085,8 +69049,8 @@ mod folder_mode_tests {
 }
 
 // /__enhance/status `projectFolder`. issue-469-retire-resources: a project
-// folder whose start was held reads as kind "state-held", with the obstacle,
-// state_dir_retry's verdict and any Bram-owned tracked files beside it.
+// folder whose start was held reads as kind "state-held", with the obstacle
+// beside it.
 fn project_folder_status(root: Option<&Path>) -> serde_json::Value {
     let folder = project_folder();
     // freestyle-mode-host: the launch-time verdict said "not-git", but the
@@ -72185,12 +72149,9 @@ fn feedback_history_dir<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf
 // repo-relative path strings, bram_state_rel / bram_state_rel_strip.
 // `state_dir_literals_go_through_the_resolver` keeps it that way.
 const BRAM_STATE_DIR_NEW: &str = ".bram";
-// The pre-0.8.4 name. issue-469-retire-resources step 2: nothing reads state
-// from it except the mover and its plan (migrate_state_dir*,
-// state_dir_plan_core, state_migrate_eligibility*, write_state_move_decision,
-// state_dir_retry), the held start (state_hold*), and the two read-only
-// answers bram_state_dir_name_held gives below.
-// `state_dir_legacy_name_stays_in_the_mover` keeps it that way.
+// The pre-0.8.4 name. Bram reads no state from it; it survives only as the
+// two answers bram_state_dir_name_held gives below, both places Bram writes
+// nothing. `state_dir_legacy_name_stays_in_the_resolver` keeps it that way.
 const BRAM_STATE_DIR_LEGACY: &str = "resources";
 
 // The guard-routing record, relative to the state folder.
@@ -72205,14 +72166,12 @@ fn bram_state_dir_name(root: &Path) -> &'static str {
 //
 // - A launch that may not write state (state_write_obstacle: a held start,
 //   issue-469-retire-resources step 1, or an issue-448 refusal) whose `.bram/`
-//   isn't Bram's yet. A held board is still in `resources/`, so the pane
-//   reads it from there to show what's held. Under a hold, writes are refused
-//   (held_write_refusal for the loopback routes, held_command_refusal for the
-//   pane's commands); one that slipped past, or a refused launch's write,
-//   lands in `resources/`, which the mover moves. Neither makes a `.bram/`:
-//   under a hold that would strand the board (the mover never moves into an
-//   existing `.bram/`), and anywhere it would have no marker, so the next
-//   launch would read it as another tool's folder.
+//   isn't Bram's: `resources` is a safe place to point. Under a hold, writes
+//   are refused (held_write_refusal for the loopback routes,
+//   held_command_refusal for the pane's commands); one that slipped past, or
+//   a refused launch's write, lands there and never in `.bram/`, which is
+//   another tool's folder, or one with no marker that the next launch would
+//   read as one.
 // - The home folder, where `~/.bram` is the machine folder (it holds the
 //   bram-guard link), never a project's state. issue-448 refuses a launch
 //   there, so the first case covers its writes too.
@@ -72226,8 +72185,8 @@ fn bram_state_dir_name_held(root: &Path, held: bool) -> &'static str {
 }
 
 // Is `<root>/.bram` Bram's? Every folder Bram makes carries `.migrated-from`
-// (the mover) or a `.gitignore` of exactly `*` (ensure_new_state_dir, the
-// demo hydrator). One rule shared with the guard (guard_policy).
+// (written by the 0.8.4 move, and still recognized) or a `.gitignore` of
+// exactly `*` (ensure_new_state_dir, the demo hydrator). One rule shared with the guard (guard_policy).
 fn is_bram_state_dir(root: &Path) -> bool {
     guard_policy::is_bram_state_dir(root)
 }
@@ -72265,17 +72224,6 @@ fn bram_state_dir_exists(root: &Path) -> bool {
     !home_dir().is_some_and(|home| path_is_home_dir(root, &home)) && is_bram_state_dir(root)
 }
 
-// For the mover, its plan and the hold only: where Bram's state is on disk
-// right now, `.bram` once Bram's `.bram/` exists, else the pre-0.8.4 name.
-// Everything else uses bram_state_dir_name.
-fn state_dir_on_disk_name(root: &Path) -> &'static str {
-    if bram_state_dir_exists(root) {
-        BRAM_STATE_DIR_NEW
-    } else {
-        BRAM_STATE_DIR_LEGACY
-    }
-}
-
 fn bram_state_dir(root: &Path) -> PathBuf {
     root.join(bram_state_dir_name(root))
 }
@@ -72305,8 +72253,7 @@ fn resource_relative_path<P: AsRef<Path>>(root: &Path, rel: P) -> PathBuf {
 // Everything Bram writes into a project, in one table (judell/bram#469).
 // is_bram_owned_path (the untracked-file counter) and the Files tab's state
 // rows read it; `owned_entries_cover_every_state_write` checks that every
-// literal state path in this file is on it. The 0.8.4 mover reads it to decide what
-// moves and what to report as foreign.
+// literal state path in this file is on it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum OwnedKind {
     File,
@@ -72427,8 +72374,6 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         owned(".turn-context.json", File),
         owned(".worklist-wait.json", File),
         owned(".target-server-pid", File),
-        // The mixed-folder answer (STATE_MOVE_REL), read by the next startup.
-        owned(".state-move", File),
         // uninstall-quit-and-hold-fixes: an unfinished uninstall's note, so
         // the leftover still reads as Bram's and the next deletion takes it.
         owned(guard_policy::UNINSTALL_INCOMPLETE, File),
@@ -72482,6 +72427,21 @@ fn owned_entry_covers(entry: &OwnedEntry, rel: &str) -> bool {
     }
 }
 
+// The inventory entry a top-level name in the state folder falls under: a
+// named entry first, then the dotfiles rule. Root-relative (seeded) entries
+// never live in the state folder. guard_policy asks it which names are Bram's.
+fn state_dir_entry_for(name: &str) -> Option<&'static OwnedEntry> {
+    let state = || BRAM_OWNED_ENTRIES.iter().filter(|e| !e.root_relative);
+    state()
+        .filter(|e| e.kind != OwnedKind::DotfilesUnderStateRoot)
+        .find(|e| owned_entry_covers(e, name))
+        .or_else(|| {
+            state()
+                .filter(|e| e.kind == OwnedKind::DotfilesUnderStateRoot)
+                .find(|e| owned_entry_covers(e, name))
+        })
+}
+
 // The Files tab's state rows, relative to the state folder.
 fn bram_state_files() -> impl Iterator<Item = &'static str> {
     BRAM_OWNED_ENTRIES
@@ -72507,236 +72467,8 @@ fn bram_state_grep() -> Vec<&'static str> {
     ranked.into_iter().map(|(_, rel)| rel).collect()
 }
 
-const STATE_DIR_PLAN_NOTE: &str = "Bram moves this folder at startup only when nothing in it is tracked or foreign and no claim is live.";
-const STATE_DIR_PLAN_TRACKED_CAP: usize = 200;
-
-fn owned_kind_label(kind: OwnedKind) -> &'static str {
-    match kind {
-        OwnedKind::File => "file",
-        OwnedKind::Dir => "dir",
-        OwnedKind::DotfilesUnderStateRoot => "dotfile",
-        OwnedKind::Glob => "glob",
-    }
-}
-
-// The inventory entry a top-level name in the state folder falls under: a
-// named entry first, then the dotfiles rule. Root-relative (seeded) entries
-// never live in the state folder.
-fn state_dir_entry_for(name: &str) -> Option<&'static OwnedEntry> {
-    let state = || BRAM_OWNED_ENTRIES.iter().filter(|e| !e.root_relative);
-    state()
-        .filter(|e| e.kind != OwnedKind::DotfilesUnderStateRoot)
-        .find(|e| owned_entry_covers(e, name))
-        .or_else(|| {
-            state()
-                .filter(|e| e.kind == OwnedKind::DotfilesUnderStateRoot)
-                .find(|e| owned_entry_covers(e, name))
-        })
-}
-
-// Whether an inflight claim names ids, or an authorization record is still
-// usable: the same claim file the Status tab's "Current claim" row reads, and
-// the record's freshness under worklist_auth_freshness_ok (the TTL mutate
-// and commit apply).
-//
-// state-move-ignores-finished-authorization: the record is single-slot and
-// outlives its work, so a fresh record counts only while at least one of its
-// ids is still an item on the board. A committed or dropped item has been
-// pruned; an approval whose agent is mid-edit still names a board item.
-// consumedAtMs is no test: resolve sets it on first read and the commit route
-// ignores it (same-turn resolve -> commit). An unreadable board keeps the
-// record live. The fourth value is true when a fresh record was set aside.
-fn state_dir_live_claim(root: &Path, now_ms: i64) -> (bool, Vec<String>, Option<String>, bool) {
-    let state = root.join(state_dir_on_disk_name(root));
-    let read = |rel: &str| {
-        let raw = std::fs::read_to_string(state.join(rel)).ok()?;
-        serde_json::from_str::<serde_json::Value>(&raw).ok()
-    };
-    let claim_ids: Vec<String> = read(INFLIGHT_CLAIM_REL)
-        .and_then(|v| {
-            v.get("ids").and_then(|ids| ids.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|id| id.as_str().map(String::from))
-                    .collect()
-            })
-        })
-        .unwrap_or_default();
-    let fresh_auth = read(WORKLIST_AUTH_REL).filter(|v| {
-        let kind = v.get("kind").and_then(|k| k.as_str()).unwrap_or("none");
-        let issued = v.get("issuedAtMs").and_then(|i| i.as_i64()).unwrap_or(0);
-        kind != "none"
-            && issued > 0
-            && worklist_auth_freshness_ok(
-                v,
-                &[],
-                now_ms,
-                WorklistAuthUse::Reconcile,
-                &declared_work_at(&state),
-            )
-            .is_ok()
-    });
-    let mut stale_authorization = false;
-    let board_ids: Option<std::collections::HashSet<String>> =
-        read("worklist.json").and_then(|w| {
-            w.get("items").and_then(|i| i.as_array()).map(|arr| {
-                arr.iter()
-                    .filter_map(|it| it.get("id").and_then(|id| id.as_str()))
-                    .map(String::from)
-                    .collect()
-            })
-        });
-    let auth_kind = fresh_auth.and_then(|v| {
-        let on_board = match &board_ids {
-            None => true,
-            Some(board) => v
-                .get("ids")
-                .and_then(|ids| ids.as_array())
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|id| id.as_str())
-                        .any(|id| board.contains(id))
-                })
-                .unwrap_or(false),
-        };
-        if !on_board {
-            stale_authorization = true;
-            return None;
-        }
-        v.get("kind").and_then(|k| k.as_str()).map(String::from)
-    });
-    // parked-grants-survive-a-later-click: a grant a later click displaced
-    // still authorizes its ids, so it is a live claim too. Pruned in memory
-    // only: this is a dry run's reader, not a writer.
-    let auth_kind = auth_kind.or_else(|| {
-        let parked: Vec<WorklistAuthorizationRecord> =
-            read_json_list(&state.join(WORKLIST_AUTH_PARKED_REL));
-        if parked.is_empty() {
-            return None;
-        }
-        let (kept, _) = prune_parked_grants(
-            parked,
-            board_ids.as_ref(),
-            now_ms,
-            &declared_work_at(&state),
-        );
-        kept.first().map(|record| record.kind.clone())
-    });
-    (
-        !claim_ids.is_empty() || auth_kind.is_some(),
-        claim_ids,
-        auth_kind,
-        stale_authorization,
-    )
-}
-
-// Subfolders (depth <= 3) holding another Bram instance's state, which that
-// instance migrates itself (#469 plan decision 8). The walk stops at each one.
-fn state_dir_nested(root: &Path, state_name: &str) -> Vec<serde_json::Value> {
-    const SKIP: &[&str] = &[".git", "node_modules", "target"];
-    const MARKERS: &[&str] = &[".bram-port", "worklist.json"];
-    let mut found = Vec::new();
-    let mut stack: Vec<(PathBuf, usize)> = vec![(root.to_path_buf(), 0)];
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(read) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in read.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if !ft.is_dir() {
-                continue;
-            }
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if SKIP.contains(&name.as_str()) || (depth == 0 && name == state_name) {
-                continue;
-            }
-            let sub = entry.path();
-            let marked = [BRAM_STATE_DIR_LEGACY, BRAM_STATE_DIR_NEW]
-                .iter()
-                .find(|d| MARKERS.iter().any(|m| sub.join(d).join(m).is_file()));
-            if let Some(d) = marked {
-                let rel = sub
-                    .strip_prefix(root)
-                    .map(|p| p.to_string_lossy().replace('\\', "/"))
-                    .unwrap_or_default();
-                found.push(serde_json::json!({ "path": rel, "stateDir": d }));
-            } else if depth + 1 < 3 {
-                stack.push((sub, depth + 1));
-            }
-        }
-    }
-    found.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
-    found
-}
-
-// judell/bram#469: what the state-folder move would do for `root`, read-only.
-// The startup mover (migrate_state_dir) decides from this; state_dir_plan
-// serializes it for GET /__state-dir/plan and `bram --state-dir-plan`.
-struct StateDirPlan {
-    state_name: &'static str,
-    state_dir_exists: bool,
-    // (top-level name, inventory entry, is a directory)
-    would_move: Vec<(String, &'static OwnedEntry, bool)>,
-    foreign: Vec<(String, bool)>,
-    // None: the git query failed, so nobody knows what is tracked. The dry
-    // run reports that; the mover refuses on it (Codex review, 2026-11-04:
-    // a corrupt index let `rev-parse` pass while `ls-files` failed).
-    tracked: Option<Vec<String>>,
-    live_claim: bool,
-    claim_ids: Vec<String>,
-    auth_kind: Option<String>,
-    stale_authorization: bool,
-}
-
-fn state_dir_plan_core(root: &Path, now_ms: i64) -> StateDirPlan {
-    let state_name = state_dir_on_disk_name(root);
-    let state_dir = root.join(state_name);
-    let mut would_move = Vec::new();
-    let mut foreign = Vec::new();
-    if let Ok(read) = std::fs::read_dir(&state_dir) {
-        let mut names: Vec<(String, bool)> = read
-            .flatten()
-            .map(|e| {
-                (
-                    e.file_name().to_string_lossy().into_owned(),
-                    e.file_type().map(|t| t.is_dir()).unwrap_or(false),
-                )
-            })
-            .collect();
-        names.sort();
-        for (name, is_dir) in names {
-            match state_dir_entry_for(&name) {
-                Some(e) if e.class == OwnedClass::SeededContent => {}
-                Some(e) => would_move.push((name, e, is_dir)),
-                None => foreign.push((name, is_dir)),
-            }
-        }
-    }
-    let tracked: Option<Vec<String>> =
-        git_output_in_dir(root, &["ls-files", "-z", "--", state_name]).map(|out| {
-            out.split(|b| *b == 0)
-                .filter(|s| !s.is_empty())
-                .map(|s| String::from_utf8_lossy(s).into_owned())
-                .collect()
-        });
-    let (live_claim, claim_ids, auth_kind, stale_authorization) =
-        state_dir_live_claim(root, now_ms);
-    StateDirPlan {
-        state_name,
-        state_dir_exists: state_dir.is_dir(),
-        would_move,
-        foreign,
-        tracked,
-        live_claim,
-        claim_ids,
-        auth_kind,
-        stale_authorization,
-    }
-}
-
-// The root `.bram.json`, for the dry run: whether it is tracked, and whether
-// it differs from HEAD. Read-only.
+// The root `.bram.json`, for Status: whether it is tracked, and whether it
+// differs from HEAD. Read-only.
 fn state_dir_root_settings(root: &Path) -> serde_json::Value {
     let tracked = hidden_command("git")
         .current_dir(root)
@@ -73038,90 +72770,26 @@ fn state_settings_note<R: tauri::Runtime>(app: &AppHandle<R>, root: &Path) -> St
 }
 
 fn state_dir_plan(root: &Path) -> serde_json::Value {
-    let p = state_dir_plan_core(root, unix_now_ms());
-    let would_move: Vec<serde_json::Value> = p
-        .would_move
-        .iter()
-        .map(|(name, e, is_dir)| {
-            serde_json::json!({
-                "path": format!("{}/{}", p.state_name, name),
-                "kind": owned_kind_label(e.kind),
-                "isDir": is_dir,
-            })
-        })
-        .collect();
-    let foreign: Vec<serde_json::Value> = p
-        .foreign
-        .iter()
-        .map(|(name, is_dir)| serde_json::json!({ "name": name, "isDir": is_dir }))
-        .collect();
     serde_json::json!({
-        "stateDir": p.state_name,
-        "stateDirExists": p.state_dir_exists,
-        // judell/bram#469: a `.bram/` that isn't Bram's is in the way; Status
-        // says so and Bram keeps using resources/.
+        "stateDir": BRAM_STATE_DIR_NEW,
+        "stateDirExists": bram_state_dir_exists(root),
+        // judell/bram#469: a `.bram/` that isn't Bram's is in the way, and
+        // Status says so.
         "foreignDotBram": foreign_dot_bram(root),
         // judell/bram#522: Bram's own `.bram/`, minus its marker.
         "unmarkedBram": is_unmarked_bram_dir(root),
         // uninstall-quit-and-hold-fixes: what an unfinished uninstall left.
         "uninstallLeftover": is_uninstall_leftover(root),
-        "wouldMove": would_move,
-        "foreign": foreign,
-        "tracked": {
-            "known": p.tracked.is_some(),
-            "count": p.tracked.as_ref().map_or(0, |t| t.len()),
-            "paths": p.tracked.iter().flatten().take(STATE_DIR_PLAN_TRACKED_CAP).collect::<Vec<_>>(),
-            "truncated": p.tracked.as_ref().map_or(false, |t| t.len() > STATE_DIR_PLAN_TRACKED_CAP),
-        },
         "rootSettings": state_dir_root_settings(root),
-        "liveClaim": p.live_claim,
-        "liveClaimDetail": {
-            "claimIds": p.claim_ids,
-            "authorization": p.auth_kind,
-            "staleAuthorization": p.stale_authorization,
-        },
-        "nested": state_dir_nested(root, p.state_name),
-        "note": STATE_DIR_PLAN_NOTE,
-        // The mixed-folder banner (issue-469-mixed-folder-dialog).
-        "pending": state_dir_pending(&p),
-        "decision": state_move_decision(root).filter(|_| p.state_name == BRAM_STATE_DIR_LEGACY),
-        // status-reports-a-completed-move: after a move, the dry run above
-        // describes the new folder; Status shows what happened instead.
-        "migrated": state_dir_migrated(root, p.state_name),
-        "leftBehind": state_dir_left_behind(root, p.state_name),
-        // issue-469-leftover-folder-reported: what the startup move did this
-        // launch (null for the CLI), and whether a relaunch could finish it.
-        "startupMove": STATE_MIGRATE_STARTUP.get().cloned(),
-        "retry": state_dir_retry(root, unix_now_ms(), startup_rollback_failed()),
-        // issue-469-retire-resources: this launch was held; the pane's
-        // state-held banner owns the question, so the mixed-folder banner
-        // (Move / Not now) stays hidden.
-        "stateHold": state_hold(),
     })
 }
 
-// The startup mover's outcome as data, recorded once at launch (the mover
-// runs before the trace opens, so the pane can't read it from there).
-static STATE_MIGRATE_STARTUP: std::sync::OnceLock<serde_json::Value> = std::sync::OnceLock::new();
-// What state_dir_retry needs from that outcome, typed: a selective move at
-// startup that couldn't put the old folder back.
-static STATE_MIGRATE_STARTUP_ROLLBACK_FAILED: std::sync::OnceLock<bool> =
-    std::sync::OnceLock::new();
-
-fn startup_rollback_failed() -> bool {
-    STATE_MIGRATE_STARTUP_ROLLBACK_FAILED
-        .get()
-        .copied()
-        .unwrap_or(false)
-}
-
-// issue-469-retire-resources, step 1: the held start. When the startup move
-// didn't happen and Bram's state is still in `resources/`, this launch does
-// not run on the old folder: a third refusal beside issue-448's, so it writes
-// no port file, no trace and no `.bram/`, starts no agent and runs no Setup
-// (project_writable). The terminal still opens a shell. Set once, right after
-// the mover; Some(obstacle) is a hold. Unset (before the mover, or the CLI)
-// reads as no hold, which is what every pre-mover caller saw before.
+// issue-469-retire-resources, step 1: the held start. A `.bram/` that Bram
+// must not adopt or write into without the user holds this launch: a third
+// refusal beside issue-448's, so it writes no port file, no trace and no
+// state, starts no agent and runs no Setup (project_writable). The terminal
+// still opens a shell. Set once at startup; Some(obstacle) is a hold. Unset
+// (before startup sets it, or the CLI) reads as no hold.
 static STATE_HOLD: std::sync::OnceLock<Option<StateHoldObstacle>> = std::sync::OnceLock::new();
 
 // uninstall-quit-and-hold-fixes: set at the top of `shutdown_children`, before
@@ -73141,66 +72809,24 @@ fn state_hold() -> Option<StateHoldObstacle> {
     STATE_HOLD.get().copied().flatten()
 }
 
-// Why a start is held (and why state_dir_retry can't move the folder): the
-// codes the pane's banner (window.__bramStateHeld) and Status key on. They
-// serialize as these kebab-case strings. `Other` carries a mover reason this
-// list doesn't name yet (the mover's reasons are `&'static str`), so a new
-// one still reaches the pane by its own name.
+// Why a start is held: the codes the pane's banner (window.__bramStateHeld)
+// keys on. They serialize as these kebab-case strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum StateHoldObstacle {
-    Blocked,
-    TrackedUnknown,
-    TrackedBramFiles,
     ForeignDotBram,
     UnmarkedBram,
     /// uninstall-quit-and-hold-fixes: a `.bram/` an Uninstall's quit-time
     /// deletion couldn't finish, with its `.uninstall-incomplete` note. The
     /// pane offers "Finish removing it".
     UninstallLeftover,
-    Mixed,
-    LiveClaim,
-    RollbackFailed,
-    StagingLeft,
-    IgnoreUnreadable,
-    IgnoreWriteFailed,
-    Other(&'static str),
 }
 
 impl StateHoldObstacle {
     fn as_str(self) -> &'static str {
         match self {
-            Self::Blocked => "blocked",
-            Self::TrackedUnknown => "tracked-unknown",
-            Self::TrackedBramFiles => "tracked-bram-files",
             Self::ForeignDotBram => "foreign-dot-bram",
             Self::UnmarkedBram => "unmarked-bram",
             Self::UninstallLeftover => "uninstall-leftover",
-            Self::Mixed => "mixed",
-            Self::LiveClaim => "live-claim",
-            Self::RollbackFailed => "rollback-failed",
-            Self::StagingLeft => "staging-left",
-            Self::IgnoreUnreadable => "ignore-unreadable",
-            Self::IgnoreWriteFailed => "ignore-write-failed",
-            Self::Other(code) => code,
-        }
-    }
-
-    // A mover or eligibility reason that is already an obstacle code.
-    fn from_code(code: &'static str) -> Self {
-        match code {
-            "blocked" => Self::Blocked,
-            "tracked-unknown" => Self::TrackedUnknown,
-            "tracked-bram-files" => Self::TrackedBramFiles,
-            "foreign-dot-bram" => Self::ForeignDotBram,
-            "unmarked-bram" => Self::UnmarkedBram,
-            "uninstall-leftover" => Self::UninstallLeftover,
-            "mixed" => Self::Mixed,
-            "live-claim" => Self::LiveClaim,
-            "rollback-failed" => Self::RollbackFailed,
-            "staging-left" => Self::StagingLeft,
-            "ignore-unreadable" => Self::IgnoreUnreadable,
-            "ignore-write-failed" => Self::IgnoreWriteFailed,
-            other => Self::Other(other),
         }
     }
 }
@@ -73222,118 +72848,19 @@ fn project_writable() -> bool {
     project_folder().is_ok() && state_hold().is_none()
 }
 
-// What the hold decision needs from disk, gathered once at startup.
-#[derive(Clone, Copy, Debug, Default)]
-struct StateHoldFacts {
-    project_ok: bool,
-    // `resources/` holds a Bram entry other than seeded content (the test
-    // ensure_new_state_dir uses) and other than `.gitignore`, which a
-    // project's own asset folder often carries.
-    resources_holds_bram_state: bool,
-    // A tracked path under `resources/` falls under a Bram inventory entry.
-    tracked_owned: bool,
-    // `.bram-moving/` (a selective move's staging folder) is on disk.
-    staging_left: bool,
-}
-
-fn resources_holds_bram_state(root: &Path) -> bool {
-    std::fs::read_dir(root.join(BRAM_STATE_DIR_LEGACY)).is_ok_and(|read| {
-        read.flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            name != ".gitignore"
-                && matches!(
-                    state_dir_entry_for(&name),
-                    Some(entry) if entry.class != OwnedClass::SeededContent
-                )
-        })
-    })
-}
-
-// Tracked paths under the old folder that Bram owns: what the user must
-// `git rm --cached` before the move can run. Empty when git can't say.
-fn state_dir_tracked_owned(root: &Path) -> Vec<String> {
-    if state_dir_on_disk_name(root) != BRAM_STATE_DIR_LEGACY {
-        return Vec::new();
-    }
-    let plan = state_dir_plan_core(root, unix_now_ms());
-    plan.tracked
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|t| state_dir_tracked_is_owned(t, plan.state_name))
-        .collect()
-}
-
-fn state_hold_facts(root: &Path) -> StateHoldFacts {
-    let resources_holds_bram_state = resources_holds_bram_state(root);
-    StateHoldFacts {
-        project_ok: project_folder().is_ok(),
-        resources_holds_bram_state,
-        tracked_owned: resources_holds_bram_state && !state_dir_tracked_owned(root).is_empty(),
-        staging_left: root.join(STATE_MOVE_STAGING).exists(),
-    }
-}
-
-// A mover reason (Skipped, Abandoned or a selective failure) as the hold's
-// obstacle code. None: nothing to hold for.
-fn state_hold_reason(reason: &'static str, f: &StateHoldFacts) -> Option<StateHoldObstacle> {
-    match reason {
-        "already-moved" | "no-old-folder" | "not-repo" => None,
-        "tracked" | "mixed" | "declined" | "tracked-owned" => Some(if f.tracked_owned {
-            StateHoldObstacle::TrackedBramFiles
-        } else {
-            StateHoldObstacle::Mixed
-        }),
-        "staging-exists" => Some(StateHoldObstacle::StagingLeft),
-        // foreign-dot-bram, unmarked-bram, tracked-unknown, live-claim, blocked,
-        // ignore-unreadable, ignore-write-failed, and any reason added later.
-        other => Some(StateHoldObstacle::from_code(other)),
-    }
-}
-
-// The hold decision, pure. Obstacle codes: blocked, tracked-unknown,
-// tracked-bram-files, foreign-dot-bram, unmarked-bram, mixed (unanswered or "not-now":
-// "not-now" no longer suppresses anything), live-claim (only reached when
-// another Bram is live here: call (c)), rollback-failed, staging-left, and the
-// mover's own ignore-unreadable / ignore-write-failed.
-//
-// A foreign `.bram/` holds even when `resources/` has no Bram state yet:
-// otherwise a first launch would run on `resources/`, create state there,
-// and the next launch would hold.
-fn state_hold_obstacle(
-    outcome: &StateMigrateOutcome,
-    f: &StateHoldFacts,
-) -> Option<StateHoldObstacle> {
-    if !f.project_ok || state_migrate_moved(outcome) {
-        return None;
-    }
-    match outcome {
-        StateMigrateOutcome::Skipped("already-moved" | "not-repo") => return None,
-        StateMigrateOutcome::Skipped("foreign-dot-bram") => {
-            return Some(StateHoldObstacle::ForeignDotBram)
-        }
-        StateMigrateOutcome::Skipped("unmarked-bram") => {
-            return Some(StateHoldObstacle::UnmarkedBram)
-        }
-        StateMigrateOutcome::Skipped("uninstall-leftover") => {
-            return Some(StateHoldObstacle::UninstallLeftover)
-        }
-        StateMigrateOutcome::SelectiveFailed {
-            rolled_back: false, ..
-        } => return Some(StateHoldObstacle::RollbackFailed),
-        _ => {}
-    }
-    if f.staging_left {
-        return Some(StateHoldObstacle::StagingLeft);
-    }
-    if !f.resources_holds_bram_state {
-        return None;
-    }
-    match outcome {
-        StateMigrateOutcome::Skipped(reason)
-        | StateMigrateOutcome::Abandoned { reason, .. }
-        | StateMigrateOutcome::SelectiveFailed { reason, .. } => state_hold_reason(reason, f),
-        StateMigrateOutcome::Blocked { .. } => Some(StateHoldObstacle::Blocked),
-        StateMigrateOutcome::Moved { .. } | StateMigrateOutcome::MovedSelective { .. } => None,
+// Whether a project folder's start is held, and why: a `.bram/` that isn't
+// Bram's by its marker (judell/bram#469). Bram's own folder without one is
+// its own case (#522: the user marks it, not renames it), and so is what an
+// unfinished uninstall left, checked first because it may also look unmarked.
+fn state_hold_obstacle(root: &Path) -> Option<StateHoldObstacle> {
+    if !root.join(BRAM_STATE_DIR_NEW).exists() || is_bram_state_dir(root) {
+        None
+    } else if is_uninstall_leftover(root) {
+        Some(StateHoldObstacle::UninstallLeftover)
+    } else if is_unmarked_bram_dir(root) {
+        Some(StateHoldObstacle::UnmarkedBram)
+    } else {
+        Some(StateHoldObstacle::ForeignDotBram)
     }
 }
 
@@ -73343,15 +72870,12 @@ fn record_state_hold<R: tauri::Runtime>(
     app: &AppHandle<R>,
     root: &Path,
     obstacle: StateHoldObstacle,
-    outcome: &StateMigrateOutcome,
 ) {
     let line = format!(
-        "{} op=held root={} obstacle={} outcome={} reason={}",
+        "{} op=held root={} obstacle={}",
         format_iso_utc(unix_now_ms()),
         root.display(),
         obstacle,
-        outcome.kind(),
-        outcome.reason().unwrap_or("none"),
     );
     eprintln!("[state-hold] {}", line);
     let Some(dir) = git_dir_path(app).map(|g| g.join("bram")) else {
@@ -73371,21 +72895,12 @@ fn record_state_hold<R: tauri::Runtime>(
     }
 }
 
-// /__enhance/status `projectFolder` additions for a held start: the obstacle,
-// what state_dir_retry says, and the Bram-owned tracked files to untrack.
+// /__enhance/status `projectFolder` additions for a held start.
 fn state_hold_status(root: Option<&Path>, obstacle: StateHoldObstacle) -> serde_json::Value {
+    let mut v = serde_json::json!({ "obstacle": obstacle });
     let Some(root) = root else {
-        return serde_json::json!({ "obstacle": obstacle });
+        return v;
     };
-    let mut v = serde_json::json!({
-        "obstacle": obstacle,
-        "retry": state_dir_retry(root, unix_now_ms(), startup_rollback_failed()),
-        "trackedFiles": if obstacle == StateHoldObstacle::TrackedBramFiles {
-            state_dir_tracked_owned(root)
-        } else {
-            Vec::new()
-        },
-    });
     // uninstall-quit-and-hold-fixes: the banner names what remains and where
     // the safekeeping copy went, from the leftover's own note.
     if obstacle == StateHoldObstacle::UninstallLeftover {
@@ -73399,336 +72914,20 @@ fn state_hold_status(root: Option<&Path>, obstacle: StateHoldObstacle) -> serde_
     v
 }
 
-// Call (c): at startup a claim file is leftover state, not live work, unless
-// another Bram is live on this project. Liveness is the port publisher's own
-// test (bram_port_serves_project on the recorded port). An uncertain probe
-// counts as live: a hold the user can retry beats moving a folder under a
-// running Bram.
-//
-// migrate-relaunch: relaunch_self passes the parent's port in
-// RELAUNCH_PARENT_PORT_ENV, and the parent exits ~400 ms after the spawn, so
-// the child's mover can run while the parent still answers /__app-info. When
-// the recorded owner is that port, the child waits for it to go away (up to
-// `attempts` probes `pause` apart) before calling it live. A port still live
-// after that is a real owner (the env var outlives the relaunch in the
-// child's environment, and a later launch may reuse the port).
-const RELAUNCH_PARENT_PORT_ENV: &str = "BRAM_RELAUNCH_PARENT_PORT";
-
-fn startup_live_owner_with(
-    recorded: Option<u16>,
-    relaunch_parent: Option<u16>,
-    probe: &mut dyn FnMut(u16) -> Result<bool, String>,
-    attempts: u32,
-    pause: std::time::Duration,
-) -> (bool, u32) {
-    let Some(port) = recorded else {
-        return (false, 0);
-    };
-    let mut tried = 0;
-    loop {
-        tried += 1;
-        let live = probe(port).unwrap_or(true);
-        if !live {
-            return (false, tried);
-        }
-        if relaunch_parent != Some(port) || tried >= attempts {
-            return (true, tried);
-        }
-        std::thread::sleep(pause);
-    }
-}
-
-// The port recorded in the state folder as it is on disk now: before the
-// move that's resources/, where an older or held Bram on this project wrote
-// it. resource_relative_path would name .bram/, which doesn't exist yet, so
-// the owner check never probed (issue-469-owner-check-reads-old-port).
-fn startup_recorded_port(root: &Path) -> Option<u16> {
-    recorded_bram_port_at(&root.join(state_dir_on_disk_name(root)).join(".bram-port"))
-}
-
-// (live, probes, whether the recorded owner was the relaunching parent).
-fn startup_live_owner(root: &Path) -> (bool, u32, bool) {
-    let parent = std::env::var(RELAUNCH_PARENT_PORT_ENV)
-        .ok()
-        .and_then(|s| s.trim().parse::<u16>().ok());
-    let recorded = startup_recorded_port(root);
-    let (live, probes) = startup_live_owner_with(
-        recorded,
-        parent,
-        &mut |port| bram_port_serves_project(port, root),
-        30,
-        std::time::Duration::from_millis(100),
-    );
-    (live, probes, recorded.is_some() && recorded == parent)
-}
-
-fn state_migrate_outcome_json(outcome: &StateMigrateOutcome, at_ms: i64) -> serde_json::Value {
-    let mut v = serde_json::json!({
-        "outcome": outcome.kind(), "reason": outcome.reason(), "osError": null, "attempts": null,
-        "restored": null, "rolledBack": null, "entry": null, "moved": null,
-        "entries": null, "atMs": at_ms,
-    });
-    match outcome {
-        StateMigrateOutcome::Skipped(_) => {}
-        StateMigrateOutcome::Moved { entries, .. } => {
-            v["entries"] = (*entries).into();
-        }
-        StateMigrateOutcome::Blocked {
-            os_error,
-            attempts,
-            restored,
-        } => {
-            v["osError"] = (*os_error).into();
-            v["attempts"] = (*attempts).into();
-            v["restored"] = (*restored).into();
-        }
-        StateMigrateOutcome::Abandoned {
-            attempts, restored, ..
-        } => {
-            v["attempts"] = (*attempts).into();
-            v["restored"] = (*restored).into();
-        }
-        StateMigrateOutcome::MovedSelective { entries, .. } => {
-            v["entries"] = (*entries).into();
-        }
-        StateMigrateOutcome::SelectiveFailed {
-            os_error,
-            entry,
-            moved,
-            rolled_back,
-            ..
-        } => {
-            v["osError"] = (*os_error).into();
-            v["entry"] = entry.clone().into();
-            v["moved"] = (*moved).into();
-            v["rolledBack"] = (*rolled_back).into();
-        }
-    }
-    v
-}
-
-// Is Bram's state still in `resources/`, and could a relaunch move it?
-// Read-only: never clears a claim, removes staging or touches tracked files.
-// `obstacle` names why not when it can't. `needsChoice`: the move needs the
-// user's "move" answer written first (foreign entries stay behind).
-// state_dir_retry's verdict. Serialized into /__state-dir/plan's `retry` and
-// /__enhance/status's `projectFolder.retry`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-struct StateDirRetry {
-    leftover: bool,
-    offer: bool,
-    needs_choice: bool,
-    obstacle: Option<StateHoldObstacle>,
-}
-
-fn state_dir_retry(root: &Path, now_ms: i64, startup_rollback_failed: bool) -> StateDirRetry {
-    let none = StateDirRetry::default();
-    if state_dir_on_disk_name(root) != BRAM_STATE_DIR_LEGACY
-        || !root.join(BRAM_STATE_DIR_LEGACY).is_dir()
-    {
-        return none;
-    }
-    let plan = state_dir_plan_core(root, now_ms);
-    if plan.would_move.is_empty() {
-        return none;
-    }
-    let verdict =
-        |offer: bool, needs_choice: bool, obstacle: Option<StateHoldObstacle>| StateDirRetry {
-            leftover: true,
-            offer,
-            needs_choice,
-            obstacle,
-        };
-    if startup_rollback_failed {
-        return verdict(false, false, Some(StateHoldObstacle::RollbackFailed));
-    }
-    if root.join(STATE_MOVE_STAGING).exists() {
-        return verdict(false, false, Some(StateHoldObstacle::StagingLeft));
-    }
-    match state_migrate_eligibility(root, now_ms) {
-        Ok(_) => verdict(true, false, None),
-        // The selective path (the user's choice) refuses Bram-owned tracked
-        // files, unknown git status and live claims; it takes the rest.
-        Err("mixed" | "tracked") => match state_migrate_selective_check(root, now_ms) {
-            Ok(_) => verdict(true, true, None),
-            Err("tracked-owned") => {
-                verdict(false, false, Some(StateHoldObstacle::TrackedBramFiles))
-            }
-            Err(other) => verdict(false, false, Some(StateHoldObstacle::from_code(other))),
-        },
-        Err(other) => verdict(false, false, Some(StateHoldObstacle::from_code(other))),
-    }
-}
-
-// `.bram/.migrated-from` is "<old path> <ISO time>[ <how>]", how being
-// `selective` or `demo-hydrate`. Null until a move has happened.
-fn state_dir_migrated(root: &Path, state_name: &str) -> Option<serde_json::Value> {
-    if state_name != BRAM_STATE_DIR_NEW {
-        return None;
-    }
-    let text = std::fs::read_to_string(root.join(BRAM_STATE_DIR_NEW).join(STATE_MIGRATED_FROM_REL))
-        .ok()?;
-    parse_migrated_from(&text)
-}
-
-fn parse_migrated_from(text: &str) -> Option<serde_json::Value> {
-    let mut tokens: Vec<&str> = text.split_whitespace().collect();
-    let how = match tokens.last() {
-        Some(t) if !t.ends_with('Z') => tokens.pop(),
-        _ => None,
-    };
-    let at = tokens.pop()?;
-    if tokens.is_empty() {
-        return None;
-    }
-    Some(serde_json::json!({
-        "from": tokens.join(" "),
-        "at": at,
-        "selective": how == Some("selective"),
-        "how": how,
-    }))
-}
-
-// What is still in the old folder after a move: the foreign and tracked
-// entries a selective move leaves. Empty when the old folder is gone.
-fn state_dir_left_behind(root: &Path, state_name: &str) -> Vec<String> {
-    if state_name != BRAM_STATE_DIR_NEW {
-        return Vec::new();
-    }
-    let mut names: Vec<String> = std::fs::read_dir(root.join(BRAM_STATE_DIR_LEGACY))
-        .map(|rd| {
-            rd.flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    names.sort();
-    names
-}
-
-// judell/bram#469: the user's answer to the mixed-folder banner, kept in the
-// old folder (the only one while the question stands). Written by POST
-// /__state-dir/decision, read by the next startup's mover, deleted after a
-// selective move. `.bram-moving` is that move's staging folder.
-const STATE_MOVE_REL: &str = ".state-move";
-const STATE_MOVE_STAGING: &str = ".bram-moving";
-
-fn state_move_decision(root: &Path) -> Option<serde_json::Value> {
-    std::fs::read(root.join(BRAM_STATE_DIR_LEGACY).join(STATE_MOVE_REL))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
-        .filter(|v| matches!(v["choice"].as_str(), Some("move" | "not-now")))
-}
-
-// Entries a selective move leaves in the old folder: its own ignore rules
-// (they may cover what stays) and the answer itself (deleted after).
-fn state_move_keeps(name: &str) -> bool {
-    name == ".gitignore" || name == STATE_MOVE_REL
-}
-
-// A tracked path whose top-level entry the selective move would take.
-fn state_dir_tracked_is_owned(path: &str, state_name: &str) -> bool {
-    path.strip_prefix(state_name)
-        .and_then(|r| r.strip_prefix('/'))
-        .and_then(|r| r.split('/').next())
-        .is_some_and(|top| !state_move_keeps(top) && state_dir_entry_for(top).is_some())
-}
-
-// Why the whole-folder move can't run, when a selective move (the user's
-// choice) could: foreign entries ("mixed"), or tracked ones that are all
-// foreign ("tracked"). None when the plain move applies, the folder already
-// moved, or something Bram owns is tracked (a worklist item handles that).
-fn state_dir_pending(p: &StateDirPlan) -> Option<&'static str> {
-    let tracked = p.tracked.as_ref()?;
-    if p.state_name != BRAM_STATE_DIR_LEGACY
-        || tracked
-            .iter()
-            .any(|t| state_dir_tracked_is_owned(t, p.state_name))
-    {
-        return None;
-    }
-    if !tracked.is_empty() {
-        Some("tracked")
-    } else if !p.foreign.is_empty() {
-        Some("mixed")
-    } else {
-        None
-    }
-}
-
-// POST /__state-dir/decision `{"choice":"move"|"not-now"}`: the banner's (or
-// the Status tab's) answer, acted on at the next startup, never on click.
-// Pane-called with no token, like the other pane POSTs: the common loopback
-// gate (loopback_gate_refusal) covers it.
-fn handle_state_move_decision(
-    root: &Path,
-    body: &[u8],
-    now_ms: i64,
-) -> (u16, &'static str, Vec<u8>) {
-    const JSON: &str = "application/json; charset=utf-8";
-    let choice = serde_json::from_slice::<serde_json::Value>(body)
-        .ok()
-        .and_then(|v| v["choice"].as_str().map(String::from))
-        .filter(|c| c == "move" || c == "not-now");
-    let Some(choice) = choice else {
-        return (
-            400,
-            JSON,
-            b"{\"error\":\"choice must be move or not-now\"}".to_vec(),
-        );
-    };
-    if root.join(BRAM_STATE_DIR_NEW).exists() || !root.join(BRAM_STATE_DIR_LEGACY).is_dir() {
-        return (
-            409,
-            JSON,
-            b"{\"error\":\"no old state folder to move\"}".to_vec(),
-        );
-    }
-    match write_state_move_decision(root, &choice, now_ms) {
-        Ok(rec) => (200, JSON, rec.into_bytes()),
-        Err(e) => (
-            500,
-            JSON,
-            serde_json::json!({ "error": e }).to_string().into_bytes(),
-        ),
-    }
-}
-
-// Records the user's answer in the old folder; returns the record written.
-fn write_state_move_decision(root: &Path, choice: &str, now_ms: i64) -> Result<String, String> {
-    let rec = serde_json::json!({ "choice": choice, "atMs": now_ms }).to_string();
-    std::fs::write(root.join(BRAM_STATE_DIR_LEGACY).join(STATE_MOVE_REL), &rec)
-        .map(|()| rec)
-        .map_err(|e| e.to_string())
-}
-
-// POST /__state-dir/migrate-relaunch: Status's "Migrate and relaunch". Only
-// when state_dir_retry offers it; writes the "move" answer first when the
-// folder is mixed, and never relaunches if that write fails. Ends this
-// process (the new one's startup mover does the move).
-//
-// issue-469-retire-resources: under a held start it is also the banner's
-// Retry, and relaunches without an offer. The obstacle may be gone by then
-// (a closed file, an untracked path, a renamed folder, another Bram quit),
-// and the runtime check can't say so: it counts any claim file as live,
-// while the next startup weighs it by call (c). A relaunch that still meets
-// the obstacle holds again, with a fresh state-hold.log line.
+// POST /__state-dir/migrate-relaunch: the held start's banner button (Retry,
+// Mark it as Bram's, Finish removing it). Refused outside a hold. Ends this
+// process; the new one decides the hold again, so a relaunch that still meets
+// the obstacle holds again, with a fresh state-hold.log line. The route keeps
+// the name it had when it also moved `resources/`.
 fn handle_state_migrate_relaunch<R: tauri::Runtime>(
     app: &AppHandle<R>,
     root: &Path,
 ) -> (u16, &'static str, Vec<u8>) {
-    let now = unix_now_ms();
-    let retry = state_dir_retry(root, now, startup_rollback_failed());
-    let obstacle = retry.obstacle.map_or("none", StateHoldObstacle::as_str);
-    let needs_choice = retry.needs_choice;
     let held = state_hold();
     let trace = |status: u16| {
         let line = format!(
-            "op=migrate-relaunch needs_choice={} status={} obstacle={} held={}",
-            needs_choice,
+            "op=migrate-relaunch status={} held={}",
             status,
-            obstacle,
             held.map_or("none", StateHoldObstacle::as_str)
         );
         // A held start has no trace file: stderr instead.
@@ -73737,17 +72936,10 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
         }
         append_bram_trace_line(app, "state-dir", &line)
     };
-    let offered = retry.offer;
-    if !offered && held.is_none() {
+    if held.is_none() {
         trace(409);
-        return json_reply(
-            409,
-            serde_json::json!({ "ok": false, "obstacle": retry.obstacle }),
-        );
+        return json_reply(409, serde_json::json!({ "ok": false }));
     }
-    // A mixed hold's button is "Move Bram's files": record the answer even
-    // when the runtime check withholds the offer (a leftover claim reads as
-    // live here; the next startup weighs it by call (c)).
     // judell/bram#522: the banner's "Mark it as Bram's" is this route under
     // an unmarked-bram hold. Re-checked here; a foreign folder is never marked.
     if held == Some(StateHoldObstacle::UnmarkedBram) {
@@ -73790,13 +72982,6 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
             return json_reply(409, serde_json::json!({ "ok": false, "error": e }));
         }
     }
-    let record_move = (offered && needs_choice) || held == Some(StateHoldObstacle::Mixed);
-    if record_move {
-        if let Err(e) = write_state_move_decision(root, "move", now) {
-            trace(500);
-            return json_reply(500, serde_json::json!({ "ok": false, "error": e }));
-        }
-    }
     let target = std::env::current_exe().ok().filter(|p| p.exists());
     let Some(target) = target else {
         trace(409);
@@ -73808,544 +72993,34 @@ fn handle_state_migrate_relaunch<R: tauri::Runtime>(
     // Traced before relaunching: the process exits shortly after the spawn.
     trace(200);
     match relaunch_self(app, &target) {
-        Ok(_) => json_reply(
-            200,
-            serde_json::json!({ "ok": true, "relaunching": true, "choiceRecorded": record_move }),
-        ),
+        Ok(_) => json_reply(200, serde_json::json!({ "ok": true, "relaunching": true })),
         Err(e) => json_reply(500, serde_json::json!({ "ok": false, "error": e })),
     }
 }
 
-// judell/bram#469 0.8.4: the startup move, `resources/` -> `.bram/`, for this
-// root only (nested instances move themselves). One rename or nothing: a
-// blocked rename (any open handle under the folder on Windows, #474) is
-// retried, then this run stays on the old folder and the next startup tries
-// again. Never entry by entry, which would split state across two folders.
-#[derive(Debug, PartialEq, Eq)]
-enum StateMigrateOutcome {
-    Moved {
-        entries: usize,
-        ms: u128,
-        marker_written: bool,
-    },
-    Blocked {
-        os_error: Option<i32>,
-        attempts: u32,
-        restored: bool,
-    },
-    // Eligibility changed between rename attempts (a claim, a foreign or
-    // tracked entry appeared), so the run stopped without moving.
-    Abandoned {
-        reason: &'static str,
-        attempts: u32,
-        restored: bool,
-    },
-    // The user chose "Move Bram's files" for a mixed folder: only inventory
-    // entries moved; `left` entries stayed in the old folder.
-    MovedSelective {
-        entries: usize,
-        left: usize,
-        marker_written: bool,
-    },
-    // A selective move stopped at `entry` after `moved` entries, which were
-    // moved back (rolled_back) so the old folder is as found.
-    SelectiveFailed {
-        reason: &'static str,
-        os_error: Option<i32>,
-        entry: String,
-        moved: usize,
-        rolled_back: bool,
-    },
-    Skipped(&'static str),
-}
-
-impl StateMigrateOutcome {
-    // The `outcome` code state_migrate_outcome_json writes.
-    fn kind(&self) -> &'static str {
-        match self {
-            Self::Skipped(_) => "skipped",
-            Self::Moved { .. } => "moved",
-            Self::Blocked { .. } => "blocked",
-            Self::Abandoned { .. } => "abandoned",
-            Self::MovedSelective { .. } => "moved-selective",
-            Self::SelectiveFailed { .. } => "selective-failed",
-        }
-    }
-
-    fn reason(&self) -> Option<&'static str> {
-        match self {
-            Self::Skipped(reason)
-            | Self::Abandoned { reason, .. }
-            | Self::SelectiveFailed { reason, .. } => Some(reason),
-            _ => None,
-        }
-    }
-}
-
-// Why a rename loop stopped: the OS kept refusing, or eligibility changed
-// while it waited.
-enum RenameStop {
-    Blocked(Option<i32>),
-    Abandoned(&'static str),
-}
-
-// One rename, retried while blocked; `recheck` runs before every retry.
-fn state_migrate_rename(
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-    from: &Path,
-    to: &Path,
-    attempts: u32,
-    pause: std::time::Duration,
-    recheck: &dyn Fn() -> Result<(), &'static str>,
-) -> Result<(), (RenameStop, u32)> {
-    let mut tried = 0;
-    loop {
-        tried += 1;
-        let err = match rename(from, to) {
-            Ok(()) => return Ok(()),
-            Err(e) => e,
-        };
-        if tried >= attempts {
-            return Err((RenameStop::Blocked(err.raw_os_error()), tried));
-        }
-        std::thread::sleep(pause);
-        if let Err(reason) = recheck() {
-            return Err((RenameStop::Abandoned(reason), tried));
-        }
-    }
-}
-
-const STATE_MIGRATE_ATTEMPTS: u32 = 10;
-const STATE_MIGRATE_PAUSE: std::time::Duration = std::time::Duration::from_millis(200);
-const STATE_MIGRATED_FROM_REL: &str = ".migrated-from";
-
-// A brand-new project starts in `.bram/`, not `resources/`. With neither
-// folder present the mover skips, and the resolver's "`.bram/` if it exists,
-// else `resources/`" rule would make the first state write create `resources/`
-// (and `/__state-dir/plan` would then offer to migrate it). So when the mover
-// had nothing to move, create `.bram/` here, `.gitignore` = `*` first as the
-// mover does; every reader (host, guard, plugin, scripts) then resolves it
-// under the unchanged rule. Skipped for the home directory (`~/.bram` is the
-// machine folder), when `.bram/` already exists, and when `resources/` holds
-// any Bram-owned entry (state_dir_plan_core's would_move: the mover's case).
-// Returns the trace reason when it created the folder.
-fn ensure_new_state_dir(root: &Path) -> Option<&'static str> {
+// A new project gets `.bram/` before anything writes state, its `*` ignore
+// file first, so the folder is never stageable and carries the marker that
+// says it is Bram's. Skipped for the home directory (`~/.bram` is the machine
+// folder) and when `.bram/` already exists, Bram's or not. A project's own
+// `resources/` is left alone. True when it created the folder.
+fn ensure_new_state_dir(root: &Path) -> bool {
     ensure_new_state_dir_with_home(root, home_dir().as_deref())
 }
 
-fn ensure_new_state_dir_with_home(root: &Path, home: Option<&Path>) -> Option<&'static str> {
+fn ensure_new_state_dir_with_home(root: &Path, home: Option<&Path>) -> bool {
     if home.is_some_and(|h| path_is_home_dir(root, h)) {
-        return None;
+        return false;
     }
     let new = root.join(BRAM_STATE_DIR_NEW);
-    // Bram's own, or a foreign one it must not touch (the mover traces why).
-    if new.exists() {
-        return None;
+    if new.exists() || std::fs::create_dir(&new).is_err() {
+        return false;
     }
-    let old = root.join(BRAM_STATE_DIR_LEGACY);
-    let reason = match std::fs::read_dir(&old) {
-        Ok(read) => {
-            let holds_bram_state = read.flatten().any(|e| {
-                matches!(
-                    state_dir_entry_for(&e.file_name().to_string_lossy()),
-                    Some(entry) if entry.class != OwnedClass::SeededContent
-                )
-            });
-            if holds_bram_state {
-                return None;
-            }
-            "resources-not-bram"
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "no-old-folder",
-        // resources/ exists but can't be read: don't guess.
-        Err(_) => return None,
-    };
-    std::fs::create_dir(&new).ok()?;
     // Without the `*` rule the folder would be stageable: undo and skip.
     if std::fs::write(new.join(".gitignore"), "*\n").is_err() {
         let _ = std::fs::remove_dir_all(&new);
-        return None;
+        return false;
     }
-    Some(reason)
-}
-
-// The startup mover. Call (c): a claim file blocks it only when another
-// Bram is live on this project (startup_live_owner, probed once, and only
-// when a claim is there to weigh).
-// Returns the outcome and, when a claim made the mover ask, the owner check
-// as a trace line (`op=owner-check live=… probes=… relaunch_parent=…`).
-fn migrate_state_dir(root: &Path) -> (StateMigrateOutcome, Option<String>) {
-    let owner = std::cell::OnceCell::new();
-    let outcome = migrate_state_dir_with(
-        root,
-        unix_now_ms(),
-        &mut |from, to| std::fs::rename(from, to),
-        STATE_MIGRATE_ATTEMPTS,
-        STATE_MIGRATE_PAUSE,
-        &|| owner.get_or_init(|| startup_live_owner(root)).0,
-    );
-    let line = owner.get().map(|(live, probes, parent)| {
-        format!(
-            "op=owner-check live={} probes={} relaunch_parent={}",
-            live, probes, parent
-        )
-    });
-    (outcome, line)
-}
-
-// Why the mover must not run now, or the plan it would act on. Checked
-// before the first rename and again before every retry: a running instance
-// or agent can create a claim, a foreign entry or tracked content while a
-// blocked rename waits (Codex review, 2026-11-04).
-fn state_migrate_eligibility(root: &Path, now_ms: i64) -> Result<StateDirPlan, &'static str> {
-    state_migrate_eligibility_with(root, now_ms, &|| true)
-}
-
-// `claim_blocks` says whether a live claim on disk is an obstacle: always at
-// runtime (above), only with another live Bram at startup (call (c)).
-fn state_migrate_eligibility_with(
-    root: &Path,
-    now_ms: i64,
-    claim_blocks: &dyn Fn() -> bool,
-) -> Result<StateDirPlan, &'static str> {
-    if root.join(BRAM_STATE_DIR_NEW).exists() {
-        // judell/bram#469: only Bram's own `.bram/` means the move is done.
-        // judell/bram#522: Bram's own folder without its marker is held
-        // too, but as its own obstacle (the user marks it, not renames it).
-        // uninstall-quit-and-hold-fixes: a leftover from an unfinished
-        // uninstall is its own obstacle, checked first (it may also look
-        // unmarked), so the pane offers to finish rather than to keep.
-        return Err(if is_bram_state_dir(root) {
-            "already-moved"
-        } else if is_uninstall_leftover(root) {
-            "uninstall-leftover"
-        } else if is_unmarked_bram_dir(root) {
-            "unmarked-bram"
-        } else {
-            "foreign-dot-bram"
-        });
-    }
-    if !root.join(BRAM_STATE_DIR_LEGACY).is_dir() {
-        return Err("no-old-folder");
-    }
-    let plan = state_dir_plan_core(root, now_ms);
-    match plan.tracked.as_ref() {
-        None => return Err("tracked-unknown"),
-        Some(t) if !t.is_empty() => return Err("tracked"),
-        Some(_) => {}
-    }
-    if !plan.foreign.is_empty() {
-        return Err("mixed");
-    }
-    if plan.live_claim && claim_blocks() {
-        return Err("live-claim");
-    }
-    Ok(plan)
-}
-
-fn migrate_state_dir_with(
-    root: &Path,
-    now_ms: i64,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-    attempts: u32,
-    pause: std::time::Duration,
-    claim_blocks: &dyn Fn() -> bool,
-) -> StateMigrateOutcome {
-    let old = root.join(BRAM_STATE_DIR_LEGACY);
-    let new = root.join(BRAM_STATE_DIR_NEW);
-    let plan = match state_migrate_eligibility_with(root, now_ms, claim_blocks) {
-        Ok(plan) => plan,
-        // Foreign or tracked entries: the user's answer decides.
-        Err(reason @ ("tracked" | "mixed")) => {
-            let choice =
-                state_move_decision(root).and_then(|d| d["choice"].as_str().map(String::from));
-            return match choice.as_deref() {
-                Some("move") => {
-                    migrate_state_dir_selective(root, now_ms, rename, attempts, pause, claim_blocks)
-                }
-                Some(_) => StateMigrateOutcome::Skipped("declined"),
-                None => StateMigrateOutcome::Skipped(reason),
-            };
-        }
-        Err(reason) => return StateMigrateOutcome::Skipped(reason),
-    };
-    let started = std::time::Instant::now();
-    // Written before the rename and carried by it, so the new folder is never
-    // stageable. A `.gitignore` here is a state-root dotfile (Bram-owned) and
-    // untracked, or eligibility would have refused. A prior one is discarded
-    // on success: `*` is the only rule `.bram/` needs. One that exists but
-    // can't be read stops the run, so a rollback never deletes what it
-    // couldn't restore.
-    let ignore = old.join(".gitignore");
-    let prior_ignore = match std::fs::read(&ignore) {
-        Ok(bytes) => Some(bytes),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(_) => return StateMigrateOutcome::Skipped("ignore-unreadable"),
-    };
-    // Without the `*` rule the moved folder would be stageable: don't move.
-    if std::fs::write(&ignore, "*\n").is_err() {
-        return StateMigrateOutcome::Skipped("ignore-write-failed");
-    }
-    // Leave the old folder as it was found; report whether that worked.
-    let restore = |prior: &Option<Vec<u8>>| match prior {
-        Some(bytes) => std::fs::write(&ignore, bytes).is_ok(),
-        None => std::fs::remove_file(&ignore).is_ok(),
-    };
-    let recheck = || state_migrate_eligibility_with(root, now_ms, claim_blocks).map(|_| ());
-    match state_migrate_rename(rename, &old, &new, attempts, pause, &recheck) {
-        Ok(()) => {}
-        Err((RenameStop::Blocked(os_error), tried)) => {
-            return StateMigrateOutcome::Blocked {
-                os_error,
-                attempts: tried,
-                restored: restore(&prior_ignore),
-            }
-        }
-        Err((RenameStop::Abandoned(reason), tried)) => {
-            return StateMigrateOutcome::Abandoned {
-                reason,
-                attempts: tried,
-                restored: restore(&prior_ignore),
-            }
-        }
-    }
-    // The marker is what stops a second run, so a failed write is traced.
-    let marker_written = std::fs::write(
-        new.join(STATE_MIGRATED_FROM_REL),
-        format!("{} {}\n", old.display(), format_iso_utc(now_ms)),
-    )
-    .is_ok();
-    // An answer given while the folder was mixed is moot once it moved whole.
-    let _ = std::fs::remove_file(new.join(STATE_MOVE_REL));
-    StateMigrateOutcome::Moved {
-        entries: plan.would_move.len(),
-        ms: started.elapsed().as_millis(),
-        marker_written,
-    }
-}
-
-// The selective move's preconditions on the old folder (the resolver reads it
-// until the staged folder is renamed into place): no unknown or Bram-owned
-// tracked content, no live claim. Checked first and before every retry.
-fn state_migrate_selective_check(root: &Path, now_ms: i64) -> Result<StateDirPlan, &'static str> {
-    state_migrate_selective_check_with(root, now_ms, &|| true)
-}
-
-fn state_migrate_selective_check_with(
-    root: &Path,
-    now_ms: i64,
-    claim_blocks: &dyn Fn() -> bool,
-) -> Result<StateDirPlan, &'static str> {
-    let plan = state_dir_plan_core(root, now_ms);
-    match &plan.tracked {
-        None => Err("tracked-unknown"),
-        Some(t)
-            if t.iter()
-                .any(|p| state_dir_tracked_is_owned(p, plan.state_name)) =>
-        {
-            Err("tracked-owned")
-        }
-        _ if plan.live_claim && claim_blocks() => Err("live-claim"),
-        _ => Ok(plan),
-    }
-}
-
-// issue-469-mixed-folder-dialog: the user chose "Move Bram's files" for a
-// folder holding foreign or tracked entries. Inventory entries are moved one
-// by one into a staging folder whose `*` ignore file is written first, then
-// the staging folder is renamed to `.bram/` in one step, then the marker.
-// Staging rather than building `.bram/` in place: the resolver switches to
-// `.bram/` the moment it exists, so a failure partway would leave the board
-// reading a half-filled folder while the rest sat unread in `resources/`
-// (the split the plain mover refuses). Here a failure moves the entries back
-// and removes the staging folder, so the old folder is as found and the next
-// startup tries again (the answer is kept). Foreign, tracked, `.gitignore`
-// and the answer itself stay in `resources/`.
-fn migrate_state_dir_selective(
-    root: &Path,
-    now_ms: i64,
-    rename: &mut dyn FnMut(&Path, &Path) -> std::io::Result<()>,
-    attempts: u32,
-    pause: std::time::Duration,
-    claim_blocks: &dyn Fn() -> bool,
-) -> StateMigrateOutcome {
-    let old = root.join(BRAM_STATE_DIR_LEGACY);
-    let new = root.join(BRAM_STATE_DIR_NEW);
-    let staging = root.join(STATE_MOVE_STAGING);
-    let plan = match state_migrate_selective_check_with(root, now_ms, claim_blocks) {
-        Ok(plan) => plan,
-        Err(reason) => return StateMigrateOutcome::Skipped(reason),
-    };
-    // A staging folder left by a crash holds state: leave it for a person.
-    if staging.exists() {
-        return StateMigrateOutcome::Skipped("staging-exists");
-    }
-    if std::fs::create_dir(&staging)
-        .and_then(|()| std::fs::write(staging.join(".gitignore"), "*\n"))
-        .is_err()
-    {
-        let _ = std::fs::remove_dir(&staging);
-        return StateMigrateOutcome::Skipped("ignore-write-failed");
-    }
-    let recheck = || state_migrate_selective_check_with(root, now_ms, claim_blocks).map(|_| ());
-    let mut moved: Vec<&str> = Vec::new();
-    let mut stop = None;
-    for (name, _, _) in plan
-        .would_move
-        .iter()
-        .filter(|(n, _, _)| !state_move_keeps(n))
-    {
-        match state_migrate_rename(
-            rename,
-            &old.join(name),
-            &staging.join(name),
-            attempts,
-            pause,
-            &recheck,
-        ) {
-            Ok(()) => moved.push(name),
-            Err((s, _)) => {
-                stop = Some((s, name.as_str()));
-                break;
-            }
-        }
-    }
-    if stop.is_none() {
-        if let Err((s, _)) =
-            state_migrate_rename(rename, &staging, &new, attempts, pause, &|| Ok(()))
-        {
-            stop = Some((s, STATE_MOVE_STAGING));
-        }
-    }
-    if let Some((s, entry)) = stop {
-        let mut rolled_back = true;
-        for name in moved.iter().rev() {
-            rolled_back &= std::fs::rename(staging.join(name), old.join(name)).is_ok();
-        }
-        rolled_back &= std::fs::remove_file(staging.join(".gitignore")).is_ok()
-            && std::fs::remove_dir(&staging).is_ok();
-        let (reason, os_error) = match s {
-            RenameStop::Blocked(os) => ("blocked", os),
-            RenameStop::Abandoned(r) => (r, None),
-        };
-        return StateMigrateOutcome::SelectiveFailed {
-            reason,
-            os_error,
-            entry: entry.to_string(),
-            moved: moved.len(),
-            rolled_back,
-        };
-    }
-    let marker_written = std::fs::write(
-        new.join(STATE_MIGRATED_FROM_REL),
-        format!("{} {} selective\n", old.display(), format_iso_utc(now_ms)),
-    )
-    .is_ok();
-    let _ = std::fs::remove_file(old.join(STATE_MOVE_REL));
-    StateMigrateOutcome::MovedSelective {
-        entries: moved.len(),
-        left: std::fs::read_dir(&old).map_or(0, |r| r.count()),
-        marker_written,
-    }
-}
-
-// A session resumed after a move may hold `resources/` paths from its earlier
-// turns, so a startup that moved queues this note for its next plain turn.
-const STATE_MOVED_NOTE_KIND: &str = "state-folder-moved";
-const STATE_MOVED_NOTE: &str = "Bram's state folder moved from `resources/` to `.bram/` (0.8.4). \
-Paths under `resources/` in earlier turns of this session now live under `.bram/`.";
-
-fn state_migrate_moved(outcome: &StateMigrateOutcome) -> bool {
-    matches!(
-        outcome,
-        StateMigrateOutcome::Moved { .. } | StateMigrateOutcome::MovedSelective { .. }
-    )
-}
-
-fn ok_failed(ok: bool) -> &'static str {
-    if ok {
-        "ok"
-    } else {
-        "failed"
-    }
-}
-
-// The mover runs before the trace log opens (an open log handle under the
-// folder would block the rename), so its lines are returned for the caller
-// to write once prepare_bram_trace_log has run.
-fn state_migrate_trace_lines(outcome: &StateMigrateOutcome) -> Vec<String> {
-    match outcome {
-        StateMigrateOutcome::Skipped(reason) => vec![format!("op=skipped reason={}", reason)],
-        StateMigrateOutcome::Moved {
-            entries,
-            ms,
-            marker_written,
-        } => vec![
-            "op=start".to_string(),
-            format!(
-                "op=moved entries={} ms={} marker={}",
-                entries,
-                ms,
-                ok_failed(*marker_written)
-            ),
-        ],
-        StateMigrateOutcome::Blocked {
-            os_error,
-            attempts,
-            restored,
-        } => vec![
-            "op=start".to_string(),
-            format!(
-                "op=blocked os_error={} attempts={} restored={}",
-                os_error.map_or("none".to_string(), |n| n.to_string()),
-                attempts,
-                ok_failed(*restored)
-            ),
-        ],
-        StateMigrateOutcome::Abandoned {
-            reason,
-            attempts,
-            restored,
-        } => vec![
-            "op=start".to_string(),
-            format!(
-                "op=abandoned reason={} attempts={} restored={}",
-                reason,
-                attempts,
-                ok_failed(*restored)
-            ),
-        ],
-        StateMigrateOutcome::MovedSelective {
-            entries,
-            left,
-            marker_written,
-        } => vec![
-            "op=start".to_string(),
-            format!(
-                "op=moved-selective entries={} left={} marker={}",
-                entries,
-                left,
-                ok_failed(*marker_written)
-            ),
-        ],
-        StateMigrateOutcome::SelectiveFailed {
-            reason,
-            os_error,
-            entry,
-            moved,
-            rolled_back,
-        } => vec![
-            "op=start".to_string(),
-            format!(
-                "op=selective-failed reason={} os_error={} entry={} moved={} rolled_back={}",
-                reason,
-                os_error.map_or("none".to_string(), |n| n.to_string()),
-                entry,
-                moved,
-                ok_failed(*rolled_back)
-            ),
-        ],
-    }
+    true
 }
 
 // Tests that need a repo-relative state path as fixture data: a root with no
@@ -99651,8 +98326,8 @@ fn route_request<R: tauri::Runtime>(
         return project_view_reply(app, safekeeping_view);
     }
 
-    // /__state-dir/plan — judell/bram#469: what the 0.8.4 state-folder move
-    // would do here. Read-only; the Status tab's "State folder" section.
+    // /__state-dir/plan — judell/bram#469: the state folder as the Status
+    // tab's "State folder" section shows it. Read-only.
     if path == "__state-dir/plan" {
         let Some(root) = project_root(Some(app)) else {
             return (
@@ -99662,21 +98337,16 @@ fn route_request<R: tauri::Runtime>(
             );
         };
         let plan = state_dir_plan(&root);
-        let len = |k: &str| plan[k].as_array().map_or(0, |a| a.len());
+        let flag = |k: &str| plan[k].as_bool().unwrap_or(false);
         append_bram_trace_line(
             app,
             "state-dir",
             &format!(
-                "op=plan state_dir={} would_move={} foreign={} tracked={} live_claim={} nested={} leftover={} retry_offer={} obstacle={}",
-                plan["stateDir"].as_str().unwrap_or(""),
-                len("wouldMove"),
-                len("foreign"),
-                plan["tracked"]["count"].as_u64().unwrap_or(0),
-                plan["liveClaim"].as_bool().unwrap_or(false),
-                len("nested"),
-                plan["retry"]["leftover"].as_bool().unwrap_or(false),
-                plan["retry"]["offer"].as_bool().unwrap_or(false),
-                plan["retry"]["obstacle"].as_str().unwrap_or("none"),
+                "op=plan exists={} foreign_dot_bram={} unmarked_bram={} uninstall_leftover={}",
+                flag("stateDirExists"),
+                flag("foreignDotBram"),
+                flag("unmarkedBram"),
+                flag("uninstallLeftover"),
             ),
         );
         let body = serde_json::to_vec(&plan).unwrap_or_default();
@@ -100233,25 +98903,7 @@ mod state_url_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn migrated_from_parses_each_form() {
-        let v =
-            super::parse_migrated_from("/Users/j/xmlui/resources 2026-11-04T22:16:08Z selective\n")
-                .unwrap();
-        assert_eq!(v["from"], "/Users/j/xmlui/resources");
-        assert_eq!(v["at"], "2026-11-04T22:16:08Z");
-        assert_eq!(v["selective"], true);
-        let v = super::parse_migrated_from("/p/resources 2026-11-04T20:31:17Z\n").unwrap();
-        assert_eq!(v["selective"], false);
-        assert!(v["how"].is_null());
-        let v =
-            super::parse_migrated_from("/p/resources 2026-11-04T22:02:15Z demo-hydrate").unwrap();
-        assert_eq!(v["how"], "demo-hydrate");
-        assert!(super::parse_migrated_from("").is_none());
-        assert!(super::parse_migrated_from("2026-11-04T22:02:15Z").is_none());
-    }
-
-    use super::{state_migrate_moved, state_url_rel, StateMigrateOutcome};
+    use super::state_url_rel;
 
     // issue-469-retire-resources step 2: the `resources/` alias is gone, so a
     // `resources/...` URL is an ordinary project path (the root serve).
@@ -100288,37 +98940,6 @@ mod state_url_tests {
         ] {
             assert_eq!(state_url_rel(bad), None, "{bad}");
         }
-    }
-
-    #[test]
-    fn only_a_move_queues_the_resumed_session_note() {
-        assert!(state_migrate_moved(&StateMigrateOutcome::Moved {
-            entries: 3,
-            ms: 1,
-            marker_written: true,
-        }));
-        assert!(state_migrate_moved(&StateMigrateOutcome::MovedSelective {
-            entries: 3,
-            left: 1,
-            marker_written: false,
-        }));
-        assert!(!state_migrate_moved(&StateMigrateOutcome::Skipped(
-            "already-moved"
-        )));
-        assert!(!state_migrate_moved(&StateMigrateOutcome::Blocked {
-            os_error: Some(32),
-            attempts: 10,
-            restored: true,
-        }));
-        assert!(!state_migrate_moved(
-            &StateMigrateOutcome::SelectiveFailed {
-                reason: "blocked",
-                os_error: None,
-                entry: "worklist.json".to_string(),
-                moved: 0,
-                rolled_back: true,
-            }
-        ));
     }
 }
 
@@ -112160,16 +110781,15 @@ mod worklist_authorization_tests {
         std::fs::write(root.join(".bram/.gitignore"), "*\n").unwrap();
         assert_eq!(super::bram_state_dir_name_held(&root, true), ".bram");
         assert!(super::bram_state_dir_exists(&root));
-        assert_eq!(super::state_dir_on_disk_name(&root), ".bram");
         let _ = std::fs::remove_dir_all(&root);
     }
 
     // The step-2 hazard (issue-469-retire-resources): under a hold, a write
-    // that reaches the resolver must not create `.bram/`, or the mover (which
-    // never moves into an existing `.bram/`) strands the board in
-    // `resources/`. Every state path the host writes goes through
-    // resource_relative_path's name, so write the whole inventory the way a
-    // writer would (create_dir_all of the parent, then the file) and check.
+    // that reaches the resolver must not create `.bram/`, which would have no
+    // marker and read as another tool's folder at the next launch. Every
+    // state path the host writes goes through resource_relative_path's name,
+    // so write the whole inventory the way a writer would (create_dir_all of
+    // the parent, then the file) and check.
     #[test]
     fn a_write_under_a_hold_never_creates_dot_bram() {
         let root = std::env::temp_dir().join(format!("bram-469-held-{}", uuid::Uuid::new_v4()));
@@ -112192,8 +110812,6 @@ mod worklist_authorization_tests {
             std::fs::write(&path, "{}").unwrap();
         }
         assert!(!root.join(".bram").exists(), "a held write made .bram/");
-        // The mover can still take the folder.
-        assert!(super::resources_holds_bram_state(&root));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -112203,7 +110821,7 @@ mod worklist_authorization_tests {
     #[test]
     fn held_write_refusal_refuses_state_writes_only() {
         use super::{held_write_refusal, StateHoldObstacle, HELD_ALLOWED_PATHS};
-        let held = Some(StateHoldObstacle::Mixed);
+        let held = Some(StateHoldObstacle::ForeignDotBram);
         for path in [
             "__worklist/mutate",
             "__worklist/commit",
@@ -112238,16 +110856,13 @@ mod worklist_authorization_tests {
     #[test]
     fn ensure_new_state_dir_empty_root_creates_dot_bram() {
         let root = state_dir_plan_temp_root();
-        assert_eq!(
-            super::ensure_new_state_dir_with_home(&root, None),
-            Some("no-old-folder")
-        );
+        assert!(super::ensure_new_state_dir_with_home(&root, None));
         assert_eq!(
             std::fs::read_to_string(root.join(".bram/.gitignore")).unwrap(),
             "*\n"
         );
         assert!(!root.join(super::BRAM_STATE_DIR_LEGACY).exists());
-        assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
+        assert!(!super::ensure_new_state_dir_with_home(&root, None));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -112265,7 +110880,7 @@ mod worklist_authorization_tests {
             r#"{"atMs":1,"error":"Directory not empty","remaining":["worklist-drafts"],"safekeepingTo":"/safe"}"#,
         )
         .unwrap();
-        // The mover's marker survived the aborted walk (seen live): still a
+        // The move's marker survived the aborted walk (seen live): still a
         // leftover, never adopted.
         std::fs::write(dot.join(".migrated-from"), "resources\n").unwrap();
         assert!(super::is_uninstall_leftover(&root));
@@ -112273,28 +110888,13 @@ mod worklist_authorization_tests {
         assert!(!super::foreign_dot_bram(&root));
         assert!(!super::is_bram_state_dir(&root));
         assert!(!super::bram_state_dir_exists(&root));
-        assert_eq!(
-            super::state_migrate_eligibility(&root, 0).err(),
-            Some("uninstall-leftover")
-        );
         let plan = super::state_dir_plan(&root);
         assert_eq!(plan["uninstallLeftover"], true);
         assert_eq!(plan["unmarkedBram"], false);
         assert_eq!(plan["foreignDotBram"], false);
-        let facts = super::StateHoldFacts {
-            project_ok: true,
-            ..Default::default()
-        };
         assert_eq!(
-            super::state_hold_obstacle(
-                &super::StateMigrateOutcome::Skipped("uninstall-leftover"),
-                &facts
-            ),
+            super::state_hold_obstacle(&root),
             Some(super::StateHoldObstacle::UninstallLeftover)
-        );
-        assert_eq!(
-            super::StateHoldObstacle::from_code("uninstall-leftover"),
-            super::StateHoldObstacle::UninstallLeftover
         );
         let status =
             super::state_hold_status(Some(&root), super::StateHoldObstacle::UninstallLeftover);
@@ -112302,7 +110902,9 @@ mod worklist_authorization_tests {
         assert_eq!(status["remaining"], serde_json::json!(["worklist-drafts"]));
         assert_eq!(status["safekeepingTo"], "/safe");
         // The note is one of Bram's entries, so the leftover isn't foreign.
-        assert!(super::state_dir_entry_for(super::guard_policy::UNINSTALL_INCOMPLETE).is_some());
+        assert!(super::BRAM_OWNED_ENTRIES
+            .iter()
+            .any(|e| super::owned_entry_covers(e, super::guard_policy::UNINSTALL_INCOMPLETE)));
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -112316,22 +110918,11 @@ mod worklist_authorization_tests {
         assert!(!super::foreign_dot_bram(&root));
         assert!(super::is_unmarked_bram_dir(&root));
         assert!(!super::bram_state_dir_exists(&root));
-        assert_eq!(
-            super::state_migrate_eligibility(&root, 0).err(),
-            Some("unmarked-bram")
-        );
         let plan = super::state_dir_plan(&root);
         assert_eq!(plan["foreignDotBram"], false);
         assert_eq!(plan["unmarkedBram"], true);
-        let facts = super::StateHoldFacts {
-            project_ok: true,
-            ..Default::default()
-        };
         assert_eq!(
-            super::state_hold_obstacle(
-                &super::StateMigrateOutcome::Skipped("unmarked-bram"),
-                &facts
-            ),
+            super::state_hold_obstacle(&root),
             Some(super::StateHoldObstacle::UnmarkedBram)
         );
         assert_eq!(
@@ -112341,10 +110932,7 @@ mod worklist_authorization_tests {
         // Nothing is written until the user marks it.
         assert!(!dot.join(".gitignore").exists());
         assert!(super::guard_policy::mark_unmarked_bram_dir(&root).is_ok());
-        assert_eq!(
-            super::state_migrate_eligibility(&root, 0).err(),
-            Some("already-moved")
-        );
+        assert_eq!(super::state_hold_obstacle(&root), None);
         // A foreign entry makes it foreign again.
         let other = state_dir_plan_temp_root();
         let odot = other.join(super::BRAM_STATE_DIR_NEW);
@@ -112353,8 +110941,8 @@ mod worklist_authorization_tests {
         std::fs::write(odot.join("index-1.json"), "{}").unwrap();
         assert!(super::foreign_dot_bram(&other));
         assert_eq!(
-            super::state_migrate_eligibility(&other, 0).err(),
-            Some("foreign-dot-bram")
+            super::state_hold_obstacle(&other),
+            Some(super::StateHoldObstacle::ForeignDotBram)
         );
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&other);
@@ -112380,10 +110968,10 @@ mod worklist_authorization_tests {
                 super::bram_state_dir_name_held(&root, true),
                 super::BRAM_STATE_DIR_LEGACY
             );
-            assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
+            assert!(!super::ensure_new_state_dir_with_home(&root, None));
             assert_eq!(
-                super::state_migrate_eligibility(&root, 0).err(),
-                Some("foreign-dot-bram")
+                super::state_hold_obstacle(&root),
+                Some(super::StateHoldObstacle::ForeignDotBram)
             );
             assert_eq!(super::state_dir_plan(&root)["foreignDotBram"], true);
             // Nothing written into the foreign folder.
@@ -112393,47 +110981,24 @@ mod worklist_authorization_tests {
         }
     }
 
+    // A project's `resources/` is its own, whatever it holds: a new `.bram/`
+    // is made beside it and nothing in it changes. The home folder gets none.
     #[test]
     fn ensure_new_state_dir_leaves_project_resources_alone() {
         let root = state_dir_plan_temp_root();
         std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_LEGACY)).unwrap();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.svg"),
-            "<svg/>",
-        )
-        .unwrap();
-        assert_eq!(
-            super::ensure_new_state_dir_with_home(&root, None),
-            Some("resources-not-bram")
-        );
+        let board = root
+            .join(super::BRAM_STATE_DIR_LEGACY)
+            .join("worklist.json");
+        std::fs::write(&board, "{}").unwrap();
+        assert!(super::ensure_new_state_dir_with_home(&root, None));
         assert!(root.join(".bram/.gitignore").is_file());
-        let left: Vec<_> = std::fs::read_dir(root.join(super::BRAM_STATE_DIR_LEGACY))
-            .unwrap()
-            .flatten()
-            .collect();
-        assert_eq!(left.len(), 1);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn ensure_new_state_dir_skips_bram_owned_resources_and_home() {
-        let root = state_dir_plan_temp_root();
-        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_LEGACY)).unwrap();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY)
-                .join("worklist.json"),
-            "{}",
-        )
-        .unwrap();
-        assert_eq!(super::ensure_new_state_dir_with_home(&root, None), None);
-        assert!(!root.join(".bram").exists());
+        assert!(!root.join(".bram/worklist.json").exists());
+        assert_eq!(std::fs::read_to_string(&board).unwrap(), "{}");
         let _ = std::fs::remove_dir_all(&root);
 
         let home = state_dir_plan_temp_root();
-        assert_eq!(
-            super::ensure_new_state_dir_with_home(&home, Some(&home)),
-            None
-        );
+        assert!(!super::ensure_new_state_dir_with_home(&home, Some(&home)));
         assert!(!home.join(".bram").exists());
         let _ = std::fs::remove_dir_all(&home);
     }
@@ -112442,1114 +111007,6 @@ mod worklist_authorization_tests {
         let root = std::env::temp_dir().join(format!("bram-469-plan-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&root).unwrap();
         root
-    }
-
-    // state-move-ignores-finished-authorization: a fresh authorization
-    // counts as live work only while one of its ids is still on the board.
-    fn state_dir_live_claim_fixture(board_ids: &[&str], auth_ids: &[&str]) -> std::path::PathBuf {
-        let root = state_dir_plan_temp_root();
-        let res = &root.join(super::BRAM_STATE_DIR_LEGACY);
-        std::fs::create_dir_all(&res).unwrap();
-        let items: Vec<serde_json::Value> = board_ids
-            .iter()
-            .map(|id| serde_json::json!({ "id": id, "status": "proposed" }))
-            .collect();
-        std::fs::write(
-            res.join("worklist.json"),
-            serde_json::json!({ "version": 1, "items": items }).to_string(),
-        )
-        .unwrap();
-        let now = super::unix_now_ms();
-        std::fs::write(
-            res.join(super::WORKLIST_AUTH_REL),
-            serde_json::json!({
-                "kind": "approved", "ids": auth_ids,
-                "issuedAtMs": now - 1000, "consumedAtMs": now - 500
-            })
-            .to_string(),
-        )
-        .unwrap();
-        root
-    }
-
-    #[test]
-    fn state_dir_live_claim_ignores_authorization_for_pruned_items() {
-        let root = state_dir_live_claim_fixture(&["other"], &["committed-item"]);
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["liveClaim"], false);
-        assert_eq!(plan["liveClaimDetail"]["staleAuthorization"], true);
-        assert!(plan["liveClaimDetail"]["authorization"].is_null());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_live_claim_keeps_authorization_with_an_item_on_the_board() {
-        let root = state_dir_live_claim_fixture(&["mid-edit"], &["gone", "mid-edit"]);
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["liveClaim"], true);
-        assert_eq!(plan["liveClaimDetail"]["staleAuthorization"], false);
-        assert_eq!(plan["liveClaimDetail"]["authorization"], "approved");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_live_claim_counts_the_inflight_claim_alone() {
-        let root = state_dir_live_claim_fixture(&[], &["gone"]);
-        std::fs::write(
-            &root
-                .join(super::BRAM_STATE_DIR_LEGACY)
-                .join(super::INFLIGHT_CLAIM_REL),
-            serde_json::json!({ "ids": ["x"] }).to_string(),
-        )
-        .unwrap();
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["liveClaim"], true);
-        assert_eq!(plan["liveClaimDetail"]["staleAuthorization"], true);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_plan_on_an_empty_root() {
-        let root = state_dir_plan_temp_root();
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["stateDir"], super::BRAM_STATE_DIR_LEGACY);
-        assert_eq!(plan["stateDirExists"], false);
-        assert_eq!(plan["wouldMove"].as_array().unwrap().len(), 0);
-        assert_eq!(plan["foreign"].as_array().unwrap().len(), 0);
-        assert_eq!(plan["tracked"]["count"], 0);
-        assert_eq!(plan["tracked"]["truncated"], false);
-        assert_eq!(plan["liveClaim"], false);
-        assert_eq!(plan["nested"].as_array().unwrap().len(), 0);
-        assert_eq!(plan["note"], super::STATE_DIR_PLAN_NOTE);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_plan_splits_owned_foreign_and_nested() {
-        let root = state_dir_plan_temp_root();
-        let legacy = super::BRAM_STATE_DIR_LEGACY;
-        std::fs::create_dir_all(&root.join(super::BRAM_STATE_DIR_LEGACY)).unwrap();
-        std::fs::write(
-            &root
-                .join(super::BRAM_STATE_DIR_LEGACY)
-                .join("worklist.json"),
-            "{}",
-        )
-        .unwrap();
-        std::fs::write(
-            &root.join(super::BRAM_STATE_DIR_LEGACY).join(".bram-port"),
-            "1",
-        )
-        .unwrap();
-        let foreign_name = "custom.txt";
-        std::fs::write(
-            &root.join(super::BRAM_STATE_DIR_LEGACY).join(foreign_name),
-            "x",
-        )
-        .unwrap();
-        let sub_state = root.join("sub").join(legacy);
-        std::fs::create_dir_all(&sub_state).unwrap();
-        std::fs::write(sub_state.join(".bram-port"), "2").unwrap();
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["stateDir"], legacy);
-        assert_eq!(plan["stateDirExists"], true);
-        let moved: Vec<(String, String)> = plan["wouldMove"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| {
-                (
-                    e["path"].as_str().unwrap().to_string(),
-                    e["kind"].as_str().unwrap().to_string(),
-                )
-            })
-            .collect();
-        assert_eq!(
-            moved,
-            vec![
-                (format!("{}/.bram-port", legacy), "file".to_string()),
-                (format!("{}/worklist.json", legacy), "file".to_string()),
-            ]
-        );
-        assert_eq!(
-            plan["foreign"],
-            serde_json::json!([{ "name": "custom.txt", "isDir": false }])
-        );
-        assert_eq!(
-            plan["nested"],
-            serde_json::json!([{ "path": "sub", "stateDir": legacy }])
-        );
-        assert_eq!(plan["tracked"]["count"], 0);
-        assert_eq!(plan["liveClaim"], false);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_plan_resolves_dot_bram() {
-        let root = state_dir_plan_temp_root();
-        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_NEW).join(".gitignore"),
-            "*\n",
-        )
-        .unwrap();
-        // An unknown dotfile falls under the dotfiles rule.
-        std::fs::write(resource_relative_path(&root, ".bram-port"), "1").unwrap();
-        let unknown_dotfile = ".something-new.json";
-        std::fs::write(super::bram_state_dir(&root).join(unknown_dotfile), "{}").unwrap();
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["stateDir"], super::BRAM_STATE_DIR_NEW);
-        assert_eq!(plan["stateDirExists"], true);
-        let kinds: Vec<&str> = plan["wouldMove"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|e| e["kind"].as_str().unwrap())
-            .collect();
-        // `.bram-port`, the marker `.gitignore`, the unknown dotfile.
-        assert_eq!(kinds, vec!["file", "dotfile", "dotfile"]);
-        assert_eq!(plan["foreign"].as_array().unwrap().len(), 0);
-        assert_eq!(plan["foreignDotBram"], false);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // judell/bram#469 0.8.4 mover: a legacy folder holding only owned state.
-    fn state_migrate_root() -> std::path::PathBuf {
-        let root = state_dir_plan_temp_root();
-        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
-        std::fs::create_dir_all(old.join("worklist-drafts")).unwrap();
-        std::fs::write(old.join("worklist.json"), "{}").unwrap();
-        std::fs::write(old.join(".bram-port"), "61455").unwrap();
-        // The mover runs only at a repo's root, and an inventory it can't
-        // query refuses (tracked-unknown), so the fixture is a repo.
-        assert!(std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["init", "-q"])
-            .output()
-            .unwrap()
-            .status
-            .success());
-        root
-    }
-
-    fn state_migrate(
-        root: &std::path::Path,
-        rename: &mut dyn FnMut(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
-    ) -> super::StateMigrateOutcome {
-        super::migrate_state_dir_with(
-            root,
-            super::unix_now_ms(),
-            rename,
-            3,
-            std::time::Duration::ZERO,
-            &|| true,
-        )
-    }
-
-    fn real_rename(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<()> {
-        std::fs::rename(a, b)
-    }
-
-    #[test]
-    fn state_migrate_outcome_json_records_each_outcome() {
-        let blocked = super::state_migrate_outcome_json(
-            &super::StateMigrateOutcome::Blocked {
-                os_error: Some(32),
-                attempts: 10,
-                restored: true,
-            },
-            7,
-        );
-        assert_eq!(blocked["outcome"], "blocked");
-        assert_eq!(blocked["osError"], 32);
-        assert_eq!(blocked["attempts"], 10);
-        assert_eq!(blocked["restored"], true);
-        assert!(blocked["reason"].is_null());
-        assert_eq!(blocked["atMs"], 7);
-        let failed = super::state_migrate_outcome_json(
-            &super::StateMigrateOutcome::SelectiveFailed {
-                reason: "blocked",
-                os_error: None,
-                entry: "worklist.json".to_string(),
-                moved: 2,
-                rolled_back: false,
-            },
-            8,
-        );
-        assert_eq!(failed["outcome"], "selective-failed");
-        assert_eq!(failed["reason"], "blocked");
-        assert!(failed["osError"].is_null());
-        assert_eq!(failed["entry"], "worklist.json");
-        assert_eq!(failed["moved"], 2);
-        assert_eq!(failed["rolledBack"], false);
-        let skipped =
-            super::state_migrate_outcome_json(&super::StateMigrateOutcome::Skipped("mixed"), 9);
-        assert_eq!(skipped["outcome"], "skipped");
-        assert_eq!(skipped["reason"], "mixed");
-        assert!(skipped["attempts"].is_null());
-    }
-
-    #[test]
-    fn state_dir_retry_is_quiet_when_not_a_leftover() {
-        let root = state_migrate_root();
-        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_NEW).join(".gitignore"),
-            "*\n",
-        )
-        .unwrap();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.leftover, false);
-        assert_eq!(r.offer, false);
-        assert!(r.obstacle.is_none());
-        let empty = state_dir_plan_temp_root();
-        assert_eq!(
-            super::state_dir_retry(&empty, super::unix_now_ms(), false).leftover,
-            false
-        );
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&empty);
-    }
-
-    // The typed verdict keeps the wire shape the pane reads.
-    #[test]
-    fn state_dir_retry_serializes_as_before() {
-        let r = super::StateDirRetry {
-            leftover: true,
-            offer: false,
-            needs_choice: true,
-            obstacle: Some(super::StateHoldObstacle::TrackedBramFiles),
-        };
-        assert_eq!(
-            serde_json::to_value(r).unwrap(),
-            serde_json::json!({
-                "leftover": true, "offer": false, "needsChoice": true,
-                "obstacle": "tracked-bram-files",
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(super::StateDirRetry::default()).unwrap(),
-            serde_json::json!({
-                "leftover": false, "offer": false, "needsChoice": false, "obstacle": null,
-            })
-        );
-        assert_eq!(
-            serde_json::to_value(super::StateHoldObstacle::from_code("some-new-reason")).unwrap(),
-            "some-new-reason"
-        );
-    }
-
-    #[test]
-    fn state_dir_retry_offers_a_clean_leftover() {
-        let root = state_migrate_root();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.leftover, true);
-        assert_eq!(r.offer, true);
-        assert_eq!(r.needs_choice, false);
-        assert!(r.obstacle.is_none());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_retry_asks_for_the_choice_on_a_mixed_folder() {
-        let root = state_migrate_root();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
-            "x",
-        )
-        .unwrap();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.leftover, true);
-        assert_eq!(r.offer, true);
-        assert_eq!(r.needs_choice, true);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_retry_names_a_live_claim() {
-        let root = state_migrate_root();
-        std::fs::write(
-            &root
-                .join(super::BRAM_STATE_DIR_LEGACY)
-                .join(super::INFLIGHT_CLAIM_REL),
-            serde_json::json!({ "ids": ["x"] }).to_string(),
-        )
-        .unwrap();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.offer, false);
-        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("live-claim"));
-        // A mixed folder with a live claim is refused by the selective path too.
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
-            "x",
-        )
-        .unwrap();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.offer, false);
-        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("live-claim"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_dir_retry_names_unknown_tracking_and_leftover_staging() {
-        // Not a repo: git can't say what is tracked.
-        let root = state_dir_plan_temp_root();
-        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::write(old.join("worklist.json"), "{}").unwrap();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("tracked-unknown"));
-        assert_eq!(r.offer, false);
-        let _ = std::fs::remove_dir_all(&root);
-        // A staging folder left by a crashed selective move.
-        let root = state_migrate_root();
-        std::fs::create_dir_all(root.join(super::STATE_MOVE_STAGING)).unwrap();
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("staging-left"));
-        assert_eq!(r.offer, false);
-        // A failed rollback at startup (STATE_MIGRATE_STARTUP_ROLLBACK_FAILED)
-        // outranks everything.
-        let root2 = state_migrate_root();
-        let r = super::state_dir_retry(&root2, super::unix_now_ms(), true);
-        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("rollback-failed"));
-        let _ = std::fs::remove_dir_all(&root);
-        let _ = std::fs::remove_dir_all(&root2);
-    }
-
-    #[test]
-    fn state_dir_retry_refuses_tracked_bram_files() {
-        let root = state_migrate_root();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(&root)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success())
-        };
-        let tracked = format!("{}/worklist.json", super::BRAM_STATE_DIR_LEGACY);
-        git(&["add", "-f", "--", tracked.as_str()]);
-        let r = super::state_dir_retry(&root, super::unix_now_ms(), false);
-        assert_eq!(r.offer, false);
-        assert_eq!(r.obstacle.map(|o| o.as_str()), Some("tracked-bram-files"));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // issue-469-retire-resources step 1: the held start's decision.
-    fn hold_facts(holds: bool) -> super::StateHoldFacts {
-        super::StateHoldFacts {
-            project_ok: true,
-            resources_holds_bram_state: holds,
-            tracked_owned: false,
-            staging_left: false,
-        }
-    }
-
-    #[test]
-    fn state_hold_names_each_obstacle() {
-        use super::{state_hold_obstacle as hold, StateMigrateOutcome as O};
-        let f = hold_facts(true);
-        let blocked = O::Blocked {
-            os_error: Some(32),
-            attempts: 10,
-            restored: true,
-        };
-        assert_eq!(
-            hold(&blocked, &f),
-            Some(super::StateHoldObstacle::from_code("blocked"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("tracked-unknown"), &f),
-            Some(super::StateHoldObstacle::from_code("tracked-unknown"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("mixed"), &f),
-            Some(super::StateHoldObstacle::from_code("mixed"))
-        );
-        // Foreign files tracked (none of Bram's): the selective move applies.
-        assert_eq!(
-            hold(&O::Skipped("tracked"), &f),
-            Some(super::StateHoldObstacle::from_code("mixed"))
-        );
-        // Call (b): "Not now" holds like an unanswered folder.
-        assert_eq!(
-            hold(&O::Skipped("declined"), &f),
-            Some(super::StateHoldObstacle::from_code("mixed"))
-        );
-        let owned = super::StateHoldFacts {
-            tracked_owned: true,
-            ..f
-        };
-        assert_eq!(
-            hold(&O::Skipped("tracked"), &owned),
-            Some(super::StateHoldObstacle::from_code("tracked-bram-files"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("tracked-owned"), &owned),
-            Some(super::StateHoldObstacle::from_code("tracked-bram-files"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("live-claim"), &f),
-            Some(super::StateHoldObstacle::from_code("live-claim"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("ignore-write-failed"), &f),
-            Some(super::StateHoldObstacle::from_code("ignore-write-failed"))
-        );
-        let abandoned = O::Abandoned {
-            reason: "mixed",
-            attempts: 2,
-            restored: true,
-        };
-        assert_eq!(
-            hold(&abandoned, &f),
-            Some(super::StateHoldObstacle::from_code("mixed"))
-        );
-        let rolled_back = O::SelectiveFailed {
-            reason: "blocked",
-            os_error: None,
-            entry: "worklist.json".to_string(),
-            moved: 1,
-            rolled_back: true,
-        };
-        assert_eq!(
-            hold(&rolled_back, &f),
-            Some(super::StateHoldObstacle::from_code("blocked"))
-        );
-        // A failed rollback or a leftover staging folder holds even when
-        // resources/ no longer has Bram's files (they're half in staging).
-        let failed = O::SelectiveFailed {
-            reason: "blocked",
-            os_error: None,
-            entry: "worklist.json".to_string(),
-            moved: 1,
-            rolled_back: false,
-        };
-        assert_eq!(
-            hold(&failed, &hold_facts(false)),
-            Some(super::StateHoldObstacle::from_code("rollback-failed"))
-        );
-        let staging = super::StateHoldFacts {
-            staging_left: true,
-            ..hold_facts(false)
-        };
-        assert_eq!(
-            hold(&O::Skipped("staging-exists"), &staging),
-            Some(super::StateHoldObstacle::from_code("staging-left"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("no-old-folder"), &staging),
-            Some(super::StateHoldObstacle::from_code("staging-left"))
-        );
-        // Call (a): a foreign `.bram/` holds, with or without Bram state.
-        assert_eq!(
-            hold(&O::Skipped("foreign-dot-bram"), &f),
-            Some(super::StateHoldObstacle::from_code("foreign-dot-bram"))
-        );
-        assert_eq!(
-            hold(&O::Skipped("foreign-dot-bram"), &hold_facts(false)),
-            Some(super::StateHoldObstacle::from_code("foreign-dot-bram"))
-        );
-    }
-
-    #[test]
-    fn state_hold_is_quiet_when_there_is_nothing_to_hold() {
-        use super::{state_hold_obstacle as hold, StateMigrateOutcome as O};
-        let f = hold_facts(true);
-        let moved = O::Moved {
-            entries: 3,
-            ms: 1,
-            marker_written: true,
-        };
-        let selective = O::MovedSelective {
-            entries: 3,
-            left: 1,
-            marker_written: true,
-        };
-        assert_eq!(hold(&moved, &f), None);
-        assert_eq!(hold(&selective, &f), None);
-        // No Bram state in resources/ (a project's own asset folder).
-        assert_eq!(hold(&O::Skipped("mixed"), &hold_facts(false)), None);
-        assert_eq!(hold(&O::Skipped("no-old-folder"), &hold_facts(false)), None);
-        // Already in .bram/, or not a project folder (issue-448 refuses).
-        assert_eq!(hold(&O::Skipped("already-moved"), &f), None);
-        assert_eq!(hold(&O::Skipped("not-repo"), &f), None);
-        let not_project = super::StateHoldFacts {
-            project_ok: false,
-            ..f
-        };
-        assert_eq!(hold(&O::Skipped("mixed"), &not_project), None);
-        assert_eq!(hold(&O::Skipped("foreign-dot-bram"), &not_project), None);
-    }
-
-    #[test]
-    fn resources_holds_bram_state_ignores_a_projects_own_folder() {
-        let root = state_dir_plan_temp_root();
-        let res = root.join(super::BRAM_STATE_DIR_LEGACY);
-        assert!(!super::resources_holds_bram_state(&root));
-        std::fs::create_dir_all(&res).unwrap();
-        std::fs::write(res.join("logo.svg"), "<svg/>").unwrap();
-        std::fs::write(res.join(".gitignore"), "*.tmp\n").unwrap();
-        assert!(!super::resources_holds_bram_state(&root));
-        std::fs::write(res.join("worklist.json"), "{}").unwrap();
-        assert!(super::resources_holds_bram_state(&root));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // The mover and the hold together, on disk: a mixed folder (answered
-    // "not-now" or not at all) holds and creates no `.bram/`.
-    #[test]
-    fn state_hold_holds_a_mixed_folder_on_disk() {
-        let root = state_migrate_root();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
-            "x",
-        )
-        .unwrap();
-        let facts = |root: &std::path::Path| super::StateHoldFacts {
-            project_ok: true,
-            resources_holds_bram_state: super::resources_holds_bram_state(root),
-            tracked_owned: !super::state_dir_tracked_owned(root).is_empty(),
-            staging_left: root.join(super::STATE_MOVE_STAGING).exists(),
-        };
-        let outcome = state_migrate(&root, &mut real_rename);
-        assert_eq!(outcome, super::StateMigrateOutcome::Skipped("mixed"));
-        assert_eq!(
-            super::state_hold_obstacle(&outcome, &facts(&root)),
-            Some(super::StateHoldObstacle::Mixed)
-        );
-        super::write_state_move_decision(&root, "not-now", 1).unwrap();
-        let outcome = state_migrate(&root, &mut real_rename);
-        assert_eq!(outcome, super::StateMigrateOutcome::Skipped("declined"));
-        assert_eq!(
-            super::state_hold_obstacle(&outcome, &facts(&root)),
-            Some(super::StateHoldObstacle::Mixed)
-        );
-        assert!(!root.join(super::BRAM_STATE_DIR_NEW).exists());
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_hold_names_tracked_bram_files_on_disk() {
-        let root = state_migrate_root();
-        let rel = format!("{}/worklist.json", super::BRAM_STATE_DIR_LEGACY);
-        assert!(std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["add", "-f", "--", rel.as_str()])
-            .output()
-            .unwrap()
-            .status
-            .success());
-        assert_eq!(super::state_dir_tracked_owned(&root), vec![rel]);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // Call (c): at startup, a leftover claim moves with the folder unless
-    // another Bram is live on this project.
-    #[test]
-    fn startup_move_takes_a_leftover_claim_with_no_live_owner() {
-        let claim = |root: &std::path::Path| {
-            std::fs::write(
-                root.join(super::BRAM_STATE_DIR_LEGACY)
-                    .join(super::INFLIGHT_CLAIM_REL),
-                serde_json::json!({ "ids": ["x"] }).to_string(),
-            )
-            .unwrap();
-        };
-        let run = |root: &std::path::Path, owner_live: bool| {
-            super::migrate_state_dir_with(
-                root,
-                super::unix_now_ms(),
-                &mut real_rename,
-                3,
-                std::time::Duration::ZERO,
-                &move || owner_live,
-            )
-        };
-        let root = state_migrate_root();
-        claim(&root);
-        assert_eq!(
-            run(&root, true),
-            super::StateMigrateOutcome::Skipped("live-claim")
-        );
-        assert!(matches!(
-            run(&root, false),
-            super::StateMigrateOutcome::Moved { .. }
-        ));
-        assert!(root
-            .join(super::BRAM_STATE_DIR_NEW)
-            .join(super::INFLIGHT_CLAIM_REL)
-            .is_file());
-        let _ = std::fs::remove_dir_all(&root);
-        // The selective path weighs the claim the same way.
-        let root = state_migrate_root();
-        claim(&root);
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY).join("logo.png"),
-            "x",
-        )
-        .unwrap();
-        super::write_state_move_decision(&root, "move", 1).unwrap();
-        assert_eq!(
-            run(&root, true),
-            super::StateMigrateOutcome::Skipped("live-claim")
-        );
-        assert!(matches!(
-            run(&root, false),
-            super::StateMigrateOutcome::MovedSelective { .. }
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-        // The runtime check (Status, migrate-relaunch's offer) still counts it.
-        let root = state_migrate_root();
-        claim(&root);
-        assert_eq!(
-            super::state_migrate_eligibility(&root, super::unix_now_ms()).err(),
-            Some("live-claim")
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn startup_move_probes_no_owner_without_a_claim() {
-        let root = state_migrate_root();
-        let outcome = super::migrate_state_dir_with(
-            &root,
-            super::unix_now_ms(),
-            &mut real_rename,
-            3,
-            std::time::Duration::ZERO,
-            &|| panic!("no claim, so no owner probe"),
-        );
-        assert!(matches!(outcome, super::StateMigrateOutcome::Moved { .. }));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn startup_owner_check_reads_the_port_from_the_folder_on_disk() {
-        // issue-469-owner-check-reads-old-port: before the move, the owner a
-        // live-claim check must probe recorded its port in resources/. The
-        // publisher's reader names .bram/ and finds nothing there.
-        let root = state_migrate_root();
-        assert_eq!(super::startup_recorded_port(&root), Some(61455));
-        assert_eq!(super::recorded_bram_port(&root), None);
-        // Once Bram's .bram/ exists, its port file is the one read.
-        let new = root.join(super::BRAM_STATE_DIR_NEW);
-        std::fs::create_dir_all(&new).unwrap();
-        std::fs::write(new.join(super::STATE_MIGRATED_FROM_REL), "resources test").unwrap();
-        std::fs::write(new.join(".bram-port"), "61456").unwrap();
-        assert_eq!(super::startup_recorded_port(&root), Some(61456));
-        // No port file in the folder on disk: nothing to probe.
-        std::fs::remove_file(new.join(".bram-port")).unwrap();
-        assert_eq!(super::startup_recorded_port(&root), None);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn startup_live_owner_waits_out_the_relaunching_parent() {
-        fn live(
-            recorded: Option<u16>,
-            parent: Option<u16>,
-            probe: &mut dyn FnMut(u16) -> Result<bool, String>,
-            attempts: u32,
-            pause: std::time::Duration,
-        ) -> bool {
-            super::startup_live_owner_with(recorded, parent, probe, attempts, pause).0
-        }
-        let zero = std::time::Duration::ZERO;
-        let mut never = |_: u16| -> Result<bool, String> { panic!("no port, no probe") };
-        assert!(!live(None, Some(1), &mut never, 5, zero));
-        assert!(!live(Some(50000), None, &mut |_| Ok(false), 5, zero));
-        assert!(live(Some(50000), None, &mut |_| Ok(true), 5, zero));
-        // Uncertain counts as live.
-        assert!(live(
-            Some(50000),
-            None,
-            &mut |_| Err("timeout".into()),
-            5,
-            zero
-        ));
-        // The relaunching parent answers twice, then is gone: no live owner.
-        let mut calls = 0;
-        assert!(!live(
-            Some(50000),
-            Some(50000),
-            &mut |_| {
-                calls += 1;
-                Ok(calls < 3)
-            },
-            5,
-            zero
-        ));
-        assert_eq!(calls, 3);
-        // A parent port still live after every probe is a real owner.
-        let mut calls = 0;
-        assert!(live(
-            Some(50000),
-            Some(50000),
-            &mut |_| {
-                calls += 1;
-                Ok(true)
-            },
-            5,
-            zero
-        ));
-        assert_eq!(calls, 5);
-        // Another Bram (not the parent) is called live on the first probe.
-        let mut calls = 0;
-        assert!(live(
-            Some(50001),
-            Some(50000),
-            &mut |_| {
-                calls += 1;
-                Ok(true)
-            },
-            5,
-            zero
-        ));
-        assert_eq!(calls, 1);
-    }
-
-    #[test]
-    fn state_migrate_moves_a_fresh_legacy_folder() {
-        let root = state_migrate_root();
-        let outcome = state_migrate(&root, &mut real_rename);
-        assert!(
-            matches!(
-                outcome,
-                super::StateMigrateOutcome::Moved { entries: 3, .. }
-            ),
-            "{:?}",
-            outcome
-        );
-        let new = root.join(super::BRAM_STATE_DIR_NEW);
-        assert!(!root.join(super::BRAM_STATE_DIR_LEGACY).exists());
-        assert_eq!(
-            std::fs::read_to_string(new.join(".gitignore")).unwrap(),
-            "*\n"
-        );
-        assert!(new.join("worklist-drafts").is_dir());
-        let note = std::fs::read_to_string(new.join(super::STATE_MIGRATED_FROM_REL)).unwrap();
-        assert!(note.contains(super::BRAM_STATE_DIR_LEGACY), "{}", note);
-        // The resolver follows at once: the port file is found where it moved.
-        assert_eq!(
-            std::fs::read_to_string(resource_relative_path(&root, ".bram-port")).unwrap(),
-            "61455"
-        );
-        // And a second startup does nothing.
-        assert_eq!(
-            state_migrate(&root, &mut real_rename),
-            super::StateMigrateOutcome::Skipped("already-moved")
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_migrate_skips_without_moving() {
-        let skipped = |root: &std::path::Path, reason: &'static str| {
-            let mut renames = 0;
-            let outcome = state_migrate(root, &mut |_, _| {
-                renames += 1;
-                Ok(())
-            });
-            assert_eq!(outcome, super::StateMigrateOutcome::Skipped(reason));
-            assert_eq!(renames, 0);
-            let _ = std::fs::remove_dir_all(root);
-        };
-        skipped(&state_dir_plan_temp_root(), "no-old-folder");
-        // A `.gitignore` that exists but can't be read as a file stops the run,
-        // so a blocked rename could never delete what it couldn't restore.
-        let root = state_migrate_root();
-        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_LEGACY).join(".gitignore"))
-            .unwrap();
-        skipped(&root, "ignore-unreadable");
-        // Both folders present.
-        let root = state_migrate_root();
-        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_NEW).join(".gitignore"),
-            "*\n",
-        )
-        .unwrap();
-        skipped(&root, "already-moved");
-        // A `.bram/` with no Bram marker is someone else's (judell/bram#469):
-        // never "already moved", and nothing is renamed or written into it.
-        let root = state_migrate_root();
-        std::fs::create_dir_all(root.join(super::BRAM_STATE_DIR_NEW)).unwrap();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_NEW).join("index.json"),
-            "{}",
-        )
-        .unwrap();
-        skipped(&root, "foreign-dot-bram");
-        // A foreign entry: the mixed-folder dialog's case.
-        let root = state_migrate_root();
-        std::fs::write(
-            root.join(super::BRAM_STATE_DIR_LEGACY).join("notes.md"),
-            "x",
-        )
-        .unwrap();
-        skipped(&root, "mixed");
-        // A live claim.
-        let root = state_migrate_root();
-        std::fs::write(
-            &root
-                .join(super::BRAM_STATE_DIR_LEGACY)
-                .join(super::INFLIGHT_CLAIM_REL),
-            r#"{"ids":["some-item"]}"#,
-        )
-        .unwrap();
-        skipped(&root, "live-claim");
-        // A tracked file under the folder.
-        let root = state_migrate_root();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(&root)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q"]);
-        git(&["add", "--", super::BRAM_STATE_DIR_LEGACY]);
-        skipped(&root, "tracked");
-        // Codex review: the root is a repo, but the index can't be read, so
-        // `ls-files` fails. Unknown is not empty: nothing moves.
-        let root = state_migrate_root();
-        let git = |args: &[&str]| {
-            assert!(std::process::Command::new("git")
-                .current_dir(&root)
-                .args(args)
-                .output()
-                .unwrap()
-                .status
-                .success());
-        };
-        git(&["init", "-q"]);
-        git(&["add", "--", super::BRAM_STATE_DIR_LEGACY]);
-        std::fs::write(root.join(".git").join("index"), b"not an index").unwrap();
-        skipped(&root, "tracked-unknown");
-    }
-
-    #[test]
-    fn state_migrate_abandons_when_a_claim_appears_between_retries() {
-        // Codex review: the first rename is blocked, and while it waits a
-        // running instance writes a claim. The retry must not move it.
-        let root = state_migrate_root();
-        let claim = &root
-            .join(super::BRAM_STATE_DIR_LEGACY)
-            .join(super::INFLIGHT_CLAIM_REL);
-        let mut calls = 0;
-        let outcome = state_migrate(&root, &mut |from, to| {
-            calls += 1;
-            if calls == 1 {
-                std::fs::write(&claim, r#"{"ids":["now-running"]}"#).unwrap();
-                return Err(std::io::Error::from_raw_os_error(5));
-            }
-            std::fs::rename(from, to)
-        });
-        assert_eq!(
-            outcome,
-            super::StateMigrateOutcome::Abandoned {
-                reason: "live-claim",
-                attempts: 1,
-                restored: true
-            }
-        );
-        assert_eq!(calls, 1, "no rename after eligibility changed");
-        assert!(root.join(super::BRAM_STATE_DIR_LEGACY).is_dir());
-        assert!(!root.join(super::BRAM_STATE_DIR_NEW).exists());
-        assert!(!root
-            .join(super::BRAM_STATE_DIR_LEGACY)
-            .join(".gitignore")
-            .exists());
-        assert_eq!(
-            super::state_migrate_trace_lines(&outcome),
-            vec![
-                "op=start",
-                "op=abandoned reason=live-claim attempts=1 restored=ok"
-            ]
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_migrate_blocked_rename_retries_then_leaves_the_folder() {
-        let root = state_migrate_root();
-        let mut calls = 0;
-        let outcome = state_migrate(&root, &mut |_, _| {
-            calls += 1;
-            Err(std::io::Error::from_raw_os_error(5))
-        });
-        assert_eq!(
-            outcome,
-            super::StateMigrateOutcome::Blocked {
-                os_error: Some(5),
-                attempts: 3,
-                restored: true
-            }
-        );
-        assert_eq!(calls, 3);
-        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
-        assert!(
-            !old.join(".gitignore").exists(),
-            "the pre-written ignore is removed"
-        );
-        assert!(old.join("worklist.json").is_file());
-        assert!(!root.join(super::BRAM_STATE_DIR_NEW).exists());
-        assert_eq!(
-            super::state_migrate_trace_lines(&outcome),
-            vec!["op=start", "op=blocked os_error=5 attempts=3 restored=ok"]
-        );
-        // Next startup, unblocked: the move goes through.
-        assert!(matches!(
-            state_migrate(&root, &mut real_rename),
-            super::StateMigrateOutcome::Moved { .. }
-        ));
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    // issue-469-mixed-folder-dialog: a legacy folder with a foreign file, a
-    // tracked foreign file and its own .gitignore, plus the user's answer.
-    fn state_move_mixed_root(choice: Option<&str>) -> std::path::PathBuf {
-        let root = state_migrate_root();
-        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
-        std::fs::write(old.join("notes.md"), "x").unwrap();
-        std::fs::write(old.join("logo.svg"), "<svg/>").unwrap();
-        std::fs::write(old.join(".gitignore"), "notes.md\n").unwrap();
-        let logo = format!("{}/logo.svg", super::BRAM_STATE_DIR_LEGACY);
-        assert!(std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["add", "--", &logo])
-            .status()
-            .unwrap()
-            .success());
-        if let Some(c) = choice {
-            let body = format!(r#"{{"choice":"{}"}}"#, c);
-            let (status, _, _) = super::handle_state_move_decision(&root, body.as_bytes(), 1);
-            assert_eq!(status, 200);
-        }
-        root
-    }
-
-    #[test]
-    fn state_move_selective_leaves_foreign_and_tracked() {
-        let root = state_move_mixed_root(Some("move"));
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["pending"], "tracked");
-        assert_eq!(plan["decision"]["choice"], "move");
-        let outcome = state_migrate(&root, &mut real_rename);
-        // worklist.json, worklist-drafts, .bram-port moved; notes.md,
-        // logo.svg and .gitignore stayed (.state-move was deleted).
-        assert_eq!(
-            outcome,
-            super::StateMigrateOutcome::MovedSelective {
-                entries: 3,
-                left: 3,
-                marker_written: true
-            }
-        );
-        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
-        let new = root.join(super::BRAM_STATE_DIR_NEW);
-        assert_eq!(
-            std::fs::read_to_string(new.join(".gitignore")).unwrap(),
-            "*\n"
-        );
-        assert_eq!(
-            std::fs::read_to_string(old.join(".gitignore")).unwrap(),
-            "notes.md\n"
-        );
-        assert!(new.join("worklist.json").is_file() && new.join("worklist-drafts").is_dir());
-        assert!(old.join("notes.md").is_file() && old.join("logo.svg").is_file());
-        assert!(!old.join(super::STATE_MOVE_REL).exists());
-        assert!(!root.join(super::STATE_MOVE_STAGING).exists());
-        assert!(new.join(super::STATE_MIGRATED_FROM_REL).is_file());
-        assert_eq!(
-            super::state_migrate_trace_lines(&outcome)[1],
-            "op=moved-selective entries=3 left=3 marker=ok"
-        );
-        // Now moved: no banner, and the decision route refuses.
-        let plan = super::state_dir_plan(&root);
-        assert!(plan["pending"].is_null() && plan["decision"].is_null());
-        let (status, _, _) = super::handle_state_move_decision(&root, br#"{"choice":"move"}"#, 2);
-        assert_eq!(status, 409);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn state_move_selective_refusals_and_rollback() {
-        // No answer yet: the plan asks, nothing moves.
-        let root = state_move_mixed_root(None);
-        let plan = super::state_dir_plan(&root);
-        assert_eq!(plan["pending"], "tracked");
-        assert!(plan["decision"].is_null());
-        assert_eq!(
-            state_migrate(&root, &mut real_rename),
-            super::StateMigrateOutcome::Skipped("tracked")
-        );
-        let _ = std::fs::remove_dir_all(&root);
-        // Not now: declined, nothing moved.
-        let root = state_move_mixed_root(Some("not-now"));
-        assert_eq!(
-            state_migrate(&root, &mut real_rename),
-            super::StateMigrateOutcome::Skipped("declined")
-        );
-        assert!(!root.join(super::BRAM_STATE_DIR_NEW).exists());
-        assert!(root
-            .join(super::BRAM_STATE_DIR_LEGACY)
-            .join("worklist.json")
-            .is_file());
-        let _ = std::fs::remove_dir_all(&root);
-        // A tracked inventory entry: the host never moves it.
-        let root = state_move_mixed_root(Some("move"));
-        let wl = format!("{}/worklist.json", super::BRAM_STATE_DIR_LEGACY);
-        assert!(std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["add", "--", &wl])
-            .status()
-            .unwrap()
-            .success());
-        assert!(super::state_dir_plan(&root)["pending"].is_null());
-        assert_eq!(
-            state_migrate(&root, &mut real_rename),
-            super::StateMigrateOutcome::Skipped("tracked-owned")
-        );
-        let _ = std::fs::remove_dir_all(&root);
-        // A rename blocked partway: the moved entries go back, no .bram/.
-        let root = state_move_mixed_root(Some("move"));
-        let outcome = state_migrate(&root, &mut |from, to| {
-            if from.ends_with("worklist.json") {
-                return Err(std::io::Error::from_raw_os_error(5));
-            }
-            std::fs::rename(from, to)
-        });
-        assert!(
-            matches!(
-                &outcome,
-                super::StateMigrateOutcome::SelectiveFailed {
-                    reason: "blocked",
-                    os_error: Some(5),
-                    moved: 2,
-                    rolled_back: true,
-                    ..
-                }
-            ),
-            "{:?}",
-            outcome
-        );
-        let old = root.join(super::BRAM_STATE_DIR_LEGACY);
-        assert!(!root.join(super::BRAM_STATE_DIR_NEW).exists());
-        assert!(!root.join(super::STATE_MOVE_STAGING).exists());
-        assert!(old.join(".bram-port").is_file() && old.join("worklist-drafts").is_dir());
-        assert!(
-            old.join(super::STATE_MOVE_REL).is_file(),
-            "the answer is kept"
-        );
-        // Bad choice.
-        let (status, _, _) = super::handle_state_move_decision(&root, br#"{"choice":"x"}"#, 1);
-        assert_eq!(status, 400);
-        let _ = std::fs::remove_dir_all(&root);
     }
 
     // judell/bram#469: every construction of the state folder goes through
@@ -113590,34 +111047,15 @@ mod worklist_authorization_tests {
     }
 
     // issue-469-retire-resources step 2: `.bram/` is the state folder, and
-    // the pre-0.8.4 name is read only by the mover, its plan and the held
-    // start. Outside test modules, the constant may appear only inside these
-    // functions (and its own declaration); a new reader of the old folder
-    // fails here. The guard has no such constant at all.
+    // nothing reads the pre-0.8.4 name. Outside test modules, the constant may
+    // appear only inside these functions (and its own declaration); a new
+    // reader of the old folder fails here. The guard has no such constant at
+    // all.
     #[test]
-    fn state_dir_legacy_name_stays_in_the_mover() {
+    fn state_dir_legacy_name_stays_in_the_resolver() {
         const ALLOWED: &[&str] = &[
-            // The resolver's two read-only answers, and the mover's view.
+            // The resolver's two answers where Bram writes nothing.
             "bram_state_dir_name_held",
-            "state_dir_on_disk_name",
-            // The plan (GET /__state-dir/plan, Status, the CLI).
-            "state_dir_nested",
-            "state_dir_plan",
-            "state_dir_pending",
-            "state_dir_left_behind",
-            "state_dir_tracked_owned",
-            "state_dir_retry",
-            // The mixed-folder answer, which the mover reads.
-            "state_move_decision",
-            "handle_state_move_decision",
-            "write_state_move_decision",
-            // The mover, and the new-project check beside it.
-            "ensure_new_state_dir_with_home",
-            "state_migrate_eligibility_with",
-            "migrate_state_dir_with",
-            "migrate_state_dir_selective",
-            // The held start.
-            "resources_holds_bram_state",
             // Names a leftover home scaffold for deletion; reads no state.
             "stray_home_scaffold_marker",
         ];
@@ -113665,7 +111103,7 @@ mod worklist_authorization_tests {
         }
         assert!(
             offenders.is_empty(),
-            "the pre-0.8.4 state folder read outside the mover, its plan and the hold:\n{}",
+            "the pre-0.8.4 state folder read outside the resolver:\n{}",
             offenders.join("\n")
         );
     }
@@ -120268,37 +117706,6 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
         } else {
             json_error(409, "no project root")
         }
-    } else if path == "__state-dir/decision" {
-        // issue-469-mixed-folder-dialog: the banner's Move / Not now.
-        if method != "POST" {
-            (405, "text/plain; charset=utf-8", b"POST only".to_vec())
-        } else if let Some(root) = project_root(Some(app)) {
-            let mut buf = Vec::new();
-            let _ = request.as_reader().read_to_end(&mut buf);
-            let out = handle_state_move_decision(&root, &buf, unix_now_ms());
-            append_bram_trace_line(
-                app,
-                "state-dir",
-                &format!(
-                    "op=decision status={} body={}",
-                    out.0,
-                    String::from_utf8_lossy(&out.2)
-                ),
-            );
-            // The banner and Status refetch on this push, rather than waiting
-            // on an APICall's completion, which the pane delivered ~30 s late
-            // on both platforms (issue-469-state-move-pane-fixes).
-            if out.0 == 200 {
-                emit_replayable_signal(app, "state-dir-changed");
-            }
-            out
-        } else {
-            (
-                500,
-                "text/plain; charset=utf-8",
-                b"no project root".to_vec(),
-            )
-        }
     } else if path == "__companion-app/propose" {
         // companion-app-settings: "Propose a change…" stages a request in the
         // message box.
@@ -120355,15 +117762,11 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             )
         }
     } else if path == "__state-dir/migrate-relaunch" {
-        // issue-469-leftover-folder-reported: Status's Migrate and relaunch.
+        // The held start's banner button.
         if method != "POST" {
             (405, "text/plain; charset=utf-8", b"POST only".to_vec())
         } else if let Some(root) = project_root(Some(app)) {
-            let out = handle_state_migrate_relaunch(app, &root);
-            if out.0 == 200 {
-                emit_replayable_signal(app, "state-dir-changed");
-            }
-            out
+            handle_state_migrate_relaunch(app, &root)
         } else {
             (
                 500,
@@ -120588,13 +117991,10 @@ fn target_scheme_passes_page_post(method: &str, rel: &str) -> bool {
 
 // issue-469-retire-resources step 2: the routes that may still change
 // something while the start is held. None of them writes Bram's state: the
-// hold's own Move / Retry (migrate-relaunch, and Status's decision, which
-// writes the mover's answer into the old folder by its literal name), a
-// self-update (a newer Bram is a way out), the pane's trace (off under a
-// hold), and the startup-ready signal.
+// banner's button (migrate-relaunch), a self-update (a newer Bram is a way
+// out), the pane's trace (off under a hold), and the startup-ready signal.
 const HELD_ALLOWED_PATHS: &[&str] = &[
     "__state-dir/migrate-relaunch",
-    "__state-dir/decision",
     "__self-update",
     "__self-update/relaunch",
     "__trace/pane",
@@ -120609,8 +118009,8 @@ const HELD_ALLOWED_PATHS: &[&str] = &[
 // pre-retirement behavior, writing to `resources/`, never a `.bram/` with no
 // marker, which a later launch would read as another tool's.
 //
-// STATE_HOLD is set once at startup, right after the mover, in every launch;
-// unset (unit tests, the CLI, the mover itself) reads as writable.
+// STATE_HOLD is set once at startup, before any state is opened, in every
+// launch; unset (unit tests, the CLI) reads as writable.
 fn state_write_obstacle() -> Option<&'static str> {
     if let Some(obstacle) = *STATE_HOLD.get()? {
         return Some(obstacle.as_str());
@@ -122956,50 +120356,19 @@ pub fn run() {
             // to ephemeral when the previous port is held by anything
             // else, including a second Bram instance.
             let startup_project_root = project_root(Some(app.handle()));
-            // judell/bram#469: move resources/ to .bram/ before anything
-            // opens a file under it. Traced after prepare_bram_trace_log.
-            let state_migrate_lines = startup_project_root.as_deref().map(|root| {
-                let (outcome, owner_line) = if project_folder().is_ok() {
-                    migrate_state_dir(root)
-                } else {
-                    (StateMigrateOutcome::Skipped("not-repo"), None)
-                };
-                // Kept for GET /__state-dir/plan, so Status can say why a
-                // folder is still in resources/ without parsing the trace.
-                let outcome_json = state_migrate_outcome_json(&outcome, unix_now_ms());
-                let _ = STATE_MIGRATE_STARTUP.set(outcome_json.clone());
-                let _ = STATE_MIGRATE_STARTUP_ROLLBACK_FAILED.set(matches!(
-                    outcome,
-                    StateMigrateOutcome::SelectiveFailed {
-                        rolled_back: false,
-                        ..
-                    }
-                ));
-                // issue-469-retire-resources: no move and Bram's state still
-                // in resources/ holds this launch (project_writable).
-                let hold = state_hold_obstacle(&outcome, &state_hold_facts(root));
+            // judell/bram#469: hold the start on a `.bram/` that isn't Bram's,
+            // and make a new project's, before anything opens a file under
+            // it. Traced after prepare_bram_trace_log.
+            let created_state_dir = startup_project_root.as_deref().is_some_and(|root| {
+                let hold = project_folder()
+                    .is_ok()
+                    .then(|| state_hold_obstacle(root))
+                    .flatten();
                 let _ = STATE_HOLD.set(hold);
                 if let Some(obstacle) = hold {
-                    record_state_hold(app.handle(), root, obstacle, &outcome);
+                    record_state_hold(app.handle(), root, obstacle);
                 }
-                let mut lines = state_migrate_trace_lines(&outcome);
-                lines.extend(owner_line);
-                // A new project starts in `.bram/`: only when the mover had
-                // nothing to move (never after a move, block or abandon), and
-                // never under a hold.
-                if project_writable() && matches!(outcome, StateMigrateOutcome::Skipped(_)) {
-                    if let Some(reason) = ensure_new_state_dir(root) {
-                        lines.push(format!("op=created-new reason={}", reason));
-                    }
-                }
-                // Only an outcome the trace can't record goes to stderr: outside
-                // a project folder, or under a hold, nothing is traced at all.
-                if matches!(outcome, StateMigrateOutcome::Skipped("not-repo")) || hold.is_some() {
-                    for line in &lines {
-                        eprintln!("[state-migrate] {}", line);
-                    }
-                }
-                (lines, state_migrate_moved(&outcome))
+                project_writable() && ensure_new_state_dir(root)
             });
             set_shell_window_title(app.handle());
             // issue-414: --minimized / --open-app, or .bram.json "launch".
@@ -123036,20 +120405,8 @@ pub fn run() {
             // prepared, so its `op=watch` line lands in the live log, not
             // the archive (limits-review-fixes-on-524).
             limits::start_watcher(app.handle().clone());
-            if let Some((lines, moved)) = &state_migrate_lines {
-                for line in lines {
-                    append_bram_trace_line(app.handle(), "state-migrate", line);
-                }
-                // No rescan request is needed: the search indexer's first
-                // pass (below) reads worklist-history through the resolver,
-                // under keys that don't name the folder.
-                if *moved {
-                    queue_host_note(
-                        app.handle(),
-                        STATE_MOVED_NOTE_KIND,
-                        STATE_MOVED_NOTE.to_string(),
-                    );
-                }
+            if created_state_dir {
+                append_bram_trace_line(app.handle(), "state-migrate", "op=created-new");
             }
             if let Some(proj) = startup_project_root.as_ref() {
                 // fresh-clone-asks-again: before the greeting is armed and
@@ -125833,15 +123190,14 @@ mod host_note_tests {
         }
     }
 
-    // A fact kind keeps only its newest note. Fails if state-folder-moved
-    // appends (the demo's doubled prefix).
+    // A fact kind keeps only its newest note. Fails if doorway-say appends.
     #[test]
     fn a_fact_kind_queues_one_note_the_newest() {
         let start = vec![
-            kind_note("a", "state-folder-moved"),
+            kind_note("a", "doorway-say"),
             kind_note("x", "issue-close-withdrawn"),
         ];
-        let (out, replaced) = host_notes_with_queued(start, kind_note("b", "state-folder-moved"));
+        let (out, replaced) = host_notes_with_queued(start, kind_note("b", "doorway-say"));
         assert_eq!(replaced, vec!["a".to_string()]);
         let ids: Vec<&str> = out.iter().map(|n| n.id.as_str()).collect();
         assert_eq!(ids, vec!["x", "b"]);
@@ -125857,18 +123213,18 @@ mod host_note_tests {
         assert_eq!(out.len(), 2);
     }
 
-    // A new session drops only state-folder-moved notes.
+    // Dropping a kind drops only that kind's notes.
     #[test]
     fn dropping_a_kind_keeps_the_others() {
         let start = vec![
-            kind_note("a", "state-folder-moved"),
+            kind_note("a", "doorway-say"),
             kind_note("x", "issue-close-withdrawn"),
-            kind_note("b", "state-folder-moved"),
+            kind_note("b", "doorway-say"),
         ];
-        let (kept, dropped) = host_notes_dropping_kind(start, "state-folder-moved");
+        let (kept, dropped) = host_notes_dropping_kind(start, "doorway-say");
         assert_eq!(dropped, vec!["a".to_string(), "b".to_string()]);
         assert_eq!(kept, vec![kind_note("x", "issue-close-withdrawn")]);
-        let (same, none) = host_notes_dropping_kind(kept.clone(), "state-folder-moved");
+        let (same, none) = host_notes_dropping_kind(kept.clone(), "doorway-say");
         assert!(none.is_empty());
         assert_eq!(same, kept);
     }

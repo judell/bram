@@ -736,20 +736,19 @@ scenario_already_setup() {
   assert_recorded_mode "$dir" none
 }
 
-# issue-469-retire-resources: the held start. When the startup move can't run
-# and Bram's state is still in resources/, the launch holds: like issue-448's
-# refusals it writes no port file, no trace and no .bram/, starts no agent and
-# runs no Setup, so its port comes from stderr (launch_refused). Step 2: a
-# state write while held is refused with 409 {"ok":false,"held":<obstacle>},
-# and the pane reads the held board from resources/.
+# issue-469-retire-resources: the held start. A .bram/ that Bram must not use
+# without the user holds the launch: like issue-448's refusals it writes no
+# port file, no trace and no state, starts no agent and runs no Setup, so its
+# port comes from stderr (launch_refused). Step 2: a state write while held is
+# refused with 409 {"ok":false,"held":<obstacle>}. A resources/ folder is the
+# project's own: Bram neither reads nor moves it.
 
 # The bytes of a folder, for before/after.
 tree_sum() { (cd "$1" && find . -type f -exec shasum {} + | sort | shasum); }
 
-# A repo whose resources/ holds a live Bram board. Git ignores resources/, so
-# nothing there is tracked. With "mixed", a file that isn't Bram's sits beside
-# the board, so the move needs the user's answer. With "foreign", another
-# tool's .bram/ (three index files, no Bram marker) sits beside resources/.
+# A repo whose resources/ holds a pre-0.8.4 Bram board. Git ignores
+# resources/, so nothing there is tracked. With "foreign", another tool's
+# .bram/ (three index files, no Bram marker) sits beside resources/.
 legacy_board_project() {
   local dir="$1" shape="$2" i
   mkdir -p "$dir/resources/worklist-drafts"
@@ -758,7 +757,6 @@ legacy_board_project() {
   printf 'resources/\n' > "$dir/.gitignore"
   printf '{"description":"live","items":[{"id":"live-item","status":"proposed","files":["README.md"]},{"id":"second-item","status":"proposed","files":["README.md"]}],"version":3}\n' > "$dir/resources/worklist.json"
   printf '# Before\n\nx\n\n# After\n\ny\n' > "$dir/resources/worklist-drafts/live-item.md"
-  [ "$shape" = "mixed" ] && printf 'png\n' > "$dir/resources/logo.png"
   if [ "$shape" = "foreign" ]; then
     mkdir "$dir/.bram"
     printf '.bram/\n' >> "$dir/.gitignore"
@@ -813,30 +811,19 @@ assert_held() {
   check "tracked tree unchanged" git -C "$dir" diff --quiet
 }
 
-scenario_held_mixed() {
-  local dir="$WORK_ROOT/held_mixed"; mkdir -p "$dir"
-  legacy_board_project "$dir" mixed
-  local before; before="$(tree_sum "$dir/resources")"
-  launch_refused "$dir" || return
-  snap held "A live board in resources/ beside a file that isn't Bram's: the start holds and asks about the move; the held board still reads."
-  assert_held "$dir" mixed "$before"
-  check "no .bram/ created" test ! -e "$dir/.bram"
-  # The pane reads the held board from resources/.
-  local items; items="$(api __worklist | jq -r '[.items[].id] | join(",")')"
-  if [ "$items" = "live-item,second-item" ]; then ok "the held board reads from resources/"; else bad "the held board reads from resources/" "got: $items"; fi
-  assert_field projectFolder.retry.needsChoice true "retry asks for the move answer"
-}
-
-scenario_plain_legacy_moves() {
-  # A board with nothing but Bram's files moves at startup and runs on .bram/.
-  local dir="$WORK_ROOT/plain_legacy_moves"; mkdir -p "$dir"
+scenario_legacy_resources_left_alone() {
+  # A project with only an old resources/ starts fresh on a new .bram/.
+  local dir="$WORK_ROOT/legacy_resources_left_alone"; mkdir -p "$dir"
   legacy_board_project "$dir" plain
+  local before; before="$(tree_sum "$dir/resources")"
   launch "$dir" || return
-  check "resources/ moved away" test ! -e "$dir/resources"
-  check ".bram/ carries .migrated-from" test -f "$dir/.bram/.migrated-from"
-  check "board moved into .bram/" grep -q live-item "$dir/.bram/worklist.json"
-  assert_trace "$dir" "\[state-migrate\] op=moved" "traces op=moved"
   assert_field projectFolder.kind ok
+  assert_trace "$dir" "\[state-migrate\] op=created-new" "traces op=created-new"
+  check ".bram/ ignores itself" grep -qx '\*' "$dir/.bram/.gitignore"
+  check "no .migrated-from" test ! -e "$dir/.bram/.migrated-from"
+  local items; items="$(api __worklist | jq -r '[.items[]?.id] | join(",")')"
+  if [ -z "$items" ]; then ok "the Worklist starts empty"; else bad "the Worklist starts empty" "got: $items"; fi
+  if [ "$(tree_sum "$dir/resources")" = "$before" ]; then ok "resources/ byte-identical"; else bad "resources/ byte-identical" "changed"; fi
 }
 
 # judell/bram#469 (Andrew's CodeExam): a `.bram/` of another tool's index files,
@@ -1042,7 +1029,7 @@ require_bin
 command -v jq >/dev/null || { echo "jq required"; exit 127; }
 printf 'workdir: %s\n' "$WORK_ROOT"
 
-SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons opencode_reasons codex_reasons nested held_mixed plain_legacy_moves foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
+SCENARIOS=(nogit_undecided nogit_freestyle nogit_workflow subfolder pristine_git already_setup stale_instructions antigravity_reasons opencode_reasons codex_reasons nested legacy_resources_left_alone foreign_dot_bram foreign_dot_bram_damaged unmarked_bram)
 [ $# -gt 0 ] && SCENARIOS=("$@")
 
 for s in "${SCENARIOS[@]}"; do

@@ -60,17 +60,16 @@ WORKLIST = "worklist.json"
 CLAIMS = ".claim-intervals.json"
 AUTH = ".worklist-authorization.json"
 DRAFTS = "worklist-drafts"
-# The pre-0.8.4 name. Since issue-469-retire-resources Bram reads nothing
-# from it; the demo keeps it as the scenario branches' storage layout and as
-# the --legacy-layout live board, the held start's fixture.
+# The pre-0.8.4 name. Bram neither reads nor moves it; the demo keeps it as
+# the scenario branches' storage layout.
 SCENARIO_STATE = "resources"
-# The live layouts: `.bram/` (0.8.4, the default) or `resources/` (0.8.3, kept
-# so the real mover can be exercised on a demo).
+# The live layouts: `.bram/` (0.8.4, the default) or `resources/` (0.8.3, a
+# project Bram now starts fresh on, leaving that folder alone).
 LAYOUT_NEW = "dot-bram"
 LAYOUT_LEGACY = "legacy"
 # State-folder entries that are never scenario state: the new layout's own
 # bookkeeping, and settings (the fixture's settings are its tracked .bram.json).
-UNCAPTURED_STATE = {".gitignore", ".migrated-from", ".state-move", "settings.json"}
+UNCAPTURED_STATE = {".gitignore", ".migrated-from", "settings.json"}
 RUNTIME_DIR = "bram-demo"
 FORMAT_VERSION = 1
 # Starters whose state folder holds the start (#469, #522): asked for by name.
@@ -643,8 +642,8 @@ def capture_tree(
 def live_state_dir(repo: Path) -> Path:
     """The live board's folder. `.bram/` once it is Bram's. Until then the
     board is in `resources/`: the starters build there, hydration checks it
-    out there, and a --legacy-layout board (the held start's fixture) stays
-    there until the real mover takes it. Nothing else here reads
+    out there, and a --legacy-layout board stays there, where Bram no longer
+    looks. Nothing else here reads
     `resources/` as live state."""
     if bram_state.is_bram_state_dir(repo) or bram_state.is_unmarked_bram_dir(repo):
         return repo / bram_state.STATE_DIR_NEW
@@ -1289,10 +1288,10 @@ def _settle_state_folder(repo: Path, layout: str) -> None:
     """Put the hydrated board (always checked out under `resources/`) and the
     live port and traces into the layout's state folder.
 
-    `.bram/` is laid out as the mover lays it out: `.gitignore` = `*` first,
-    so the folder is never stageable, then the entries, then
-    `.migrated-from`, so a 0.8.4 binary sees a moved folder and never runs
-    the mover on a demo."""
+    `.bram/` is laid out as the 0.8.4 move laid it out: `.gitignore` = `*`
+    first, so the folder is never stageable, then the entries, then
+    `.migrated-from`, so a binary from 0.8.4 to 0.9.x sees a moved folder and
+    never moves anything on a demo."""
     legacy = repo / SCENARIO_STATE
     new = repo / bram_state.STATE_DIR_NEW
     # judell/bram#469: a `.bram/` that isn't Bram's (the foreign-dot-bram

@@ -224,20 +224,42 @@ pub(crate) fn copy_path(folder: &str, root: &Path) -> String {
 }
 
 /// Why a folder can't take this repo's copies, or None. The copy must not
-/// land in the repo (it would copy itself), and the repo must not be the
-/// copy folder (a folder of `~` with the repo at `~/repo`).
+/// land in the repo (it would copy itself), the repo must not be the copy
+/// folder (a folder of `~` with the repo at `~/repo`), and another project
+/// that's still there must not have its copy at the same path.
 pub(crate) fn folder_problem(folder: &str, root: &Path) -> Option<String> {
+    let record = crate::safekeeping_record_path()
+        .map(|p| read_record(&p))
+        .unwrap_or_default();
+    folder_problem_in(folder, root, &record, crate::home_dir().as_deref(), |p| {
+        Path::new(p).is_dir()
+    })
+}
+
+/// A path as it is on disk, folded for comparison. One that isn't there is
+/// only folded.
+fn on_disk(p: &str) -> String {
+    let pb = PathBuf::from(p);
+    let c = pb.canonicalize().map(crate::strip_unc_prefix).unwrap_or(pb);
+    fold(&c.to_string_lossy())
+}
+
+/// `folder_problem` with the record, the home folder and the "is this folder
+/// there" test as parameters, so tests never read the user's record.
+fn folder_problem_in(
+    folder: &str,
+    root: &Path,
+    record: &Record,
+    home: Option<&Path>,
+    exists: impl Fn(&str) -> bool,
+) -> Option<String> {
     if folder.is_empty() {
         return None;
     }
     let root_s = fold(&root.to_string_lossy());
-    let canon = |p: &str| {
-        let pb = PathBuf::from(p);
-        let c = pb.canonicalize().map(crate::strip_unc_prefix).unwrap_or(pb);
-        fold(&c.to_string_lossy())
-    };
-    let f = canon(folder);
-    let dest = canon(&copy_path(folder, root));
+    let f = on_disk(folder);
+    let copy = copy_path(folder, root);
+    let dest = on_disk(&copy);
     if crate::scope_rest(&f, &root_s).is_some() {
         return Some("The safekeeping folder can't be inside this repo".into());
     }
@@ -246,7 +268,26 @@ pub(crate) fn folder_problem(folder: &str, root: &Path) -> Option<String> {
             "That folder would put the copy on top of this repo. Choose a folder that holds copies, such as ~/OneDrive/Bram".into(),
         );
     }
-    None
+    let own = on_disk(&root.to_string_lossy());
+    let (other, _) = record
+        .repos
+        .iter()
+        .find(|(key, last)| on_disk(&last.to) == dest && on_disk(key) != own && exists(key))?;
+    let shown = |p: &str| {
+        let s = crate::title_path_with_home(Path::new(p), home);
+        // Windows leaves `\` below the `~/`; don't mix the two.
+        if cfg!(windows) && s.starts_with("~/") {
+            s.replace('\\', "/")
+        } else {
+            s
+        }
+    };
+    // No closing period: the page adds one.
+    Some(format!(
+        "{} already holds the copy of {}. Choose another folder, or rename this project's folder",
+        shown(&copy),
+        shown(other)
+    ))
 }
 
 fn push_file(out: &mut Vec<(PathBuf, String)>, abs: PathBuf, rel: String) {
@@ -503,16 +544,87 @@ mod tests {
         assert!(crate::scope_rest("/a/repo2", "/a/repo").is_none());
     }
 
+    /// `folder_problem` against an empty record.
+    fn place_problem(folder: &str, root: &Path) -> Option<String> {
+        folder_problem_in(folder, root, &Record::default(), None, |_| false)
+    }
+
     #[test]
     fn folder_problem_refuses_inside_and_on_top_of_the_repo() {
         let root = Path::new("/nonexistent-safekeeping-test/repo");
-        assert!(folder_problem("/nonexistent-safekeeping-test/repo/keep", root).is_some());
-        assert!(folder_problem("/nonexistent-safekeeping-test", root).is_some());
-        assert!(folder_problem("/elsewhere/OneDrive", root).is_none());
+        assert!(place_problem("/nonexistent-safekeeping-test/repo/keep", root).is_some());
+        assert!(place_problem("/nonexistent-safekeeping-test", root).is_some());
+        assert!(place_problem("/elsewhere/OneDrive", root).is_none());
         assert_eq!(
             copy_path("/elsewhere/OneDrive", root),
             "/elsewhere/OneDrive/repo"
         );
+    }
+
+    fn record_of(repos: &[(&str, &str)]) -> Record {
+        Record {
+            folder: String::new(),
+            repos: repos
+                .iter()
+                .map(|(key, to)| {
+                    let last = LastCopy {
+                        to: to.to_string(),
+                        ..Default::default()
+                    };
+                    (key.to_string(), last)
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn folder_problem_refuses_another_projects_copy_and_names_both() {
+        let record = record_of(&[("/nowhere/x/a/site", "/nowhere/x/OneDrive/Bram/site")]);
+        let problem = folder_problem_in(
+            "/nowhere/x/OneDrive/Bram",
+            Path::new("/nowhere/x/b/site"),
+            &record,
+            Some(Path::new("/nowhere/x")),
+            |_| true,
+        );
+        assert_eq!(
+            problem.as_deref(),
+            Some("~/OneDrive/Bram/site already holds the copy of ~/a/site. Choose another folder, or rename this project's folder")
+        );
+    }
+
+    #[test]
+    fn folder_problem_allows_when_the_other_folder_is_gone() {
+        let record = record_of(&[("/nowhere/a/site", "/nowhere/keep/site")]);
+        let root = Path::new("/nowhere/b/site");
+        let problem = folder_problem_in("/nowhere/keep", root, &record, None, |_| false);
+        assert_eq!(problem, None);
+    }
+
+    #[test]
+    fn folder_problem_allows_the_projects_own_earlier_copy() {
+        let record = record_of(&[
+            ("/nowhere/b/site", "/nowhere/keep/site"),
+            // Another project, copying somewhere else.
+            ("/nowhere/a/other", "/nowhere/keep/other"),
+        ]);
+        let root = Path::new("/nowhere/b/site");
+        let problem = folder_problem_in("/nowhere/keep", root, &record, None, |_| true);
+        assert_eq!(problem, None);
+    }
+
+    #[test]
+    fn folder_problem_reads_windows_spellings_as_one_path() {
+        let record = record_of(&[("C:/Users/Jon/a/site", "C:\\Users\\Jon\\Keep\\site")]);
+        for folder in ["/c/Users/Jon/Keep", "c:\\Users\\Jon\\Keep\\"] {
+            let other = Path::new("C:/Users/Jon/b/site");
+            // `file_name` splits on `\` only on Windows, so roots use `/`.
+            let problem = folder_problem_in(folder, other, &record, None, |_| true);
+            assert!(problem.is_some(), "{folder}");
+            let own = Path::new("/c/Users/Jon/a/site");
+            let problem = folder_problem_in(folder, own, &record, None, |_| true);
+            assert_eq!(problem, None, "{folder}");
+        }
     }
 
     struct Scratch(PathBuf);

@@ -25,11 +25,6 @@ fn main() {
     let manifest_dir = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR not set");
     let repo = Path::new(&manifest_dir).join("..");
 
-    // The source repo uses the same installed-copy layout Setup seeds into
-    // managed projects (bram-bundled-skills). .claude/skills can hold other
-    // skills, so nothing there is removed.
-    mirror_dir(&repo.join("app/skills"), &repo.join(".claude/skills"));
-
     // conventions-core-and-reference-split: the source repo's CLAUDE.md imports
     // app/__shell/conventions.md live, and its when-to-read pointers name
     // .claude/bram-reference/<name>.md -- the path Setup seeds in managed

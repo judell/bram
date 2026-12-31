@@ -386,6 +386,148 @@ fn git_tracked(root: &Path, rel: &str) -> bool {
     crate::git_output_in_dir(root, &["ls-files", "--error-unmatch", "--", rel]).is_some()
 }
 
+/// The skill earlier Setups installed under `.claude/skills/`, which Setup now
+/// takes back.
+const RETIRED_SKILL: &str = "loose-ends";
+
+/// What Setup did with an installed copy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Retired {
+    Removed,
+    /// A link somewhere on the way to the file: it may lead anywhere.
+    Symlink,
+    /// The folder isn't just `SKILL.md`.
+    OtherContents,
+    Unmarked,
+    Tracked,
+    GitUnanswered,
+    Failed,
+}
+
+impl Retired {
+    fn as_str(self) -> &'static str {
+        match self {
+            Retired::Removed => "removed",
+            Retired::Symlink => "symlink",
+            Retired::OtherContents => "other-contents",
+            Retired::Unmarked => "unmarked",
+            Retired::Tracked => "tracked",
+            Retired::GitUnanswered => "git-unanswered",
+            Retired::Failed => "error",
+        }
+    }
+}
+
+/// Whether git tracks anything at `spec`, asked from `dir` so the innermost
+/// repository answers. `None`: there is a repository and git didn't answer.
+fn tracks(dir: &Path, spec: &str) -> Option<bool> {
+    if !dir.ancestors().any(|d| d.join(".git").exists()) {
+        return Some(false);
+    }
+    crate::git_output_in_dir(dir, &["ls-files", "--", spec]).map(|out| !out.is_empty())
+}
+
+/// Deletes the installed copy only when it is certainly Bram's and nobody
+/// else's. `None` when there is none.
+fn remove_retired_copy(root: &Path) -> Option<Retired> {
+    let rel = format!(".claude/skills/{RETIRED_SKILL}");
+    let folder = root.join(&rel);
+    let file = folder.join("SKILL.md");
+    if let Err(e) = std::fs::symlink_metadata(&folder) {
+        return (e.kind() != std::io::ErrorKind::NotFound).then_some(Retired::Failed);
+    }
+    let linked = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_symlink());
+    let parents = [root.join(".claude"), root.join(".claude/skills")];
+    if parents.iter().any(|p| linked(p)) || linked(&folder) || linked(&file) {
+        return Some(Retired::Symlink);
+    }
+    let Ok(entries) = std::fs::read_dir(&folder) else {
+        return Some(Retired::Failed);
+    };
+    let names: Vec<_> = entries.map(|e| e.map(|e| e.file_name())).collect();
+    if !matches!(names.as_slice(), [Ok(n)] if n == "SKILL.md") || !file.is_file() {
+        return Some(Retired::OtherContents);
+    }
+    let marked = std::fs::read_to_string(&file)
+        .is_ok_and(|t| t.lines().any(|l| l.starts_with(crate::BRAM_SKILL_MARKER)));
+    if !marked {
+        return Some(Retired::Unmarked);
+    }
+    match (tracks(root, &rel), tracks(&folder, ".")) {
+        (Some(true), _) | (_, Some(true)) => return Some(Retired::Tracked),
+        (Some(false), Some(false)) => {}
+        _ => return Some(Retired::GitUnanswered),
+    }
+    // `remove_dir`, never a recursive delete: it refuses a folder that gained
+    // a file since the check.
+    match std::fs::remove_file(&file).and_then(|()| std::fs::remove_dir(&folder)) {
+        Ok(()) => Some(Retired::Removed),
+        Err(_) => Some(Retired::Failed),
+    }
+}
+
+/// Takes the retired skill's line out of the `.claude/.gitignore` Setup wrote,
+/// leaving every other byte. True when the file changed.
+fn drop_retired_ignore_line(root: &Path) -> std::io::Result<bool> {
+    let rel = ".claude/.gitignore";
+    let path = root.join(rel);
+    if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        || tracks(root, rel) != Some(false)
+    {
+        return Ok(false);
+    }
+    let text = std::fs::read_to_string(&path)?;
+    // Setup's file starts with its own line and names the conventions.
+    if text.lines().next() != Some("/.gitignore")
+        || !text.lines().any(|l| l == "/bram-conventions.md")
+    {
+        return Ok(false);
+    }
+    let line = format!("/skills/{RETIRED_SKILL}/");
+    let kept: String = text
+        .split_inclusive('\n')
+        .filter(|l| l.trim_end_matches(['\r', '\n']) != line)
+        .collect();
+    if kept == text {
+        return Ok(false);
+    }
+    std::fs::write(&path, kept)?;
+    Ok(true)
+}
+
+/// Setup's step. The copy goes first and its ignore line second, so it never
+/// shows up as an untracked file. Answers the trace line, if there is a copy.
+pub(crate) fn retire_skill(
+    root: &Path,
+    wrote: &mut Vec<String>,
+    skipped: &mut Vec<String>,
+) -> Option<String> {
+    let outcome = remove_retired_copy(root)?;
+    let mut line_dropped = false;
+    if outcome == Retired::Removed {
+        let ignore = root.join(".claude/.gitignore");
+        match drop_retired_ignore_line(root) {
+            Ok(dropped) => {
+                line_dropped = dropped;
+                if dropped {
+                    wrote.push(ignore.display().to_string());
+                }
+            }
+            Err(e) => skipped.push(format!("{} ({e})", ignore.display())),
+        }
+    } else if outcome == Retired::Failed {
+        skipped.push(format!(
+            "{} (could not remove the skill an earlier Bram installed)",
+            root.join(".claude/skills").join(RETIRED_SKILL).display()
+        ));
+    }
+    Some(format!(
+        "op=retired-skill outcome={} ignore-line={}",
+        outcome.as_str(),
+        if line_dropped { "dropped" } else { "unchanged" }
+    ))
+}
+
 fn json_doc(
     ctx: &mut Ctx,
     rel: &str,
@@ -1315,6 +1457,110 @@ mod tests {
 
     fn step_kind(plan: &Plan, rel: &str) -> Option<StepKind> {
         plan.steps.iter().find(|s| s.path == rel).map(|s| s.kind)
+    }
+
+    // What an earlier Setup left: the marked copy and its `.gitignore`.
+    const SKILL: &str = ".claude/skills/loose-ends/SKILL.md";
+    const MARKED: &str = "---\nname: loose-ends\n---\n\n<!-- bram-managed: skill -->\n";
+    const OLD_IGNORE: &str =
+        "/.gitignore\n/bram-conventions.md\n/skills/loose-ends/\n/skills/mine/\n";
+    const NEW_IGNORE: &str = "/.gitignore\n/bram-conventions.md\n/skills/mine/\n";
+
+    fn git(root: &Path, args: &[&str]) {
+        assert!(
+            crate::git_output_in_dir(root, args).is_some(),
+            "git {args:?}"
+        );
+    }
+
+    fn installed() -> (Scratch, PathBuf) {
+        let (s, root) = scratch_repo();
+        git(&root, &["init", "-q"]);
+        write(&root, SKILL, MARKED);
+        write(&root, ".claude/.gitignore", OLD_IGNORE);
+        (s, root)
+    }
+
+    fn setup_step(root: &Path) -> (Option<String>, Vec<String>) {
+        let (mut wrote, mut skipped) = (Vec::new(), Vec::new());
+        let trace = retire_skill(root, &mut wrote, &mut skipped);
+        assert!(skipped.is_empty(), "{skipped:?}");
+        (trace, wrote)
+    }
+
+    fn ignore_text(root: &Path) -> String {
+        std::fs::read_to_string(root.join(".claude/.gitignore")).unwrap()
+    }
+
+    fn assert_kept(root: &Path, reason: &str) {
+        let (trace, wrote) = setup_step(root);
+        assert_eq!(
+            trace.unwrap(),
+            format!("op=retired-skill outcome={reason} ignore-line=unchanged")
+        );
+        assert!(wrote.is_empty(), "{wrote:?}");
+        assert!(root.join(SKILL).exists(), "{reason}");
+        assert_eq!(ignore_text(root), OLD_IGNORE, "{reason}");
+    }
+
+    #[test]
+    fn setup_takes_back_a_marked_untracked_skill_and_its_ignore_line_once() {
+        let (_s, root) = installed();
+        let (trace, wrote) = setup_step(&root);
+        assert_eq!(
+            trace.unwrap(),
+            "op=retired-skill outcome=removed ignore-line=dropped"
+        );
+        assert_eq!(wrote.len(), 1, "{wrote:?}");
+        assert!(!root.join(".claude/skills/loose-ends").exists());
+        assert_eq!(ignore_text(&root), NEW_IGNORE);
+        // A second Setup changes nothing.
+        assert_eq!(setup_step(&root), (None, Vec::new()));
+        assert_eq!(ignore_text(&root), NEW_IGNORE);
+    }
+
+    #[test]
+    fn setup_leaves_a_gitignore_it_did_not_write() {
+        let (_s, root) = installed();
+        let mine = "/skills/loose-ends/\n";
+        write(&root, ".claude/.gitignore", mine);
+        setup_step(&root);
+        assert!(!root.join(SKILL).exists());
+        assert_eq!(ignore_text(&root), mine);
+    }
+
+    #[test]
+    fn setup_keeps_a_skill_that_is_tracked_unmarked_or_not_alone() {
+        let (_s, root) = installed();
+        git(&root, &["add", "-f", SKILL]);
+        assert_kept(&root, "tracked");
+
+        let (_s, root) = installed();
+        write(&root, SKILL, "about <!-- bram-managed skills\n");
+        assert_kept(&root, "unmarked");
+
+        let (_s, root) = installed();
+        write(&root, ".claude/skills/loose-ends/notes.md", "mine");
+        assert_kept(&root, "other-contents");
+
+        // A repository git can't read.
+        let (_s, root) = installed();
+        std::fs::remove_dir_all(root.join(".git")).unwrap();
+        write(&root, ".git", "gitdir: nowhere\n");
+        assert_kept(&root, "git-unanswered");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn setup_keeps_a_skill_reached_through_a_link() {
+        use std::os::unix::fs::symlink;
+        for linked in [SKILL, ".claude/skills/loose-ends", ".claude/skills"] {
+            let (s, root) = installed();
+            let elsewhere = s.0.join("elsewhere");
+            std::fs::rename(root.join(linked), &elsewhere).unwrap();
+            symlink(&elsewhere, root.join(linked)).unwrap();
+            assert_kept(&root, "symlink");
+        }
     }
 
     #[test]

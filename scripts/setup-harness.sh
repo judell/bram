@@ -634,10 +634,10 @@ scenario_nogit_workflow() {
   snap first-commit "Agent started after Setup on the new repo: the First commit offer under the greeting."
   assert_setup_landed "$dir"
   # setup-self-ignores-claude: Setup's files in .claude/ ignore themselves,
-  # one anchored line per seeded entry and per bundled skill, so the first
+  # one anchored line per seeded entry, so the first
   # commit never asks about them; a file of the user's there stays visible.
   local expected_ignore
-  expected_ignore="$(printf '/.gitignore\n/bram-conventions.md\n/bram-reference/\n/settings.json\n/settings.local.json\n/skills/loose-ends/\n')"
+  expected_ignore="$(printf '/.gitignore\n/bram-conventions.md\n/bram-reference/\n/settings.json\n/settings.local.json\n')"
   if [ -f "$dir/.claude/.gitignore" ] && [ "$(cat "$dir/.claude/.gitignore")" = "$expected_ignore" ]; then
     ok ".claude/.gitignore written with Setup's entries"
   else

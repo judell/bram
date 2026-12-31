@@ -13,36 +13,6 @@ permissions:
 
 jobs:
 
-  verify:
-    runs-on: ubuntu-22.04
-    steps:
-      - uses: actions/checkout@v4
-      # The canonical/installed sync check. Its original subject was the
-      # provider hooks, which retired with the Python guards; bundled skills
-      # are the surviving pair (build.rs syncs app/skills/<n>/SKILL.md into
-      # .claude/skills/<n>/SKILL.md on every build, so a commit that edits the
-      # canonical without its twin lands half-applied and the next build
-      # dirties the tree).
-      - name: Bundled skill installed copies in sync with canonical
-        run: |
-          shopt -s nullglob
-          found=0
-          for canonical in app/skills/*/SKILL.md; do
-            name=$(basename "$(dirname "$canonical")")
-            installed=".claude/skills/$name/SKILL.md"
-            if [ ! -f "$installed" ]; then
-              echo "missing installed copy for $name: $installed" >&2
-              exit 1
-            fi
-            diff -q "$canonical" "$installed"
-            found=$((found + 1))
-          done
-          if [ "$found" -eq 0 ]; then
-            echo "no bundled skills found; this check has lost its subject" >&2
-            exit 1
-          fi
-          echo "$found bundled skill(s) in sync"
-
   verify-windows-installer:
     runs-on: windows-latest
     steps:
@@ -175,7 +145,7 @@ jobs:
         run: cargo test
 
   create-release:
-    needs: [verify, verify-windows-installer, test]
+    needs: [verify-windows-installer, test]
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v4

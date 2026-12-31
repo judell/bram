@@ -66395,11 +66395,11 @@ fn sidecar_matches_seeded<R: tauri::Runtime>(app: &AppHandle<R>, on_disk: &Path)
 // core conventions. Canonical files live in app/__shell/reference/*.md; Setup
 // seeds each to <proj>/.claude/bram-reference/<name>.md with the same version
 // stamp as the core (seeded_conventions_bytes), and the core's when-to-read
-// pointers name that path. The set is ENUMERATED from the bundle, like
-// bundled_skill_names -- a hand-kept list of file names would be exactly the
-// anti-enumeration shape (a list standing in for the property "every bundled
-// reference file"), and the first file added without updating it would
-// silently never reach a managed project.
+// pointers name that path. The set is ENUMERATED from the bundle -- a
+// hand-kept list of file names would be exactly the anti-enumeration shape (a
+// list standing in for the property "every bundled reference file"), and the
+// first file added without updating it would silently never reach a managed
+// project.
 const ENHANCE_REFERENCE_DIR_REL: &str = ".claude/bram-reference";
 const ENHANCE_REFERENCE_BUNDLE_DIR: &str = "__shell/reference";
 
@@ -68026,51 +68026,10 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     serde_json::to_vec(&body).map_err(|e| e.to_string())
 }
 
-// Ownership marker for Bram-bundled skills (bram-bundled-skills). A
-// .claude/skills/<name>/SKILL.md carrying this substring is Setup-managed
-// and safe to refresh from the app/skills/ bundle; without it the file is
-// user-owned and never touched.
+// Ownership marker for the skill earlier Setups installed. Bram ships none
+// now; a .claude/skills/<name>/SKILL.md carrying this is still Bram's, so
+// Setup and uninstall may take it back, and without it the file is the user's.
 const BRAM_SKILL_MARKER: &str = "<!-- bram-managed";
-
-// Enumerate the bundled skill set: subdirectories of app/skills/ that carry
-// a SKILL.md. Reads the resolved app root in dev (like serve_app_file), the
-// EMBEDDED_APP dir in a packaged build. Sorted for deterministic install
-// order and stable trace/report output.
-fn bundled_skill_names<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<String> {
-    if let Some(root) = resolve_app_root(Some(app)) {
-        let mut v: Vec<String> = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(root.join("skills")) {
-            for entry in rd.flatten() {
-                if entry.path().join("SKILL.md").exists() {
-                    if let Ok(name) = entry.file_name().into_string() {
-                        v.push(name);
-                    }
-                }
-            }
-        }
-        v.sort();
-        return v;
-    }
-    let mut v: Vec<String> = EMBEDDED_APP
-        .get_dir("skills")
-        .map(|d| {
-            d.dirs()
-                .filter(|sd| {
-                    sd.files()
-                        .any(|f| f.path().file_name().is_some_and(|n| n == "SKILL.md"))
-                })
-                .filter_map(|sd| {
-                    sd.path()
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(|s| s.to_string())
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    v.sort();
-    v
-}
 
 // Write `new_content` to `path` when the bytes differ, and record the write.
 fn write_template_if_changed(
@@ -68213,7 +68172,7 @@ mod setup_run_tests {
 
     // Every reason an instruction file is left alone reaches the user with
     // something to do, by the file's path in the project. An absent agent and
-    // a skill of the user's don't.
+    // a failure with nothing to do about it don't.
     #[test]
     fn a_notice_is_a_skip_the_user_can_act_on() {
         let root = Path::new("proj");
@@ -68221,7 +68180,10 @@ mod setup_run_tests {
         let edited = b"<!-- bram:start -->\n@mine.md\n<!-- bram:end -->\n";
         let mut skipped = vec![
             "codex: not installed".to_string(),
-            root.join(".claude/skills/x/SKILL.md").display().to_string(),
+            format!(
+                "{} (could not write the folder's self-ignore file)",
+                root.join(".claude/.gitignore").display()
+            ),
         ];
         for bytes in [&edited[..], b"\xff\xfe", b"<!-- bram:start -->\nmy text\n"] {
             let InstructionFilePlan::Skip { reason } =
@@ -68267,7 +68229,7 @@ static LAST_SETUP: std::sync::Mutex<Option<LastSetup>> = std::sync::Mutex::new(N
 static AGENT_LAUNCHED_AT_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
 // How a `skipped` entry the user can act on ends: it says what to do first.
-// Only those reach the pane; the rest (an absent agent, a skill of the user's
+// Only those reach the pane; the rest (an absent agent, a file of the user's
 // that was kept) ask nothing of anyone.
 const SETUP_AGAIN: &str = "then run Setup again";
 
@@ -69356,49 +69318,16 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         seed_reference_docs(app, &proj, &mut wrote)?;
     }
 
-    // Bram-bundled skills (bram-bundled-skills): seed each app/skills/<name>/
-    // SKILL.md into <proj>/.claude/skills/<name>/SKILL.md, which Claude and
-    // OpenCode read. Codex and Antigravity read .agents/skills instead, where
-    // Setup doesn't seed them yet. Ownership is marker-based: Setup
-    // writes/refreshes only files carrying BRAM_SKILL_MARKER; a same-named
-    // user skill without the marker is preserved and reported in `skipped`.
-    // Best-effort by design — skill staleness never flips providerNeedsSetup.
-    // Skipped on the source repo like the sidecar: build.rs syncs bram's own
-    // installed copy so the source repo dogfoods the same layout.
+    // Earlier Setups installed a skill; take it back. Before the self-ignore
+    // step below, so a new `.claude/.gitignore` starts without its line.
     if !is_source_repo {
-        for name in bundled_skill_names(app) {
-            let bundle_rel = format!("skills/{}/SKILL.md", name);
-            let Some((bytes, _mime)) = serve_app_file(Some(app), &bundle_rel) else {
-                continue;
-            };
-            let dest_dir = proj.join(".claude").join("skills").join(&name);
-            let dest = dest_dir.join("SKILL.md");
-            match std::fs::read(&dest) {
-                Ok(existing) if existing == bytes => {}
-                Ok(existing) => {
-                    if String::from_utf8_lossy(&existing).contains(BRAM_SKILL_MARKER) {
-                        std::fs::write(&dest, &bytes)
-                            .map_err(|e| format!("write {}: {}", dest.display(), e))?;
-                        wrote.push(dest.display().to_string());
-                    } else {
-                        // Name collision with a user-owned skill: never clobber.
-                        skipped.push(dest.display().to_string());
-                    }
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    std::fs::create_dir_all(&dest_dir)
-                        .map_err(|e2| format!("create {}: {}", dest_dir.display(), e2))?;
-                    std::fs::write(&dest, &bytes)
-                        .map_err(|e2| format!("write {}: {}", dest.display(), e2))?;
-                    wrote.push(dest.display().to_string());
-                }
-                Err(e) => return Err(format!("read {}: {}", dest.display(), e)),
-            }
+        if let Some(line) = uninstall::retire_skill(&proj, &mut wrote, &mut skipped) {
+            append_bram_trace_line(app, "setup", &line);
         }
     }
     // setup-self-ignores-claude: Claude's files are seeded in every managed
     // project, so `.claude/` ignores them unconditionally, once its settings
-    // and skills are on disk. Same rules as the other folders: an existing
+    // are on disk. Same rules as the other folders: an existing
     // `.gitignore` is kept, a folder the project tracks files in is left
     // alone, the source repo is skipped.
     apply_self_ignore(
@@ -69406,7 +69335,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
         &proj,
         ".claude",
         is_source_repo,
-        &bundled_skill_names(app),
         &mut wrote,
         &mut skipped,
     );
@@ -69537,7 +69465,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             &proj,
             ".opencode",
             is_source_repo,
-            &[],
             &mut wrote,
             &mut skipped,
         );
@@ -69574,7 +69501,6 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
             &proj,
             ".agents",
             is_source_repo,
-            &[],
             &mut wrote,
             &mut skipped,
         );
@@ -69637,14 +69563,14 @@ fn run_enhance<R: tauri::Runtime>(app: &AppHandle<R>, force: bool) -> Result<Vec
 // setup-self-ignores-claude (Jon, 2026-11-24, "don't think we want
 // .claude"): `.claude/` follows the same rule. It is where Setup seeds the
 // most, and every first commit of a new workflow folder was asking about
-// seven Bram files. The skills folder is shared too, so its line is one
-// `/skills/<name>/` per bundled skill rather than `/skills/`: a skill the
-// user wrote there stays visible to git.
+// seven Bram files. The skills folder is the user's: Setup names nothing in
+// it (an older Setup wrote one `/skills/<name>/` line per skill it installed).
 
 // The folder's ignore file: one anchored line per root-relative table entry
 // under `folder`, plus the file's own line, sorted, newline-terminated.
-// `skills` names the bundled skills, each ignored by name in place of the
-// table's `.claude/skills` folder entry; the other folders pass none.
+// `skills` names skills an older Setup installed, for uninstall to recognize
+// that Setup's file: each is one line in place of the table's `.claude/skills`
+// folder entry. Setup itself passes none.
 fn self_ignore_bytes(folder: &str, skills: &[String]) -> Vec<u8> {
     let prefix = format!("{}/", folder);
     let mut lines: Vec<String> = BRAM_OWNED_ENTRIES
@@ -69702,12 +69628,7 @@ fn folder_has_tracked_files(root: &Path, folder: &str) -> bool {
         .is_some_and(|out| !out.stdout.iter().all(|b| b.is_ascii_whitespace()))
 }
 
-fn seed_self_ignore(
-    root: &Path,
-    folder: &str,
-    is_source_repo: bool,
-    skills: &[String],
-) -> SelfIgnoreOutcome {
+fn seed_self_ignore(root: &Path, folder: &str, is_source_repo: bool) -> SelfIgnoreOutcome {
     if is_source_repo {
         return SelfIgnoreOutcome::SourceRepoSkip;
     }
@@ -69731,7 +69652,7 @@ fn seed_self_ignore(
     {
         Ok(mut file) => {
             use std::io::Write;
-            match file.write_all(&self_ignore_bytes(folder, skills)) {
+            match file.write_all(&self_ignore_bytes(folder, &[])) {
                 Ok(()) => SelfIgnoreOutcome::Written,
                 Err(_) => SelfIgnoreOutcome::Error,
             }
@@ -69750,11 +69671,10 @@ fn apply_self_ignore<R: tauri::Runtime>(
     root: &Path,
     folder: &str,
     is_source_repo: bool,
-    skills: &[String],
     wrote: &mut Vec<String>,
     skipped: &mut Vec<String>,
 ) {
-    let outcome = seed_self_ignore(root, folder, is_source_repo, skills);
+    let outcome = seed_self_ignore(root, folder, is_source_repo);
     let path = root.join(folder).join(".gitignore");
     match outcome {
         SelfIgnoreOutcome::Written => wrote.push(path.display().to_string()),
@@ -69826,8 +69746,8 @@ mod self_ignore_tests {
 
     const OPENCODE_BYTES: &[u8] = b"/.gitignore\n/opencode.json\n/plugins/bram.js\n";
     const AGENTS_BYTES: &[u8] = b"/.gitignore\n/hooks.json\n/rules/bram-conventions-*.md\n";
-    // setup-self-ignores-claude: the skills folder is named skill by skill.
-    const CLAUDE_BYTES: &[u8] = b"/.gitignore\n/bram-conventions.md\n/bram-reference/\n/settings.json\n/settings.local.json\n/skills/loose-ends/\n";
+    // setup-self-ignores-claude: nothing in the skills folder is named.
+    const CLAUDE_BYTES: &[u8] = b"/.gitignore\n/bram-conventions.md\n/bram-reference/\n/settings.json\n/settings.local.json\n";
 
     fn write(dir: &Path, rel: &str, text: &str) {
         let path = dir.join(rel);
@@ -69901,14 +69821,14 @@ mod self_ignore_tests {
         let dir = repo("fresh-opencode");
         write(dir.path(), ".opencode/plugins/bram.js", "x");
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", false, &[]),
+            seed_self_ignore(dir.path(), ".opencode", false),
             SelfIgnoreOutcome::Written
         );
         let path = dir.path().join(".opencode/.gitignore");
         assert_eq!(std::fs::read(&path).unwrap(), OPENCODE_BYTES);
         // A second Setup changes nothing.
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", false, &[]),
+            seed_self_ignore(dir.path(), ".opencode", false),
             SelfIgnoreOutcome::AlreadyPresent
         );
         assert_eq!(std::fs::read(&path).unwrap(), OPENCODE_BYTES);
@@ -69919,7 +69839,7 @@ mod self_ignore_tests {
         let dir = repo("fresh-agents");
         write(dir.path(), ".agents/hooks.json", "{}");
         assert_eq!(
-            seed_self_ignore(dir.path(), ".agents", false, &[]),
+            seed_self_ignore(dir.path(), ".agents", false),
             SelfIgnoreOutcome::Written
         );
         assert_eq!(
@@ -69929,19 +69849,13 @@ mod self_ignore_tests {
     }
 
     #[test]
-    fn writes_claude_entries_naming_each_bundled_skill() {
+    fn writes_claude_entries_and_no_skill_line() {
         let dir = repo("fresh-claude");
         write(dir.path(), ".claude/bram-conventions.md", "x");
-        write(
-            dir.path(),
-            ".claude/skills/loose-ends/SKILL.md",
-            "<!-- bram-managed -->",
-        );
         write(dir.path(), ".claude/skills/mine/SKILL.md", "mine");
         write(dir.path(), ".claude/commands/probe.md", "mine");
-        let skills = vec!["loose-ends".to_string()];
         assert_eq!(
-            seed_self_ignore(dir.path(), ".claude", false, &skills),
+            seed_self_ignore(dir.path(), ".claude", false),
             SelfIgnoreOutcome::Written
         );
         assert_eq!(
@@ -69949,14 +69863,13 @@ mod self_ignore_tests {
             CLAUDE_BYTES
         );
         assert!(ignored(dir.path(), ".claude/bram-conventions.md"));
-        assert!(ignored(dir.path(), ".claude/skills/loose-ends/SKILL.md"));
         assert!(ignored(dir.path(), ".claude/.gitignore"));
         // The user's own skill and command stay visible.
         assert!(!ignored(dir.path(), ".claude/skills/mine/SKILL.md"));
         assert!(!ignored(dir.path(), ".claude/commands/probe.md"));
         // A second Setup changes nothing.
         assert_eq!(
-            seed_self_ignore(dir.path(), ".claude", false, &skills),
+            seed_self_ignore(dir.path(), ".claude", false),
             SelfIgnoreOutcome::AlreadyPresent
         );
     }
@@ -69971,7 +69884,7 @@ mod self_ignore_tests {
         write(dir.path(), ".opencode/plugins/mine.js", "mine");
         for folder in [".agents", ".opencode"] {
             assert_eq!(
-                seed_self_ignore(dir.path(), folder, false, &[]),
+                seed_self_ignore(dir.path(), folder, false),
                 SelfIgnoreOutcome::Written
             );
         }
@@ -69990,7 +69903,7 @@ mod self_ignore_tests {
         let path = dir.path().join(".agents/.gitignore");
         std::fs::write(&path, "hooks.json\n# mine\n").unwrap();
         assert_eq!(
-            seed_self_ignore(dir.path(), ".agents", false, &[]),
+            seed_self_ignore(dir.path(), ".agents", false),
             SelfIgnoreOutcome::AlreadyPresent
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"hooks.json\n# mine\n");
@@ -70004,7 +69917,7 @@ mod self_ignore_tests {
         git(dir.path(), &["add", ".agents/rules/team.md"]);
         git(dir.path(), &["commit", "-q", "-m", "track a rule"]);
         assert_eq!(
-            seed_self_ignore(dir.path(), ".agents", false, &[]),
+            seed_self_ignore(dir.path(), ".agents", false),
             SelfIgnoreOutcome::TrackedSkip
         );
         assert!(!dir.path().join(".agents/.gitignore").exists());
@@ -70015,7 +69928,7 @@ mod self_ignore_tests {
         let dir = repo("source");
         std::fs::create_dir_all(dir.path().join(".opencode")).unwrap();
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", true, &[]),
+            seed_self_ignore(dir.path(), ".opencode", true),
             SelfIgnoreOutcome::SourceRepoSkip
         );
         assert!(!dir.path().join(".opencode/.gitignore").exists());
@@ -70026,7 +69939,7 @@ mod self_ignore_tests {
         let dir = Scratch::new("not-a-repo");
         std::fs::create_dir_all(dir.path().join(".opencode")).unwrap();
         assert_eq!(
-            seed_self_ignore(dir.path(), ".opencode", false, &[]),
+            seed_self_ignore(dir.path(), ".opencode", false),
             SelfIgnoreOutcome::Written
         );
     }
@@ -70088,7 +70001,7 @@ fn opencode_plugin_bundle<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<Vec<u
     serve_app_file(Some(app), ENHANCE_OPENCODE_PLUGIN_BUNDLE_REL).map(|(bytes, _mime)| bytes)
 }
 
-// Ownership as for bundled skills: a plugin file without Setup's marker is
+// Ownership by marker: a plugin file without Setup's marker is
 // the user's own.
 fn opencode_plugin_is_users(disk: &[u8]) -> bool {
     !String::from_utf8_lossy(disk).contains(OPENCODE_PLUGIN_MARKER)
@@ -71057,7 +70970,7 @@ fn antigravity_rule_path(proj: &Path, part: usize) -> PathBuf {
 }
 
 // The header's marker line, not a mention anywhere: the conventions' own text
-// names the skills' `bram-managed` marker, and so might a user's rule.
+// may name the `bram-managed` marker, and so might a user's rule.
 fn antigravity_rule_is_bram_managed(bytes: &[u8]) -> bool {
     let prefix = format!(
         "---\ntrigger: always_on\n---\n\n<!-- {}:",
@@ -72304,6 +72217,8 @@ const BRAM_OWNED_ENTRIES: &[OwnedEntry] = {
         seeded(".claude/bram-reference", Dir),
         seeded(".claude/settings.json", File),
         seeded(".claude/settings.local.json", File),
+        // Nothing is seeded here now; a project may still hold the skill an
+        // older Setup installed.
         seeded(".claude/skills", Dir),
         // setup-self-ignores-claude: `.claude/`'s self-ignore file, as the
         // other two shared folders have.

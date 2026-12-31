@@ -340,20 +340,9 @@ that launches the agent CLI; `codex-startup-instructions.md` is startup
 text injected into Codex sessions) — no hook adapters.
 `app/provider-hooks/` is gone with the Python guards it held.
 
-**Bram-bundled skills** follow a canonical/installed split:
-`app/skills/<name>/SKILL.md` in the Bram source is canonical; Setup
-seeds it into each managed project's `.claude/skills/<name>/SKILL.md`,
-and `build.rs` syncs the source repo's own installed copy (`loose-ends`
-is the first member; new Bram-blessed skills drop into `app/skills/` and
-ride the same path). Ownership is marker-based: Setup refreshes only
-files carrying the `<!-- bram-managed -->` marker line — a same-named
-skill without it is user-owned, never clobbered, and reported as
-skipped in the Setup result. Skill staleness is deliberately NOT part
-of the needs-setup banner; refresh is best-effort at Setup time. Claude
-and OpenCode read `.claude/skills/`; Codex and Antigravity read
-`.agents/skills/`, where Setup doesn't seed them yet. Do not make
-functional edits in an installed `.claude/skills/` copy of a bundled
-skill; edit `app/skills/<name>/SKILL.md` in the Bram source.
+Bram ships no skills; Setup removes the one (`loose-ends`) that earlier
+versions installed, when that copy is marked as Bram's, is alone in its
+folder, and isn't tracked by git.
 
 ## When a stretch ends: what it obviated
 

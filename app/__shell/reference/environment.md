@@ -1335,9 +1335,8 @@ variable filled in) and say that's what you did.
 
 ## Reference files and Setup: Setup refresh
 
-Setup refreshes the reference files and Bram-bundled skills
-(`.claude/skills/<name>/SKILL.md` carrying a `<!-- bram-managed` marker);
-don't edit installed copies, since the next Setup overwrites them. Setup
+Setup refreshes the reference files; don't edit installed copies, since the
+next Setup overwrites them. Setup
 also writes a `.gitignore` inside `.claude/` naming the files it seeds
 there, so they never show as untracked; your own files in `.claude/` stay
 visible to git.

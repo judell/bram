@@ -10,15 +10,11 @@ Changing any installed artifact's contents should produce one Agent
 Coordination setup or refresh banner. Codex has one extra step after setup:
 the Codex terminal may ask you to review and approve the hook.
 
-**Bram-bundled skills are the deliberate exception to banner gating.**
-Setup also seeds `{project}/.claude/skills/<name>/SKILL.md` from the
-`app/skills/` bundle (`loose-ends` first), but skill staleness never
-raises the banner — the install/refresh is best-effort at Setup time.
-Refresh only touches files carrying the `<!-- bram-managed -->` marker;
-a same-named user-owned skill is preserved and reported as skipped.
-To verify, run Setup in a managed project and confirm that
-`.claude/skills/loose-ends/SKILL.md` appears. Replace it with a skill
-without the marker and confirm a second Setup leaves it untouched.
+**Bram ships no skills.** Earlier versions installed
+`{project}/.claude/skills/loose-ends/`; Setup removes that copy and its line
+in `.claude/.gitignore` when its `SKILL.md` has Bram's `bram-managed` marker,
+the folder holds nothing else, neither is a link, and git tracks nothing in
+it. Any other copy stays. A leftover copy never raises the banner.
 
 Use harmless content edits for this test. A save that does not change bytes is
 not enough.

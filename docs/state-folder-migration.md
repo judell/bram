@@ -89,8 +89,38 @@ Built in two steps, in one item. Step 1 is the held start; step 2 deletes the ol
 Point 5 of the decision note is superseded (2026-12-31). Bram no longer looks for its files in `resources/`: a folder of that name is the project's own, and everything above about the startup move, the mixed-folder choice, the holds it produced, `bram --state-dir-plan` and the dry run is history.
 
 - **What stays.** The held start for a `.bram/` that isn't Bram's (`foreign-dot-bram`), Bram's own without its marker (`unmarked-bram`, **Mark it as Bram's**) and one an uninstall left half-deleted (`uninstall-leftover`, **Finish removing it**), decided by `state_hold_obstacle`; the banner's route, `/__state-dir/migrate-relaunch`, under its old name; recognizing `.migrated-from`; making a new `.bram/` with its `*` ignore file first; refusing to read or write another tool's `.bram/` under a hold; and folding an untracked root `.bram.json` into `.bram/settings.json`.
-- **A project last opened before 0.8.4** starts fresh with an empty Worklist, and `resources/` isn't touched. To bring the old state over by hand: quit Bram, delete the new `.bram/`, rename `resources/` to `.bram/`, reopen, and click **Mark it as Bram's**. If `resources/` also holds the project's own files, move only Bram's. A dotfile Bram doesn't name, such as `.gitignore`, makes the renamed folder read as another tool's: delete it first.
 - **Evidence.** `setup-harness.sh` scenarios `legacy_resources_left_alone`, `foreign_dot_bram`, `foreign_dot_bram_damaged` and `unmarked_bram`.
+
+### Who starts with an empty Worklist
+
+1.0 creates a new `.bram/` and leaves the old files where they are. That happens to three groups:
+
+- **A project last opened before 0.8.4.** Its files are in `resources/`.
+- **A project that stayed on `resources/` in 0.8.4 to 0.8.6,** because someone chose **Not now**, or the move didn't otherwise happen. Its files are still there.
+- **A project stuck at the move banner in 0.8.7 to 0.9.4,** which refused to start when it couldn't move the files (git tracked them, for example). Its files are in `resources/`.
+
+In the last two, a move that was interrupted, or couldn't be undone, also left `.bram-moving/`. It holds the files moved before it stopped; the rest are still in `resources/`.
+
+### Bringing the old state over by hand
+
+1. Quit Bram.
+2. Move the new `.bram/` out of the project, and keep it for step 5.
+3. Make the old state the new `.bram/`:
+   - **There is a `.bram-moving/`:** rename it to `.bram/`, then move Bram's files from `resources/` into it. If a name is in both, keep the copy that has your work.
+   - **`resources/` holds only Bram's files:** rename it to `.bram/`.
+   - **`resources/` also holds the project's own files** (a `.gitignore` of its own counts): make an empty `.bram/` and move only Bram's files into it.
+4. Write `.bram/.gitignore` containing the one line `*`, replacing any that's there. This marks the folder as Bram's.
+5. If the folder you set aside has a `settings.json` and the new `.bram/` doesn't, copy it in. On its first start, 1.0 moves an untracked root `.bram.json` there.
+6. Reopen Bram.
+
+**Bram's files** are:
+
+- `worklist.json`, `settings.json`, `audit-ledger.jsonl`
+- the folders `worklist-drafts/`, `worklist-history/`, `feedback-drafts/`, `feedback-history/`, `session-digests/`, `handoffs/`, `outbound-turns/`, `bram-traces/`, `message-drafts/`, `queue-drafts/`, `startup-traces/`
+- `bram-port.lock`, `build-log.jsonl`, `codex-permission-hook-capture.jsonl`
+- the dotfiles Bram wrote, such as `.worklist-authorization.json` and `.claim-intervals.json`
+
+If git tracked any of them, it now shows them as deleted from `resources/`. Commit that removal when you're ready.
 
 ## Acceptance cases
 

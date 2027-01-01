@@ -98,7 +98,8 @@ demo-reset:
 endif
 
 # Put the demo on a saved scenario. Usage: make demo-use S=<scenario> [LEGACY=1]
-# LEGACY=1 hydrates the old resources/ layout, to exercise the startup move.
+# LEGACY=1 hydrates the old resources/ layout, which Bram leaves alone: the
+# demo then starts with an empty Worklist.
 ifeq ($(OS),Windows_NT)
 demo-use:
 	powershell -NoProfile -File scripts\demo-instance.ps1 use $(S) $(if $(LEGACY),--legacy-layout)

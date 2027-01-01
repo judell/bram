@@ -19,15 +19,43 @@ if (-not (Test-Path -LiteralPath $exe)) {
 # symptoms that looked like product bugs: an unclearable Setup banner, hooks
 # comparing against the wrong bundled vintage, and gate results that appeared
 # to validate code the running process did not contain. The tell was always an
-# mtime predating the commit, and nobody thought to look.
+# exe older than the code, and nobody thought to look.
 #
 # Causes seen: launching an installed binary instead of the build output; and
 # `cargo build` silently failing to replace bram.exe because an older instance
 # still held the file lock, so a "rebuild + relaunch" produced a new process
 # running old code.
 #
-# If the binary predates HEAD, nothing measured downstream means anything, so
-# say so loudly rather than printing a note that scrolls past.
+# If the binary predates its sources, nothing measured downstream means
+# anything, so say so loudly rather than printing a note that scrolls past.
+#
+# "Its sources" is cargo's own list, bram.d, beside the exe. Comparing with
+# HEAD's date instead warned after every build-then-commit, and a rebuild
+# couldn't clear it: cargo had nothing to compile and left the exe's date alone.
+
+# The newest file $exe was built from that changed after it (or is gone), ''
+# when there is none, $null when the list can't be read. app\ is left out: this
+# launch serves it from disk, and the embedded-tree check below covers it.
+function Get-NewerBuildInput([string]$exe, [string]$appDir) {
+  try {
+    $list = [System.IO.File]::ReadAllText([System.IO.Path]::ChangeExtension($exe, ".d"))
+    $built = [System.IO.File]::GetLastWriteTimeUtc($exe)
+    $newest = ""; $newestAt = $built; $seen = 0
+    # "<exe>: <input> <input> ...", a space inside a path written as "\ ".
+    foreach ($raw in ((($list -split "`n")[0] -replace '^.*?\.exe: ', '').Trim() -split '(?<!\\) ')) {
+      $path = ($raw -replace '\\ ', ' ') -replace '^\\\\\?\\', ''
+      if (-not $path) { continue }
+      $path = [System.IO.Path]::GetFullPath($path)   # build.rs names some as src-tauri\..\app/...
+      $seen++
+      if ($path.StartsWith("$appDir\", [StringComparison]::OrdinalIgnoreCase)) { continue }
+      if (-not (Test-Path -LiteralPath $path)) { return $path }
+      $at = [System.IO.File]::GetLastWriteTimeUtc($path)
+      if ($at -gt $newestAt) { $newest = $path; $newestAt = $at }
+    }
+    if ($seen -eq 0) { return $null }
+    return $newest
+  } catch { return $null }
+}
 $exeInfo  = Get-Item -LiteralPath $exe
 $headDate = $null
 try {
@@ -43,17 +71,23 @@ if (Test-Path -LiteralPath $guard) {
   Write-Warning "No bram-guard.exe artifact; hook spawns fall back to the main binary (expect conhost flashes)."
 }
 
+$newerInput = Get-NewerBuildInput $exe (Join-Path $repoRoot "app")
 if ($headDate) {
   Write-Output ("HEAD   : {0:yyyy-MM-dd HH:mm:ss}  {1}" -f $headDate, (& git -C $repoRoot log -1 --format='%h %s'))
-  if ($exeInfo.LastWriteTime -lt $headDate) {
-    Write-Output ""
-    Write-Warning ("STALE BINARY: bram.exe ({0:yyyy-MM-dd HH:mm:ss}) is OLDER than HEAD ({1:yyyy-MM-dd HH:mm:ss})." -f $exeInfo.LastWriteTime, $headDate)
-    Write-Warning "This process will NOT contain the commit you are testing. Any result you"
-    Write-Warning "measure against it is meaningless. Close every running bram.exe (a lingering"
-    Write-Warning "instance holds the file lock and makes cargo build fail silently), rebuild,"
-    Write-Warning "then relaunch:"
-    Write-Warning "    Get-Process bram | Stop-Process -Force ; .\build.ps1 ; .\tb.ps1"
-  }
+}
+if ($newerInput) {
+  Write-Output ""
+  Write-Warning ("STALE BINARY: bram.exe ({0:yyyy-MM-dd HH:mm:ss}) is OLDER than a file it is built from:" -f $exeInfo.LastWriteTime)
+  Write-Warning "    $newerInput"
+  Write-Warning "This process will NOT contain the code you are testing. Any result you"
+  Write-Warning "measure against it is meaningless. Close every running bram.exe (a lingering"
+  Write-Warning "instance holds the file lock and makes cargo build fail silently), rebuild,"
+  Write-Warning "then relaunch:"
+  Write-Warning "    Get-Process bram | Stop-Process -Force ; .\build.ps1 ; .\tb.ps1"
+} elseif ($null -eq $newerInput -and $headDate -and $exeInfo.LastWriteTime -lt $headDate) {
+  Write-Output ""
+  Write-Warning "bram.exe is older than HEAD, and cargo's list of its sources (bram.d) can't be"
+  Write-Warning "read, so it MAY be stale. To be sure: .\build.ps1"
 }
 
 # Serve app/ from the checkout, the way `./bram` does on macOS. That symlink is

@@ -1,21 +1,10 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
 import test from "node:test";
-import vm from "node:vm";
+import loadHelpers from "../scripts/tests/helpers-window.js";
 
 // render-context-stack-details: what the Context detail pane formats, and
 // what it leaves as exact text.
-const helpers = readFileSync(new URL("../app/__shell/helpers.js", import.meta.url), "utf8");
-const window = {};
-for (const name of [
-  "FenceMarkdown", "LangFromHint", "StackBytes", "StackBlockBody", "StackMdCode", "StackMdParse",
-  "StackMdLooksMarkdown", "StackMdDemote", "StackMdTool", "StackMdToolList", "StackMdToolCall",
-  "StackBlockMarkdown", "StackFileMarkdown",
-]) {
-  const start = helpers.indexOf("window.__bram" + name + " = function");
-  assert.ok(start >= 0, name);
-  vm.runInNewContext(helpers.slice(start, helpers.indexOf("\n};", start) + 3), { window });
-}
+const window = loadHelpers();
 const md = (block, text) => window.__bramStackBlockMarkdown(block, { text });
 
 const tools = Array.from({ length: 21 }, (_, n) => ({

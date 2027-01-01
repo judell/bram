@@ -38,7 +38,8 @@ instruction.";
 pub(crate) fn codex_instr_block_current(config_path: &Path) -> bool {
     std::fs::read_to_string(config_path).is_ok_and(|disk| {
         toml::from_str::<toml::Table>(&disk).is_ok()
-            && codex_config_with_instructions(&disk).is_ok_and(|next| next == disk)
+            && codex_instr_additions_moved_out(&disk)
+                .is_ok_and(|own| codex_config_with_instructions(&own).is_ok_and(|next| next == own))
     })
 }
 
@@ -447,6 +448,10 @@ pub(crate) fn codex_hook_block_current(config_path: &Path, guard_link: Option<&P
     if !codex_disabled_bram_hooks(&disk, config_path).is_empty() {
         return false;
     }
+    // Only Bram's own tables are compared, not what Codex added among them.
+    let Ok(disk) = codex_hook_additions_moved_out(&disk) else {
+        return false;
+    };
     toml_block_range(
         &disk,
         ENHANCE_CODEX_TOML_MARKER_START,
@@ -642,6 +647,7 @@ fn codex_config_with_hooks(
         ENHANCE_CODEX_TOML_MARKER_END,
     );
     let cleaned = strip_disabled_bram_hook_flags(existing, config_path);
+    let cleaned = codex_hook_additions_moved_out(&cleaned)?;
     let Some(block) = block else {
         return strip_marker_block(&cleaned, start, end);
     };
@@ -669,6 +675,7 @@ fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
         ENHANCE_CODEX_INSTR_MARKER_START,
         ENHANCE_CODEX_INSTR_MARKER_END,
     );
+    let existing = &codex_instr_additions_moved_out(existing)?;
     // TOML takes a key once: beside the user's own, Bram's block is left out
     // (and one an earlier Setup added goes).
     if codex_own_instructions(existing).is_some() {
@@ -681,7 +688,10 @@ fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
     Ok(match toml_block_range(existing, start, end)? {
         Some(range) => {
             let mut s = existing.to_string();
-            s.replace_range(range, &block);
+            // The same block with CRLF endings is current.
+            if s[range.clone()].replace("\r\n", "\n") != block {
+                s.replace_range(range, &block);
+            }
             s
         }
         None if existing.trim().is_empty() => format!("{}\n", block),
@@ -710,6 +720,189 @@ pub(crate) fn codex_own_instructions(config: &str) -> Option<toml::Value> {
     )
     .ok()?;
     toml::from_str::<Config>(&rest).ok()?.developer_instructions
+}
+
+// One header or `key = value` of a config.toml, through the end of its line.
+struct TomlStatement {
+    start: usize,
+    end: usize,
+    // The header's name, or the key's, decoded.
+    path: Vec<String>,
+    header: bool,
+}
+
+// Where the headers and keys are, so a `[` inside a string or a list is not
+// taken for a table.
+fn toml_statements(content: &str) -> Vec<TomlStatement> {
+    use toml_parser::parser::{parse_document, Event, EventKind as Kind};
+    let source = toml_parser::Source::new(content);
+    let mut events: Vec<Event> = Vec::new();
+    parse_document(&source.lex().into_vec(), &mut events, &mut ());
+    let mut out: Vec<TomlStatement> = Vec::new();
+    let (mut open, mut naming, mut depth) = (false, false, 0usize);
+    for event in events {
+        let span = event.span();
+        match event.kind() {
+            Kind::Whitespace | Kind::Comment => {}
+            Kind::Newline if depth == 0 => open = false,
+            Kind::Newline => {}
+            kind => {
+                let header = matches!(kind, Kind::StdTableOpen | Kind::ArrayTableOpen);
+                if !open {
+                    let start = content[..span.start()].rfind('\n').map_or(0, |i| i + 1);
+                    out.push(TomlStatement {
+                        start,
+                        end: content.len(),
+                        path: Vec::new(),
+                        header,
+                    });
+                    (open, naming) = (true, true);
+                }
+                match kind {
+                    Kind::ArrayOpen | Kind::InlineTableOpen => depth += 1,
+                    Kind::ArrayClose | Kind::InlineTableClose => depth = depth.saturating_sub(1),
+                    Kind::KeyValSep | Kind::StdTableClose | Kind::ArrayTableClose => naming = false,
+                    Kind::SimpleKey if naming => {
+                        let mut name = std::borrow::Cow::Borrowed("");
+                        if let (Some(raw), Some(last)) = (source.get(&event), out.last_mut()) {
+                            raw.decode_key(&mut name, &mut ());
+                            last.path.push(name.into_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let (Kind::Newline, 0, Some(last)) = (event.kind(), depth, out.last_mut()) {
+            last.end = last.end.min(span.end());
+        }
+    }
+    out
+}
+
+// Codex adds a table after the last one in the file, and a top-level key after
+// the last one above the first table. Bram's end markers are comments, so both
+// can land inside Bram's blocks, which Setup rewrites whole. This moves what
+// `own` doesn't claim to just below the block, text and order as they were.
+fn codex_additions_moved_out(
+    config: &str,
+    start: &str,
+    end: &str,
+    own: impl Fn(&str, &[TomlStatement]) -> Vec<bool>,
+) -> Result<String, String> {
+    let Some(block) = toml_block_range(config, start, end)? else {
+        return Ok(config.to_string());
+    };
+    let after_line = |at: usize| config[at..].find('\n').map_or(config.len(), |i| at + i + 1);
+    let mut statements = toml_statements(config);
+    let mut after = statements.split_off(statements.partition_point(|s| s.start < block.end));
+    let inside = statements.split_off(statements.partition_point(|s| s.start < block.start));
+    let (mut kept, mut moved) = (String::new(), String::new());
+    // Comments and blank lines go with the statement under them.
+    let mut from = after_line(block.start);
+    let mut last_moved = false;
+    for (statement, ours) in inside.iter().zip(own(config, &inside)) {
+        let text = &config[from..statement.end];
+        if ours {
+            kept.push_str(text);
+        } else {
+            moved.push_str(text);
+        }
+        last_moved = !ours;
+        from = statement.end;
+    }
+    if moved.is_empty() {
+        return Ok(config.to_string());
+    }
+    // Keys under the end marker belong to the last table above it: a moved one
+    // goes back in front of them, and one of Bram's keeps them.
+    let mut at = after_line(block.end);
+    if !last_moved {
+        after.truncate(after.iter().position(|s| s.header).unwrap_or(after.len()));
+        at = after.last().map_or(at, |s| s.end);
+    }
+    let mut out = config[..after_line(block.start)].to_string();
+    out.push_str(&kept);
+    out.push_str(&config[from..at]);
+    if !out.ends_with('\n') {
+        out.push_str(if config.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        });
+    }
+    out.push_str(&moved);
+    out.push_str(&config[at..]);
+    Ok(out)
+}
+
+// Bram's tables in its hook block: its own hook groups, told by their command
+// running from ~/.bram, and Codex's trust records, which stay with them.
+fn codex_own_hook_statements(config: &str, inside: &[TomlStatement]) -> Vec<bool> {
+    // Each statement's table, as the index of its header.
+    let mut header = None;
+    let tables: Vec<Option<usize>> = (0..inside.len())
+        .map(|i| {
+            if inside[i].header {
+                header = Some(i);
+            }
+            header
+        })
+        .collect();
+    let mut own = vec![false; inside.len()];
+    let mut group: Option<(usize, &str)> = None;
+    for (i, statement) in inside.iter().enumerate() {
+        let path: Vec<&str> = statement.path.iter().map(String::as_str).collect();
+        match (statement.header, tables[i], path.as_slice()) {
+            (true, _, ["hooks", "state", ..]) => own[i] = true,
+            (true, _, ["hooks", _]) => group = Some((i, &statement.path[1])),
+            (true, _, ["hooks", event, "hooks"]) => {
+                let runs_bram = (i + 1..inside.len())
+                    .take_while(|&k| tables[k] == Some(i))
+                    .any(|k| {
+                        let line = &config[inside[k].start..inside[k].end];
+                        inside[k]
+                            .path
+                            .first()
+                            .is_some_and(|key| key.starts_with("command"))
+                            && (line.contains(".bram") || line.contains("bram-guard"))
+                    });
+                own[i] = runs_bram;
+                if let Some((g, name)) = group {
+                    own[g] |= runs_bram && name == *event;
+                }
+            }
+            _ => {}
+        }
+    }
+    // A key has its table's answer; one above the first header stays.
+    (0..inside.len())
+        .map(|i| tables[i].map_or(true, |t| own[t]))
+        .collect()
+}
+
+fn codex_hook_additions_moved_out(config: &str) -> Result<String, String> {
+    codex_additions_moved_out(
+        config,
+        ENHANCE_CODEX_TOML_MARKER_START,
+        ENHANCE_CODEX_TOML_MARKER_END,
+        codex_own_hook_statements,
+    )
+}
+
+// Bram's instructions block holds one key; anything else there is Codex's.
+fn codex_instr_additions_moved_out(config: &str) -> Result<String, String> {
+    codex_additions_moved_out(
+        config,
+        ENHANCE_CODEX_INSTR_MARKER_START,
+        ENHANCE_CODEX_INSTR_MARKER_END,
+        |_, inside| {
+            inside
+                .iter()
+                .map(|s| !s.header && s.path == ["developer_instructions"])
+                .collect()
+        },
+    )
 }
 
 // Bram's markers are comments, so a `#` inside one of the user's strings is
@@ -920,6 +1113,129 @@ mod codex_config_install_tests {
             assert!(skipped[0].contains("not valid TOML, line "), "{skipped:?}");
             assert!(skipped[0].contains(SETUP_AGAIN));
         }
+    }
+
+    #[test]
+    fn what_codex_adds_inside_brams_blocks_is_kept() {
+        let link = Path::new("/Users/x/.bram/bram-guard");
+        let hooks = codex_hook_toml_block(Some(link)).unwrap();
+        let (fresh, _) = set_up("codex-adds-fresh", "");
+        // As Codex 0.180.0 writes them: a top-level key after the last one,
+        // tables after the last table, so each is above an end marker.
+        let key = "model = \"gpt-x\"\n";
+        let tables = concat!(
+            "\n[mcp_servers.demo]\ncommand = \"echo\"\nargs = [\n  \"hi\",\n]\n",
+            "\n[mcp_servers.demo.env]\nA = \"1\"\n",
+            "\n[projects.\"/tmp/a ] b\"]\ntrust_level = \"trusted\"\n",
+            "\n[projects.\"C:\\\\Users\\\\me\\\\app\"]\ntrust_level = \"trusted\"\n",
+            "\n[projects.'C:\\Users\\me\\[two]']\ntrust_level = \"trusted\"\n",
+            "\n# mine\n[tui]\nnote = \"\"\"\n[not.a.table]\n# bram:end\n\"\"\"\n",
+            "\n[[profiles_list]]\nn = 1\n\n[[profiles_list]]\nn = 2\n",
+            "\n[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n",
+            "\n[[hooks.PreToolUse.hooks]]\ntype = \"command\"\ncommand = \"mine\"\n",
+        );
+        let state = "\n[hooks.state.\"/Users/x/.codex/config.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:x\"\n";
+        for (i, eol) in ["\n", "\r\n"].into_iter().enumerate() {
+            let crlf = |t: &str| t.replace('\n', eol);
+            let added = fresh
+                .replace(
+                    ENHANCE_CODEX_INSTR_MARKER_END,
+                    &format!("{key}{ENHANCE_CODEX_INSTR_MARKER_END}"),
+                )
+                .replace(
+                    ENHANCE_CODEX_TOML_MARKER_END,
+                    &format!("{tables}{state}{ENHANCE_CODEX_TOML_MARKER_END}"),
+                );
+            let path = test_scratch(&format!("codex-adds-current-{i}")).join("config.toml");
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, crlf(&added)).unwrap();
+            assert!(codex_hook_block_current(&path, Some(link)));
+            assert!(codex_instr_block_current(&path));
+
+            let (after, _) = set_up(&format!("codex-adds-{i}"), &crlf(&added));
+            toml::from_str::<toml::Table>(&after).expect("valid TOML");
+            // Moved, text and order as they were, below each end marker.
+            let below = format!("{ENHANCE_CODEX_INSTR_MARKER_END}{eol}{}", crlf(key));
+            assert!(after.contains(&below), "{after:?}");
+            let below = format!("{ENHANCE_CODEX_TOML_MARKER_END}{eol}{}", crlf(tables));
+            assert!(after.ends_with(&below), "{after:?}");
+            let block = toml_block_range(
+                &after,
+                ENHANCE_CODEX_TOML_MARKER_START,
+                ENHANCE_CODEX_TOML_MARKER_END,
+            )
+            .unwrap()
+            .unwrap();
+            assert!(after[block].contains("sha256:x"), "{after:?}");
+            assert_eq!(after.matches("[tui]").count(), 1);
+            assert!(codex_hook_block_current(&path, Some(link)));
+
+            // Codex adds again: above `# bram:end`, as before.
+            let more = crlf("\n[features]\nx = true\n");
+            // The first is the block's end; the moved string holds another.
+            let again = after.replacen(
+                ENHANCE_CODEX_TOML_MARKER_END,
+                &format!("{more}{ENHANCE_CODEX_TOML_MARKER_END}"),
+                1,
+            );
+            let (twice, _) = set_up(&format!("codex-adds-again-{i}"), &again);
+            let parsed = toml::from_str::<toml::Table>(&twice).expect("valid TOML");
+            assert_eq!(parsed["features"]["x"].as_bool(), Some(true));
+            assert_eq!(
+                parsed["mcp_servers"]["demo"]["env"]["A"].as_str(),
+                Some("1")
+            );
+        }
+        // No link: the block goes, and what Codex added stays.
+        let with = hooks.replace(
+            ENHANCE_CODEX_TOML_MARKER_END,
+            &format!("{tables}{ENHANCE_CODEX_TOML_MARKER_END}"),
+        );
+        let without = codex_config_with_hooks(&with, Path::new("/x"), None).unwrap();
+        assert!(without.contains(tables.trim_start()), "{without:?}");
+        assert!(
+            toml::from_str::<toml::Table>(&without).is_ok(),
+            "{without:?}"
+        );
+        assert!(!without.contains("bram-guard"), "{without:?}");
+    }
+
+    #[test]
+    fn keys_under_the_end_marker_stay_with_their_table() {
+        let (fresh, _) = set_up("codex-tail-fresh", "");
+        let text = fresh.replace(
+            ENHANCE_CODEX_TOML_MARKER_END,
+            &format!("\n[tui]\n{ENHANCE_CODEX_TOML_MARKER_END}\nanimations = false"),
+        );
+        let (after, _) = set_up("codex-tail", &text);
+        let parsed = toml::from_str::<toml::Table>(&after).expect("valid TOML");
+        assert_eq!(parsed["tui"]["animations"].as_bool(), Some(false));
+        // Under a table of Bram's they stay where they are.
+        let text = fresh.replace(
+            ENHANCE_CODEX_TOML_MARKER_END,
+            &format!("\n[tui]\n\n[hooks.state.\"k\"]\n{ENHANCE_CODEX_TOML_MARKER_END}\ntrusted_hash = \"x\""),
+        );
+        let (after, _) = set_up("codex-tail-own", &text);
+        let parsed = toml::from_str::<toml::Table>(&after).expect("valid TOML");
+        assert_eq!(
+            parsed["hooks"]["state"]["k"]["trusted_hash"].as_str(),
+            Some("x")
+        );
+    }
+
+    #[test]
+    fn a_table_both_inside_and_outside_the_block_is_left_alone() {
+        let (fresh, _) = set_up("codex-twice-fresh", "");
+        let text = format!(
+            "{}\n[tui]\na = 2\n",
+            fresh.replace(
+                ENHANCE_CODEX_TOML_MARKER_END,
+                &format!("[tui]\na = 1\n{ENHANCE_CODEX_TOML_MARKER_END}"),
+            )
+        );
+        let (after, skipped) = set_up("codex-twice", &text);
+        assert_eq!(after, text);
+        assert!(skipped[0].contains("not valid TOML"), "{skipped:?}");
     }
 
     #[test]

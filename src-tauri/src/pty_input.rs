@@ -37,6 +37,34 @@ pub(crate) fn is_terminal_query_reply(data: &str) -> bool {
     false
 }
 
+// mouse-move-keeps-the-prompt: a write that is only SGR mouse reports nobody
+// answers with: moves, drags, wheel scrolls and releases. A press is input
+// (Claude's menus can be clicked). Claude Code and OpenCode ask for every
+// move, so these arrive while a prompt waits.
+//
+// SGR (1006) and SGR-pixels (1016) look alike: CSI < b ; x ; y M|m. The legacy
+// CSI M form isn't here: xterm.js sends it through onBinary, which main.js
+// doesn't wire, so it never reaches the PTY.
+pub(crate) fn is_passive_mouse_report(data: &str) -> bool {
+    const MOTION: u16 = 32;
+    const WHEEL: u16 = 64;
+    let passive = |report: &str| {
+        let Some(body) = report.strip_prefix("\x1b[<") else {
+            return false;
+        };
+        let (params, release) = match (body.strip_suffix('M'), body.strip_suffix('m')) {
+            (Some(p), _) => (p, false),
+            (_, Some(p)) => (p, true),
+            _ => return false,
+        };
+        let params: Vec<Option<u16>> = params.split(';').map(|n| n.parse().ok()).collect();
+        // A release only ends a press that already counted.
+        matches!(params[..], [Some(b), Some(_), Some(_)] if release || b & (MOTION | WHEEL) != 0)
+    };
+    // One write can hold several reports; all of them must be passive.
+    !data.is_empty() && data.split_inclusive(['M', 'm']).all(passive)
+}
+
 fn pty_escape_is_user_interrupt_source(caller_hint: &str) -> bool {
     !matches!(
         caller_hint,
@@ -145,7 +173,9 @@ pub(crate) fn pty_write_internal<R: tauri::Runtime>(
         // at 19:03:12.44Z in tau-accounting and the ESC[?1;2c reply 200 ms
         // later wiped it, so the attention check read an empty tail.
         let is_query_reply = is_terminal_query_reply(data);
-        if !is_focus_track && !is_control_escape && !is_query_reply {
+        // Clearing would take the question off the pane and mark it answered.
+        let is_mouse_report = is_passive_mouse_report(data);
+        if !is_focus_track && !is_control_escape && !is_query_reply && !is_mouse_report {
             pty_menu_clear(app, data);
         } else if bram_trace_enabled() {
             let tool = pty_menu_cell()
@@ -162,6 +192,8 @@ pub(crate) fn pty_write_internal<R: tauri::Runtime>(
                         tool,
                         if is_control_escape {
                             "control-escape"
+                        } else if is_mouse_report {
+                            "mouse-report"
                         } else {
                             "focus-track"
                         },
@@ -220,5 +252,56 @@ mod terminal_query_reply_tests {
         assert!(!is_terminal_query_reply("1\r"));
         assert!(!is_terminal_query_reply("\x1b[A"));
         assert!(!is_terminal_query_reply("\x1b"));
+    }
+}
+
+#[cfg(test)]
+mod passive_mouse_report_tests {
+    use super::is_passive_mouse_report as passive;
+
+    #[test]
+    fn moves_drags_scrolls_and_releases_are_not_input() {
+        // The move seen on 2026-12-31, then one with shift, alt and ctrl.
+        assert!(passive("\x1b[<35;55;43M"));
+        assert!(passive("\x1b[<63;55;43M"));
+        // Drags with the left, middle and right button.
+        for b in [32, 33, 34] {
+            assert!(passive(&format!("\x1b[<{b};10;5M")), "{b}");
+        }
+        // Wheel up, down, left, right, and ctrl + wheel up.
+        for b in [64, 65, 66, 67, 80] {
+            assert!(passive(&format!("\x1b[<{b};10;5M")), "{b}");
+        }
+        // The release after a press, and SGR-pixels coordinates.
+        assert!(passive("\x1b[<0;10;5m"));
+        assert!(passive("\x1b[<35;1204;877M"));
+        // Several reports in one write.
+        assert!(passive("\x1b[<35;55;43M\x1b[<35;56;43M\x1b[<65;56;43M"));
+    }
+
+    #[test]
+    fn presses_keys_and_mixes_are_input() {
+        // Left, middle, right, ctrl + left, and an extra side button.
+        for b in [0, 1, 2, 16, 128] {
+            assert!(!passive(&format!("\x1b[<{b};10;5M")), "{b}");
+        }
+        for data in [
+            "",
+            "1",
+            "\r",
+            "\x1b",
+            "\x1b[A",
+            "\x1b[<",
+            "\x1b[<35;55M",
+            "\x1b[<35;55;43",
+            "\x1b[<35;55;43;1M",
+            "\x1b[<35;;43M",
+            "\x1b[<35;55;43M1",
+            "1\x1b[<35;55;43M",
+            "\x1b[<35;55;43M\x1b",
+            "\x1b[<35;55;43M\x1b[<0;55;43M",
+        ] {
+            assert!(!passive(data), "{data:?}");
+        }
     }
 }

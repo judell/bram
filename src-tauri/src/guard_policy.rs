@@ -4751,11 +4751,9 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
             );
         }
     }
-    // As in `codex_bash_branch`: a command that also names the drafts folder
-    // is taken as draft work.
-    if command.contains(WORKLIST_INTENT_LEAF)
-        && !command.contains(&state_rel(&project_root, WORKLIST_DRAFTS_LEAF))
-    {
+    if bash_writes_intent_file(&project_root, &command, |raw| {
+        normalize_target(&project_root, &cwd.join(raw).to_string_lossy())
+    }) {
         if let Some(body) = intent_pending_refusal(caller, &project_root, "Bash") {
             return deny_msg("intent-pending", "-", "Bash", &preview, &cwd_s, &body);
         }
@@ -5473,6 +5471,27 @@ fn intent_pending_refusal(caller: &str, root: &Path, tool_label: &str) -> Option
     }
     let (verdict, detail) = intent_write_verdict(root);
     (verdict == "deny").then(|| intent_pending_message(tool_label, &detail))
+}
+
+/// Whether a shell command that writes may write the request file. What it
+/// writes to decides. Where that doesn't show the file, naming it counts,
+/// unless the command also names the drafts folder: a draft's text may
+/// mention the file.
+fn bash_writes_intent_file(
+    root: &Path,
+    command: &str,
+    normalize: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if !command.contains(WORKLIST_INTENT_LEAF) {
+        return false;
+    }
+    let written = match bash_write_targets(command) {
+        BashWriteTarget::Paths(paths) => paths.iter().any(|raw| {
+            normalize(raw).is_some_and(|rel| state_leaf(root, &rel) == Some(WORKLIST_INTENT_LEAF))
+        }),
+        BashWriteTarget::Unknown => false,
+    };
+    written || !command.contains(&state_rel(root, WORKLIST_DRAFTS_LEAF))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -6416,10 +6435,9 @@ fn codex_bash_branch(
         }
         return codex_allow("passed-checks", "-");
     }
-    if command.contains(&state_rel(root, WORKLIST_DRAFTS_LEAF)) {
-        return codex_allow("passed-checks", "-");
-    }
-    if command.contains(".worklist-intent.json") {
+    if bash_writes_intent_file(root, &command, |raw| {
+        codex_normalize_target(root, base, raw)
+    }) {
         let (verdict, detail) = intent_write_verdict(root);
         if verdict == "deny" {
             return codex_deny(
@@ -6431,6 +6449,9 @@ fn codex_bash_branch(
         if detail == IntentDetail::StaleOverwrite {
             return codex_allow("intent-stale-overwrite", "-");
         }
+        return codex_allow("passed-checks", "-");
+    }
+    if command.contains(&state_rel(root, WORKLIST_DRAFTS_LEAF)) {
         return codex_allow("passed-checks", "-");
     }
     if let Some(w) = active_withdrawn_approval(root) {
@@ -12030,6 +12051,35 @@ mod request_file_tests {
                 let v = decide(caller, &root, tool, input, "");
                 assert_eq!(v.decision, "allow", "{caller} {tool}: {}", v.reason);
             }
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn a_waiting_request_is_protected_by_what_a_command_writes() {
+        let commit =
+            r#"{"route":"worklist-commit","body":{"message":"See .bram/worklist-drafts/a.md"}}"#;
+        let request = format!("echo '{commit}' > .bram/.worklist-intent.json");
+        let heredoc =
+            format!("cat > .bram/.worklist-intent.json <<'EOF'\n{commit}\nEOF\ncat .bram/x");
+        let draft = "cat > .bram/worklist-drafts/a.md <<'EOF'\n# Before\nAgents run `echo x > .bram/.worklist-intent.json`.\nEOF";
+        let moved = "echo x > /tmp/r.json && mv /tmp/r.json .bram/.worklist-intent.json";
+        for caller in ["codex-rs", "antigravity-rs"] {
+            let root = managed(&format!("target-{caller}"));
+            std::fs::write(root.join(WORKLIST_INTENT_REL), HELD).unwrap();
+            let reason = |command: &str| {
+                let input = serde_json::json!({ "command": command });
+                let v = decide(caller, &root, "Bash", input, "");
+                (v.decision == "deny").then_some(v.reason)
+            };
+            for command in [request.as_str(), &heredoc, moved] {
+                assert_eq!(
+                    reason(command).as_deref(),
+                    Some("intent-pending"),
+                    "{caller}: {command}"
+                );
+            }
+            assert_eq!(reason(draft), None, "{caller}");
             let _ = std::fs::remove_dir_all(&root);
         }
     }

@@ -1743,21 +1743,6 @@ static PROMPT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 // supersede_age_ms means a click may have raced the churn.
 static LAST_SUPERSEDE_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
 
-// menu-echo-numeral-turn-observer: identity of the most recent prompt
-// resolution (any outcome), so a menu-answer-shaped PTY write arriving
-// just after a prompt vanished can name which prompt the keystroke was
-// probably aimed at. Observe-only correlation state.
-#[derive(Clone)]
-struct LastResolvedPromptInfo {
-    at_ms: i64,
-    prompt_id: String,
-    tool: String,
-    outcome: String,
-    labels: String,
-}
-static LAST_RESOLVED_PROMPT: std::sync::Mutex<Option<LastResolvedPromptInfo>> =
-    std::sync::Mutex::new(None);
-
 struct PromptResolvedEvent {
     open: OpenPrompt,
     outcome: String,
@@ -1842,15 +1827,6 @@ fn record_prompt_resolved<R: tauri::Runtime>(
     let o = ev.open;
     if ev.outcome == "superseded" {
         LAST_SUPERSEDE_MS.store(ev.at_ms, std::sync::atomic::Ordering::Relaxed);
-    }
-    if let Ok(mut last) = LAST_RESOLVED_PROMPT.lock() {
-        *last = Some(LastResolvedPromptInfo {
-            at_ms: ev.at_ms,
-            prompt_id: o.prompt_id.clone(),
-            tool: o.tool.clone(),
-            outcome: ev.outcome.clone(),
-            labels: labels_preview(&o.labels),
-        });
     }
     if bram_trace_enabled() {
         append_bram_trace_line(
@@ -10721,13 +10697,6 @@ struct AgentStatus {
     // Sub-state phrase parsed from inside the status-line parens
     // (e.g. "thinking some more", "almost done thinking"). Optional.
     substate: Option<String>,
-    // Retained in the struct so older callers / consumers don't break,
-    // but no longer populated — we dropped the token column from the
-    // row per user request after live-testing showed JSONL token counts
-    // lagged Claude's live status display by tens of seconds when
-    // assistant deltas hadn't been flushed yet.
-    #[serde(rename = "outputTokensText", skip_serializing_if = "Option::is_none")]
-    output_tokens_text: Option<String>,
     #[serde(rename = "updatedAtMs")]
     updated_at_ms: i64,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -10746,7 +10715,6 @@ impl AgentStatus {
             verb: None,
             elapsed_text: None,
             substate: None,
-            output_tokens_text: None,
             updated_at_ms: 0,
             source: None,
             running: None,
@@ -13363,7 +13331,6 @@ fn agent_status_emit_finished<R: tauri::Runtime>(
         verb,
         elapsed_text,
         substate: None,
-        output_tokens_text: None,
         updated_at_ms: unix_now_ms(),
         source: Some(source.to_string()),
         running: None,
@@ -14008,7 +13975,6 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
             verb: Some(verb),
             elapsed_text: Some(elapsed),
             substate,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("grid-status".to_string()),
             running,
@@ -14024,7 +13990,6 @@ fn pty_agent_status_update<R: tauri::Runtime>(app: &AppHandle<R>) {
             verb: None,
             elapsed_text: Some(format_elapsed_text(elapsed_ms)),
             substate: None,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("working-fallback".to_string()),
             running: None,
@@ -14401,7 +14366,6 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
             verb: Some(verb),
             elapsed_text: Some(elapsed),
             substate,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("grid-status".to_string()),
             running: None,
@@ -14413,7 +14377,6 @@ fn agent_status_set_codex_working<R: tauri::Runtime>(
             verb: Some("working".to_string()),
             elapsed_text: Some(format_elapsed_text(elapsed_ms)),
             substate: None,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some(source.to_string()),
             running: None,
@@ -14687,7 +14650,6 @@ fn agent_status_set_codex_jsonl_working<R: tauri::Runtime>(
             verb: Some(verb),
             elapsed_text: Some(elapsed),
             substate,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("grid-status".to_string()),
             running: None,
@@ -14699,7 +14661,6 @@ fn agent_status_set_codex_jsonl_working<R: tauri::Runtime>(
             verb: Some("working".to_string()),
             elapsed_text: Some(format_elapsed_text(elapsed_ms)),
             substate: None,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("jsonl-non-final".to_string()),
             running: None,
@@ -14817,7 +14778,6 @@ fn agent_status_set_claude_jsonl_working<R: tauri::Runtime>(
             verb: Some("working".to_string()),
             elapsed_text: Some(format_elapsed_text(elapsed_ms)),
             substate: None,
-            output_tokens_text: None,
             updated_at_ms: unix_now_ms(),
             source: Some("jsonl-non-final".to_string()),
             running: None,
@@ -23715,22 +23675,6 @@ mod pty_escape_source_tests {
     }
 }
 
-// menu-echo-numeral-turn-observer: classify a PTY write as
-// menu-answer-shaped. A pane menu button sends "<digit>\r" in one
-// write; a typed key arrives as a lone "<digit>" (its Enter comes
-// separately). Anything else is not a candidate.
-fn menu_echo_numeral_shape(data: &str) -> Option<&'static str> {
-    let (body, shape) = match data.strip_suffix('\r') {
-        Some(b) => (b, "digit-cr"),
-        None => (data, "digit"),
-    };
-    let mut chars = body.chars();
-    match (chars.next(), chars.next()) {
-        (Some(c), None) if c.is_ascii_digit() && c != '0' => Some(shape),
-        _ => None,
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuAnswerIdentityVerdict {
     Accept,
@@ -23762,43 +23706,6 @@ fn menu_answer_identity_verdict(
         Some(_) => MenuAnswerIdentityVerdict::StalePrompt,
         None => MenuAnswerIdentityVerdict::NoOpenPrompt,
     }
-}
-
-// menu-echo-numeral-turn-observer (observe-only): a menu-answer-shaped
-// write arriving while NO menu is displayed, shortly after a prompt
-// resolution, is the stray-turn candidate — a keystroke aimed at a
-// prompt that was answered or superseded before the input landed
-// (seventeen bare "1"/"2" turns on 2026-08-08, clustered in subagent
-// prompt churn where surfaces superseded 59-103ms after showing).
-// Logs the correlation; changes nothing. Graduation criteria live in
-// the worklist draft (menu-echo-numeral-turn-observer).
-const MENU_ECHO_OBSERVE_WINDOW_MS: i64 = 10_000;
-fn menu_echo_turn_observe<R: tauri::Runtime>(app: &AppHandle<R>, data: &str, caller_hint: &str) {
-    if !bram_trace_enabled() {
-        return;
-    }
-    let Some(shape) = menu_echo_numeral_shape(data) else {
-        return;
-    };
-    if turn_state_menu_present() {
-        return; // a live menu is showing — this is a normal answer
-    }
-    let last = LAST_RESOLVED_PROMPT.lock().ok().and_then(|l| l.clone());
-    let Some(last) = last else {
-        return;
-    };
-    let elapsed = unix_now_ms() - last.at_ms;
-    if !(0..=MENU_ECHO_OBSERVE_WINDOW_MS).contains(&elapsed) {
-        return;
-    }
-    append_bram_trace_line(
-        app,
-        "menu-echo-turn",
-        &format!(
-            "op=would-suppress shape={} caller_hint={} elapsed_ms={} prompt_id={} tool={} outcome={} labels=[{}]",
-            shape, caller_hint, elapsed, last.prompt_id, last.tool, last.outcome, last.labels,
-        ),
-    );
 }
 
 // Shared body of `pty_write` so the disk-mediated relay (#86) can write
@@ -23877,7 +23784,6 @@ fn pty_write_internal<R: tauri::Runtime>(
             ),
         );
     }
-    menu_echo_turn_observe(app, data, caller_hint);
     if !data.is_empty() {
         // \x1b[O (focus-out) and \x1b[I (focus-in) are pure focus-tracking
         // escape sequences that xterm.js emits as side effects of its
@@ -47061,7 +46967,7 @@ fn arm_repo_startup_greeting_if_needed<R: tauri::Runtime>(app: &AppHandle<R>) ->
 // The consent lives in Bram's app-local data dir (not the project, so a clone
 // can't carry it; not the cache dir, which the OS may clear), one file per
 // canonical project root, and names the exact command: change the command
-// and Bram asks again. "Don't allow" is remembered the same way.
+// and Bram asks again. "Don't allow" turns the switch off instead.
 const LAUNCH_RUN_CONSENT_SCHEMA: u32 = 1;
 const LAUNCH_RUN_LOG_REL: &str = "bram-traces/launch-run.log";
 const LAUNCH_RUN_LOG_DISPLAY: &str = ".bram/bram-traces/launch-run.log";
@@ -47070,7 +46976,6 @@ const LAUNCH_RUN_LOG_DISPLAY: &str = ".bram/bram-traces/launch-run.log";
 #[serde(rename_all = "lowercase")]
 enum LaunchRunChoice {
     Allow,
-    Decline,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -47251,11 +47156,7 @@ fn launch_run_decision(
                 && c.command == command
                 && launch_run_roots_match(&c.project_root, project_root) =>
         {
-            match c.decision {
-                LaunchRunChoice::Allow => LaunchRunDecision::Allow,
-                // A decline record from #498's first build: the switch's off.
-                LaunchRunChoice::Decline => LaunchRunDecision::Off,
-            }
+            LaunchRunDecision::Allow
         }
         _ => LaunchRunDecision::Ask,
     }
@@ -48212,11 +48113,6 @@ mod launch_run_tests {
             launch_run_decision(Some("./start.sh"), true, "/Users/me/other", Some(&allow)),
             LaunchRunDecision::Ask
         );
-        let decline = consent(r, "./start.sh", LaunchRunChoice::Decline);
-        assert_eq!(
-            launch_run_decision(Some("./start.sh"), true, r, Some(&decline)),
-            LaunchRunDecision::Off
-        );
         let mut old = allow.clone();
         old.schema = 0;
         assert_eq!(
@@ -48347,11 +48243,11 @@ mod launch_run_tests {
 
     #[test]
     fn consent_round_trips_with_a_stable_wire_shape() {
-        let c = consent("/r", "./start.sh", LaunchRunChoice::Decline);
+        let c = consent("/r", "./start.sh", LaunchRunChoice::Allow);
         let text = serde_json::to_string(&c).unwrap();
         assert_eq!(
             text,
-            r#"{"schema":1,"projectRoot":"/r","command":"./start.sh","decision":"decline","atMs":1}"#
+            r#"{"schema":1,"projectRoot":"/r","command":"./start.sh","decision":"allow","atMs":1}"#
         );
         assert_eq!(serde_json::from_str::<LaunchRunConsent>(&text).unwrap(), c);
     }
@@ -50545,15 +50441,13 @@ fn extract_pending_tool_cluster_from_jsonl(text: &str) -> Vec<PendingToolCall> {
     // arrival order. Pass 2 walks lines in reverse and returns the first
     // assistant tool_use whose id isn't in the resolved set.
     let mut parsed: Vec<serde_json::Value> = Vec::new();
-    let mut parse_errors: usize = 0;
     for line in text.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        match serde_json::from_str::<serde_json::Value>(trimmed) {
-            Ok(value) => parsed.push(value),
-            Err(_) => parse_errors += 1,
+        if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            parsed.push(value);
         }
     }
     let mut resolved: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -50577,10 +50471,6 @@ fn extract_pending_tool_cluster_from_jsonl(text: &str) -> Vec<PendingToolCall> {
             }
         }
     }
-    // Track the last few assistant tool_use IDs we encounter while walking
-    // back — surfaced in the dump-on-fail diagnostic so we can see exactly
-    // what the parser saw vs. what we expected.
-    let mut recent_tool_use_ids: Vec<(String, String, bool)> = Vec::new();
     // The prompt on screen is always the OLDEST unresolved tool_use:
     // Claude executes tool calls in record order, so with N>1 pending (a
     // multi-edit turn flushed as consecutive assistant records) returning
@@ -50635,9 +50525,6 @@ fn extract_pending_tool_cluster_from_jsonl(text: &str) -> Vec<PendingToolCall> {
             saw_tool_use = true;
             let id = c.get("id").and_then(|v| v.as_str()).unwrap_or("");
             let name = c.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if recent_tool_use_ids.len() < 6 {
-                recent_tool_use_ids.push((id.to_string(), name.to_string(), resolved.contains(id)));
-            }
             if id.is_empty() || resolved.contains(id) {
                 continue;
             }
@@ -50660,66 +50547,7 @@ fn extract_pending_tool_cluster_from_jsonl(text: &str) -> Vec<PendingToolCall> {
             break;
         }
     }
-    if !cluster_records.is_empty() {
-        return cluster_records.into_iter().rev().flatten().collect();
-    }
-    // Dump-on-fail diagnostic: when the parser walks the full buffer and
-    // returns None, write a snapshot to /tmp/bram-jsonl-parse-debug.log
-    // showing what it actually saw. Pairs with the `[pty-menu]
-    // signature_reason=no-unmatched-tool-use` trace to bisect parser-vs-
-    // file-state vs. file-state-vs-disk discrepancies. Bounded to a single
-    // line per failure; appends. Refs #170.
-    // Tally top-level type values across all parsed lines so we can see
-    // what shapes the buffer actually contained. Distinguishes "Rust read
-    // an empty buffer" from "Rust read fine but skipped every assistant
-    // line for some reason."
-    let mut type_counts: std::collections::BTreeMap<String, usize> =
-        std::collections::BTreeMap::new();
-    let mut assistant_content_shapes: Vec<String> = Vec::new();
-    for r in &parsed {
-        let typ = r
-            .get("type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("<no-type>")
-            .to_string();
-        *type_counts.entry(typ.clone()).or_insert(0) += 1;
-        if typ == "assistant" && assistant_content_shapes.len() < 4 {
-            // What content types does this assistant message hold?
-            let shape = match r
-                .get("message")
-                .and_then(|m| m.get("content"))
-                .and_then(|c| c.as_array())
-            {
-                Some(arr) => {
-                    let ts: Vec<&str> = arr
-                        .iter()
-                        .map(|c| c.get("type").and_then(|t| t.as_str()).unwrap_or("?"))
-                        .collect();
-                    format!("[{}]", ts.join(","))
-                }
-                None => "<no-content-array>".to_string(),
-            };
-            assistant_content_shapes.push(shape);
-        }
-    }
-    let now = unix_now_ms();
-    let snapshot = format!(
-        "[{}] [parser-debug] text_bytes={} parsed_lines={} parse_errors={} resolved_ids={} types={:?} assistant_shapes={:?} recent_tool_use_ids={:?}\n",
-        format_iso_utc_ms(now),
-        text.len(),
-        parsed.len(),
-        parse_errors,
-        resolved.len(),
-        type_counts,
-        assistant_content_shapes,
-        recent_tool_use_ids,
-    );
-    let _ = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open("/tmp/bram-jsonl-parse-debug.log")
-        .and_then(|mut f| std::io::Write::write_all(&mut f, snapshot.as_bytes()));
-    Vec::new()
+    cluster_records.into_iter().rev().flatten().collect()
 }
 
 // Apply a cluster's Edit/Write calls for one file, in order, against the
@@ -50983,23 +50811,6 @@ fn lookup_pending_tool_call<R: tauri::Runtime>(app: &AppHandle<R>) -> PendingToo
     let text = String::from_utf8_lossy(&tail);
     let cluster = extract_pending_tool_cluster_from_jsonl(&text);
     let result = cluster.first().cloned();
-    // Path + size diagnostic pairs with the parser-debug dump on failure.
-    // Written only when the parser returned None so we can correlate.
-    if result.is_none() {
-        let snapshot = format!(
-            "[{}] [parser-debug-lookup] path={:?} file_size={} read_from={} tail_bytes={}\n",
-            format_iso_utc_ms(unix_now_ms()),
-            path,
-            file_size,
-            read_from,
-            tail_bytes,
-        );
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open("/tmp/bram-jsonl-parse-debug.log")
-            .and_then(|mut f| std::io::Write::write_all(&mut f, snapshot.as_bytes()));
-    }
     match result {
         Some(call) => {
             PendingToolCallLookup {
@@ -68213,14 +68024,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
     let git_toplevel = root
         .as_ref()
         .and_then(|p| git_toplevel_of(p).filter(|t| t != p));
-    // issue-294: surface a stray home-directory scaffold at startup, not
-    // only when Setup runs. Same family as nestedUnder — a mis-launch
-    // artifact named at the cause rather than its downstream symptoms.
-    let stray_home_scaffold = root.as_ref().and_then(|p| {
-        home_dir()
-            .and_then(|home| stray_home_scaffold_marker(&home, p))
-            .map(|m| m.to_string_lossy().to_string())
-    });
     let body = serde_json::json!({
         "projectRoot": root.as_ref().map(|p| p.to_string_lossy().to_string()),
         "firstRun": first_run,
@@ -68237,7 +68040,6 @@ fn enhance_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>, Stri
             .load(std::sync::atomic::Ordering::Acquire),
         "nestedUnder": nested_under,
         "nestedUnderIgnoredHome": nested_under_ignored_home,
-        "strayHomeScaffold": stray_home_scaffold,
         // issue-448: whether the launch folder is a project folder (a git
         // repo's root); anything else drives the pane's banner.
         "projectFolder": project_folder_status(root.as_deref()),
@@ -76180,7 +75982,7 @@ mod membership_wire_contract_tests {
 
 #[cfg(test)]
 mod membership_line_credit_tests {
-    use super::membership_port_support::{commit_all, git, numstat, scratch_repo, snap};
+    use super::membership_port_support::{commit_all, numstat, scratch_repo, snap};
     use super::{
         membership_line_credit, membership_runs, membership_step_chain, LineHistory, LineOrigin,
         MembershipLineCredit,
@@ -76314,42 +76116,6 @@ mod membership_line_credit_tests {
             &[(1, 1, 2), (2, 1, 0), (3, 1, 1)],
         );
 
-        // The superseded rule: the item's whole concatenated patch (window 1
-        // + window 2) must reverse-apply against the present state. It
-        // cannot: window 1's section expects `item5` at line 5, where the
-        // chat turn left `chat5`, so the item lost credit for `item6` and
-        // `item15`. This documents the defect the line rule replaces.
-        let p1 =
-            String::from_utf8_lossy(&git(&root, None, &["diff", &b0, &b1, "--", "f.txt"]).stdout)
-                .into_owned();
-        let p2 =
-            String::from_utf8_lossy(&git(&root, None, &["diff", &b2, &now, "--", "f.txt"]).stdout)
-                .into_owned();
-        let pfile =
-            std::env::temp_dir().join(format!("bram-linecredit-c-{}.patch", std::process::id()));
-        std::fs::write(&pfile, format!("{p1}{p2}")).unwrap();
-        let idx = std::env::temp_dir().join(format!("bram-linecredit-cidx-{}", std::process::id()));
-        let _ = std::fs::remove_file(&idx);
-        assert!(git(&root, Some(&idx), &["read-tree", &now])
-            .status
-            .success());
-        let check = git(
-            &root,
-            Some(&idx),
-            &[
-                "apply",
-                "--cached",
-                "--check",
-                "--reverse",
-                pfile.to_str().unwrap(),
-            ],
-        );
-        assert!(
-            !check.status.success(),
-            "the old whole-patch reverse-apply check fails on this shape"
-        );
-        let _ = std::fs::remove_file(&pfile);
-        let _ = std::fs::remove_file(&idx);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -104565,32 +104331,6 @@ fn worklist_commit_consumed_retry_message(
     ))
 }
 
-// Canonical → installed sync pairs, mirroring build.rs's installed-hook
-// sync list. The installed copies under .claude/hooks/ are build
-// artifacts refreshed from their canonical on every cargo build and
-// checked for sync by CI's verify job. When an item stages a canonical,
-// the commit gate auto-stages its twin
-// (commit-route-auto-stages-installed-twins) so item authors never
-// hand-list generated files — 76b1be8 (canonical committed, twin left
-// dirty, CI red until 2c9648d) is the failure this prevents. A dirty
-// twin WITHOUT its canonical in the item is still refused as unrelated:
-// the artifact only travels with its source.
-// Empty since retire-python-hooks-rust-only deleted the Python hook pair —
-// the mechanism stays for the next canonical/installed split that needs it.
-const INSTALLED_TWIN_PAIRS: &[(&str, &str)] = &[];
-
-// Installed twins implied by an approved file set: for each canonical
-// present, its installed twin, unless the item already lists it.
-fn installed_twins_for(files: &[String]) -> Vec<String> {
-    let mut twins = Vec::new();
-    for (canonical, installed) in INSTALLED_TWIN_PAIRS {
-        if files.iter().any(|f| f == canonical) && !files.iter().any(|f| f == installed) {
-            twins.push((*installed).to_string());
-        }
-    }
-    twins
-}
-
 // Build the `git add` argv for the commit gate. `-A` so a pure deletion
 // (a tracked file already removed from the working tree) stages as a
 // removal instead of failing the pathspec match; the trailing
@@ -108746,7 +108486,7 @@ fn handle_worklist_commit<R: tauri::Runtime>(
             }
         }
     }
-    let mut files = match worklist_commit_files_for_ids(items, &ids) {
+    let files = match worklist_commit_files_for_ids(items, &ids) {
         Ok(files) => files,
         // issue-308: this is where a re-POST of an already-completed commit
         // lands. Name that case explicitly instead of returning
@@ -108819,17 +108559,12 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // membership.
     // issue-425-gate-routes-by-membership: the worktree snapshot comes
     // FIRST, so any edit after it — even one membership then sees — shows up
-    // as drift at staging instead of being absorbed. Twins are included
-    // because whole-file staging auto-stages them below.
-    let worktree_snapshot = {
-        let mut snap_files = files.clone();
-        snap_files.extend(installed_twins_for(&files));
-        match gate_worktree_snapshot(app, &snap_files) {
-            Ok(s) => s,
-            Err(e) => {
-                release_claim_on_commit_refusal(app, &ids, "the worktree snapshot failed");
-                return json_error(500, format!("worktree snapshot failed: {}", e));
-            }
+    // as drift at staging instead of being absorbed.
+    let worktree_snapshot = match gate_worktree_snapshot(app, &files) {
+        Ok(s) => s,
+        Err(e) => {
+            release_claim_on_commit_refusal(app, &ids, "the worktree snapshot failed");
+            return json_error(500, format!("worktree snapshot failed: {}", e));
         }
     };
     // gate-computes-membership-fresh, now acting (issue-425-gate-routes-by-
@@ -108943,20 +108678,6 @@ fn handle_worklist_commit<R: tauri::Runtime>(
     // response; the trace line alone hid a vanished `.bram.json` (bram-studio,
     // 2026-11-15).
     let skipped_files: Vec<String>;
-    // Whole-file staging: auto-stage
-    // installed twins of listed canonicals, then git add + git commit
-    // scoped to the item's files.
-    for twin in installed_twins_for(&files) {
-        if bram_trace_enabled() {
-            append_bram_trace_line(
-                app,
-                "worklist-commit",
-                &format!("op=auto-stage-twin path={}", twin),
-            );
-        }
-        files.push(twin);
-    }
-
     // issue-308: phase progress. A large commit (85 files, >2 min in the
     // field report) is indistinguishable from a wedged one to a caller
     // watching a blocked HTTP request, and the route was previously silent
@@ -109443,9 +109164,9 @@ mod worklist_authorization_tests {
         apply_worklist_mutation, build_worklist_authorization_record, changelog_removal_bucket,
         classify_worklist_removals, draft_markdown_path, enqueue_pending_worklist_push_mirror_path,
         ensure_no_unrelated_staged_files, ensure_worklist_commit_authorized,
-        inflight_claim_fully_covered, installed_twins_for, parse_worklist_authorization_payload,
-        read_json_list, resource_relative_path, retire_worklist_authorization_record,
-        staged_path_covered_by, staged_paths_left_behind, validate_post_commit_prune_status,
+        inflight_claim_fully_covered, parse_worklist_authorization_payload, read_json_list,
+        resource_relative_path, retire_worklist_authorization_record, staged_path_covered_by,
+        staged_paths_left_behind, validate_post_commit_prune_status,
         validate_worklist_advance_status, validate_worklist_mutate_authorization,
         work_ended_applies, worklist_auth_feedback_for_ids, worklist_commit_add_args,
         worklist_commit_consumed_retry_message, worklist_commit_files_for_ids,
@@ -110573,15 +110294,6 @@ mod worklist_authorization_tests {
         mark_resolve_slot(&mut body, GrantSlot::Parked(0));
         assert_eq!(body.get("slot"), Some(&json!("parked")));
         assert!(record_value(&record).get("slot").is_none());
-    }
-
-    #[test]
-    fn installed_twin_pairs_is_empty_since_python_retirement() {
-        // The pair list emptied with retire-python-hooks-rust-only; the
-        // mechanism stays for the next canonical/installed split. Any file
-        // set maps to no twins.
-        let files = vec!["src-tauri/src/lib.rs".to_string()];
-        assert!(installed_twins_for(&files).is_empty());
     }
 
     // Test-local shim: the commit filter asks "is this declared entry covered
@@ -112501,33 +112213,6 @@ mod issues_list_cache_tests {
 }
 
 #[cfg(test)]
-mod menu_echo_shape_tests {
-    use super::menu_echo_numeral_shape;
-
-    #[test]
-    fn pane_click_shape_is_digit_cr() {
-        assert_eq!(menu_echo_numeral_shape("1\r"), Some("digit-cr"));
-        assert_eq!(menu_echo_numeral_shape("3\r"), Some("digit-cr"));
-    }
-
-    #[test]
-    fn typed_key_shape_is_digit() {
-        assert_eq!(menu_echo_numeral_shape("2"), Some("digit"));
-    }
-
-    #[test]
-    fn non_candidates_are_ignored() {
-        assert_eq!(menu_echo_numeral_shape("0"), None); // no menu option 0
-        assert_eq!(menu_echo_numeral_shape("12"), None);
-        assert_eq!(menu_echo_numeral_shape("a"), None);
-        assert_eq!(menu_echo_numeral_shape("1\n"), None);
-        assert_eq!(menu_echo_numeral_shape(""), None);
-        assert_eq!(menu_echo_numeral_shape("\r"), None);
-        assert_eq!(menu_echo_numeral_shape("approved: {}"), None);
-    }
-}
-
-#[cfg(test)]
 mod menu_answer_identity_tests {
     use super::{menu_answer_identity_verdict, MenuAnswerIdentityVerdict};
 
@@ -113082,7 +112767,6 @@ fn agent_turn_working<R: tauri::Runtime>(
         verb: Some("working".to_string()),
         elapsed_text: None,
         substate: None,
-        output_tokens_text: None,
         updated_at_ms: unix_now_ms(),
         source: Some(source.to_string()),
         running: None,

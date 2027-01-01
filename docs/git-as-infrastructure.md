@@ -86,8 +86,6 @@ The ordinary approved commit path is intentionally conventional:
 Staging and diff discovery use `--no-renames` because proposal coverage is
 path-based. Treating a rename as a delete plus an add keeps both sides visible
 and prevents half of a rename from being silently stranded outside the item.
-Installed copies of canonical files are added as explicit twins where that
-policy applies.
 
 This path uses Git porcelain, so normal commit hooks run.
 

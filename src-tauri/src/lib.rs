@@ -100946,6 +100946,13 @@ fn validate_worklist_plan_steps(
         .flat_map(|s| worklist_json_ids(s, "ids"))
         .collect();
     let mut started_earlier: HashSet<String> = HashSet::new();
+    // plan-line-follows-worklist-order: the ids inside a step read in the
+    // board's order. An id that isn't on the board is refused below.
+    let items = doc.get("items").and_then(|v| v.as_array());
+    let in_board_order = |mut ids: Vec<String>| {
+        ids.sort_by_key(|id| items?.iter().position(|i| i["id"] == id.as_str()));
+        ids
+    };
     for step in steps {
         let verb = plan_step_verb(step);
         if !matches!(verb, "drop" | "commit" | "feedback" | "start" | "resume") {
@@ -100955,11 +100962,11 @@ fn validate_worklist_plan_steps(
                 verb
             ));
         }
-        let ids: Vec<String> = worklist_json_ids(step, "ids");
+        let ids = in_board_order(worklist_json_ids(step, "ids"));
         if ids.is_empty() {
             return Err(format!("a {} step names no ids", verb));
         }
-        let after: Vec<String> = worklist_json_ids(step, "after");
+        let after = in_board_order(worklist_json_ids(step, "after"));
         if !after.is_empty() && verb != "start" {
             return Err(format!(
                 "after is only for a start step; the {} of {} can't wait",
@@ -101174,6 +101181,34 @@ mod validate_worklist_plan_steps_tests {
             check(json!([{"verb": "drop", "ids": ["a"]}, {"verb": "drop", "ids": ["a"]}])).is_err()
         );
         assert!(check(json!([{"verb": "rename", "ids": ["a"]}])).is_err());
+    }
+
+    #[test]
+    fn ids_follow_the_board_and_steps_keep_their_order() {
+        let ok = check(json!([
+            {"verb": "commit", "ids": ["b"]},
+            {"verb": "start", "ids": ["c", "a"]}
+        ]))
+        .unwrap();
+        assert_eq!(
+            ok,
+            [
+                json!({"verb": "commit", "ids": ["b"]}),
+                json!({"verb": "start", "ids": ["a", "c"]})
+            ]
+        );
+        let waits = json!({"version": 3, "items": [
+            {"id": "a", "status": "applied"},
+            {"id": "b", "status": "applied"},
+            {"id": "c", "status": "proposed"}
+        ]});
+        let (steps, summary) = super::validate_worklist_plan_steps(
+            &[json!({"verb": "start", "ids": ["c"], "after": ["b", "a"]})],
+            &waits,
+        )
+        .unwrap();
+        assert_eq!(steps[0]["after"], json!(["a", "b"]));
+        assert_eq!(summary, ["start=c after=a,b"]);
     }
 
     // whats-my-sequence-button: start steps.

@@ -19288,28 +19288,6 @@ fn strip_issue_list_comments(bytes: Vec<u8>) -> Vec<u8> {
     serde_json::to_vec(&arr).unwrap_or(bytes)
 }
 
-// issues-status-lightweight: /__issues/status — number, state and updatedAt
-// only, from the same cached list. `numbers` empty means every issue; an
-// unknown number is simply absent.
-fn issue_status_rows(bytes: &[u8], numbers: &[u64]) -> Vec<u8> {
-    let arr: Vec<serde_json::Value> = serde_json::from_slice(bytes).unwrap_or_default();
-    let rows: Vec<serde_json::Value> = arr
-        .iter()
-        .filter_map(|row| {
-            let n = row.get("number").and_then(|v| v.as_u64())?;
-            if !numbers.is_empty() && !numbers.contains(&n) {
-                return None;
-            }
-            Some(serde_json::json!({
-                "number": n,
-                "state": row.get("state").cloned().unwrap_or(serde_json::Value::Null),
-                "updatedAt": row.get("updatedAt").cloned().unwrap_or(serde_json::Value::Null),
-            }))
-        })
-        .collect();
-    serde_json::to_vec(&rows).unwrap_or_else(|_| b"[]".to_vec())
-}
-
 #[cfg(test)]
 mod issue_list_slim_tests {
     use super::*;
@@ -19326,22 +19304,6 @@ mod issue_list_slim_tests {
         assert!(v[0].get("comments").is_none());
         assert_eq!(v[0]["commentSummary"], "me: 1");
         assert_eq!(v[1]["title"], "b");
-    }
-
-    #[test]
-    fn status_rows_all_and_filtered() {
-        let all: Vec<serde_json::Value> =
-            serde_json::from_slice(&issue_status_rows(LIST.as_bytes(), &[])).unwrap();
-        assert_eq!(all.len(), 2);
-        assert_eq!(
-            all[1],
-            serde_json::json!({"number":2,"state":"CLOSED","updatedAt":"2026-10-02T00:00:00Z"})
-        );
-        let one: Vec<serde_json::Value> =
-            serde_json::from_slice(&issue_status_rows(LIST.as_bytes(), &[1, 99])).unwrap();
-        assert_eq!(one.len(), 1);
-        assert_eq!(one[0]["state"], "OPEN");
-        assert!(one[0].get("title").is_none());
     }
 }
 
@@ -66310,7 +66272,6 @@ mod guard_shadow_registration_tests {
         for route in [
             "__issue?number=5",
             "__issues?limit=20",
-            "__issues/status?numbers=5",
             "__enhance/status",
             "__search?q=spinner&limit=20",
             "__search/doc?id=5",
@@ -83913,8 +83874,6 @@ fn trace_field_i64(line: &str, token: &str) -> Option<i64> {
 // are never written to the trace.
 fn coordination_trace_summary(trace_text: &str, hook_log: &str) -> serde_json::Value {
     let lines: Vec<&str> = trace_text.lines().rev().take(5000).collect();
-    let mut inflight_writes = 0;
-    let mut inflight_clears = 0;
     let mut stale_rejects = 0;
     let mut guard_blocks = 0;
     let mut interrupts = 0;
@@ -83922,14 +83881,6 @@ fn coordination_trace_summary(trace_text: &str, hook_log: &str) -> serde_json::V
     let mut last_interrupt = String::new();
 
     for line in lines.into_iter().rev() {
-        if line.contains("[inflight-sentinel]") {
-            if line.contains("op=write") {
-                inflight_writes += 1;
-            }
-            if line.contains("op=clear") || line.contains("op=stale-startup-clear") {
-                inflight_clears += 1;
-            }
-        }
         if line.contains("rejected_stale") {
             stale_rejects += 1;
         }
@@ -83948,8 +83899,6 @@ fn coordination_trace_summary(trace_text: &str, hook_log: &str) -> serde_json::V
     }
 
     serde_json::json!({
-        "inflightWrites": inflight_writes,
-        "inflightClears": inflight_clears,
         "staleRejects": stale_rejects,
         "guardBlocks": guard_blocks,
         "interrupts": interrupts,
@@ -85350,19 +85299,6 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
         .as_ref()
         .and_then(|c| worklist_state::claim_pair_counts(c).ok())
         .unwrap_or((0, 0, None));
-    // Both sides for the hover report: the ledger counts beside the trace
-    // grep the row replaced — the old source kept honest as a comparator.
-    let claim_pairs_sources = ws_conn.as_ref().map(|_| {
-        serde_json::json!({
-            "db": format!("{} writes / {} clears (mirror ledger)", claim_writes, claim_clears),
-            "file": format!(
-                "{} writes / {} clears (bram-trace.log grep)",
-                trace["inflightWrites"].as_i64().unwrap_or(0),
-                trace["inflightClears"].as_i64().unwrap_or(0)
-            ),
-        })
-    });
-
     // "Auth history (mirror)": last-N auth_records rows with issue->consume
     // latency, which the single-slot .worklist-authorization.json file
     // cannot show. Appended beside the existing file-derived rows rather
@@ -85611,7 +85547,6 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                         "state": format!("{} writes / {} clears", claim_writes, claim_clears),
                         "detail": "Mirror ledger counts (claim-write vs claim-clear transitions) — replaces the old bram-trace.log grep, so it stays accurate across log rotation and when traces are off",
                         "seen": claim_pairs_last_ms.map(format_iso_utc_ms).unwrap_or_default(),
-                        "sources": claim_pairs_sources,
                     },
                     {
                         "signal": "Turn completion",
@@ -97219,28 +97154,6 @@ fn route_request<R: tauri::Runtime>(
         return (200, "application/json; charset=utf-8", bytes);
     }
 
-    // issues-status-lightweight: "is #N open?" without the full list. Served
-    // from the cached issues:list row (no forge call), which
-    // refresh_issue_now updates at once for closes Bram makes.
-    if path == "__issues/status" {
-        let numbers: Vec<u64> = query_param(query, "numbers")
-            .unwrap_or_default()
-            .split(',')
-            .filter_map(|s| s.trim().trim_start_matches('#').parse().ok())
-            .collect();
-        return match gh_issues_list(app, project_search_issue_limit(app), false) {
-            Ok(bytes) => (
-                200,
-                "application/json; charset=utf-8",
-                issue_status_rows(&bytes, &numbers),
-            ),
-            Err(e) => {
-                eprintln!("[http /__issues/status] {}", e);
-                (500, "text/plain; charset=utf-8", e.into_bytes())
-            }
-        };
-    }
-
     if path == "__issues" {
         let issue_limit = project_search_issue_limit(app);
         let limit = query_param(query, "limit")
@@ -97593,19 +97506,6 @@ fn route_request<R: tauri::Runtime>(
             }
         };
     }
-    // strip_ansi'd view of PTY_TAIL — for inspecting exactly what the menu
-    // detector matches against. Plain UTF-8 (lossy) so a human can read it.
-    if path == "__pty-stripped" {
-        let body = match pty_tail_cell().lock() {
-            Ok(tail) => {
-                let stripped = strip_ansi(&tail);
-                String::from_utf8_lossy(&stripped).into_owned()
-            }
-            Err(_) => String::from("(could not lock PTY_TAIL)\n"),
-        };
-        return (200, "text/plain; charset=utf-8", body.into_bytes());
-    }
-
     // PTY-tap menu detection — see pty_menu_update for rationale.
     // Returns {"menu": {"tool":..., "text":...}} when claude is currently
     // displaying its permission menu in the terminal, else {"menu": null}.
@@ -98529,23 +98429,6 @@ fn route_request<R: tauri::Runtime>(
         );
         let body = serde_json::to_vec(&plan).unwrap_or_default();
         return (200, "application/json; charset=utf-8", body);
-    }
-
-    // /__pty-intent — diagnostic readout of the right-pane intent queue
-    // (#86). Returns `{"queue": [<parsed-jsonl-line>, ...]}`. Empty
-    // queue or missing file returns `{"queue": []}`. Read-only.
-    if path == "__pty-intent" {
-        let queue: Vec<serde_json::Value> = pty_intent_file(app)
-            .and_then(|p| std::fs::read_to_string(&p).ok())
-            .map(|s| {
-                s.lines()
-                    .filter(|l| !l.is_empty())
-                    .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let body = serde_json::json!({ "queue": queue }).to_string();
-        return (200, "application/json; charset=utf-8", body.into_bytes());
     }
 
     // /__git-diff?path=<file> — plain text: the file against HEAD.

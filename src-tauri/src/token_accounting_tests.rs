@@ -920,6 +920,19 @@ fn every_agents_conventions_and_instruction_files_are_sized() {
 }
 
 #[test]
+fn instruction_file_paths_are_relative_for_windows_and_unix_roots() {
+    let n = normalize_path;
+    assert_eq!(n(r"C:\r\.claude\x.md", r"C:\r"), ".claude/x.md");
+    assert_eq!(n(r"C:\r\.claude/x.md", r"C:\r"), ".claude/x.md");
+    assert_eq!(n(r"c:\r\CLAUDE.md", r"C:\r"), "CLAUDE.md");
+    assert_eq!(n(r"C:\other\x.md", r"C:\r"), "C:/other/x.md");
+    assert_eq!(n(r"C:\r2\x.md", r"C:\r"), "C:/r2/x.md");
+    // On a Unix root a backslash is part of the name, and capitals count.
+    assert_eq!(n(r"/r/a\b.md", "/r"), r"a\b.md");
+    assert_eq!(n("/R/a.md", "/r"), "/R/a.md");
+}
+
+#[test]
 fn the_bram_marker_block_is_the_text_between_the_markers() {
     let t = "intro\n<!-- bram:start -->\nabc\n<!-- bram:end -->\ntail";
     assert_eq!(

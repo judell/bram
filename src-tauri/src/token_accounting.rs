@@ -2610,9 +2610,27 @@ pub fn attribute(windows: &[ClaimWindow], at_ms: i64) -> Attribution {
 /// (a call is rarely inside more than a few) to stay cheap on ~1000 windows
 /// times ~50k calls.
 fn normalize_path(path: &str, root: &str) -> String {
-    let prefix = format!("{}/", root.trim_end_matches('/'));
-    let p = path.strip_prefix(&prefix).unwrap_or(path);
+    // Only a Windows root is folded: elsewhere `\` can be part of a name.
+    let drive = has_drive(&root.replace('\\', "/"));
+    let (path, root) = if drive || root.starts_with(r"\\") {
+        (path.replace('\\', "/"), root.replace('\\', "/"))
+    } else {
+        (path.to_string(), root.to_string())
+    };
+    let p = strip_dir(&path, &root, drive).unwrap_or(&path);
     p.strip_prefix("./").unwrap_or(p).to_string()
+}
+
+/// `p` relative to the folder `dir`, or None when it isn't inside it.
+fn strip_dir<'a>(p: &'a str, dir: &str, ignore_case: bool) -> Option<&'a str> {
+    let prefix = format!("{}/", dir.trim_end_matches('/'));
+    let head = p.get(..prefix.len())?;
+    let same = if ignore_case {
+        head.eq_ignore_ascii_case(&prefix)
+    } else {
+        head == prefix
+    };
+    same.then(|| &p[prefix.len()..])
 }
 
 /// `a/./b/../c` as `a/c`; the leading `/` is kept, and so is a drive (`..`
@@ -2691,20 +2709,7 @@ fn resolve_read_path(
     }
     let p = clean_path(&p);
     let root_c = clean_path(&root_s);
-    let prefix = format!("{}/", root_c.trim_end_matches('/'));
-    let rel = if win {
-        // ASCII lowering keeps byte offsets, so the slice below stays valid.
-        if p.to_ascii_lowercase()
-            .starts_with(&prefix.to_ascii_lowercase())
-        {
-            Some(&p[prefix.len()..])
-        } else {
-            None
-        }
-    } else {
-        p.strip_prefix(&prefix)
-    };
-    match rel {
+    match strip_dir(&p, &root_c, win) {
         Some(rel) if !rel.is_empty() => (Resolved::Project(rel.to_string()), unknown),
         _ => (Resolved::Elsewhere, false),
     }

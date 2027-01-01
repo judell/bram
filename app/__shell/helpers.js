@@ -3620,8 +3620,9 @@ window.__bramPlanTooltip = function (board) {
 // gate-bar-one-line-while-working: while the running turn is working on the
 // selection, the working line says it all, so this one steps aside (turnCtx
 // is optional; omitted, behavior is unchanged).
-window.__bramShowStartConsequence = function (board, sel, claim, turnCtx) {
+window.__bramShowStartConsequence = function (board, sel, claim, turnCtx, memo) {
   if (window.__bramPlanVisible(board, sel)) return false;
+  if (window.__bramPlanAdded(board, sel, claim, memo).length) return false;
   if (window.__bramAddressedBlockMessage && window.__bramAddressedBlockMessage(sel, turnCtx)) return false;
   return !!window.__bramStartConsequence(board && board.items, sel, claim);
 };
@@ -3675,10 +3676,11 @@ window.__bramShowSequenceButton = function (board, sel) {
 // line if it's showing, else the take line if that's showing, else a row of
 // its own; "" when the button isn't shown at all. Each row's `when` asks for
 // its own slot, so exactly one draws it.
-window.__bramNextMoveSlot = function (board, sel, claim, pred, reshapeDismissed) {
+window.__bramNextMoveSlot = function (board, sel, claim, pred, memo) {
   if (!window.__bramShowSequenceButton(board, sel)) return "";
   // offer-parallel-reshape-on-selection: one choice at a time.
-  if (window.__bramReshapeOffer(board, sel, claim, reshapeDismissed)) return "";
+  if (window.__bramPlanAdded(board, sel, claim, memo).length) return "";
+  if (window.__bramReshapeOffer(board, sel, claim, memo)) return "";
   if (window.__bramStartConsequence(board && board.items, sel, claim)) return "consequence";
   if (window.__bramSelectionTakeLine(pred, sel, board)) return "take";
   return "own";
@@ -3859,17 +3861,89 @@ window.__bramReshapeShares = function (sel, items) {
   }
   return Object.keys(byPath).sort().map(function (p) { return { path: p, ids: byPath[p] }; });
 };
+// plan-not-hidden-by-restructure-offer: the offer sent or dismissed (`key`)
+// and the ids of the last request sent (`sentIds`), which a pane reload must
+// not lose. Focus state, so project-scoped sessionStorage; with no project
+// known, neither read nor written. A dismissal isn't a request, so it keeps
+// the sentIds it was given. The gate bar holds the record in a var: these are
+// called from its initializer and handlers, never from a binding.
+window.__bramReshapeMemo = function () {
+  var memo = { key: "", sentIds: [] };
+  var k = window.__bramProjectScopedKey("bram.reshapeOffer");
+  if (!k) return memo;
+  try {
+    var v = JSON.parse(window.sessionStorage.getItem(k) || "null");
+    if (v && typeof v.key === "string") memo.key = v.key;
+    if (v && Array.isArray(v.sentIds)) memo.sentIds = v.sentIds;
+  } catch (e) {}
+  return memo;
+};
+window.__bramReshapeRemember = function (key, sentIds) {
+  var memo = { key: key, sentIds: (sentIds || []).slice() };
+  var k = window.__bramProjectScopedKey("bram.reshapeOffer");
+  if (k) {
+    try { window.sessionStorage.setItem(k, JSON.stringify(memo)); } catch (e) {}
+  }
+  return memo;
+};
+// The restructuring can add an item, and the start plan that follows names
+// it. That plan stays hidden (the item isn't ticked), so the gate bar says
+// what it also needs instead of offering to restructure again. The ids, in
+// board order: every unticked plan item, when a request was sent, none of
+// them was in it, each is on the board unstarted, and two or more of the
+// request's items are in the plan and ticked (a later plan about other items
+// isn't its answer). Unticking an item that was in the request
+// gets neither the plan nor this (Jon, 2026-11-10). Nothing is ticked here.
+window.__bramPlanAdded = function (board, sel, claim, memo) {
+  var sent = (memo && memo.sentIds) || [];
+  var steps = __bramPlanSteps(board);
+  if (!sent.length || !steps.length) return [];
+  var ticked = sel || [];
+  var planIds = [];
+  steps.forEach(function (s) {
+    (s.ids || []).forEach(function (id) { if (planIds.indexOf(id) === -1) planIds.push(id); });
+  });
+  var missing = planIds.filter(function (id) { return ticked.indexOf(id) === -1; });
+  if (!missing.length) return [];
+  if (planIds.filter(function (id) { return ticked.indexOf(id) !== -1 && sent.indexOf(id) !== -1; }).length < 2) return [];
+  if (missing.some(function (id) { return sent.indexOf(id) !== -1; })) return [];
+  var added = ((board && board.items) || []).filter(function (it) {
+    return it && missing.indexOf(it.id) !== -1 &&
+      (it.status || "proposed") === "proposed" && !window.__bramWorklist2Begun(it, claim);
+  }).map(function (it) { return it.id; });
+  if (added.length !== missing.length) return [];
+  window.__bramPlanTrace(board, steps, "offer-tick", "added", ticked.length, added.join(","));
+  return added;
+};
+window.__bramPlanAddedLine = function (board, sel, claim, memo) {
+  var ids = window.__bramPlanAdded(board, sel, claim, memo);
+  return ids.length ? "The plan also needs " + ids.map(function (id) { return "`" + id + "`"; }).join(", ") : "";
+};
+window.__bramPlanAddedLabel = function (board, sel, claim, memo) {
+  return window.__bramPlanAdded(board, sel, claim, memo).length > 1 ? "Tick them" : "Tick it";
+};
+// The click: each id is ticked as its row's checkbox would tick it (trace
+// included), then published to the selection store the rows sync from.
+window.__bramTickPlanAdded = function (board, sel, claim, memo) {
+  var next = (sel || []).slice();
+  window.__bramPlanAdded(board, sel, claim, memo).forEach(function (id) {
+    next = window.__bramToggleRowSelection(next, id, true);
+  });
+  window.__bramW2SetSelection(next);
+};
 // The offer for this selection, or null: two or more ticked items, every one
 // an unstarted proposal, at least two sharing a declared file. It steps aside
-// for a plan that answers the selection, for an item held by started or
-// delegated work (the gate's own line says the way out), and for a selection
-// whose offer was sent or dismissed (`dismissed` is that offer's key; a
-// changed selection or changed files make a new key, so the offer returns).
-window.__bramReshapeOffer = function (board, sel, claim, dismissed) {
+// for a plan that answers the selection or only lacks an added item, for an
+// item held by started or delegated work (the gate's own line says the way
+// out), and for a selection whose offer was sent or dismissed (`memo.key` is
+// that offer's key; a changed selection or changed files make a new key, so
+// the offer returns).
+window.__bramReshapeOffer = function (board, sel, claim, memo) {
   var ids = (sel || []).slice();
   var items = (board && board.items) || [];
   if (ids.length < 2) return null;
   if (window.__bramPlanVisible(board, sel)) return null;
+  if (window.__bramPlanAdded(board, sel, claim, memo).length) return null;
   if (window.__bramDelegatedBlocker(claim, sel)) return null;
   for (var i = 0; i < ids.length; i++) {
     var it = items.filter(function (x) { return x && x.id === ids[i]; })[0];
@@ -3881,17 +3955,18 @@ window.__bramReshapeOffer = function (board, sel, claim, dismissed) {
   if (!shares.length) return null;
   var key = ids.slice().sort().join("+") + "|" +
     shares.map(function (s) { return s.path + "=" + s.ids.slice().sort().join("+"); }).join(",");
-  return key === dismissed ? null : { ids: ids, shares: shares, key: key };
+  return memo && key === memo.key ? null : { ids: ids, shares: shares, key: key };
 };
-window.__bramReshapeShown = function (board, sel, claim, dismissed) {
-  return !!window.__bramReshapeOffer(board, sel, claim, dismissed);
+window.__bramReshapeShown = function (board, sel, claim, memo) {
+  return !!window.__bramReshapeOffer(board, sel, claim, memo);
 };
 // The gate's blocked-start line (a subagent's hold, or shared files) gives
 // way to the offer, which names the same files with a way out.
-window.__bramGateBlockLineShown = function (board, sel, claim, dismissed) {
+window.__bramGateBlockLineShown = function (board, sel, claim, memo) {
   if (window.__bramDelegatedBlocker(claim, sel)) return true;
   if (!window.__bramSharedFilesBlocker(claim, sel, board && board.items)) return false;
-  return !window.__bramReshapeOffer(board, sel, claim, dismissed);
+  if (window.__bramPlanAdded(board, sel, claim, memo).length) return false;
+  return !window.__bramReshapeOffer(board, sel, claim, memo);
 };
 function __bramReshapeShareList(offer) {
   return offer.shares.map(function (s) {
@@ -3900,18 +3975,18 @@ function __bramReshapeShareList(offer) {
 }
 // What the offer's Why? opens: { title, body } for the gate's dialog.
 window.__bramReshapeWhy = function (board, sel, claim) {
-  var offer = window.__bramReshapeOffer(board, sel, claim, "");
+  var offer = window.__bramReshapeOffer(board, sel, claim, null);
   if (!offer) return { title: "Why restructure", body: "" };
   return {
     title: "Why restructure",
     body: "These items can't start together, because more than one of them declares the same file:\n\n" +
       __bramReshapeShareList(offer) +
-      "\n\n**Do recommended** asks the agent to look at each shared file and restructure the items " +
+      "\n\n**Ask to restructure** asks the agent to look at each shared file and restructure the items " +
       "so that as many as possible can run at the same time. It sends that request and nothing else: " +
       "no item starts until you click again.",
   };
 };
-// The feedback Do recommended sends, to exactly the ticked items.
+// The feedback Ask to restructure sends, to exactly the ticked items.
 window.__bramReshapeFeedback = function (offer) {
   return "Restructure these items so they can run in parallel. They can't start together, " +
     "because more than one of them declares the same file:\n\n" + __bramReshapeShareList(offer) +
@@ -3923,12 +3998,12 @@ window.__bramReshapeFeedback = function (offer) {
     "Where a share is necessary, say why, and make only the dependent work wait. " +
     "Don't start anything; I'll click to start.";
 };
-// Do recommended on the offer: one feedback message, as the composer would
-// send it with these items ticked. Returns the offer's key, which the gate
-// keeps so the offer steps aside while the agent answers.
-window.__bramReshapeSend = function (board, sel, claim) {
-  var offer = window.__bramReshapeOffer(board, sel, claim, "");
-  if (!offer) return "";
+// Ask to restructure: one feedback message, as the composer would send it
+// with these items ticked. Returns the record the gate keeps, so the offer
+// steps aside while the agent answers.
+window.__bramReshapeSend = function (board, sel, claim, memo) {
+  var offer = window.__bramReshapeOffer(board, sel, claim, null);
+  if (!offer) return memo;
   var words = window.__bramBoxWords();
   window.__bramIframeTrace("click", {
     target: "gatebar-reshape", selected: offer.ids.length, files: offer.shares.length, text: words.length,
@@ -3936,12 +4011,12 @@ window.__bramReshapeSend = function (board, sel, claim) {
   var extra = words ? window.__bramWithStagedImageMarkers(words, "feedback") : "";
   window.__bramWorklist2BatchIterate(offer.ids, window.__bramWithBoxWords(window.__bramReshapeFeedback(offer), extra));
   if (words) window.__bramClearComposer();
-  return offer.key;
+  return window.__bramReshapeRemember(offer.key, offer.ids);
 };
-window.__bramReshapeDismiss = function (board, sel, claim) {
-  var offer = window.__bramReshapeOffer(board, sel, claim, "");
+window.__bramReshapeDismiss = function (board, sel, claim, memo) {
+  var offer = window.__bramReshapeOffer(board, sel, claim, null);
   window.__bramIframeTrace("click", { target: "gatebar-reshape-dismiss", selected: (sel || []).length });
-  return offer ? offer.key : "";
+  return offer ? window.__bramReshapeRemember(offer.key, memo && memo.sentIds) : memo;
 };
 
 window.__bramGateAct = function (kind, items, sel, claim, opt) {
@@ -12709,9 +12784,12 @@ window.__bramWorklistPaneOnPlan = function (board, open) {
   // plan-open-only-when-shown (developing-bram.md §Open what needs acting
   // on): open only when Do recommended will show for this selection. A plan
   // the pane withholds (few rows ticked, or one of its ids unticked) would
-  // open it onto nothing to act on. Event handler, not a binding, so the
-  // selection store is read here.
-  if (!window.__bramPlanVisible(board, window.__bramW2Selection || [])) return open;
+  // open it onto nothing to act on. One that only lacks an item the
+  // restructure added shows Tick it. Event handler, not a binding, so the
+  // selection store and the sent request are read here.
+  var sel = window.__bramW2Selection || [];
+  if (!window.__bramPlanVisible(board, sel) &&
+    !window.__bramPlanAdded(board, sel, null, window.__bramReshapeMemo()).length) return open;
   var KEY = "bram.worklistPaneOpenedForPlan";
   if (__bramReadSS(KEY, "") === String(at)) return open;
   __bramWriteSS(KEY, String(at));

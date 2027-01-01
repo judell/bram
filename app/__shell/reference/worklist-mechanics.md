@@ -919,7 +919,7 @@ the other", had to send "give me optimal parallelization", and then got
   changed, then post the start plan.
 - **The gate bar makes the same offer itself.** When two or more ticked,
   unstarted proposals declare the same file, it shows "Recommended:
-  Restructure for parallel execution". **Do recommended** there sends one
+  Restructure for parallel execution". **Ask to restructure** there sends one
   `iterate:` message to exactly those items, naming each shared file and
   the items that declare it. When it arrives:
   - Work out, per shared file, whether the items really depend on each
@@ -932,6 +932,11 @@ the other", had to send "give me optimal parallelization", and then got
     step for the independent ones, and an `after` only where a share is
     necessary, with the reason in `why`. If nothing is worth reshaping, say
     so and post the phased plan as it stands.
+- **An item added by the restructure is ticked by the user.** If the plan
+  names one, the plan stays hidden and the bar shows "The plan also needs
+  `id`" with **Tick it** (**Tick them** for several) in place of the offer.
+  Nothing is ticked without the click; unticking an item the request had
+  hides both. A sent or dismissed offer stays away after a pane reload.
 - **Every provider makes the offer.** Claude, Codex, Antigravity and
   OpenCode can all delegate. If this session lacks subagent tools, post
   the plan anyway and say the parts will run in order. Describe only the

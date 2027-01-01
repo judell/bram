@@ -1,4 +1,4 @@
-<Component name="WorklistGateBar" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}" var.gateReshapeDismissed="{''}">
+<Component name="WorklistGateBar" var.gateLockTick="{0}" var.gateWaitTick="{0}"var.gateCloseTick="{0}" var.gateReleaseAsk="{[]}" var.gateStopAsked="{[]}" var.gateReshapeDismissed="{window.__bramReshapeMemo()}">
   <!-- issue-278: the Worklist gate, in the Footer.
        The gate row cannot be pinned where it lived - `position: sticky` cannot
        escape its containing block, and `dock` needs a bounded parent height
@@ -117,7 +117,7 @@
     enabled="{window.__bramWaitDeclared(gateWait.value)}"
     onTick="gateWaitTick = gateWaitTick + 1" />
   <VStack
-    when="{window.__bramShowStartConsequence(gateWorklist.value, gateSel.value, gateClaim.value, gateTurnCtx.value)}"
+    when="{window.__bramShowStartConsequence(gateWorklist.value, gateSel.value, gateClaim.value, gateTurnCtx.value, gateReshapeDismissed)}"
     horizontalAlignment="center"
     gap="$space-1"
     paddingHorizontal="$space-2"
@@ -459,13 +459,34 @@
       onClick="window.__bramDismissPlan()" />
     </HStack>
   </VStack>
+  <!-- plan-not-hidden-by-restructure-offer: the plan posted after a
+       restructure can name an item the request didn't have, and stays hidden
+       until it's ticked. Say so, in the plan line's layout, in place of the
+       offer; only the click ticks.
+       https://www.xmlui.org/docs/reference/components/Markdown -->
+  <VStack
+    when="{window.__bramPlanAdded(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed).length > 0}"
+    horizontalAlignment="center"
+    gap="$space-1"
+    paddingHorizontal="$space-2"
+    paddingTop="$space-1">
+    <Markdown width="fit-content" content="{window.__bramPlanAddedLine(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)}" />
+    <HStack horizontalAlignment="center">
+      <Button
+        label="{window.__bramPlanAddedLabel(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)}"
+        size="xs"
+        enabled="{window.__bramWorklist2RowSelectable(gateClaim.value)}"
+        onClick="window.__bramTickPlanAdded(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)" />
+    </HStack>
+  </VStack>
   <!-- offer-parallel-reshape-on-selection: ticked proposals that declare the
        same files can't start together. The bar offers the reshaping itself,
        in the plan line's layout; it takes the place of the shared-files line
-       and of What's my next move?, so one choice shows. Do recommended sends
-       one feedback message to the ticked items and starts nothing. The var
-       holds the key of the offer sent or dismissed, so a changed selection
-       or changed files bring the offer back.
+       and of What's my next move?, so one choice shows. Ask to restructure
+       sends one feedback message to the ticked items and starts nothing. The
+       var holds the key of the offer sent or dismissed (so a changed
+       selection or changed files bring the offer back) and the ids last
+       sent, restored from sessionStorage after a reload.
        https://www.xmlui.org/docs/howto/know-when-to-use-fit-content -->
   <VStack
     when="{window.__bramReshapeShown(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)}"
@@ -477,10 +498,10 @@
     <HStack horizontalAlignment="center" verticalAlignment="center" gap="$space-2">
       <Tooltip maxWidth="44ch" markdown="Asks the agent to restructure the ticked items so they can run at the same time. Nothing starts.">
         <Button
-          label="Do recommended"
+          label="Ask to restructure"
           size="xs"
           enabled="{!window.__bramInflightBlocker(gateClaim.value) &amp;&amp; !window.__bramAgentWorking(gateAgent.value)}"
-          onClick="gateReshapeDismissed = window.__bramReshapeSend(gateWorklist.value, gateSel.value, gateClaim.value)" />
+          onClick="gateReshapeDismissed = window.__bramReshapeSend(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)" />
       </Tooltip>
       <Button
         label="Why?"
@@ -493,7 +514,7 @@
         variant="ghost"
         size="xs"
         tooltip="Dismiss the recommendation"
-        onClick="gateReshapeDismissed = window.__bramReshapeDismiss(gateWorklist.value, gateSel.value, gateClaim.value)" />
+        onClick="gateReshapeDismissed = window.__bramReshapeDismiss(gateWorklist.value, gateSel.value, gateClaim.value, gateReshapeDismissed)" />
     </HStack>
   </VStack>
   <!-- plan-phases-start-when-predecessors-land: after Do recommended on a

@@ -21,6 +21,7 @@ mod worklist_state;
 mod codex_config;
 mod git_cmd;
 mod git_tab;
+mod held_reply;
 mod loopback_gate;
 mod pty_input;
 mod worklist_state_db;
@@ -79495,17 +79496,20 @@ fn delegated_refusal_response<R: tauri::Runtime>(
             ids_json_str(&agents)
         ),
     );
-    Some(json_reply(
+    let body = serde_json::json!({
+        "error": format!(
+            "a subagent is still working on {}; wait for it to finish or Release it from the row",
+            ids.join(", ")
+        ),
+        "op": "refuse-delegated-live",
+        "ids": ids,
+        "agents": agents,
+    });
+    let held = held_reply::held_reply(&bindings, &ids);
+    Some((
         409,
-        serde_json::json!({
-            "error": format!(
-                "a subagent is still working on {}; wait for it to finish or Release it from the row",
-                ids.join(", ")
-            ),
-            "op": "refuse-delegated-live",
-            "ids": ids,
-            "agents": agents,
-        }),
+        "application/json; charset=utf-8",
+        held_reply::with_held(body.to_string(), held).into_bytes(),
     ))
 }
 
@@ -105322,6 +105326,11 @@ fn handle_worklist_mutate<R: tauri::Runtime>(
         result_key,
         serde_json::to_string(&affected).unwrap_or_else(|_| "[]".to_string())
     );
+    // Advancing keeps a subagent's hold; say so, and how to end it.
+    let held = (op == "advance")
+        .then(|| held_reply::held_reply(&read_delegated_bindings(app), &affected))
+        .flatten();
+    let response = held_reply::with_held(response, held);
     (
         200,
         "application/json; charset=utf-8",

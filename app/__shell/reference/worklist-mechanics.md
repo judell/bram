@@ -625,6 +625,11 @@ parent is unavailable, the user can **Release** after verifying all writers
 have stopped. A roster check mark, an interrupt or silence alone is
 insufficient. Claude and OpenCode need no assignment commands.
 
+If you advance or commit an item an assignment still holds, the result
+carries `stillHeld`, with the command that completes each assignment, and
+`next`. The user can't commit until you have run them, so don't tell the
+user to click **Commit** before then.
+
 ## Items that share a file
 
 One click can't start items that share a file: Start is refused while another started item declares the same file. A pair started before that rule commits together, or one of them is dropped first. When per-item commits on one file are the goal, start the items in separate clicks, committing the first before starting the second.

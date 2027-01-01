@@ -102,7 +102,7 @@ false completion. Keep that rule for the new providers:
   `SYSTEM_MESSAGE` whose text carries `sender=<child id>`
   (`antigravity_parent_heard_from`); the parent wakes to running on it with no
   user turn. The Transcript shows it as a quiet note, "Report from subagent
-  (its role)", as it does Claude's and OpenCode's. The summaries row's `status` is run state, not completion: it
+  (its role)", as it does for the other agents. The summaries row's `status` is run state, not completion: it
   read idle mid-turn while the child waited on a background task. After the
   report it reads idle with `not_fully_idle` 0, which the roster traces as
   corroboration (`op=agy-row-disagrees` when it doesn't agree) and never uses
@@ -114,6 +114,9 @@ false completion. Keep that rule for the new providers:
   child shows `✓`. A follow-up takes it back to `●`. This one rule departs from
   "only explicit evidence": the turn's end is explicit, the child's isn't. See
   [`subagent-second-turn-child-records.jsonl`](agent-specimens/codex/subagent-second-turn-child-records.jsonl).
+  Its final report does reach the parent's rollout, as a readable
+  `agent_message`, and the Transcript shows it as the same quiet note
+  (`codex_subagent_report`). The messages before it are encrypted.
 - **Claude** has a trap: its `SubagentStop` also fires on ordinary turns with
   an empty `agent_type` (see the
   [specimen index](agent-specimens/README.md)), so don't read it as "a

@@ -53649,6 +53649,43 @@ fn st_peer_note_turn(att: &serde_json::Value) -> Option<serde_json::Value> {
     }))
 }
 
+// codex-subagent-report-shows: a Codex subagent's final report, as the same
+// note. Its other messages, and the tasks it is given, are encrypted. `own`
+// is this conversation's agent path, when its header has been read: a child's
+// file repeats reports that were addressed to its parent.
+fn codex_subagent_report(
+    record: &serde_json::Value,
+    own: Option<&str>,
+) -> Option<serde_json::Value> {
+    let item = &record["payload"];
+    if record["type"] != "response_item" || item["type"] != "agent_message" {
+        return None;
+    }
+    if own.is_some_and(|own| item["recipient"] != own) {
+        return None;
+    }
+    let text: String = item["content"]
+        .as_array()?
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    let (head, report) = text.split_once("\nPayload:\n")?;
+    if head.lines().next() != Some("Message Type: FINAL_ANSWER") || report.trim().is_empty() {
+        return None;
+    }
+    let from = item["author"].as_str().unwrap_or("");
+    st_peer_note_turn(&serde_json::json!({
+        "type": "queued_command",
+        "origin": {
+            "kind": "peer",
+            "handback": true,
+            "handbackReportText": report,
+            "from": from,
+            "name": from.rsplit('/').next(),
+        },
+    }))
+}
+
 fn st_notification_turn(text_joined: &str) -> Option<serde_json::Value> {
     if !st_is_notification_text(text_joined) {
         return None;
@@ -54005,6 +54042,7 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
         std::collections::HashMap::new();
     let mut intent_searches = IntentSearches::default();
     let mut pending_compact_meta: Option<serde_json::Value> = None;
+    let mut codex_agent_path: Option<String> = None;
     for line in jsonl_text.lines() {
         if line.is_empty() {
             continue;
@@ -54025,6 +54063,16 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                         .unwrap_or(serde_json::Value::Null),
                 );
             }
+            continue;
+        }
+        // The first header is this conversation's own; a child's file can hold
+        // its parent's too. Only a child has a path.
+        if typ == "session_meta" && codex_agent_path.is_none() {
+            let path = r["payload"]["agent_path"].as_str().unwrap_or("/root");
+            codex_agent_path = Some(path.to_string());
+        }
+        if let Some(note) = codex_subagent_report(&r, codex_agent_path.as_deref()) {
+            turns.push(note);
             continue;
         }
         // Codex writes one `compacted` record per compaction, and its message
@@ -87784,6 +87832,59 @@ mod session_turn_tests {
     // transcript-peer-messages-not-you: the shape Claude Code records when a
     // subagent's hand-back arrives mid-turn (2026-11-07, this repo's own
     // session): origin.kind "peer", handback true, isMeta true.
+    #[test]
+    fn a_codex_subagents_final_report_is_a_note() {
+        let message = |from: &str, to: &str, kind: &str, part: serde_json::Value| {
+            serde_json::json!({"type": "response_item", "payload": {
+                "type": "agent_message", "author": from, "recipient": to,
+                "content": [
+                    {"type": "input_text", "text": format!("Message Type: {kind}\nTask name: {to}\nSender: {from}\nPayload:\n")},
+                    part
+                ]
+            }})
+            .to_string()
+        };
+        let text = |t: &str| serde_json::json!({"type": "input_text", "text": t});
+        let sealed = serde_json::json!({"type": "encrypted_content", "encrypted_content": "gAAA"});
+        let log = [
+            message("/root/queue_log", "/root", "MESSAGE", sealed.clone()),
+            message("/root", "/root/queue_log", "NEW_TASK", sealed),
+            message(
+                "/root/queue_log",
+                "/root",
+                "FINAL_ANSWER",
+                text("Implemented it.\n\nNo commit."),
+            ),
+            message(
+                "/root/queue_log/deep",
+                "/root/queue_log",
+                "FINAL_ANSWER",
+                text("Nested."),
+            ),
+        ]
+        .join("\n");
+        let header = |path: &str| match path {
+            "/root" => r#"{"type":"session_meta","payload":{"id":"s1"}}"#.to_string(),
+            _ => format!(
+                r#"{{"type":"session_meta","payload":{{"id":"s2","agent_path":"{path}"}}}}"#
+            ),
+        };
+        for (path, label) in [
+            ("/root", "Report from subagent (queue_log): Implemented it."),
+            ("/root/queue_log", "Report from subagent (deep): Nested."),
+        ] {
+            let turns = st_parse_lines_to_turns(&format!("{}\n{log}", header(path)));
+            assert_eq!(turns.len(), 1, "{path}: {turns:?}");
+            assert_eq!(turns[0]["role"], "system");
+            assert_eq!(turns[0]["text"], label);
+        }
+        let turns = st_parse_lines_to_turns(&format!("{}\n{log}", header("/root")));
+        assert_eq!(
+            turns[0]["entries"][0]["text"],
+            "Implemented it.\n\nNo commit."
+        );
+    }
+
     #[test]
     fn peer_handback_attachment_is_a_system_note() {
         let content = r#"{"type":"attachment","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"prompt":"<agent-message from=\"aad2\">\n[Subagent hand-back] ...\n</agent-message>","origin":{"kind":"peer","from":"aad2","senderTaskId":"aad2","name":"general-purpose","body":"[Subagent hand-back] The text below is the final report...","handback":true,"handbackReportText":"Both edits are in and node --check passes.\n\n**Files changed**"}}}"#;

@@ -7606,6 +7606,12 @@ fn terminal_attention_prompt_shape(stripped_tail: &str) -> Option<&'static str> 
             "no, exit claude code",
             "esc to cancel",
         ),
+        // Claude Code 2.1.358's rewording of the first entry (2027-01-01).
+        (
+            "trust this folder?",
+            "yes, i trust this folder",
+            "esc to cancel",
+        ),
         ("trust this folder?", "trust and continue", "esc back"),
     ];
     // A live prompt or panel ends the screen with its footer; an agent's
@@ -8761,6 +8767,22 @@ mod terminal_attention_tests {
     fn folder_trust_claude_specimen_2026_10_08() {
         const TAIL: &str = "Accessingworkspace: /tmp/trust-probe/empty-repo Quicksafetycheck:Isthisaprojectyoucreatedoroneyoutrust?(Likeyourowncode,awell-knownopensource project,orworkfromyourteam).Ifnot,takeamomenttoreviewwhat'sinthisfolderfirst. ClaudeCode'llbeabletoread,edit,andexecutefileshere. Securityguide \u{276f}No,exit Yes,Itrustthisfolder Entertoconfirm\u{b7}Esctocancel";
         assert_eq!(terminal_attention_prompt_shape(TAIL), Some("folder-trust"));
+    }
+
+    // claude-new-folder-trust-wording: Claude Code 2.1.358 reworded the
+    // prompt. Unrecognized, a pane send typed Esc into it and Claude quit.
+    // Raw bytes from a 60x60 Windows pseudoconsole, 2027-01-01, path shortened.
+    #[test]
+    fn folder_trust_claude_specimen_2027_01_01() {
+        const RAW: &str = "\x1b[1m\x1b[3;2HTrust\x1b[1Cthis\x1b[1Cfolder?\x1b[m\x1b[2m\x1b[5;2H\u{2502}\x1b[22m\x1b[1m\x1b[1CC:\\tmp\\ws\x1b[22m\x1b[8;2HFiles\x1b[1Chere\x1b[1Ccan\x1b[1Crun\x1b[1Ccode\x1b[1Cwithout\x1b[1Casking.\x1b[38;2;168;168;168m\x1b]8;id=u-tq3bj3%8716821836583597276;https://code.claude.com/docs/en/permissions#project-allow-rules-and-workspace-trust\x1b\\\x1b[1CLearn more\x1b[38;2;177;185;249m\x1b]8;;\x1b\\\x1b[10;2H\u{276f}\x1b[1CNo,\x1b[1Cexit\x1b[m\x1b[11;4HYes,\x1b[1CI\x1b[1Ctrust\x1b[1Cthis\x1b[1Cfolder\x1b[38;2;168;168;168m\x1b[13;2Henter\x1b[1Cto\x1b[1Cconfirm\x1b[1C\u{b7}\x1b[1Cesc\x1b[1Cto\x1b[1Ccancel";
+        let stripped = super::strip_ansi(RAW.as_bytes());
+        let tail = String::from_utf8_lossy(&stripped);
+        assert_eq!(terminal_attention_prompt_shape(&tail), Some("folder-trust"));
+        assert_eq!(
+            super::pane_input_blocking_prompt(&tail, Some(super::SessionProvider::Claude)),
+            Some("folder-trust"),
+            "a pane send is refused on it"
+        );
     }
 
     // Codex 0.161.0's folder trust prompt, same capture.

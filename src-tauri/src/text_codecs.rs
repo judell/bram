@@ -1,4 +1,4 @@
-//! Percent escapes, base64 and UTC timestamps.
+//! Percent escapes, base64, text-file encodings and UTC timestamps.
 
 use base64::{
     alphabet,
@@ -51,6 +51,25 @@ pub(crate) fn st_decode_base64(input: &str) -> Option<Vec<u8>> {
         out.pop();
     }
     Some(out)
+}
+
+// A file another program wrote, as text: UTF-16 by its byte-order mark (what
+// `>` writes in Windows PowerShell 5.1), otherwise UTF-8, with a mark or not.
+// None when the bytes are neither.
+pub(crate) fn decode_text_file(bytes: &[u8]) -> Option<String> {
+    let utf16 = |rest: &[u8], unit: fn([u8; 2]) -> u16| {
+        let units = rest.chunks_exact(2);
+        if !units.remainder().is_empty() {
+            return None;
+        }
+        let units: Vec<u16> = units.map(|u| unit([u[0], u[1]])).collect();
+        String::from_utf16(&units).ok()
+    };
+    match bytes {
+        [0xff, 0xfe, rest @ ..] => utf16(rest, u16::from_le_bytes),
+        [0xfe, 0xff, rest @ ..] => utf16(rest, u16::from_be_bytes),
+        [0xef, 0xbb, 0xbf, rest @ ..] | rest => String::from_utf8(rest.to_vec()).ok(),
+    }
 }
 
 pub(crate) fn civil_from_days(z: i64) -> (i64, u32, u32) {
@@ -107,6 +126,36 @@ mod tests {
         assert_eq!(st_decode_base64("aGVsb").as_deref(), Some(&b"hel"[..]));
         assert_eq!(st_decode_base64("aGVs-"), None);
         assert_eq!(st_decode_base64("aGV_"), None);
+    }
+
+    #[test]
+    fn text_files_decode_by_their_mark() {
+        let text = "{\"nonce\":\"é😀\"}\r\n";
+        let utf16 = |mark: [u8; 2], unit: fn(u16) -> [u8; 2]| {
+            let mut out = mark.to_vec();
+            out.extend(text.encode_utf16().flat_map(unit));
+            out
+        };
+        for bytes in [
+            text.as_bytes().to_vec(),
+            [&b"\xef\xbb\xbf"[..], text.as_bytes()].concat(),
+            utf16([0xff, 0xfe], u16::to_le_bytes),
+            utf16([0xfe, 0xff], u16::to_be_bytes),
+        ] {
+            assert_eq!(decode_text_file(&bytes).as_deref(), Some(text));
+        }
+        // What Windows PowerShell 5.1 wrote for `echo '{}' > file`.
+        assert_eq!(
+            decode_text_file(b"\xff\xfe{\0}\0\r\0\n\0").as_deref(),
+            Some("{}\r\n")
+        );
+        // Created, not written yet: with and without the mark.
+        assert_eq!(decode_text_file(b"").as_deref(), Some(""));
+        assert_eq!(decode_text_file(b"\xff\xfe").as_deref(), Some(""));
+        // Cut mid-unit, a lone surrogate, and no text at all.
+        for bytes in [&b"\xff\xfe{"[..], b"\xff\xfe\x00\xd8", b"{\xff}"] {
+            assert_eq!(decode_text_file(bytes), None);
+        }
     }
 
     #[test]

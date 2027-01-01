@@ -97772,9 +97772,17 @@ fn drain_worklist_intent<R: tauri::Runtime>(app: &AppHandle<R>) {
     };
     // File may already be gone (a prior event in the same notify burst drained
     // it) — that's the natural dedup, not an error.
-    let Ok(raw) = std::fs::read_to_string(&intent_path) else {
+    let Ok(bytes) = std::fs::read(&intent_path) else {
         return;
     };
+    // windows-shell-requests-are-read: a shell creates the file, then fills it.
+    // Empty is not a request yet; the write brings another event. Bytes that
+    // aren't text are malformed below, so the file is answered and removed.
+    let raw = text_codecs::decode_text_file(&bytes);
+    if raw.as_deref().is_some_and(|t| t.trim().is_empty()) {
+        return;
+    }
+    let raw = raw.unwrap_or_default();
     let parsed: serde_json::Value = serde_json::from_str(&raw).unwrap_or(serde_json::Value::Null);
     let nonce = parsed
         .get("nonce")

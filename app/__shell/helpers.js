@@ -8678,6 +8678,26 @@ window.__bramFanFeedback = function (ids, text) {
   });
   return map;
 };
+// long-selection-keeps-one-message: the draft's file name carries every id
+// (the host reads them back, feedback_ref_item_ids in lib.rs), and a file
+// name is limited to 255 bytes on the Mac, with the whole path limited on
+// Windows. So a long selection is split, in order, into as few refs as fit
+// `max` characters each. An id too long to share gets a ref to itself.
+window.__bramFeedbackDraftGroups = function (ids, now, max) {
+  var limit = max || 150;
+  var groups = [];
+  var current = null;
+  (ids || []).forEach(function (id) {
+    if (current && current.ref.length + 1 + String(id).length <= limit) {
+      current.ref += "+" + id;
+      current.ids.push(id);
+      return;
+    }
+    current = { ref: now + "-" + id, ids: [id] };
+    groups.push(current);
+  });
+  return groups;
+};
 window.__bramWorklist2BatchIterate = function (ids, text) {
   // issue-285: one iterate wire shape. The gate adopts the queue path's
   // draft-first mechanism — inline feedback rides toTurn, whose `\s+`
@@ -8693,21 +8713,25 @@ window.__bramWorklist2BatchIterate = function (ids, text) {
   // agent reads it once and answers once, and the host records it against
   // each item (feedback_ref_item_ids in lib.rs). Before, the fan-out wrote N
   // byte-identical copies and an 11-item send drew 11 identical files.
+  // long-selection-keeps-one-message: a selection whose ids don't fit one
+  // file name takes two or three drafts with the same text, still one turn;
+  // a draft that fails to save sends only its own items inline.
   var list = ids || [];
   var body = text || "";
   window.__bramIframeTrace("gate-click", { stage: "prep-begin", scope: "iterate", count: list.length });
-  var now = Date.now();
-  var ref = now + "-" + list.join("+");
-  var write = list.length
-    ? window.queueFeedbackDraft(ref, body)
-    : Promise.resolve(false);
-  return write.then(function (wroteDraft) {
-    var items = list.map(function (id) {
-      return wroteDraft
-        ? { id: id, feedbackRef: ref }
-        : { id: id, feedback: body };
+  var groups = window.__bramFeedbackDraftGroups(list, Date.now());
+  var writes = groups.map(function (g) {
+    return window.queueFeedbackDraft(g.ref, body);
+  });
+  return Promise.all(writes).then(function (wrote) {
+    var items = [];
+    groups.forEach(function (g, n) {
+      g.ids.forEach(function (id) {
+        items.push(wrote[n] ? { id: id, feedbackRef: g.ref } : { id: id, feedback: body });
+      });
     });
-    window.__bramIframeTrace("gate-click", { stage: "prep-end", scope: "iterate", shared: list.length > 1, draft: !!wroteDraft });
+    var allWrote = wrote.length > 0 && wrote.every(Boolean);
+    window.__bramIframeTrace("gate-click", { stage: "prep-end", scope: "iterate", shared: list.length > 1, draft: allWrote });
     window.submitAuthorizedWorklistTurn({
       turnText: "iterate: " + JSON.stringify({ items: items }),
       authorizationPayload: null,

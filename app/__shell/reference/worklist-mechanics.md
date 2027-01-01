@@ -100,6 +100,12 @@ as an `iterate:` turn.
   carried by each item's entry; the host records it against every item
   it names (its feedback section, its history, its issue mirror). Read it
   once; answer it once.
+- A selection too long for one file name arrives under two or three
+  refs in the same turn, each naming some of the items and holding the
+  **same text**. It is still one message: read one draft, answer once.
+  A flag (§Flagging feedback that drifts from its item) covers only the
+  items its ref names, so flag the first ref and say in your line that
+  the message went to all of them.
 - Inline `{id, feedback}` on a feedback item is the **degradation
   fallback only**, taken per item when its draft write failed so the
   iterate still lands rather than blocking the send. Its text rode the

@@ -1,10 +1,10 @@
 """Where a Bram project's state folder is: `.bram/`.
 
 The same rule as the host's `bram_state_dir` (src-tauri/src/lib.rs) for a
-writable project: `<root>/.bram`. Since 0.8.7 (issue-469-retire-resources) a
-project's state is moved there at startup, or the start is held, so nothing
-reads the pre-0.8.4 `resources/` any more. The one exception is the host's:
-the home directory, where `~/.bram` is the machine folder (it holds the
+writable project: `<root>/.bram`. There is no startup move (removed in 1.0):
+Bram doesn't look for state in the pre-0.8.4 `resources/`, and a project's
+`resources/` is its own. The one exception is the host's: the home
+directory, where `~/.bram` is the machine folder (it holds the
 bram-guard link), never a project's state, so a home root answers
 `resources` there as it does in the host, and nothing is ever read from or
 written to `~/.bram` as state.
@@ -51,7 +51,8 @@ def is_bram_state_dir(root: Path | str) -> bool:
 
 
 # judell/bram#522: Bram's own state entries (BRAM_OWNED_ENTRIES in
-# src-tauri/src/lib.rs, the non-dotfile ones; every dotfile also counts).
+# src-tauri/src/lib.rs, less the seeded ones). scripts/tests/test_bram_state.py
+# compares these lists with the host's.
 _BRAM_FILES = (
     "worklist.json", "audit-ledger.jsonl", "bram-port.lock", "build-log.jsonl",
     "codex-permission-hook-capture.jsonl", "settings.json",
@@ -70,12 +71,13 @@ _BRAM_DOTFILES = (
     ".settings-note", ".bram-port", ".bram-port.json", ".bram-guard-target",
     ".bram-queue.json", ".bram-message-draft.json", ".inflight-claim.json",
     ".delegated-bindings.json", ".subagent-starts.json", ".claim-intervals.json",
-    ".pty-intent.jsonl", ".worklist-authorization.json", ".worklist-intent.json",
+    ".pty-intent.jsonl", ".worklist-authorization.json",
+    ".worklist-authorization-parked.json", ".worklist-intent.json",
     ".worklist-result.json", ".worklist-push-mirror.json",
     ".worklist-issue-close.json", ".worklist-plan.json",
     ".worklist-direct-edit.json", ".codex-reload-target.json",
     ".pending-session-title.json", ".host-notes.json", ".needs-you-dismissed.json",
-    ".turn-context.json", ".worklist-wait.json", ".target-server-pid", ".state-move",
+    ".turn-context.json", ".worklist-wait.json", ".target-server-pid",
     ".uninstall-incomplete",
 )
 # uninstall-quit-and-hold-fixes: the note an unfinished uninstall leaves.

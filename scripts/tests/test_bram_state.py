@@ -3,6 +3,7 @@
 import importlib.util
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -31,6 +32,31 @@ def _bash() -> str | None:
 
 
 BASH = _bash()
+
+
+def host_owned_entries() -> list[tuple[str, str]]:
+    """(name, kind) of each state-folder entry in the host's
+    BRAM_OWNED_ENTRIES. `seeded(..)` entries don't match: they live outside."""
+    src = SCRIPTS.parent / "src-tauri" / "src"
+    body = (src / "lib.rs").read_text(encoding="utf-8")
+    body = body.split("const BRAM_OWNED_ENTRIES", 1)[1].split("\n};", 1)[0]
+    policy = (src / "guard_policy.rs").read_text(encoding="utf-8")
+    note = re.search(r'UNINSTALL_INCOMPLETE: &str = ("[^"]*")', policy)[1]
+    body = body.replace("guard_policy::UNINSTALL_INCOMPLETE", note)
+    # Any other non-literal name is captured unquoted and fails the comparison.
+    found = re.findall(r'\bowned(?:_tab)?\(\s*("[^"]*"|[\w:]+),\s*(\w+)', body)
+    return [(name.strip('"'), kind) for name, kind in found]
+
+
+class OwnedEntriesTests(unittest.TestCase):
+    def test_the_lists_match_the_host(self) -> None:
+        # "" is the any-dotfile entry, which the unmarked rule leaves out.
+        host = [(name, kind) for name, kind in host_owned_entries() if name]
+        self.assertCountEqual(bram_state._BRAM_DIRS, [n for n, k in host if k == "Dir"])
+        self.assertCountEqual(
+            bram_state._BRAM_FILES + bram_state._BRAM_DOTFILES,
+            [n for n, k in host if k != "Dir"],
+        )
 
 
 class StateDirTests(unittest.TestCase):
@@ -62,7 +88,7 @@ class StateDirTests(unittest.TestCase):
             self.assertEqual(self.sh_state_dir(), name)
 
     def test_only_resources_still_names_bram(self) -> None:
-        # The pre-0.8.4 folder is never read: the host moves it or holds.
+        # The pre-0.8.4 folder is never read: it is the project's own.
         (self.root / "resources").mkdir()
         (self.root / "resources" / ".bram-port").write_text("1\n")
         self.assert_resolves(".bram")

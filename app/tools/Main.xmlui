@@ -1,4 +1,4 @@
-<App layout="vertical-sticky" scrollWholePage="false" persistTheme="true" noScrollbarGutters="true" var.updateBannerDismissedVersion="{window.__bramRestoreUpdateBannerDismissed ? window.__bramRestoreUpdateBannerDismissed() : ''}" var.toplevelBannerDismissed="{false}" var.strayScaffoldBannerDismissed="{false}" var.codexTrustBannerDismissed="{false}" var.stageManagerBannerDismissed="{false}" var.setupCompleteProvider="{''}" var.setupBannerDismissedAt="{0}" var.setupNoticesDismissedAt="{0}" var.transcriptAgentId="{''}" var.worklistOpen="{window.__bramRestoreWorklistPaneOpen()}" var.sendNoticeDismissed="{window.__bramRestoreSendNoticeDismissed()}" var.dismissedAgentIds="{window.__bramRestoreDismissedAgents()}"
+<App layout="vertical-sticky" scrollWholePage="false" persistTheme="true" noScrollbarGutters="true" var.updateBannerDismissedVersion="{window.__bramRestoreUpdateBannerDismissed ? window.__bramRestoreUpdateBannerDismissed() : ''}" var.toplevelBannerDismissed="{false}" var.codexTrustBannerDismissed="{false}" var.stageManagerBannerDismissed="{false}" var.setupCompleteProvider="{''}" var.setupBannerDismissedAt="{0}" var.setupNoticesDismissedAt="{0}" var.transcriptAgentId="{''}" var.worklistOpen="{window.__bramRestoreWorklistPaneOpen()}" var.sendNoticeDismissed="{window.__bramRestoreSendNoticeDismissed()}" var.dismissedAgentIds="{window.__bramRestoreDismissedAgents()}"
   onInit="startBramLatestJsonlPush(() => (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || '')">
   <PushSource
     id="mainAgentStatus"
@@ -993,37 +993,6 @@
         value="{window.__bramStateHeldError(stateHeldAct.value)}" />
     </HStack>
   </VStack>
-  <!-- issue-353: a stray Setup scaffold in the home directory (from an
-       earlier mis-launch at $HOME). The host computes strayHomeScaffold
-       at startup but until now nothing in the pane used it — Walt's
-       machine ran two days with auto-setup silently skipped for every
-       repo under home. Same session-scoped dismissal as the toplevel
-       banner above. -->
-  <HStack
-    when="{enhanceStatus.value &amp;&amp; enhanceStatus.value.strayHomeScaffold &amp;&amp; !strayScaffoldBannerDismissed}"
-    backgroundColor="$color-warn-100"
-    padding="$space-2"
-    gap="$space-3"
-    wrapContent="true"
-    verticalAlignment="center">
-    <Text fontSize="$fontSize-sm">
-      A Bram scaffold exists in your home directory
-      (<Text inline="true" fontFamily="$fontFamily-monospace" value="{enhanceStatus.value.strayHomeScaffold}" />),
-      likely from an earlier launch at
-      <Text inline="true" fontFamily="$fontFamily-monospace" value="~" /> by mistake.
-      It can make projects under your home directory misbehave — remove the stray
-      <Text inline="true" fontFamily="$fontFamily-monospace" value="~/resources" /> and
-      <Text inline="true" fontFamily="$fontFamily-monospace" value="~/.bram.json" /> to clear this.
-    </Text>
-    <SpaceFiller />
-    <Button
-      label="✕"
-      variant="ghost"
-      size="xs"
-      tooltip="Dismiss for this session"
-      onClick="strayScaffoldBannerDismissed = true" />
-  </HStack>
-
   <!-- codex-hook-trust-survives-setup-and-is-visible: Codex hasn't trusted
        Bram's hooks, so it doesn't run them -- Codex sessions go unguarded.
        Shown while Codex is active (#518). Separate from the Setup banner: Setup can't grant trust;

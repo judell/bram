@@ -10,10 +10,7 @@
     id="saveSettings"
     method="post"
     url="/__settings"
-    body="{$param}"
-    onBeforeRequest="window.__bramApiTiming('saveSettings', 'before')"
-    onSuccess="window.__bramApiTiming('saveSettings', 'success')"
-    onError="window.__bramApiTiming('saveSettings', 'error')" />
+    body="{$param}" />
 
   <DataSource
     id="traceArchiveStatus"

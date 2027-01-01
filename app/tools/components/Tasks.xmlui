@@ -34,15 +34,6 @@
       <Text inline="true" fontWeight="$fontWeight-bold" value="Save as task" />
       is optional housekeeping: it gives a command one name in the project's Makefile, which agents or you can run instead of retyping it. If you practice continuous integration (CI), this makes the same commands available in that environment.
     </Text>
-    <!-- The plan, in Jon's words (2026-11-09): "Let's even be more explicit
-         about it": four iterations, this page being the first. A done step
-         is struck through (~~…~~: the vendored XMLUI bundles remark-gfm,
-         which the Markdown docs don't mention). Markdown for
-         the bullet list, as the Log and History entries render theirs.
-         https://www.xmlui.org/docs/reference/components/Markdown -->
-    <Heading level="h3">Provisional plan for this feature, staged across releases</Heading>
-    <Markdown interpolateBindings="false" allowHtml="false"
-      content="{['- ~~**v0.8.6:** Gather evidence about single commands that are typed in several ways: which are one job that could be normalized to one saved command, and which are different jobs sharing a tool. Once normalized, agents can look a command up and use it the same way every time.~~', '- ~~**v0.8.7:** A Save as Task button. The agent names each task from the context its command ran in and saves it in the Makefile, where agents look it up and run it by name.~~', '- **v0.?.?:** Gather evidence again, this time looking for compositions of named tasks that can be captured, named, and handled the same way.', '- **v0.?.?:** Add compositions to Save as Task.'].join('\n')}" />
     <Spinner when="{!cands.loaded}" />
     <VStack when="{cands.loaded &amp;&amp; !!cands.value}" gap="$space-2">
       <Text value="{'From ' + cands.value.commands + ' shell commands in ' + cands.value.sessions + ' sessions.'}" />

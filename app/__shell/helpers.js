@@ -10213,7 +10213,6 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
         threshold_ms: next.thresholdMs || 0,
         gap_p95_ms: next.gapP95Ms || 0,
         gaps_n: next.gapsN || 0,
-        test_mode: !!next.testMode,
       });
     }
     store.notify();
@@ -10222,25 +10221,6 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
   window.addEventListener("message", function (event) {
     var data = event && event.data;
     if (!data || event.source !== window.parent) return;
-    if (data.type === "bram-terminal-suspicious-silence-test") {
-      var testEpisode = data.episodeId ? String(data.episodeId) : "self-test:" + Date.now();
-      if (suppressedEpisode !== testEpisode) suppressedEpisode = "";
-      hostValue = {
-        active: true,
-        reason: "self-test",
-        episodeId: testEpisode,
-        provider: "self-test",
-        turnStamp: "",
-        silenceMs: Number(data.silenceMs) || 3000,
-        thresholdMs: Number(data.thresholdMs) || 3000,
-        gapP95Ms: Number(data.gapP95Ms) || 0,
-        gapsN: Number(data.gapsN) || 0,
-        testMode: true,
-        at: Number(data.at) || Date.now(),
-      };
-      notify("self-test");
-      return;
-    }
     if (data.type !== "bram-terminal-visibility") return;
     var nextHidden = !!data.hidden;
     if (data.dismissedEpisode) suppressedEpisode = String(data.dismissedEpisode);
@@ -10306,9 +10286,9 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
 //
 // The suspicious-silence bridge above is deliberately NOT built on this. It
 // carries machinery the other two have no analogue for -- reopening the
-// terminal dismisses the episode and posts back to the parent, its notify()
-// threads a reason through to the trace, and its self-test payload is far
-// richer. Folding it in would mean four more hooks in this spec, and the
+// terminal dismisses the episode and posts back to the parent, and its
+// notify() threads a reason through to the trace. Folding it in would mean
+// more hooks in this spec, and the
 // factory would become harder to read than the copy it replaced. Fold it in
 // only if a shape ever needs that reopen-dismisses behavior too.
 //
@@ -10320,8 +10300,6 @@ window.subscribeTauriEvent("__bramNativeTurnStateUnsub", "turn-state-changed", f
 //   traceFields  optional (next) -> extra fields merged into the trace line
 //   episodeOf    optional (hostValue) -> episode key; supplying it enables
 //                dismiss(), which suppresses only the current episode
-//   testType     optional parent message type carrying a self-test payload
-//   onTest       optional (data) -> synthetic host payload for that message
 //
 // Returns { subscribe, dismiss }. `subscribe` is the memoized
 // factory-of-factories the XMLUI PushSources expect.
@@ -10371,12 +10349,6 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
   window.addEventListener("message", function (event) {
     var data = event && event.data;
     if (!data || event.source !== window.parent) return;
-    if (spec.testType && data.type === spec.testType) {
-      hostValue = spec.onTest(data);
-      if (!hostValue || !hostValue.active) suppressedEpisode = "";
-      notify();
-      return;
-    }
     if (data.type !== "bram-terminal-visibility") return;
     terminalHidden = !!data.hidden;
     notify();
@@ -10541,17 +10513,6 @@ window.__bramMakeTerminalVisibilityBridge = function (spec) {
     },
     episodeOf: function (value) {
       return value && value.active ? String(value.atMs || "") : "";
-    },
-    // Self-test hook (compaction-in-progress-banner testing), dispatched by
-    // app/main.js's postCompactionSelfTest -- posted directly as a fake host
-    // payload rather than routed through a real Tauri event.
-    testType: "bram-compaction-test",
-    onTest: function (data) {
-      return {
-        active: !!data.active,
-        provider: data.provider || "self-test",
-        atMs: Number(data.atMs) || Date.now(),
-      };
     },
   });
   window.bramSubscribeCompaction = bridge.subscribe;
@@ -18936,26 +18897,6 @@ window.__bramStateDirSettingsLine = function (p) {
   return rs.tracked && rs.dirty
     ? "The tracked .bram.json differs from HEAD (personal settings an earlier Bram wrote). The agent has been asked to propose moving them to .bram/settings.json."
     : "";
-};
-
-// pane-buttons-acknowledge-clicks: time an APICall from its beforeRequest to
-// its success / error, so the ~30 s completion lag seen on the state-move
-// controls can be measured on the APICalls that remain. Wire it as
-// onBeforeRequest="window.__bramApiTiming('<id>', 'before')" and the same
-// with 'success' / 'error'. Returns undefined, so it never cancels a request
-// or suppresses invalidation. Traced as iframe `api-timing`.
-window.__bramApiTimingStarts = window.__bramApiTimingStarts || {};
-window.__bramApiTiming = function (id, op) {
-  try {
-    var now = Date.now();
-    if (op === "before") window.__bramApiTimingStarts[id] = now;
-    var started = window.__bramApiTimingStarts[id];
-    window.__bramIframeTrace("api-timing", {
-      id: id,
-      op: op,
-      ms: op === "before" || !started ? 0 : now - started,
-    });
-  } catch (e) {}
 };
 
 // The click / done / failed lines of one pane action, with the ms since it

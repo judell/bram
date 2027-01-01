@@ -181,7 +181,13 @@
       <Markdown
         content="{window.__bramFenceMarkdown(window.__bramGitCommitCommands(selected, commitMessage.value, worktree.value), '')}"
         interpolateBindings="false" allowHtml="false" />
-      <Text when="{commitError}" color="$color-danger-600" value="{commitError}" />
+      <!-- A hook's refusal is its own output, often many lines, so it keeps
+           its line breaks and scrolls past a bound, as Push's does in
+           Commits.xmlui
+           (https://www.xmlui.org/docs/reference/components/Text#preservelinebreaks). -->
+      <ScrollViewer when="{commitError}" maxHeight="240px" scrollStyle="overlay">
+        <Text color="$color-danger-600" preserveLinebreaks="true" value="{commitError}" />
+      </ScrollViewer>
       <HStack gap="$space-2">
         <SpaceFiller />
         <Button label="Cancel" variant="ghost" onClick="commitOpen = false" />

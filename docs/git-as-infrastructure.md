@@ -347,7 +347,7 @@ live repository:
 |---|---|---|
 | `read-tree` / `add -A` under `GIT_INDEX_FILE` | fills a unique temporary index and may write objects | seed from known base, scope pathspec, remove temp file |
 | `write-tree` | writes a tree object | retain it immediately through a ref, commit, or both |
-| `commit-tree` | writes a commit object (scenario capture, `capture_scenario`) and runs no commit hooks | explicit parent and message; disposable fixture only |
+| `commit-tree` | writes a commit object (scenario capture, `capture_scenario`) and runs no commit hooks | explicit parent and message; disposable fixture only. A user's commits, from the Worklist or the Git tab, are made with `git commit`, so hooks run |
 | `update-ref` | moves or deletes a ref | validated namespace/target; expected-old ID where replacement races matter |
 | scenario checkout/reset/clean | deliberately rewrites disposable fixture state | marker, no-remote, exact-toplevel, and process-state exclusions |
 

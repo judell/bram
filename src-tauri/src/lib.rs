@@ -105048,91 +105048,79 @@ fn unrelated_staged_refusal(refusal: String, unfinished: Option<UnfinishedCommit
     }
 }
 
-// Commit exactly `paths` (working-tree content) on top of HEAD without
-// touching the real index's staged state beyond those paths.
+// Run `git commit` for the Git tab. The project's hooks run, and git signs if
+// the project asks for it. The process gets no terminal: a passphrase prompt
+// on the one Bram was started from would wait there unseen, and without one it
+// fails with a message. A signing tool with its own window still works.
+fn git_tab_run_commit(root: &Path, args: &[&str]) -> Result<String, String> {
+    let mut cmd = hidden_command("git");
+    cmd.current_dir(root).args(args).env_remove("GPG_TTY");
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no memory.
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::setsid();
+                Ok(())
+            });
+        }
+    }
+    let out = cmd.output().map_err(|e| e.to_string())?;
+    if out.status.success() {
+        return Ok(String::new());
+    }
+    // Git sends a hook's output to stderr; its own refusals can be on stdout.
+    let said = [&out.stderr, &out.stdout]
+        .map(|b| String::from_utf8_lossy(b).trim().to_string())
+        .into_iter()
+        .find(|text| !text.is_empty());
+    Err(said.unwrap_or_else(|| {
+        "git commit refused and didn't say why. A hook in this project may have stopped it."
+            .to_string()
+    }))
+}
+
+// Commit exactly `paths` (working-tree content), with the commands the dialog
+// shows: `git add`, then `git commit -- <paths>`. Other staged work stays
+// staged and out of the commit. If git or a hook refuses, the paths go back to
+// how they were staged before.
 fn git_tab_commit(
     root: &Path,
     paths: &[String],
     message: &str,
 ) -> Result<(String, String), String> {
-    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let mut clean: Vec<String> = paths
+    let chosen: Vec<String> = paths
         .iter()
         .map(|p| git_tab_clean_path(p))
         .collect::<Result<_, _>>()?;
-    let renamed_from: Vec<String> = git_worktree_entries(root)?
+    let entries: Vec<WorktreeEntry> = git_worktree_entries(root)?
         .into_iter()
-        .filter(|e| clean.contains(&e.path))
-        .filter_map(|e| e.renamed_from)
-        .filter(|old| !clean.contains(old))
+        .filter(|e| chosen.contains(&e.path))
         .collect();
-    let rel = git_in(
-        root,
-        None,
-        &[
-            "rev-parse",
-            "--git-path",
-            &format!(
-                "index.bram-git-tab-{}-{}",
-                std::process::id(),
-                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-            ),
-        ],
-    )?;
-    let idx = {
-        let p = PathBuf::from(rel.trim());
-        if p.is_absolute() {
-            p
-        } else {
-            root.join(p)
-        }
-    };
-    let _ = std::fs::remove_file(&idx);
-    let result = (|| -> Result<(String, String), String> {
-        let has_head = git_has_head(root);
-        // One HEAD for the whole commit: update-ref below refuses if another
-        // commit has landed since, instead of undoing it.
-        let base = git_in(root, None, &["rev-parse", &git_base_rev(root)])?
-            .trim()
-            .to_string();
-        git_in(root, Some(&idx), &["read-tree", base.as_str()])?;
-        let mut add: Vec<&str> = vec!["--literal-pathspecs", "add", "-A", "--"];
-        add.extend(clean.iter().map(|s| s.as_str()));
-        git_in(root, Some(&idx), &add)?;
-        if !renamed_from.is_empty() {
-            // From the index only: a new file under the old name is not part
-            // of the rename.
-            let mut rm: Vec<&str> = vec!["update-index", "--force-remove", "--"];
-            rm.extend(renamed_from.iter().map(|s| s.as_str()));
-            git_in(root, Some(&idx), &rm)?;
-        }
-        clean.extend(renamed_from);
-        let tree = git_in(root, Some(&idx), &["write-tree"])?
-            .trim()
-            .to_string();
-        let head_tree = git_in(root, None, &["rev-parse", &format!("{}^{{tree}}", base)])?
-            .trim()
-            .to_string();
-        if tree == head_tree {
-            return Err("nothing to commit: the chosen files match the last commit".to_string());
-        }
-        let msg = message.trim_end();
-        let sha = if has_head {
-            git_in(root, None, &["commit-tree", &tree, "-p", &base, "-m", msg])?
-        } else {
-            git_in(root, None, &["commit-tree", &tree, "-m", msg])?
-        }
-        .trim()
-        .to_string();
-        let subject = msg.lines().next().unwrap_or("").to_string();
-        let log = format!("commit: {}", subject);
-        // Bring just these paths level with the new commit in the real index;
-        // other staged work stays as it was. Before HEAD moves: once it has, a
-        // failure here (another process holding index.lock) would leave the
-        // commit's reversal staged, for the next plain `git commit` to record.
-        let index_before = git_index_tree(root);
-        let literal: Vec<String> = clean.iter().map(|p| format!(":(literal){}", p)).collect();
-        git_reset_index_paths(root, &sha, &literal).map_err(|e| {
+    let renamed_from: Vec<String> = entries
+        .iter()
+        .filter_map(|e| e.renamed_from.clone())
+        .filter(|old| !chosen.contains(old))
+        .collect();
+    // `git add` finds nothing at a path whose deletion is already staged.
+    let added: Vec<&str> = chosen
+        .iter()
+        .filter(|p| {
+            !entries
+                .iter()
+                .any(|e| e.path == **p && e.staged && e.state == WorktreeState::Deleted)
+        })
+        .map(|p| p.as_str())
+        .collect();
+    let locked = |run: &dyn Fn() -> Result<String, String>| {
+        retry_on_index_lock(
+            run,
+            std::time::Duration::from_millis(INDEX_LOCK_RETRY_STEP_MS),
+            std::time::Duration::from_millis(INDEX_LOCK_RETRY_MAX_WAIT_MS),
+            |_| {},
+        )
+        .map_err(|e| {
             if index_lock_gave_up(&e) {
                 "another git command is running in this folder, so nothing was committed. \
                  Click Commit again in a moment; if this repeats, ask the agent to look \
@@ -105141,18 +105129,86 @@ fn git_tab_commit(
             } else {
                 e
             }
-        })?;
-        let old = if has_head { base.as_str() } else { "" };
-        if let Err(e) = git_in(root, None, &["update-ref", "-m", &log, "HEAD", &sha, old]) {
-            if let Some(tree) = index_before {
-                let _ = git_reset_index_paths(root, &tree, &literal);
-            }
-            return Err(e);
+        })
+    };
+    let index_before = git_index_tree(root);
+    let result = (|| -> Result<(), String> {
+        if !added.is_empty() {
+            let mut add = vec!["--literal-pathspecs", "add", "--"];
+            add.extend(&added);
+            locked(&|| git_in(root, None, &add))?;
         }
-        Ok((sha, subject))
+        let base = git_base_rev(root);
+        let staged = git_in(
+            root,
+            None,
+            &[
+                "diff",
+                "--cached",
+                "--name-only",
+                "--no-renames",
+                "-z",
+                &base,
+            ],
+        )?;
+        let (ours, others): (Vec<&str>, Vec<&str>) =
+            staged.split('\0').filter(|f| !f.is_empty()).partition(|f| {
+                chosen
+                    .iter()
+                    .chain(&renamed_from)
+                    .any(|p| staged_path_covered_by(p, f))
+            });
+        if ours.is_empty() {
+            return Err("nothing to commit: the chosen files match the last commit".to_string());
+        }
+        let mut commit = vec!["--literal-pathspecs", "commit", "-m", message.trim_end()];
+        let reused = renamed_from
+            .iter()
+            .find(|old| std::fs::symlink_metadata(root.join(old)).is_ok());
+        match reused {
+            // Something else now has a renamed file's old name, and git would
+            // commit that too if the name were given. With nothing else
+            // staged, what is staged is the commit.
+            Some(_) if others.is_empty() => {}
+            Some(old) => {
+                return Err(format!(
+                    "{old} was renamed, and something new has its old name, so this commit can't \
+                     leave out the other staged files. Commit or unstage those first."
+                ))
+            }
+            None => {
+                commit.push("--");
+                commit.extend(chosen.iter().chain(&renamed_from).map(|p| p.as_str()));
+            }
+        }
+        locked(&|| git_tab_run_commit(root, &commit)).map(|_| ())
     })();
-    let _ = std::fs::remove_file(&idx);
-    result
+    if let Err(e) = result {
+        // No tree while another file has a conflict: then take back only the
+        // new files.
+        let (rev, back) = match index_before {
+            Some(tree) => (tree, chosen),
+            None => (
+                git_base_rev(root),
+                entries
+                    .into_iter()
+                    .filter(|e| e.state == WorktreeState::Untracked)
+                    .map(|e| e.path)
+                    .collect(),
+            ),
+        };
+        let back: Vec<String> = back.iter().map(|p| format!(":(literal){}", p)).collect();
+        if !back.is_empty() {
+            let _ = git_reset_index_paths(root, &rev, &back);
+        }
+        return Err(e);
+    }
+    let made = git_in(root, None, &["log", "-1", "--format=%H%n%s"])?;
+    let (sha, subject) = made
+        .trim_end()
+        .split_once('\n')
+        .unwrap_or((made.trim(), ""));
+    Ok((sha.to_string(), subject.to_string()))
 }
 
 // Whether a repository is here or in a parent folder, readable or not: git
@@ -105357,13 +105413,6 @@ mod git_tab_tests {
         assert_eq!(find("other.txt").unwrap().state, WorktreeState::Untracked);
         assert_eq!(find("pre.txt").unwrap().state, WorktreeState::Staged);
         assert!(find("a.txt").is_none());
-        // no stray temp index
-        let leftovers = std::fs::read_dir(dir.join(".git"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_name().to_string_lossy().contains("bram-git-tab"))
-            .count();
-        assert_eq!(leftovers, 0);
         assert!(git_tab_commit(&dir, &["../x".to_string()], "m").is_err());
         assert!(git_tab_commit(&dir, &["a.txt".to_string()], "m")
             .unwrap_err()
@@ -105415,6 +105464,104 @@ mod git_tab_tests {
         let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
         assert_eq!(tree, "new.txt\n");
         assert_eq!(g(&dir, &["status", "--porcelain"]), "?? base.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    fn hook(dir: &Path, name: &str, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let path = dir.join(".git/hooks").join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_refuses_is_quoted_and_the_staging_goes_back() {
+        let dir = temp_repo("hook");
+        std::fs::write(dir.join("base.txt"), "staged part\n").unwrap();
+        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
+        g(&dir, &["add", "base.txt", "pre.txt"]);
+        std::fs::write(dir.join("base.txt"), "staged part\nand more\n").unwrap();
+        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
+        let state = || {
+            (
+                g(&dir, &["ls-files", "-s"]),
+                g(&dir, &["status", "--porcelain"]),
+                g(&dir, &["rev-parse", "HEAD"]),
+            )
+        };
+        let before = state();
+        let both = ["base.txt".to_string(), "new.txt".to_string()];
+        hook(
+            &dir,
+            "pre-commit",
+            "echo 'line 1'\necho 'line 2' >&2\nexit 1",
+        );
+        assert_eq!(
+            git_tab_commit(&dir, &both, "m").unwrap_err(),
+            "line 1\nline 2"
+        );
+        assert_eq!(state(), before);
+        hook(&dir, "pre-commit", "exit 1");
+        let silent = git_tab_commit(&dir, &both, "m").unwrap_err();
+        assert!(silent.starts_with("git commit refused"), "{silent}");
+        assert_eq!(state(), before);
+        // Hooks that pass: one sees the files, one changes the message.
+        hook(
+            &dir,
+            "pre-commit",
+            "git diff --cached --name-only > .git/saw",
+        );
+        hook(&dir, "commit-msg", "echo 'From the hook' > \"$1\"");
+        let (_, subject) = git_tab_commit(&dir, &both, "m").unwrap();
+        assert_eq!(subject, "From the hook");
+        let saw = std::fs::read_to_string(dir.join(".git/saw")).unwrap();
+        assert_eq!(saw, "base.txt\nnew.txt\n");
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "A  pre.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn commit_beside_a_conflict_and_before_the_first_commit() {
+        let dir = temp_repo("beside");
+        std::fs::write(dir.join("base.txt"), "stashed\n").unwrap();
+        g(&dir, &["stash", "-q"]);
+        std::fs::write(dir.join("base.txt"), "ours\n").unwrap();
+        g(&dir, &["commit", "-qam", "ours"]);
+        assert!(git_in(&dir, None, &["stash", "pop"]).is_err());
+        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
+        let other = ["other.txt".to_string()];
+        // An empty message makes git refuse: the new file is untracked again.
+        assert!(git_tab_commit(&dir, &other, "").is_err());
+        let status = g(&dir, &["status", "--porcelain"]);
+        assert_eq!(status, "UU base.txt\n?? other.txt\n");
+        git_tab_commit(&dir, &other, "other").unwrap();
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "UU base.txt\n");
+        // A repository with no commits yet.
+        g(&dir, &["reset", "-q", "--hard"]);
+        g(&dir, &["checkout", "-q", "--orphan", "fresh"]);
+        g(&dir, &["rm", "-rfq", "--cached", "."]);
+        assert!(git_tab_commit(&dir, &other, "").is_err());
+        assert_eq!(g(&dir, &["ls-files"]), "");
+        let (_, subject) = git_tab_commit(&dir, &other, "first").unwrap();
+        assert_eq!(subject, "first");
+        assert_eq!(g(&dir, &["ls-tree", "--name-only", "HEAD"]), "other.txt\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_reused_old_name_and_other_staged_work_is_refused() {
+        let dir = temp_repo("reused");
+        g(&dir, &["mv", "base.txt", "new.txt"]);
+        std::fs::write(dir.join("base.txt"), "something else\n").unwrap();
+        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
+        g(&dir, &["add", "pre.txt"]);
+        let before = g(&dir, &["status", "--porcelain"]);
+        let why = git_tab_commit(&dir, &["new.txt".to_string()], "m").unwrap_err();
+        assert!(why.starts_with("base.txt was renamed"), "{why}");
+        assert_eq!(g(&dir, &["status", "--porcelain"]), before);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

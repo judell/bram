@@ -431,6 +431,8 @@ test("a file shared with a started item promises no commit or start the host ref
   same(says("new"), ["Commit a, b first.", "Commit b first."]);
   same(w.__bramOwnedPhrase([{ path: "f.js", owners: ["b"] }], false, true),
     "b is also changing f.js. Commit or Drop b first, or send this change as feedback on it.");
+  same(w.__bramOwnedPhrase([{ path: "f.js", owners: ["a", "b"] }], false, false),
+    "a and b are also changing f.js · commit a and b first");
 });
 
 test("a send refused at a screen names that screen", () => {

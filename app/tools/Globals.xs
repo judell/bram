@@ -162,8 +162,8 @@ function statusSignalDescription(signal) {
   };
   if (descriptions[signal]) return descriptions[signal];
   const s = signal || '';
-  if (s.indexOf('CLAUDE.md') >= 0) return 'Checks Bram guidance embedded for Claude. Missing, stale, or legacy marker blocks can leave Claude following old coordination rules.';
-  if (s.indexOf('AGENTS.md') >= 0) return 'Checks the Bram guidance in AGENTS.md, which Codex, OpenCode and Antigravity read. A missing, stale, or legacy marker block can leave them following old coordination rules.';
+  if (s.indexOf('CLAUDE.md') >= 0) return 'Checks Bram guidance embedded for Claude. Missing or stale marker blocks can leave Claude following old coordination rules.';
+  if (s.indexOf('AGENTS.md') >= 0) return 'Checks the Bram guidance in AGENTS.md, which Codex, OpenCode and Antigravity read. A missing or stale marker block can leave them following old coordination rules.';
   if (s.indexOf('.opencode/') >= 0 || s.indexOf('OpenCode') >= 0) return 'Checks what Setup installs for OpenCode: the plugin that enforces the Worklist, and the entry that loads the Bram conventions.';
   if (s.indexOf('.agents/') >= 0 || s.indexOf('Antigravity') >= 0) return 'Checks what Setup installs for Antigravity: the hooks that enforce the Worklist, and the rule files that carry the Bram conventions.';
   if (s.indexOf('settings.json') >= 0) return 'Checks Claude hook registration. The hook file can exist but still be ineffective if settings.json does not reference it.';

@@ -6230,7 +6230,7 @@ window.__bramWorklist2StripBase = function (item, claim, items, attribution, age
     if (delegatedTo) {
       var verb = delegatedTo.deferral
         ? (delegatedTo.deferral.stalled ? "Subagent's command looks stuck: " : "Subagent waiting on a command: ")
-        : "Held by subagent: ";
+        : "Held by a subagent: ";
       return withCloses(verb + window.__bramDelegatedLabel(delegatedTo), true);
     }
   }
@@ -6631,7 +6631,7 @@ window.__bramOwnedPhrase = function (list, code, full) {
   var tail = full
     ? ". Commit or Drop " + who + " first, or send this change as feedback on it."
     : " · commit " + who + " first";
-  return who + " is also changing " + name + more + tail;
+  return who + (owners.length > 1 ? " are" : " is") + " also changing " + name + more + tail;
 };
 // The sentence those surfaces share. One file named, "and N more" past the
 // first. `code` wraps the path for Markdown (tooltips); the strip is plain

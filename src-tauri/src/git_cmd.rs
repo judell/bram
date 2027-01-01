@@ -22,13 +22,28 @@ pub(crate) fn git_acct_take() -> (u32, u128) {
     GIT_ACCT.with(|c| c.replace((0, 0)))
 }
 
+// Every git command whose output Bram reads starts here. With the user's
+// `log.showSignature` on, `log` and `show` print the signature check before the
+// commit id. Only for those two: `-c` reaches hooks, which `commit` runs.
+fn git_command<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> std::process::Command {
+    let mut cmd = hidden_command("git");
+    if args
+        .iter()
+        .any(|a| a.as_ref() == "log" || a.as_ref() == "show")
+    {
+        cmd.args(["-c", "log.showSignature=false"]);
+    }
+    cmd.args(args);
+    cmd
+}
+
 pub(crate) fn git_run<R: tauri::Runtime>(
     app: &AppHandle<R>,
     args: &[&str],
 ) -> Result<String, String> {
     let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
     let t0 = std::time::Instant::now();
-    let out = hidden_command("git").current_dir(&root).args(args).output();
+    let out = git_command(args).current_dir(&root).output();
     git_acct_add(t0.elapsed().as_millis());
     let out = out.map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -48,7 +63,7 @@ pub(crate) fn git_run_allow_exit<R: tauri::Runtime>(
 ) -> Option<String> {
     let root = project_root(Some(app))?;
     let t0 = std::time::Instant::now();
-    let out = hidden_command("git").current_dir(&root).args(args).output();
+    let out = git_command(args).current_dir(&root).output();
     git_acct_add(t0.elapsed().as_millis());
     let out = out.ok()?;
     Some(String::from_utf8_lossy(&out.stdout).into_owned())
@@ -67,9 +82,8 @@ pub(crate) fn git_show_patch_stream(
     shas: &[&str],
 ) -> Result<Vec<(String, (String, usize, usize))>, String> {
     use std::io::Read;
-    let mut cmd = hidden_command("git");
+    let mut cmd = git_command(&["show", "--format=%x1e%H%x1f", "--patch", "--no-color", "-M"]);
     cmd.current_dir(root)
-        .args(["show", "--format=%x1e%H%x1f", "--patch", "--no-color", "-M"])
         .args(shas)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -100,7 +114,7 @@ pub(crate) fn git_show_patch_stream(
 
 pub(crate) fn git_output_in_dir(root: &std::path::Path, args: &[&str]) -> Option<Vec<u8>> {
     let t0 = std::time::Instant::now();
-    let out = hidden_command("git").current_dir(root).args(args).output();
+    let out = git_command(args).current_dir(root).output();
     git_acct_add(t0.elapsed().as_millis());
     let out = out.ok()?;
     if !out.status.success() {
@@ -124,9 +138,8 @@ pub(crate) fn find_origin_commit_by_patch_id(
     limit: usize,
 ) -> Option<String> {
     let range = format!("origin/{}", branch);
-    let out = hidden_command("git")
+    let out = git_command(&["log", &range, &format!("-n{}", limit), "--format=%H"])
         .current_dir(root)
-        .args(["log", &range, &format!("-n{}", limit), "--format=%H"])
         .output()
         .ok()?;
     if !out.status.success() {
@@ -146,8 +159,8 @@ pub(crate) fn find_origin_commit_by_patch_id(
 }
 
 pub(crate) fn git_in(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut cmd = hidden_command("git");
-    cmd.current_dir(root).args(args);
+    let mut cmd = git_command(args);
+    cmd.current_dir(root);
     if let Some(i) = index {
         cmd.env("GIT_INDEX_FILE", i);
     }
@@ -162,9 +175,8 @@ pub(crate) fn gate_git(
     root: &std::path::Path,
     args: &[impl AsRef<std::ffi::OsStr>],
 ) -> Result<String, String> {
-    let out = hidden_command("git")
+    let out = git_command(args)
         .current_dir(root)
-        .args(args)
         .output()
         .map_err(|e| e.to_string())?;
     if !out.status.success() {
@@ -207,5 +219,62 @@ mod patch_id_tests {
             find_origin_commit_by_patch_id(&root, "main", &pid, 50).as_deref(),
             Some(sha.as_str())
         );
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::{find_origin_commit_by_patch_id, gate_git, git_in, git_show_patch_stream};
+    use super::{git_output_in_dir, git_stdout_in_dir};
+    use crate::git_commit_patch_id;
+    use crate::git_tab_tests::{g, temp_repo};
+
+    // With `log.showSignature` on, git prints the signature check before what
+    // was asked for.
+    #[test]
+    fn reads_are_not_preceded_by_the_signature_check() {
+        let dir = temp_repo("signed");
+        let key = dir.join(".git/test-key");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&key)
+            .status();
+        if !made.is_ok_and(|s| s.success()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let key = key.to_string_lossy().replace('\\', "/");
+        let public = std::fs::read_to_string(format!("{key}.pub")).unwrap();
+        let allowed = format!("{key}.allowed");
+        std::fs::write(&allowed, format!("t@example.com {public}")).unwrap();
+        g(&dir, &["config", "gpg.format", "ssh"]);
+        g(&dir, &["config", "user.signingkey", &key]);
+        g(&dir, &["config", "gpg.ssh.allowedSignersFile", &allowed]);
+        g(&dir, &["config", "commit.gpgsign", "true"]);
+        g(&dir, &["config", "log.showSignature", "true"]);
+        std::fs::write(dir.join("base.txt"), "signed\n").unwrap();
+        g(&dir, &["commit", "-qam", "signed change"]);
+        g(&dir, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        let sha = g(&dir, &["rev-parse", "HEAD"]).trim().to_string();
+        let want = format!("{sha}\nsigned change\n");
+        for args in [
+            &["log", "-1", "--format=%H%n%s"][..],
+            &["show", "--no-patch", "--format=%H%n%s"][..],
+            &["-C", ".", "log", "-1", "--format=%H%n%s"][..],
+        ] {
+            assert_eq!(git_in(&dir, None, args).unwrap(), want, "{args:?}");
+            assert_eq!(gate_git(&dir, args).unwrap(), want, "{args:?}");
+            assert_eq!(git_stdout_in_dir(&dir, args).unwrap(), want, "{args:?}");
+            assert_eq!(git_output_in_dir(&dir, args).unwrap(), want.as_bytes());
+        }
+        let records = git_show_patch_stream(&dir, &[&sha]).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, sha);
+        let patch_id = git_commit_patch_id(&dir, &sha).unwrap();
+        assert_eq!(
+            find_origin_commit_by_patch_id(&dir, "main", &patch_id, 1),
+            Some(sha)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

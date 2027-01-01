@@ -11,8 +11,8 @@ use std::path::Path;
 use tauri::AppHandle;
 
 // git-tab-freestyle: the Git tab's two host routes. Working-tree state for
-// the pane, and a user-click commit that stages exactly the ticked paths
-// through a temporary index, so the user's own staged work is never swept in.
+// the pane, and a user-click commit of exactly the ticked paths, so the user's
+// own staged work is never swept in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum WorktreeState {
@@ -179,9 +179,12 @@ fn git_tab_commit_refusal(root: &Path, paths: &[String]) -> Option<String> {
 // the project asks for it. The process gets no terminal: a passphrase prompt
 // on the one Bram was started from would wait there unseen, and without one it
 // fails with a message. A signing tool with its own window still works.
-fn git_tab_run_commit(root: &Path, args: &[&str]) -> Result<String, String> {
+fn git_tab_run_commit(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
     let mut cmd = hidden_command("git");
     cmd.current_dir(root).args(args).env_remove("GPG_TTY");
+    if let Some(index) = index {
+        cmd.env("GIT_INDEX_FILE", index);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -206,6 +209,39 @@ fn git_tab_run_commit(root: &Path, args: &[&str]) -> Result<String, String> {
         "git commit refused and didn't say why. A hook in this project may have stopped it."
             .to_string()
     }))
+}
+
+// Whether a renamed file's old name only reaches one of the chosen files: the
+// names differ in capitals and this disk ignores that.
+fn only_capitals_differ(root: &Path, old: &str, chosen: &[String]) -> bool {
+    chosen.iter().any(|new| {
+        new.to_lowercase() == old.to_lowercase()
+            && same_file::is_same_file(root.join(old), root.join(new)).unwrap_or(false)
+    })
+}
+
+// Commit what is staged except `others`, from a copy of the index in which
+// those are as in `base`. For when the paths can't be named to `git commit`:
+// on a disk that ignores capitals it fails on the two names of one file.
+fn git_tab_commit_without(
+    root: &Path,
+    base: &str,
+    others: &[&str],
+    args: &[&str],
+) -> Result<String, String> {
+    let index = git_in(root, None, &["rev-parse", "--git-path", "index"])?;
+    let index = root.join(index.trim_end_matches(['\r', '\n']));
+    let mut name = index.clone().into_os_string();
+    name.push(format!(".bram-tab-{}", std::process::id()));
+    let copy = std::path::PathBuf::from(name);
+    std::fs::copy(&index, &copy).map_err(|e| e.to_string())?;
+    let others: Vec<String> = others.iter().map(|p| format!(":(literal){}", p)).collect();
+    let mut reset = vec!["reset", "-q", base, "--"];
+    reset.extend(others.iter().map(|p| p.as_str()));
+    let result =
+        git_in(root, Some(&copy), &reset).and_then(|_| git_tab_run_commit(root, Some(&copy), args));
+    let _ = std::fs::remove_file(&copy);
+    result
 }
 
 // Commit exactly `paths` (working-tree content), with the commands the dialog
@@ -289,10 +325,11 @@ fn git_tab_commit(
             return Err("nothing to commit: the chosen files match the last commit".to_string());
         }
         let mut commit = vec!["--literal-pathspecs", "commit", "-m", message.trim_end()];
-        let reused = renamed_from
+        let (aliases, reused): (Vec<&String>, Vec<&String>) = renamed_from
             .iter()
-            .find(|old| std::fs::symlink_metadata(root.join(old)).is_ok());
-        match reused {
+            .filter(|old| std::fs::symlink_metadata(root.join(old)).is_ok())
+            .partition(|old| only_capitals_differ(root, old, &chosen));
+        match reused.first() {
             // Something else now has a renamed file's old name, and git would
             // commit that too if the name were given. With nothing else
             // staged, what is staged is the commit.
@@ -303,12 +340,18 @@ fn git_tab_commit(
                      leave out the other staged files. Commit or unstage those first."
                 ))
             }
+            None if !aliases.is_empty() => {
+                if !others.is_empty() {
+                    return locked(&|| git_tab_commit_without(root, &base, &others, &commit))
+                        .map(|_| ());
+                }
+            }
             None => {
                 commit.push("--");
                 commit.extend(chosen.iter().chain(&renamed_from).map(|p| p.as_str()));
             }
         }
-        locked(&|| git_tab_run_commit(root, &commit)).map(|_| ())
+        locked(&|| git_tab_run_commit(root, None, &commit)).map(|_| ())
     })();
     if let Err(e) = result {
         // No tree while another file has a conflict: then take back only the
@@ -419,6 +462,14 @@ pub(crate) fn handle_git_worktree<R: tauri::Runtime>(
     }
 }
 
+// For the trace. Cut by characters: git's output is not ours to trust, and a
+// panic here would fail a request whose commit already happened.
+fn short_sha(sha: &str) -> &str {
+    sha.char_indices()
+        .nth(7)
+        .map_or(sha, |(end, _)| &sha[..end])
+}
+
 pub(crate) fn handle_git_commit<R: tauri::Runtime>(
     app: &AppHandle<R>,
     body: &[u8],
@@ -460,7 +511,7 @@ pub(crate) fn handle_git_commit<R: tauri::Runtime>(
                 "git-commit",
                 &format!(
                     "op=committed sha={} paths={} source=git-tab",
-                    &sha[..sha.len().min(7)],
+                    short_sha(&sha),
                     req.paths.len()
                 ),
             );
@@ -749,6 +800,80 @@ mod git_tab_tests {
             std::fs::read_to_string(dir.join(".git").join("HEAD")).unwrap(),
             "damaged"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_sha_takes_any_text() {
+        assert_eq!(short_sha("0123456789"), "0123456");
+        assert_eq!(short_sha("ab"), "ab");
+        assert_eq!(short_sha("Good \u{201c}é\u{201d}"), "Good \u{201c}é");
+    }
+
+    // `Readme.md` to `README.md`, and a folder whose capitals changed, with
+    // another file staged: one name on a disk that ignores case.
+    #[test]
+    fn a_rename_that_only_changes_capitals_commits() {
+        let dir = temp_repo("capitals");
+        std::fs::write(dir.join("Readme.md"), "read me\n").unwrap();
+        std::fs::create_dir(dir.join("Docs")).unwrap();
+        std::fs::write(dir.join("Docs/a.md"), "a page\n").unwrap();
+        g(&dir, &["add", "-A"]);
+        g(&dir, &["commit", "-qm", "files"]);
+        if !dir.join("README.md").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        g(&dir, &["mv", "Readme.md", "README.md"]);
+        // The folder keeps its old capitals on disk; only git's name changes.
+        g(&dir, &["rm", "-q", "--cached", "Docs/a.md"]);
+        std::fs::rename(dir.join("Docs"), dir.join("moving")).unwrap();
+        std::fs::rename(dir.join("moving"), dir.join("docs")).unwrap();
+        g(&dir, &["add", "docs/a.md"]);
+        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
+        g(&dir, &["add", "pre.txt"]);
+        let before = g(&dir, &["status", "--porcelain"]);
+        let paths = ["README.md".to_string(), "docs/a.md".to_string()];
+        // A refused commit leaves the staging as it was.
+        assert!(git_tab_commit(&dir, &paths, "").is_err());
+        assert_eq!(g(&dir, &["status", "--porcelain"]), before);
+        git_tab_commit(&dir, &paths, "Capitals").unwrap();
+        assert_eq!(
+            g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]),
+            "README.md\nbase.txt\ndocs/a.md\n"
+        );
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "A  pre.txt\n");
+        let left: Vec<String> = std::fs::read_dir(dir.join(".git"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("bram"))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // The folder not renamed on disk: `Docs/` there, `docs/` in git.
+    #[test]
+    fn a_folder_whose_capitals_changed_only_in_git_commits() {
+        let dir = temp_repo("capitals-dir");
+        std::fs::create_dir(dir.join("Docs")).unwrap();
+        std::fs::write(dir.join("Docs/a.md"), "a page\n").unwrap();
+        g(&dir, &["add", "-A"]);
+        g(&dir, &["commit", "-qm", "files"]);
+        if !dir.join("docs").exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        g(&dir, &["rm", "-q", "--cached", "Docs/a.md"]);
+        g(&dir, &["update-index", "--add", "docs/a.md"]);
+        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
+        g(&dir, &["add", "pre.txt"]);
+        git_tab_commit(&dir, &["docs/a.md".to_string()], "Capitals").unwrap();
+        assert_eq!(
+            g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]),
+            "base.txt\ndocs/a.md\n"
+        );
+        assert_eq!(g(&dir, &["status", "--porcelain"]), "A  pre.txt\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

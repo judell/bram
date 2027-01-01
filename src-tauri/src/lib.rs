@@ -115300,7 +115300,7 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
             "loopback-refusal",
             &format!(
                 "op=refuse reason={} method={} path=/{} origin={} host={}",
-                reason,
+                reason.code(),
                 method,
                 path,
                 request_origin.as_deref().unwrap_or("(none)"),
@@ -115353,12 +115353,8 @@ fn handle_http<R: tauri::Runtime>(app: &AppHandle<R>, mut request: tiny_http::Re
     }
 
     // POST-only routes (route_request is GET-only).
-    let (status, content_type, body) = if gate_refusal.is_some() {
-        (
-            403,
-            "text/plain; charset=utf-8",
-            b"forbidden: cross-origin caller".to_vec(),
-        )
+    let (status, content_type, body) = if let Some(reason) = gate_refusal {
+        (403, "text/plain; charset=utf-8", reason.message().into())
     } else if let Some(obstacle) = held_refusal {
         json_reply(409, serde_json::json!({ "ok": false, "held": obstacle }))
     } else if path == "__self-update" {

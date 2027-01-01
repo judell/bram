@@ -152,6 +152,35 @@ fn loopback_host_allowed(host: Option<&str>, port: Option<u16>) -> bool {
     host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
 }
 
+// Why the gate refused a request. A new reason needs its own code and
+// sentence here before it compiles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GateRefusal {
+    BadHost,
+    ForeignOrigin,
+    PostOnly,
+}
+
+impl GateRefusal {
+    // The code the trace records.
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            GateRefusal::BadHost => "bad-host",
+            GateRefusal::ForeignOrigin => "foreign-origin",
+            GateRefusal::PostOnly => "post-only",
+        }
+    }
+
+    // What the refused caller is told.
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            GateRefusal::BadHost => "forbidden: this host isn't accepted",
+            GateRefusal::ForeignOrigin => "forbidden: cross-origin caller",
+            GateRefusal::PostOnly => "forbidden: this address answers only to POST",
+        }
+    }
+}
+
 // The gate: Some(reason) when the request must be refused with 403.
 pub(crate) fn loopback_gate_refusal(
     method: &str,
@@ -159,9 +188,9 @@ pub(crate) fn loopback_gate_refusal(
     request_origin: Option<&str>,
     request_host: Option<&str>,
     port: Option<u16>,
-) -> Option<&'static str> {
+) -> Option<GateRefusal> {
     if !loopback_host_allowed(request_host, port) {
-        return Some("bad-host");
+        return Some(GateRefusal::BadHost);
     }
     if request_changes_state(method, path)
         && !state_change_origin_allowed(request_origin)
@@ -169,21 +198,23 @@ pub(crate) fn loopback_gate_refusal(
             && PAGE_ORIGIN_POST_PATHS.contains(&path)
             && page_origin_allowed(request_origin, port))
     {
-        return Some("foreign-origin");
+        return Some(GateRefusal::ForeignOrigin);
     }
     // route_request ignores the method, so the refusal has to be here.
     if method != "POST"
         && STATE_CHANGING_GET_PATHS.contains(&path)
         && !STATE_CHANGING_GET_ALLOWED.contains(&path)
     {
-        return Some("post-only");
+        return Some(GateRefusal::PostOnly);
     }
     None
 }
 
 #[cfg(test)]
 mod curl_allowlist_tests {
-    use super::{loopback_gate_refusal, CLAUDE_CURL_ALLOW_PATTERNS, STATE_CHANGING_GET_PATHS};
+    use super::{
+        loopback_gate_refusal, GateRefusal, CLAUDE_CURL_ALLOW_PATTERNS, STATE_CHANGING_GET_PATHS,
+    };
     use crate::guard_shadow_registration_tests::temp_settings;
     use crate::merge_claude_curl_allowlist_into_settings;
 
@@ -232,7 +263,7 @@ mod curl_allowlist_tests {
                     for method in ["GET", "HEAD"] {
                         assert_eq!(
                             loopback_gate_refusal(method, path, None, None, None),
-                            Some("post-only"),
+                            Some(GateRefusal::PostOnly),
                             "{method} {command}"
                         );
                     }
@@ -335,9 +366,29 @@ mod held_write_tests {
 mod cors_origin_tests {
     use super::{
         loopback_gate_refusal, loopback_host_allowed, state_change_origin_allowed,
-        target_scheme_passes_page_post,
+        target_scheme_passes_page_post, GateRefusal,
     };
     use crate::{SHELL_ORIGIN, TARGET_ORIGIN};
+
+    #[test]
+    fn each_refusal_reason_has_its_own_sentence_and_code() {
+        let all = [
+            GateRefusal::BadHost,
+            GateRefusal::ForeignOrigin,
+            GateRefusal::PostOnly,
+        ];
+        let sentences: std::collections::HashSet<&str> = all.iter().map(|r| r.message()).collect();
+        assert_eq!(sentences.len(), 3);
+        // The text callers have seen all along, and the codes the trace has used.
+        assert_eq!(
+            GateRefusal::ForeignOrigin.message(),
+            "forbidden: cross-origin caller"
+        );
+        assert_eq!(
+            all.map(GateRefusal::code),
+            ["bad-host", "foreign-origin", "post-only"]
+        );
+    }
 
     #[test]
     fn state_change_rule_passes_no_origin_and_shell_only() {
@@ -388,7 +439,7 @@ mod cors_origin_tests {
                 for method in ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"] {
                     assert_eq!(
                         loopback_gate_refusal(method, path, origin, h, p),
-                        Some("post-only"),
+                        Some(GateRefusal::PostOnly),
                         "{method} {path}"
                     );
                 }
@@ -407,7 +458,7 @@ mod cors_origin_tests {
             ] {
                 assert_eq!(
                     loopback_gate_refusal("POST", path, Some(other), h, p),
-                    Some("foreign-origin"),
+                    Some(GateRefusal::ForeignOrigin),
                     "{other} {path}"
                 );
             }
@@ -427,7 +478,7 @@ mod cors_origin_tests {
         // state-changing: POST, and the GET routes with side effects
         assert_eq!(
             loopback_gate_refusal("POST", "__worklist/reorder", evil, h, p),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         assert_eq!(
             loopback_gate_refusal(
@@ -437,15 +488,15 @@ mod cors_origin_tests {
                 h,
                 p
             ),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         assert_eq!(
             loopback_gate_refusal("GET", "__enhance/run", evil, h, p),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         assert_eq!(
             loopback_gate_refusal("GET", "__issue/comment", evil, h, p),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         for path in [
             "__sessions/delete",
@@ -455,7 +506,7 @@ mod cors_origin_tests {
         ] {
             assert_eq!(
                 loopback_gate_refusal("GET", path, evil, h, p),
-                Some("foreign-origin"),
+                Some(GateRefusal::ForeignOrigin),
                 "{path}"
             );
             // The pane's own fetch sends no Origin.
@@ -463,7 +514,7 @@ mod cors_origin_tests {
         }
         assert_eq!(
             loopback_gate_refusal("POST", "__self-update", evil, h, p),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         // read-only POST: a page's own loopback origin may call /query
         assert_eq!(
@@ -482,7 +533,7 @@ mod cors_origin_tests {
                 Some("evil.example:5000"),
                 p
             ),
-            Some("bad-host")
+            Some(GateRefusal::BadHost)
         );
         assert_eq!(
             loopback_gate_refusal(
@@ -492,11 +543,11 @@ mod cors_origin_tests {
                 h,
                 p
             ),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         assert_eq!(
             loopback_gate_refusal("GET", "__enhance/run", Some("http://127.0.0.1:57373"), h, p),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         // doorway-stage-a-repo-prompt: the doorway accepts this Bram's own
         // page origin, at this port only; nothing else widens.
@@ -533,7 +584,7 @@ mod cors_origin_tests {
         ] {
             assert_eq!(
                 loopback_gate_refusal("POST", "__doorway/stage", Some(other), h, p),
-                Some("foreign-origin"),
+                Some(GateRefusal::ForeignOrigin),
                 "{other}"
             );
         }
@@ -545,13 +596,13 @@ mod cors_origin_tests {
                 h,
                 p
             ),
-            Some("foreign-origin"),
+            Some(GateRefusal::ForeignOrigin),
             "the page origin opens only the doorway"
         );
         for route in ["__worklist/reorder", "__worklist/mutate", "__self-update"] {
             assert_eq!(
                 loopback_gate_refusal("POST", route, Some(TARGET_ORIGIN), h, p),
-                Some("foreign-origin"),
+                Some(GateRefusal::ForeignOrigin),
                 "the pane origin opens only the doorway: {route}"
             );
         }
@@ -568,7 +619,7 @@ mod cors_origin_tests {
         }
         assert_eq!(
             loopback_gate_refusal("POST", "__doorway/say", Some("https://evil.example"), h, p),
-            Some("foreign-origin")
+            Some(GateRefusal::ForeignOrigin)
         );
         for (method, rel) in [
             ("GET", "__doorway/stage"),
@@ -608,7 +659,7 @@ mod cors_origin_tests {
         // bad Host refused even for a read
         assert_eq!(
             loopback_gate_refusal("GET", "__worklist", None, Some("evil.example:5000"), p),
-            Some("bad-host")
+            Some(GateRefusal::BadHost)
         );
     }
 }

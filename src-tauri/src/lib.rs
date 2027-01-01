@@ -65120,7 +65120,17 @@ fn settings_event_hook_current(
 //
 // `NotebookEdit` is Claude's third file-editing tool and was missing the same
 // way: no matcher, and no branch in the policy.
-const CLAUDE_GUARD_MATCHERS: [&str; 5] = ["Write", "Edit", "NotebookEdit", "Bash", "mcp__.*"];
+//
+// `PowerShell` is the shell tool Claude Code has on Windows beside `Bash`, and was
+// missing too (#538). Registered on every platform, so there is one list.
+const CLAUDE_GUARD_MATCHERS: [&str; 6] = [
+    "Write",
+    "Edit",
+    "NotebookEdit",
+    "Bash",
+    "PowerShell",
+    "mcp__.*",
+];
 
 // issue-415: which of CLAUDE_GUARD_MATCHERS carry the guard command,
 // and which other matchers do (legacy "Write|Edit", or none at all), so the
@@ -98764,7 +98774,7 @@ mod guard_selftest_tests {
             {"matcher": "AskUserQuestion", "hooks": [{"type": "command", "command": "other"}]}
         ]}});
         let (missing, extra) = guard_matcher_report(&settings, cmd);
-        assert_eq!(missing, vec!["NotebookEdit", "Bash"]);
+        assert_eq!(missing, vec!["NotebookEdit", "Bash", "PowerShell"]);
         assert_eq!(extra, vec!["Write|Edit".to_string()]);
     }
 

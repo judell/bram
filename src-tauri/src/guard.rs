@@ -1155,7 +1155,9 @@ fn payload_fault(provider: &str, payload: &serde_json::Value) -> Option<String> 
         {
             Some(format!("{tool} names no file"))
         }
-        "Bash" if !input["command"].is_string() => Some("Bash has no command".to_string()),
+        tool @ ("Bash" | "PowerShell") if !input["command"].is_string() => {
+            Some(format!("{tool} has no command"))
+        }
         _ => None,
     }
 }

@@ -136,10 +136,10 @@ still reads as coverage.
 |---|---|---|
 | canonical edit tool | `Write`, `Edit` | `apply_patch` |
 | registration | `CLAUDE_GUARD_MATCHERS` (`lib.rs`) → project `settings.local.json` | `~/.codex/config.toml`, matcher `^(apply_patch\|Bash\|Write\|Edit\|mcp__.*)$` |
-| matchers | `Write`, `Edit`, `NotebookEdit`, `Bash`, `mcp__.*` | as above |
+| matchers | `Write`, `Edit`, `NotebookEdit`, `Bash`, `PowerShell`, `mcp__.*` | as above |
 | shell surface | `bash_writes()` → coverage | `bash_writes()` → coverage |
 | MCP surface | `mcp_is_mutation()` + `mcp_candidate_paths()` → coverage | same |
-| cross-boundary signature | `Bash`, forge writes to a non-origin repo | same |
+| cross-boundary signature | `Bash` and `PowerShell`, forge writes to a non-origin repo | same |
 | on guard crash | **fail closed** (exit 2) | fail closed |
 | gate granularity | see below | see below |
 
@@ -426,7 +426,7 @@ day, **M** = half to two days, **L** = more than two days.
 | L1 | Unbounded trace retention. | **DONE** (`issue-114-secret-safe-observability`) — raw archives past a configurable window stream through the redactor into `.log.gz`, retained indefinitely; failures preserve the raw file. |
 | L2 | `/__worklist-history/snapshot` joins a caller `ts` into a filename (constrained to `.json`). | **DONE** (2026-09-09) — `ts` must be ASCII digits (it is a unix-ms stamp); anything else 400s before the join. The pre-fix behavior was a real traversal: a decoded `../` walked out of the history dir and read any `.json` on disk (demonstrated on a demo instance). |
 | L3 | `session_path_for_id` joins a caller id into a path (constrained by `.jsonl` + `.exists()`, feeds a reload not an HTTP body). | **DONE** (2026-09-09) — ids containing `/`, `\`, or `..` resolve to nothing, both providers. |
-| L4 | No `mcp__*` matcher in `.claude/settings.json` PreToolUse. | **DONE** — verified in the Rust registration: `CLAUDE_GUARD_MATCHERS = ["Write", "Edit", "NotebookEdit", "Bash", "mcp__.*"]` (`lib.rs`), seeded by Setup. |
+| L4 | No `mcp__*` matcher in `.claude/settings.json` PreToolUse. | **DONE** — verified in the Rust registration: `CLAUDE_GUARD_MATCHERS = ["Write", "Edit", "NotebookEdit", "Bash", "PowerShell", "mcp__.*"]` (`lib.rs`), seeded by Setup. |
 | L5 | Guard doc/path drift to `app/__shell/*-guard.py`. | **DONE** — canonical paths moved to `app/provider-hooks/` and docs updated (`#217`, `96636b3`). |
 | L6 | Tool Descriptions default-on with just an API key. | **DONE** (`issue-114-secret-safe-observability`) — explicit `ai.describeCommands` opt-in; material redacted before the request; trace records `redactions=N` only. |
 

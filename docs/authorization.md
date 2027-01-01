@@ -374,6 +374,16 @@ shell reader (`read_shell`) finds on it, on all four providers. Either one can
 call the line a write. Where the reader can't read a whole line, it judges the
 parts it could.
 
+**Claude's `PowerShell` tool is judged as `Bash` is** (#538). Setup registers the
+guard for it on every platform, and `powershell_as_bash` (`guard_policy.rs`)
+respells the command for the same checks. PowerShell's write commands
+(`PS_WRITES`: `Set-Content`, `Out-File`, `Remove-Item` and the like) count as
+writes in every agent's shell calls, since Codex on Windows sends PowerShell as
+`Bash`; short names such as `del` count only in the PowerShell tool. Still
+unseen: a write by a .NET call (`[IO.File]::WriteAllText`), by a script file, or
+inside the quoted text of `powershell -Command "…"`. Until Setup runs again in a
+project set up by 0.9.4 or earlier, its PowerShell calls stay unchecked.
+
 **Git's own options don't hide the verb.** `git -C <path> commit`,
 `git -c k=v push` and the like are judged as the plain verb is
 (`git_verb_start`), on all four providers. The check doesn't ask which

@@ -493,7 +493,8 @@ const WORKLIST_LIFECYCLE_ROUTES: &[&str] = &[
     "/__worklist/commit",
 ];
 
-const NONREPO_REDIRECT_EXACT: &[&str] = &["/dev/null", "/dev/zero", "/tmp", "/private/tmp"];
+const NONREPO_REDIRECT_EXACT: &[&str] =
+    &["/dev/null", "/dev/zero", "/tmp", "/private/tmp", "$null"];
 const NONREPO_REDIRECT_PREFIXES: &[&str] = &["/tmp/", "/private/tmp/"];
 
 // --- character-scanning primitives ------------------------------------------
@@ -1522,6 +1523,108 @@ fn git_invocation_is_readonly(verb: &str, args: &[String]) -> bool {
     }
 }
 
+/// PowerShell's commands that write files (#538). Codex on Windows sends them
+/// under `Bash`, so every shell call is checked for them.
+const PS_WRITES: &[&str] = &[
+    "Set-Content",
+    "Add-Content",
+    "Clear-Content",
+    "Out-File",
+    "Tee-Object",
+    "New-Item",
+    "Remove-Item",
+    "Move-Item",
+    "Copy-Item",
+    "Rename-Item",
+];
+
+/// Their short names, which mean something else in other shells. `rm`, `mv`,
+/// `cp` and `tee` are writes there too, so they aren't listed.
+const PS_ALIASES: &[(&str, &str)] = &[
+    ("sc", "Set-Content"),
+    ("ac", "Add-Content"),
+    ("clc", "Clear-Content"),
+    ("ni", "New-Item"),
+    ("ri", "Remove-Item"),
+    ("rd", "Remove-Item"),
+    ("rmdir", "Remove-Item"),
+    ("del", "Remove-Item"),
+    ("erase", "Remove-Item"),
+    ("mi", "Move-Item"),
+    ("move", "Move-Item"),
+    ("ci", "Copy-Item"),
+    ("cpi", "Copy-Item"),
+    ("copy", "Copy-Item"),
+    ("rni", "Rename-Item"),
+    ("ren", "Rename-Item"),
+];
+
+/// Whether a command's name can start at `i`. Stricter than `at_boundary`:
+/// `rg Set-Content src` only mentions one.
+fn starts_command(c: &[char], i: usize) -> bool {
+    let before = c[..i].iter().rev().find(|ch| !matches!(ch, ' ' | '\t'));
+    before.map_or(true, |ch| "\r\n;&|({=".contains(*ch))
+}
+
+/// Whether the whole word at `i` is `word`, in any case.
+fn word_is(c: &[char], i: usize, word: &str) -> bool {
+    let end = i + word.len();
+    c.len() >= end
+        && c[i..end]
+            .iter()
+            .zip(word.chars())
+            .all(|(a, b)| a.eq_ignore_ascii_case(&b))
+        && !c
+            .get(end)
+            .is_some_and(|ch| is_word(*ch) || matches!(ch, '-' | '.' | '/' | '\\' | ':'))
+}
+
+/// Whether what follows `Remove-Item` names one environment variable
+/// (`Env:NAME`) and no file.
+fn removes_env_var(args: &str) -> bool {
+    let args = args.split([';', '|', '}', '\n']).next().unwrap_or("");
+    let path = args.split_whitespace().find(|w| !w.starts_with('-'));
+    let path = path.unwrap_or("").trim_start_matches(['"', '\'']);
+    !args.contains(',')
+        && path
+            .get(..4)
+            .is_some_and(|drive| drive.eq_ignore_ascii_case("env:"))
+}
+
+/// A PowerShell command spelled so the shell checks can read it: `\` is a plain
+/// character there and the backtick escapes, and short names are written out.
+fn powershell_as_bash(command: &str) -> String {
+    let respell = |ch| match ch {
+        '\\' => '/',
+        '`' => '\\',
+        _ => ch,
+    };
+    let text: String = command.chars().map(respell).collect();
+    // Masking keeps one character for each, so positions match.
+    let scan = chars(&mask_quoted_spans(&text).unwrap_or_else(|| text.clone()));
+    let mut out = String::with_capacity(text.len());
+    let mut skip = 0;
+    for (i, ch) in text.chars().enumerate() {
+        if skip > 0 {
+            skip -= 1;
+            continue;
+        }
+        let respelled = PS_ALIASES
+            .iter()
+            .chain(&[("Remove-Item", "Remove-Item")])
+            .find(|(word, _)| word_is(&scan, i, word) && starts_command(&scan, i));
+        if let Some((word, name)) = respelled {
+            let args: String = text.chars().skip(i + word.len()).collect();
+            let env = *name == "Remove-Item" && removes_env_var(&args);
+            out += if env { "unset" } else { name };
+            skip = word.len() - 1;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 /// #333: the classifier names its evidence. `None` = not a write; `Some(tok)`
 /// = a write, where `tok` is the matched token — surfaced in the deny reason
 /// so a misclassification is a one-line diagnosis instead of a guessing game.
@@ -1572,6 +1675,11 @@ fn scan_write_token(scan: &str, skip: SkipPattern) -> Option<String> {
     }
     for w in ["rm", "mv", "cp", "truncate", "install"] {
         if cmd_word(&c, &[w]) {
+            return Some(w.to_string());
+        }
+    }
+    for w in PS_WRITES {
+        if (0..c.len()).any(|i| word_is(&c, i, w) && starts_command(&c, i)) {
             return Some(w.to_string());
         }
     }
@@ -3170,8 +3278,16 @@ fn subagent_worklist_write_denied(root: &Path, rel: Option<&str>, agent_id: &str
 fn subagent_write_targets(command: &str) -> Vec<String> {
     let mut out = redirect_targets(command);
     let line = read_shell(command);
-    let parsed = line.parsed_commands().iter().flat_map(command_files);
-    out.extend(parsed.map(str::to_string));
+    for c in line.parsed_commands() {
+        out.extend(command_files(c).map(str::to_string));
+        // Which of its words is the path depends on the parameters, so a
+        // PowerShell write counts as writing each.
+        let words = c.unwrapped();
+        let name = words.first().map(|w| w.bare()).unwrap_or_default();
+        if PS_WRITES.iter().any(|w| w.eq_ignore_ascii_case(&name)) {
+            out.extend(words[1..].iter().map(|w| w.text.clone()));
+        }
+    }
     out
 }
 
@@ -4538,8 +4654,8 @@ fn claude_decision(caller: &str, payload: &Value) -> ShadowVerdict {
 
 fn claude_decision_inner(caller: &str, payload: &Value) -> ShadowVerdict {
     let tool_name = str_field(payload, "tool_name");
-    if tool_name == "Bash" {
-        return bash_branch(caller, payload);
+    if matches!(tool_name.as_str(), "Bash" | "PowerShell") {
+        return bash_branch(caller, payload, &tool_name);
     }
     if tool_name.starts_with("mcp__") {
         return mcp_branch(caller, payload, &tool_name);
@@ -4663,7 +4779,7 @@ fn forge_refusal(command: &str, cwd: &Path) -> Option<(String, String)> {
     None
 }
 
-fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
+fn bash_branch(caller: &str, payload: &Value, tool: &str) -> ShadowVerdict {
     let ti = tool_input(payload);
     let command = ti
         .get("command")
@@ -4673,17 +4789,23 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     let cwd = payload_cwd(payload);
     // The `target=` field of every Bash-branch message header.
     let preview: String = command.chars().take(200).collect();
+    let powershell = tool == "PowerShell";
+    let command = if powershell {
+        powershell_as_bash(&command)
+    } else {
+        command
+    };
     let cwd_s = cwd.to_string_lossy().to_string();
 
     if let Some((reason, body)) = forge_refusal(&command, &cwd) {
-        return deny_msg(reason, "-", "Bash", &preview, &cwd_s, &body);
+        return deny_msg(reason, "-", tool, &preview, &cwd_s, &body);
     }
     let agent_id = str_field(payload, "agent_id");
     if subagent_lifecycle_denied(&command, &agent_id) {
         return deny_msg(
             "subagent-lifecycle-call",
             "-",
-            "Bash",
+            tool,
             &preview,
             &cwd_s,
             SUBAGENT_LIFECYCLE_BODY,
@@ -4695,7 +4817,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         return deny_msg(
             "host-owned-mode-record",
             "-",
-            "Bash",
+            tool,
             &preview,
             &cwd_s,
             USER_MODE_RECORD_BODY,
@@ -4730,7 +4852,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
                 return deny_msg(
                     "subagent-worklist-write",
                     rel.unwrap_or_else(|| "-".into()),
-                    "Bash",
+                    tool,
                     &preview,
                     &cwd_s,
                     &String::from(SUBAGENT_WORKLIST_WRITE_BODY),
@@ -4744,7 +4866,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
             return deny_msg(
                 "subagent-lifecycle-call",
                 "-",
-                "Bash",
+                tool,
                 &preview,
                 &cwd_s,
                 SUBAGENT_LIFECYCLE_BODY,
@@ -4754,8 +4876,8 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     if bash_writes_intent_file(&project_root, &command, |raw| {
         normalize_target(&project_root, &cwd.join(raw).to_string_lossy())
     }) {
-        if let Some(body) = intent_pending_refusal(caller, &project_root, "Bash") {
-            return deny_msg("intent-pending", "-", "Bash", &preview, &cwd_s, &body);
+        if let Some(body) = intent_pending_refusal(caller, &project_root, tool) {
+            return deny_msg("intent-pending", "-", tool, &preview, &cwd_s, &body);
         }
     }
     if command.contains(&state_rel(&project_root, WORKLIST_DRAFTS_LEAF))
@@ -4764,15 +4886,15 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
         // The channel's reason skips Claude's own permission prompt
         // (guard.rs), so only the plainly written form gets it.
         return match raw_write_token(&command, SkipPattern::None) {
-            Some(_) => allow("bram-lifecycle-channel", "-"),
-            None => allow("bram-lifecycle-named", "-"),
+            Some(_) if !powershell => allow("bram-lifecycle-channel", "-"),
+            _ => allow("bram-lifecycle-named", "-"),
         };
     }
     if let Some(w) = active_withdrawn_approval(&project_root) {
         return deny_msg(
             "withdrawn-approval",
             "-",
-            "Bash",
+            tool,
             &preview,
             &cwd_s,
             &withdrawn_approval_body(&w),
@@ -4795,7 +4917,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
     if push_cmd(&command) && post_commit_push_grace(&project_root) {
         return allow("post-commit-push-grace", "-");
     }
-    let mut body = "Bash blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the Worklist first, ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).".to_string();
+    let mut body = format!("{tool} blocked: this command writes to the filesystem or performs a sensitive side effect, and .bram/worklist.json has no proposed or applied items covering active work.\n  - Propose the work in the Worklist first, ask the user to click Start on it in the Worklist tab, and retry when the `approved:` turn arrives.\n  - If the user asks how to skip the Worklist: they end their message with \"just do it\", or send it with ⌘Enter (Ctrl+Enter on Windows and Linux).");
     body.push_str(&coverage_root_line(&project_root));
     if push_cmd(&command) {
         body.push_str("\n  - This looks like a push. The user can click Push in the Commits tab; an agent push is allowed only in the 10-minute window after a gate commit (see judell/bram#283).");
@@ -4812,7 +4934,7 @@ fn bash_branch(caller: &str, payload: &Value) -> ShadowVerdict {
             project_root.display()
         ),
         "-",
-        "Bash",
+        tool,
         &preview,
         &cwd_s,
         &body,
@@ -11832,6 +11954,95 @@ mod guard_gap_tests {
         );
         assert_eq!(edit("app/n.ipynb").decision, "allow");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn powershell_calls_are_judged_like_bash() {
+        let root = project("powershell");
+        let run = |tool: &str, command: &str| {
+            decide("claude-rs", &root, tool, json!({ "command": command }))
+        };
+        let writes = [
+            r"Set-Content -Path app\a.txt -Value hi",
+            r"set-content app\a.txt hi",
+            "'hi' | Out-File app\\a.txt",
+            "Get-ChildItem app | ForEach-Object { Remove-Item $_ }",
+            "$f = New-Item app/b.txt",
+            r"cd 'C:\x\'; Copy-Item a b",
+            r"del app\a.txt",
+            "Remove-Item Env:A, app/a.txt",
+            "Remove-Item Env:A; Remove-Item app/a.txt",
+            "ni app/b.txt",
+            "'hi' > app\\a.txt",
+            "rm app/a.txt",
+            "git commit -m x",
+            "if ($?) { git commit -m x }",
+        ];
+        let reads = [
+            r"Get-Content app\a.txt",
+            "Get-ChildItem app -Recurse | Select-String 'Remove-Item'",
+            "Select-String Set-Content app/a.txt",
+            "cargo test 2>$null",
+            "git status *> $null",
+            "$p = Get-Process; $p.Count -gt 5",
+            "Write-Output 'del x; rm y'",
+            r"& 'C:\Program Files\x\run.exe' --copy",
+            "Remove-Item Env:BRAM_PORT -ErrorAction SilentlyContinue; cargo test",
+            "foreach ($n in 'A','B') { Remove-Item \"Env:$n\" }",
+        ];
+        for command in reads {
+            let v = run("PowerShell", command);
+            assert_eq!(v.decision, "allow", "{command}: {}", v.message);
+        }
+        // An item covers a file: allowed. None does: refused by name.
+        for command in writes {
+            let v = run("PowerShell", command);
+            assert_eq!(v.decision, "allow", "{command}: {}", v.message);
+        }
+        board(&root, json!([]));
+        for command in writes {
+            let v = run("PowerShell", command);
+            assert_eq!(v.decision, "deny", "{command}");
+            assert!(v.message.contains("PowerShell blocked"), "{}", v.message);
+        }
+        for command in reads {
+            let v = run("PowerShell", command);
+            assert_eq!(v.decision, "allow", "{command}: {}", v.message);
+        }
+        // Codex on Windows sends PowerShell as Bash. Short names stay other
+        // shells' own words there, and a mention is not a command.
+        for provider in ["claude-rs", "codex-rs", "opencode-rs", "antigravity-rs"] {
+            let bash = |command: &str| {
+                decide(provider, &root, "Bash", json!({ "command": command })).decision
+            };
+            assert_eq!(bash("Set-Content app/a.txt hi"), "deny", "{provider}");
+            assert_eq!(bash("rg Set-Content app"), "allow", "{provider}");
+            assert_eq!(bash("sc query"), "allow", "{provider}");
+        }
+        let v = run("PowerShell", "gh issue comment 5 --repo o/r --body 'hi'");
+        assert_eq!(v.decision, "deny");
+        assert!(v.reason.starts_with("crossboundary"), "{}", v.reason);
+        // Claude's own permission question is never skipped for PowerShell.
+        let v = run(
+            "PowerShell",
+            r"Set-Content .bram\worklist-drafts\x.md hi; Remove-Item app",
+        );
+        assert_eq!(v.reason, "bram-lifecycle-named");
+        // A subagent can't write the Worklist through it either.
+        let v = decide_child(&root, r"Set-Content -Path .bram\worklist.json -Value '{}'");
+        assert_eq!(v.reason, "subagent-worklist-write", "{}", v.message);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn decide_child(root: &Path, command: &str) -> ShadowVerdict {
+        let payload = json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "PowerShell",
+            "tool_input": { "command": command },
+            "cwd": root.to_string_lossy(),
+            "agent_id": "child",
+        });
+        shadow_worklist_decision_for("claude-rs", "claude-rs", &payload).unwrap()
     }
 
     #[test]

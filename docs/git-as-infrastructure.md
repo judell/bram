@@ -371,8 +371,9 @@ live repository:
 
 ## Source landmarks
 
-- [`src-tauri/src/lib.rs`](../src-tauri/src/lib.rs): `git_run`,
-  `worklist_change_index`, `handle_worklist_commit`, claim capture and membership,
+- [`src-tauri/src/git_cmd.rs`](../src-tauri/src/git_cmd.rs): `git_run` and
+  the other functions that run git.
+- [`src-tauri/src/lib.rs`](../src-tauri/src/lib.rs): `worklist_change_index`, `handle_worklist_commit`, claim capture and membership,
   ref watching, default-branch resolution, and issue-close
   reconciliation.
 - [`src-tauri/src/guard_policy.rs`](../src-tauri/src/guard_policy.rs):

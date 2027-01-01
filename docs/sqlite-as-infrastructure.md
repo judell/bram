@@ -511,10 +511,12 @@ route is designed to preserve.
   file-first mirror contract, persistent schema, mirror operations, item sync,
   divergence comparison, and Status read helpers.
 - [`src-tauri/src/lib.rs`](../src-tauri/src/lib.rs): `search_index_db_path`,
-  `start_search_indexer`, bucket drivers, `worklist_state_db_path`, lifecycle
+  `start_search_indexer`, bucket drivers, lifecycle
   mirror choke points, `observe_state_mirror_divergence`,
   `parse_query_route_body`, `execute_readonly_query`, and
   `handle_query_route`.
+- [`src-tauri/src/worklist_state_db.rs`](../src-tauri/src/worklist_state_db.rs):
+  `worklist_state_db_path`, `worklist_state_open`.
 - [`scripts/state-mirror-check.py`](../scripts/state-mirror-check.py):
   cross-store consistency checks and pre-mirror interpretation.
 - [`docs/apis.md`](apis.md): canonical `/query` request, response, and status

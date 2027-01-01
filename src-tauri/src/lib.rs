@@ -17,6 +17,14 @@ mod search_index;
 // phase. See worklist_state.rs's module doc comment.
 mod worklist_state;
 
+// Code moved out of this file so that separate fixes have separate files.
+mod codex_config;
+mod git_cmd;
+mod git_tab;
+mod loopback_gate;
+mod pty_input;
+mod worklist_state_db;
+
 // issue-486-token-accounting-instrument: per-call token accounting, its own
 // module so the instrument for #487 does not grow lib.rs.
 mod limits;
@@ -44,13 +52,32 @@ mod shell_text;
 mod text_codecs;
 mod windows_shell;
 
+#[cfg(test)]
+use codex_config::codex_hook_toml_block;
+use codex_config::{
+    codex_hook_block_current, codex_instr_block_current, codex_own_instructions,
+    codex_untrusted_bram_hooks, install_codex_config,
+};
 use codex_script::{
     diff_patch_paths as patch_paths, exec_wrapped_apply_patch, st_apply_patch_to_unified_diff,
     st_codex_exec_cmds, st_codex_exec_nested_mcp_name, st_codex_exec_string_field,
     st_patch_summary,
 };
+use git_cmd::{
+    find_origin_commit_by_patch_id, gate_git, git_acct_take, git_in, git_output_in_dir, git_run,
+    git_run_allow_exit, git_show_patch_stream, git_stdout_in_dir,
+};
 use git_diff_text::{git_unquote_path, parse_line_diff, split_diff_by_file};
+use git_tab::{handle_git_commit, handle_git_init, handle_git_worktree};
+pub(crate) use loopback_gate::CLAUDE_CURL_ALLOW_PATTERNS;
+use loopback_gate::{
+    held_write_refusal, loopback_gate_refusal, state_change_origin_allowed,
+    target_scheme_passes_page_post, CLAUDE_CURL_RETIRED_ALLOW_PATTERNS,
+};
 use makefile::{task_parse_makefile, MakeTargetDef, ParsedMakefile};
+#[cfg(test)]
+use pty_input::is_terminal_query_reply;
+use pty_input::pty_write_internal;
 use shell_text::{
     split_shell_words_limited, st_bash_command_words, st_bash_markdown_heredoc,
     st_line_oriented_command_display, task_data_file, task_redirect_file, task_split_steps,
@@ -61,6 +88,8 @@ use text_codecs::{
     st_decode_base64,
 };
 use windows_shell::task_expand_wrappers;
+use worklist_state_db::worklist_state_db_path;
+pub(crate) use worklist_state_db::{worklist_state_open, WORKLIST_STATE_DIR};
 
 use include_dir::{include_dir, Dir};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -5901,50 +5930,6 @@ fn project_root<R: tauri::Runtime>(app: Option<&AppHandle<R>>) -> Option<PathBuf
     resolve_app_root(app).and_then(|app_root| app_root.parent().map(|p| p.to_path_buf()))
 }
 
-// git-time-on-the-route-line: how much of a route's duration was spent in
-// git. Each git_run on the request thread adds to these counters; the route
-// exit line reports them (git_calls=, git_ms=) and resets them. Added
-// 2026-11-20 because the record had no git timings when #475's route got
-// three times cheaper at a relaunch and nothing could say why.
-thread_local! {
-    static GIT_ACCT: std::cell::Cell<(u32, u128)> = std::cell::Cell::new((0u32, 0u128));
-}
-fn git_acct_add(ms: u128) {
-    GIT_ACCT.with(|c| {
-        let (n, t) = c.get();
-        c.set((n + 1, t + ms));
-    });
-}
-fn git_acct_take() -> (u32, u128) {
-    GIT_ACCT.with(|c| c.replace((0, 0)))
-}
-
-fn git_run<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> Result<String, String> {
-    let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
-    let t0 = std::time::Instant::now();
-    let out = hidden_command("git").current_dir(&root).args(args).output();
-    git_acct_add(t0.elapsed().as_millis());
-    let out = out.map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-// issue-317: `git diff --no-index` exits 1 when it finds differences, which
-// `git_run` reports as failure and discards stdout — so that call used to
-// bypass `git_run` with a raw Command, making those spawns invisible to
-// anything instrumented here. This variant keeps the routing and tolerates a
-// non-zero exit, returning stdout regardless.
-fn git_run_allow_exit<R: tauri::Runtime>(app: &AppHandle<R>, args: &[&str]) -> Option<String> {
-    let root = project_root(Some(app))?;
-    let t0 = std::time::Instant::now();
-    let out = hidden_command("git").current_dir(&root).args(args).output();
-    git_acct_add(t0.elapsed().as_millis());
-    let out = out.ok()?;
-    Some(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
 // Update-availability check. Fetched once from GitHub at first request and
 // cached for the process lifetime — repeat hits are cheap and we don't
 // want to thrash the API's 60/hr anonymous limit. `BRAM_FAKE_CURRENT`
@@ -8767,7 +8752,7 @@ mod codex_session_lock_tests {
 
 #[cfg(test)]
 mod terminal_attention_tests {
-    use super::{is_terminal_query_reply, terminal_attention_prompt_shape};
+    use super::terminal_attention_prompt_shape;
 
     // terminal-attention-folder-trust-prompts: Claude Code's first-run
     // folder trust prompt, captured under a PTY 2026-10-08 and stripped
@@ -8828,19 +8813,6 @@ mod terminal_attention_tests {
             terminal_attention_prompt_shape("Entertoconfirm\u{b7}Esctocancel"),
             Some("slash-panel")
         );
-    }
-
-    #[test]
-    fn terminal_query_replies_are_not_user_input() {
-        assert!(is_terminal_query_reply("\x1b[?1;2c"));
-        assert!(is_terminal_query_reply("\x1b[>0;276;0c"));
-        assert!(is_terminal_query_reply("\x1b[12;40R"));
-        assert!(is_terminal_query_reply("\x1b]11;rgb:1e1e/1e1e/1e1e\x1b\\"));
-        assert!(is_terminal_query_reply("\x1b]10;rgb:ffff/ffff/ffff\x07"));
-        assert!(!is_terminal_query_reply("c"));
-        assert!(!is_terminal_query_reply("1\r"));
-        assert!(!is_terminal_query_reply("\x1b[A"));
-        assert!(!is_terminal_query_reply("\x1b"));
     }
 
     #[test]
@@ -17199,36 +17171,6 @@ fn codex_cancel_output_is_current(
         && (turn_started_ms <= 0 || last_escape_ms >= turn_started_ms)
 }
 
-// terminal-attention-folder-trust-prompts: a write that is the terminal
-// answering a query, not a person typing: DA1/DA2 (CSI ? … c, CSI > … c),
-// cursor position (CSI row ; col R), and OSC 10/11/12 color replies.
-fn is_terminal_query_reply(data: &str) -> bool {
-    if let Some(body) = data.strip_prefix("\x1b[") {
-        let params = |s: &str| {
-            !s.is_empty()
-                && s.chars()
-                    .all(|c| c.is_ascii_digit() || c == ';' || c == '?' || c == '>')
-        };
-        if let Some(p) = body.strip_suffix('c') {
-            return p.starts_with('?') || p.starts_with('>') || (!p.is_empty() && params(p));
-        }
-        if let Some(p) = body.strip_suffix('R') {
-            return params(p) && p.contains(';');
-        }
-        return false;
-    }
-    if let Some(body) = data.strip_prefix("\x1b]") {
-        let body = body
-            .strip_suffix('\x07')
-            .or_else(|| body.strip_suffix("\x1b\\"));
-        return body.is_some_and(|b| {
-            (b.starts_with("10;") || b.starts_with("11;") || b.starts_with("12;"))
-                && b.contains("rgb:")
-        });
-    }
-    false
-}
-
 // Called from pty_write on user input. Records the dismissed menu's
 // tool name into PTY_MENU_SUPPRESSED so the detector won't immediately
 // re-fire when the next PTY chunk arrives (the dismissed text is still
@@ -20243,8 +20185,8 @@ fn gh_commit_missing_stderr(stderr: &str) -> bool {
 #[cfg(test)]
 mod issue_close_tests {
     use super::{
-        close_issue_commit_comment, find_origin_commit_by_patch_id, gh_commit_missing_stderr,
-        git_commit_patch_id, GitHubForge, GitLabForge, PendingIssueClose,
+        close_issue_commit_comment, gh_commit_missing_stderr, GitHubForge, GitLabForge,
+        PendingIssueClose,
     };
 
     // issue-close-queue-survives-rebase: legacy queue records (no patch_id
@@ -20255,37 +20197,6 @@ mod issue_close_tests {
         let records: Vec<PendingIssueClose> = serde_json::from_str(legacy).unwrap();
         assert_eq!(records[0].issue, 227);
         assert!(records[0].patch_id.is_none());
-    }
-
-    // Patch-id is deterministic and re-anchoring finds a commit by it in
-    // origin history. Uses this repo's own origin/main; skips silently when
-    // the environment lacks that ref (fresh clone without fetch, CI sandbox).
-    #[test]
-    fn patch_id_reanchors_to_origin_commit() {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
-        let head = std::process::Command::new("git")
-            .current_dir(&root)
-            .args(["rev-parse", "origin/main"])
-            .output();
-        let Ok(out) = head else { return };
-        if !out.status.success() {
-            return;
-        }
-        let sha = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let Some(pid) = git_commit_patch_id(&root, &sha) else {
-            // Content-less commit at origin tip (merge/empty): nothing to pin.
-            return;
-        };
-        // Deterministic across invocations…
-        assert_eq!(
-            git_commit_patch_id(&root, &sha).as_deref(),
-            Some(pid.as_str())
-        );
-        // …and the origin scan re-anchors that patch-id to the same commit.
-        assert_eq!(
-            find_origin_commit_by_patch_id(&root, "main", &pid, 50).as_deref(),
-            Some(sha.as_str())
-        );
     }
 
     #[test]
@@ -23653,28 +23564,6 @@ fn pty_write(app: AppHandle, data: String, state: State<'_, AppState>) -> Result
     pty_write_internal(&app, &state, &data, "unknown")
 }
 
-fn pty_escape_is_user_interrupt_source(caller_hint: &str) -> bool {
-    !matches!(
-        caller_hint,
-        "agent-switch-escape" | "agent-reload-escape" | "agent-new-escape" | "agent-fresh-escape"
-    )
-}
-
-#[cfg(test)]
-mod pty_escape_source_tests {
-    #[test]
-    fn shell_control_escapes_are_not_user_interrupts() {
-        for hint in ["switch", "reload", "new", "fresh"] {
-            let hint = format!("agent-{hint}-escape");
-            assert!(!super::pty_escape_is_user_interrupt_source(&hint));
-        }
-        assert!(super::pty_escape_is_user_interrupt_source(
-            "pty-intent-sendKeys"
-        ));
-        assert!(super::pty_escape_is_user_interrupt_source("unknown"));
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum MenuAnswerIdentityVerdict {
     Accept,
@@ -23708,11 +23597,6 @@ fn menu_answer_identity_verdict(
     }
 }
 
-// Shared body of `pty_write` so the disk-mediated relay (#86) can write
-// queued intents through the same trace + menu-clear + auth-record
-// pipeline as direct callers. `caller_hint` flows into the `[pty-out]`
-// trace so we can distinguish direct writes from `pty-intent-*` drains
-// at investigation time.
 // codex-false-working-on-launch: whether a message has gone into the agent
 // since the newest launch began (begin_agent_launch resets it). A message is a
 // PTY write carrying Enter from anything but the launch command itself, which
@@ -23721,146 +23605,6 @@ fn menu_answer_identity_verdict(
 // a trust dialog) only makes the launch fall back to the older checks.
 static AGENT_INPUT_SUBMITTED_SINCE_LAUNCH: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
-
-fn pty_write_submits_input(data: &str, caller_hint: &str) -> bool {
-    let launch_command = caller_hint == "agent-autostart"
-        || (caller_hint.starts_with("agent-") && caller_hint.ends_with("-launch"));
-    data.contains('\r') && !launch_command && !is_terminal_query_reply(data)
-}
-
-#[cfg(test)]
-mod pty_write_submits_input_tests {
-    use super::pty_write_submits_input as submits;
-
-    #[test]
-    fn launch_commands_are_not_messages() {
-        for hint in [
-            "agent-autostart",
-            "agent-switch-launch",
-            "agent-new-launch",
-            "agent-reload-launch",
-            "agent-fresh-launch",
-        ] {
-            assert!(!submits("\x15codex resume --last\r", hint), "{hint}");
-        }
-    }
-
-    #[test]
-    fn an_enter_from_anything_else_is() {
-        assert!(submits("\r", "unknown"));
-        assert!(submits("\r", "agent-first-command-submit"));
-        assert!(submits("\r", "send-ledger-submit-nudge"));
-        assert!(submits("1\r", "pty-intent-toTurn"));
-        assert!(!submits("hello", "unknown"));
-        assert!(!submits("\x1b", "agent-switch-escape"));
-    }
-}
-
-fn pty_write_internal<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    state: &State<'_, AppState>,
-    data: &str,
-    caller_hint: &str,
-) -> Result<(), String> {
-    if pty_write_submits_input(data, caller_hint)
-        && !AGENT_INPUT_SUBMITTED_SINCE_LAUNCH.swap(true, std::sync::atomic::Ordering::SeqCst)
-        && bram_trace_enabled()
-    {
-        append_bram_trace_line(
-            app,
-            "agent-status",
-            &format!("op=input-since-launch caller_hint={}", caller_hint),
-        );
-    }
-    if bram_trace_enabled() && !data.is_empty() {
-        append_bram_trace_line(
-            app,
-            "pty-out",
-            &format!(
-                "bytes={} preview={} caller_hint={}",
-                data.len(),
-                bram_trace_preview(data, 80),
-                caller_hint,
-            ),
-        );
-    }
-    if !data.is_empty() {
-        // \x1b[O (focus-out) and \x1b[I (focus-in) are pure focus-tracking
-        // escape sequences that xterm.js emits as side effects of its
-        // iframe gaining/losing focus — not user keystrokes. Dismissing
-        // a permission menu on these dismisses it prematurely when the
-        // user clicks a drawer menu button (which moves focus away from
-        // the terminal). Skip the menu-clear for these specific 3-byte
-        // sequences; still write them to the PTY (Claude Code may use
-        // the focus signal). Closes #94.
-        let is_focus_track = data == "\x1b[O" || data == "\x1b[I";
-        let is_control_escape = data == "\x1b" && !pty_escape_is_user_interrupt_source(caller_hint);
-        // terminal-attention-folder-trust-prompts: xterm.js answers the
-        // CLI's own terminal queries (device attributes, cursor position,
-        // colors) by writing replies into the PTY. Those aren't keystrokes,
-        // and pty_menu_clear drains the tail: Claude's trust dialog painted
-        // at 19:03:12.44Z in tau-accounting and the ESC[?1;2c reply 200 ms
-        // later wiped it, so the attention check read an empty tail.
-        let is_query_reply = is_terminal_query_reply(data);
-        if !is_focus_track && !is_control_escape && !is_query_reply {
-            pty_menu_clear(app, data);
-        } else if bram_trace_enabled() {
-            let tool = pty_menu_cell()
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|m| m.tool.clone()))
-                .unwrap_or_default();
-            if !tool.is_empty() || is_control_escape {
-                append_bram_trace_line(
-                    app,
-                    "pty-menu",
-                    &format!(
-                        "state=preserved tool={} reason={} preview={}",
-                        tool,
-                        if is_control_escape {
-                            "control-escape"
-                        } else {
-                            "focus-track"
-                        },
-                        bram_trace_preview(data, 16),
-                    ),
-                );
-            }
-        }
-        // #210 characterization: emit bare user Esc so the parent shell, which
-        // owns the xterm grid, can snapshot the terminal and capture the
-        // agent's post-Esc bytes. Shell-control Esc origins (agent switch/
-        // reload) deliberately bypass this event: they still go to the PTY,
-        // but should not run user-interrupt diagnostics or xterm capture.
-        // Emitted before the write so the snapshot has a chance to run ahead
-        // of the agent's repaint.
-        if data == "\x1b" && pty_escape_is_user_interrupt_source(caller_hint) {
-            let _ = app.emit("pty-esc-sent", serde_json::json!({ "source": caller_hint }));
-        }
-        // #210 follow-up: a toTurn submit (an agent-pane send) reached the PTY.
-        // Emit so the parent shell can capture whether the message actually
-        // submitted or got stranded in the input ("needed a newline"). Only the
-        // submit-bearing write carries \r (the Windows payload chunk does not),
-        // so this fires once per send on both platforms.
-        // trace-new-session-brief-submit: the ledger's nudge CR too, so a
-        // strand shows the screen after the retry as well.
-        if (caller_hint.starts_with("pty-intent-toTurn")
-            || caller_hint == "send-ledger-submit-nudge")
-            && data.contains('\r')
-        {
-            let _ = app.emit(
-                "pty-send-sent",
-                serde_json::json!({ "source": caller_hint }),
-            );
-        }
-    }
-    let mut guard = state.0.lock().unwrap();
-    let pty = guard.as_mut().ok_or("pty not started")?;
-    pty.writer
-        .write_all(data.as_bytes())
-        .map_err(|e| e.to_string())?;
-    pty.writer.flush().map_err(|e| e.to_string())
-}
 
 // Disk-mediated relay for right-pane click intents (#86). The right-pane
 // helpers (`toShell` / `toTurn` / `sendKeys` / `__bramSendMenuAnswer` in
@@ -42234,96 +41978,6 @@ fn search_index_db_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf
     Some(db)
 }
 
-// state-mirror-store-and-ledger: the phase-A shadow db for worklist
-// lifecycle state, one per project, same project-key derivation as
-// search_index_db_path above, and the same folder: session groups are stored
-// here and nowhere else, and the cache folder it used to be in may be cleared.
-fn worklist_state_db_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
-    let data = app.path().app_local_data_dir().ok()?;
-    let root = project_root(Some(app))?;
-    let name = format!("{}.db", encode_path_for_filename(&root));
-    let dir = data.join(WORKLIST_STATE_DIR);
-    let _ = std::fs::create_dir_all(&dir);
-    if let Ok(cache) = app.path().app_cache_dir() {
-        if let Err(e) = move_worklist_state_db(&cache.join(WORKLIST_STATE_DIR), &dir, &name) {
-            append_bram_trace_line(
-                app,
-                "state-mirror",
-                &format!("op=error stage=move-from-cache detail={}", e),
-            );
-        }
-    }
-    Some(dir.join(name))
-}
-
-const WORKLIST_STATE_DIR: &str = "worklist-state";
-
-// Move a project's database from `old` to `new`, unless `new` has one. The
-// database goes last, so an interrupted move is finished the next time.
-fn move_worklist_state_db(old: &Path, new: &Path, name: &str) -> std::io::Result<()> {
-    if new.join(name).exists() || !old.join(name).exists() {
-        return Ok(());
-    }
-    for suffix in ["-wal", "-shm", ""] {
-        let file = format!("{name}{suffix}");
-        match std::fs::rename(old.join(&file), new.join(&file)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod move_worklist_state_db_tests {
-    use super::move_worklist_state_db;
-
-    #[test]
-    fn a_database_moves_once_and_never_over_another() {
-        let root = std::env::temp_dir().join(format!("bram-state-move-{}", uuid::Uuid::new_v4()));
-        let (old, new) = (root.join("old"), root.join("new"));
-        std::fs::create_dir_all(&old).unwrap();
-        std::fs::create_dir_all(&new).unwrap();
-        let groups = |path: &std::path::Path| -> i64 {
-            rusqlite::Connection::open(path)
-                .and_then(|c| c.query_row("SELECT count(*) FROM g", [], |r| r.get(0)))
-                .unwrap()
-        };
-        let live = rusqlite::Connection::open(old.join("p.db")).unwrap();
-        live.execute_batch(
-            "PRAGMA journal_mode=WAL; CREATE TABLE g (x); INSERT INTO g VALUES (1), (2);",
-        )
-        .unwrap();
-        // The rows are still in the -wal file, as after a Bram that crashed.
-        for suffix in ["", "-wal"] {
-            std::fs::copy(
-                old.join(format!("p.db{suffix}")),
-                old.join(format!("q.db{suffix}")),
-            )
-            .unwrap();
-        }
-        drop(live);
-        move_worklist_state_db(&old, &new, "q.db").unwrap();
-        assert!(!old.join("q.db").exists() && !old.join("q.db-wal").exists());
-        assert_eq!(groups(&new.join("q.db")), 2);
-        // An older Bram made another one in the old place: it stays there.
-        std::fs::write(old.join("q.db"), "older").unwrap();
-        move_worklist_state_db(&old, &new, "q.db").unwrap();
-        assert_eq!(groups(&new.join("q.db")), 2);
-        assert!(old.join("q.db").exists());
-        // Nothing to move, and one folder for both, as on Windows.
-        move_worklist_state_db(&old, &new, "none.db").unwrap();
-        move_worklist_state_db(&new, &new, "q.db").unwrap();
-        assert_eq!(groups(&new.join("q.db")), 2);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-}
-
-// True on the FIRST successful open of the mirror db this process (used to
-// gate the one-time `op=open` trace line the item's prompt asks for).
-static WORKLIST_STATE_DB_OPENED_ONCE: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 // state-mirror-divergence-tripwire: count of distinct (deduped)
 // `[state-mirror] op=divergence` lines emitted this process. Read by the
 // Status tab's "State Mirror" section ("Divergences (this process)") so
@@ -42331,43 +41985,6 @@ static WORKLIST_STATE_DB_OPENED_ONCE: std::sync::atomic::AtomicBool =
 // condition for this tripwire.
 static STATE_MIRROR_DIVERGENCE_COUNT: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(0);
-
-// Open the state-mirror db for `app`, tracing `op=open` on the first
-// successful open this process and `op=error stage=open` on any failure.
-// Returns None on any failure — every caller treats that as "mirror
-// unavailable, skip" and never blocks the file-write path.
-fn worklist_state_open<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<rusqlite::Connection> {
-    let path = worklist_state_db_path(app)?;
-    let existed = path.exists();
-    match worklist_state::open(&path.to_string_lossy()) {
-        Ok(conn) => {
-            if bram_trace_enabled()
-                && !WORKLIST_STATE_DB_OPENED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
-            {
-                append_bram_trace_line(
-                    app,
-                    "state-mirror",
-                    &format!(
-                        "op=open path={} state={}",
-                        path.display(),
-                        if existed { "existing" } else { "created" }
-                    ),
-                );
-            }
-            Some(conn)
-        }
-        Err(e) => {
-            if bram_trace_enabled() {
-                append_bram_trace_line(
-                    app,
-                    "state-mirror",
-                    &format!("op=error stage=open detail={}", e),
-                );
-            }
-            None
-        }
-    }
-}
 
 // Run `f` against a freshly-opened mirror connection, tracing `op=apply
 // kind=<kind> ms=<n>` on success and `op=error stage=apply detail=<err>` on
@@ -44113,50 +43730,6 @@ const COMMIT_DIFF_SCHEMA: i64 = 1;
 /// The stamp of a commit indexed without its patch because `git show` failed.
 /// It never matches COMMIT_DIFF_SCHEMA, so later passes try the patch again.
 const COMMIT_DIFF_MISSING: i64 = -1;
-
-/// Fetch one batch of commit patches with bounded memory (issue #250):
-/// spawn `git show` and run its stdout through search_index::PatchStream,
-/// which sanitizes each record's patch WHILE reading (long lines elide,
-/// retention caps at PATCH_MAX_TOTAL during capture). Raw patch output is
-/// never accumulated — the v0.3.14 cold rebuild that materialized every raw
-/// patch (one was 41.8 MB) reached ~6 GB RSS; this path retains at most the
-/// sanitized cap + one line buffer per commit. Returns the batch's
-/// (sha, (sanitized, elided_lines, dropped_bytes)) records.
-fn git_show_patch_stream(
-    root: &Path,
-    shas: &[&str],
-) -> Result<Vec<(String, (String, usize, usize))>, String> {
-    use std::io::Read;
-    let mut cmd = hidden_command("git");
-    cmd.current_dir(root)
-        .args(["show", "--format=%x1e%H%x1f", "--patch", "--no-color", "-M"])
-        .args(shas)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
-    let mut stdout = child.stdout.take().ok_or("no stdout")?;
-    let mut stream = search_index::PatchStream::new();
-    let mut records = Vec::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        match stdout.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => records.extend(stream.feed(&buf[..n])),
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(e.to_string());
-            }
-        }
-    }
-    records.extend(stream.finish());
-    let status = child.wait().map_err(|e| e.to_string())?;
-    if !status.success() {
-        return Err(format!("git show exited with {}", status));
-    }
-    Ok(records)
-}
 
 /// One pass over `git log` — index each commit (immutable, keyed by
 /// `commit:<sha>`, so seen shas skip). The doc content carries the commit
@@ -65420,52 +64993,6 @@ const ENHANCE_CODEX_TOML_MARKER_END: &str = "# bram:end";
 // prose now instead of a per-turn UserPromptSubmit injection.
 const ENHANCE_CODEX_INSTR_MARKER_START: &str = "# bram-instructions:start";
 const ENHANCE_CODEX_INSTR_MARKER_END: &str = "# bram-instructions:end";
-const CLAUDE_CURL_ALLOW_PATTERNS: &[&str] = &[
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__worklist*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__worklist*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST * \"http://127.0.0.1*__worklist*)",
-    // The read routes by name: `__issue*` and `__enhance*` would also approve
-    // /__issue/comment (a forge post) and /__enhance/run (Setup), both GETs.
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issue?number=*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issues*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__enhance/status*)",
-    // The project search every agent is told to make first. All of its routes
-    // (/__search, /__search/doc, /__search-index-status) only read.
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__search*)",
-    // suggest-fresh-session: the convention reads GET /__settings (the
-    // `sessions` switches) and posts to /__sessions/suggest. The POST entries
-    // name that one route, not `__sessions*`, so a later POST route under
-    // /__sessions is not pre-approved by accident.
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__settings*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__sessions/suggest*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST * \"http://127.0.0.1*__sessions/suggest*)",
-];
-// Broader patterns earlier Setups wrote; the merge takes them out.
-const CLAUDE_CURL_RETIRED_ALLOW_PATTERNS: &[&str] = &[
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issue*)",
-    "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__enhance*)",
-];
-// Compact high-priority gate prose embedded in the Bram binary. Keep detailed
-// lifecycle rules in app/__shell/conventions.md to avoid drift.
-const ENHANCE_CODEX_GATE_PROSE: &str = "bram worklist gate. \
-Use the worklist for material file/code changes unless the user explicitly \
-opts out in a way the runtime guard allows. Mutations outside approved items \
-are blocked by a PreToolUse hook installed under ~/.bram. On approved:, drop:, \
-or iterate: turns, drive the Bram lifecycle through the filesystem channel: \
-write .worklist-intent.json ({nonce, route, body}) in Bram's state folder \
-(.bram/) and read the host's reply from \
-.worklist-result.json in Bram's state folder, matching your nonce. Do \
-not silently continue after a missing result or an ok:false reply. The gate is \
-two-stage: an approved: on a proposed (TO APPLY) item means make the edits, \
-then advance via route worklist-mutate with body {op:advance, ids, \
-status:applied}. An approved: on an applied (TO COMMIT) item means commit via \
-route worklist-commit with body {ids, message}; the host stages only those \
-items files, commits, AND prunes them, so do not run raw git add/commit and do \
-not prune by hand. The exact routes, intent/result shapes, opt-out, and \
-transition rules are canonical in .claude/bram-conventions.md (relative to the \
-project root; in the Bram source repo, which has no such file, read \
-app/__shell/conventions.md instead). Do not duplicate or guess those details from this abbreviated \
-instruction.";
 // This and the *_REL consts below are relative to Bram's state folder
 // (resource_relative_path / project_resource_path), not the project root.
 const WORKLIST_AUTH_REL: &str = ".worklist-authorization.json";
@@ -66052,7 +65579,7 @@ mod guard_shadow_registration_tests {
 
     const SHADOW: &str = "\"/Users/x/.bram/bram-guard\" guard claude-worklist";
 
-    fn temp_settings(name: &str, body: Option<&str>) -> PathBuf {
+    pub(crate) fn temp_settings(name: &str, body: Option<&str>) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "bram-guard-shadow-reg-{}-{}",
             name,
@@ -66083,63 +65610,6 @@ mod guard_shadow_registration_tests {
         assert_eq!(std::fs::read(&path).unwrap(), bytes);
         std::fs::remove_file(&path).unwrap();
         assert!(merge_claude_curl_allowlist_into_settings(&path).unwrap());
-    }
-
-    // Setup's allowlist approves the issue and Setup-status reads, not the
-    // forge post or the Setup run beside them, and takes out the broad
-    // entries an earlier Setup wrote without touching the user's own.
-    #[test]
-    fn the_curl_allowlist_leaves_out_state_changing_gets() {
-        const CURL: &str = "curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1";
-        fn matches(pattern: &str, text: &str) -> bool {
-            match pattern.split_once('*') {
-                None => pattern == text,
-                Some((head, rest)) => text.strip_prefix(head).map_or(false, |t| {
-                    (0..=t.len())
-                        .filter(|i| t.is_char_boundary(*i))
-                        .any(|i| matches(rest, &t[i..]))
-                }),
-            }
-        }
-        let broad =
-            ["__issue*", "__enhance*"].map(|r| format!("Bash({CURL} \"http://127.0.0.1*{r})"));
-        let path = temp_settings("curl-allow", None);
-        let body = serde_json::json!({
-            "permissions": { "allow": [broad[0], "Bash(make test)", broad[1]] }
-        });
-        std::fs::write(&path, body.to_string()).unwrap();
-        assert!(merge_claude_curl_allowlist_into_settings(&path).unwrap());
-        let v: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-        let allow: Vec<&str> = v["permissions"]["allow"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|e| e.as_str())
-            .collect();
-        assert!(allow.contains(&"Bash(make test)"));
-        let allowed = |route: &str| {
-            let command = format!("Bash({CURL} \"http://127.0.0.1:61455/{route}\")");
-            allow.iter().any(|p| matches(p, &command))
-        };
-        // Resolving a recorded click is the agent's own call.
-        let own = "__worklist/resolve";
-        for route in STATE_CHANGING_GET_PATHS.iter().filter(|r| **r != own) {
-            assert!(!allowed(&format!("{route}?number=5&body=hi")), "{route}");
-        }
-        assert!(!allowed("__issue-close-queue/withdraw"));
-        for route in [
-            "__issue?number=5",
-            "__issues?limit=20",
-            "__enhance/status",
-            "__search?q=spinner&limit=20",
-            "__search/doc?id=5",
-            "__search-index-status",
-            "__worklist/resolve",
-        ] {
-            assert!(allowed(route), "{route}");
-        }
-        assert!(!merge_claude_curl_allowlist_into_settings(&path).unwrap());
     }
 
     // A registration carrying another home folder's link (a copied project, a
@@ -67132,66 +66602,6 @@ mod seed_currency_check_tests {
     }
 }
 
-// The file reads, and Setup would leave its instructions as they are: Bram's
-// block is current, or rightly left out beside the user's own.
-fn codex_instr_block_current(config_path: &Path) -> bool {
-    std::fs::read_to_string(config_path).is_ok_and(|disk| {
-        toml::from_str::<toml::Table>(&disk).is_ok()
-            && codex_config_with_instructions(&disk).is_ok_and(|next| next == disk)
-    })
-}
-
-// Fewer events than Claude registers: Codex asks the user to review
-// every new hook event ("Hooks need review"), so Bram registers only those the
-// guard and the menus need (docs/decisions/2026-10-27-bram-chooses-the-session.md).
-fn codex_hook_toml_block(guard_link: Option<&Path>) -> Option<String> {
-    // retire-python-hooks-rust-only: the block references only the
-    // bram-guard link — no interpreter, no scripts — so it resolves on a
-    // Python-less machine (#247). No link, no block (run_enhance errors out
-    // on the Claude side before this can strand a project guardless).
-    let link = guard_link?;
-    // Codex runs hooks through PowerShell on Windows, which needs its call
-    // operator before a quoted path.
-    let call = if cfg!(windows) { "& " } else { "" };
-    let command = |hook: &str| format!("{call}{}", guard::guard_hook_command(link, hook));
-    let command_line = command("codex-worklist");
-    let menu_command_line = command("codex-permission-menu");
-    Some(format!(
-        "{start}\n\
-         [[hooks.PreToolUse]]\n\
-         matcher = \"^(apply_patch|Bash|Write|Edit|mcp__.*|collaborationspawn_agent|collaborationfollowup_task|collaborationsend_message)$\"\n\
-         \n\
-         [[hooks.PreToolUse.hooks]]\n\
-         type = \"command\"\n\
-         command = {command_quoted}\n\
-         timeout = 10\n\
-         statusMessage = \"Bram worklist guard\"\n\
-         \n\
-         [[hooks.PermissionRequest]]\n\
-         matcher = \"^(Bash|apply_patch|Write|Edit|mcp__.*)$\"\n\
-         \n\
-         [[hooks.PermissionRequest.hooks]]\n\
-         type = \"command\"\n\
-         command = {menu_command_quoted}\n\
-         timeout = 2\n\
-         statusMessage = \"Bram permission menu\"\n\
-         \n\
-         [[hooks.PostToolUse]]\n\
-         matcher = \"^(Bash|apply_patch|Write|Edit|mcp__.*)$\"\n\
-         \n\
-         [[hooks.PostToolUse.hooks]]\n\
-         type = \"command\"\n\
-         command = {menu_command_quoted}\n\
-         timeout = 2\n\
-         statusMessage = \"Bram permission menu clear\"\n\
-         {end}",
-        start = ENHANCE_CODEX_TOML_MARKER_START,
-        end = ENHANCE_CODEX_TOML_MARKER_END,
-        command_quoted = toml_basic_string(&command_line),
-        menu_command_quoted = toml_basic_string(&menu_command_line),
-    ))
-}
-
 // The registered shadow path, only when it already exists on disk —
 // status checks must not reference (or create) a link the guard's own
 // startup/Setup path hasn't installed yet.
@@ -67253,447 +66663,6 @@ fn expected_worklist_guard_command() -> Option<String> {
 
 fn expected_menu_hook_command() -> Option<String> {
     guard_link_if_installed().map(|link| guard::guard_hook_command(&link, "claude-permission-menu"))
-}
-
-fn normalize_codex_hook_block_for_currentness(block: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut skipping_hooks_state = false;
-    for line in block.lines() {
-        let trimmed = line.trim();
-        let is_hooks_state_table =
-            trimmed == "[hooks.state]" || trimmed.starts_with("[hooks.state.");
-        if is_hooks_state_table {
-            while kept.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
-                kept.pop();
-            }
-            skipping_hooks_state = true;
-            continue;
-        }
-        if skipping_hooks_state {
-            if trimmed == ENHANCE_CODEX_TOML_MARKER_END {
-                skipping_hooks_state = false;
-            } else if trimmed.starts_with('[') {
-                skipping_hooks_state = false;
-            } else {
-                continue;
-            }
-        }
-        kept.push(line);
-    }
-    kept.join("\n")
-}
-
-// issue-443 (D): Codex records a hook switched off as `enabled = false` in its
-// `[hooks.state."<config path>:<event>:<group>:<index>"]` table. Andrew's run
-// (Codex 0.147, Windows) left one on Bram's PreToolUse guard after Bram's own
-// keystrokes toggled it in Codex's hooks screen, and every status surface
-// still said the hooks were installed. The format is from his report: no 0.162
-// specimen of a disabled hook has been captured. The state name of each event
-// Bram registers, with its table header.
-const CODEX_BRAM_HOOK_EVENTS: &[(&str, &str)] = &[
-    ("pre_tool_use", "[[hooks.PreToolUse]]"),
-    ("permission_request", "[[hooks.PermissionRequest]]"),
-    ("post_tool_use", "[[hooks.PostToolUse]]"),
-];
-
-fn codex_hooks_state_key(line: &str) -> Option<&str> {
-    let key = line
-        .trim()
-        .strip_prefix("[hooks.state.")?
-        .strip_suffix(']')?;
-    // Codex writes Windows paths as TOML literal strings so backslashes
-    // need no escaping. Both quote styles are valid hook-state keys.
-    key.strip_prefix('"')
-        .and_then(|s| s.strip_suffix('"'))
-        .or_else(|| key.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
-}
-
-// Bram's own hooks as `(event, group)`. A group counts that event's tables
-// from the top of the file, so the user's hooks above Bram's block move it.
-fn codex_bram_hook_groups(config: &str) -> Vec<(&'static str, usize)> {
-    let Ok(Some(block)) = toml_block_range(
-        config,
-        ENHANCE_CODEX_TOML_MARKER_START,
-        ENHANCE_CODEX_TOML_MARKER_END,
-    ) else {
-        return Vec::new();
-    };
-    CODEX_BRAM_HOOK_EVENTS
-        .iter()
-        .map(|(event, table)| {
-            let above = config[..block.start]
-                .lines()
-                .filter(|l| l.split('#').next().unwrap_or("").trim() == *table)
-                .count();
-            (*event, above)
-        })
-        .collect()
-}
-
-// The event a hooks.state key names, when it is one of Bram's own hooks: a
-// hook of the user's on the same event, in this file or another, is not.
-fn codex_key_bram_event(
-    key: &str,
-    config_path: &Path,
-    ours: &[(&'static str, usize)],
-) -> Option<&'static str> {
-    let mut parts = key.rsplitn(4, ':');
-    let (hook, group, event, path) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
-    // A basic-string key escapes its backslashes.
-    let path = fold_scope_path(&path.replace("\\\\", "\\"));
-    let same_file = |c: &Path| {
-        let c = fold_scope_path(&c.to_string_lossy());
-        path == c || (c.as_bytes().get(1) == Some(&b':') && path.eq_ignore_ascii_case(&c))
-    };
-    if hook != "0"
-        || !(same_file(config_path)
-            || std::fs::canonicalize(config_path).map_or(false, |c| same_file(&c)))
-    {
-        return None;
-    }
-    ours.iter()
-        .find(|(e, g)| *e == event && group.parse() == Ok(*g))
-        .map(|(e, _)| *e)
-}
-
-fn is_enabled_false(line: &str) -> bool {
-    let squashed: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    squashed == "enabled=false"
-}
-
-// The hooks.state keys of Bram's hooks Codex has switched off.
-fn codex_disabled_bram_hooks(config: &str, config_path: &Path) -> Vec<String> {
-    let ours = codex_bram_hook_groups(config);
-    let mut out: Vec<String> = Vec::new();
-    let mut current: Option<&str> = None;
-    for line in config.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            current = codex_hooks_state_key(t)
-                .filter(|k| codex_key_bram_event(k, config_path, &ours).is_some());
-            continue;
-        }
-        if let Some(key) = current {
-            if is_enabled_false(t) && !out.iter().any(|k| k == key) {
-                out.push(key.to_string());
-            }
-        }
-    }
-    out
-}
-
-// Setup's repair: drop those `enabled = false` lines wherever they sit (inside
-// Bram's marker block the rewrite already drops them; outside it, only this
-// does), so running Setup switches Bram's guard back on.
-fn strip_disabled_bram_hook_flags(config: &str, config_path: &Path) -> String {
-    let ours = codex_bram_hook_groups(config);
-    let mut out: Vec<&str> = Vec::new();
-    let mut in_bram_state = false;
-    // Each line keeps its own ending: a CRLF file stays CRLF.
-    for line in config.split_inclusive('\n') {
-        let t = line.trim();
-        if t.starts_with('[') {
-            in_bram_state = codex_hooks_state_key(t).map_or(false, |k| {
-                codex_key_bram_event(k, config_path, &ours).is_some()
-            });
-        } else if in_bram_state && is_enabled_false(t) {
-            continue;
-        }
-        out.push(line);
-    }
-    out.concat()
-}
-
-#[cfg(test)]
-mod codex_disabled_hook_tests {
-    use super::*;
-    const WIN: &str = r"C:\Users\a\.codex\config.toml";
-    const FLAG: &str = "trusted_hash = \"sha256:x\"\nenabled = false\n";
-
-    // Bram's block with one hook of the user's above it on the same event,
-    // so Bram's PreToolUse is group 1. Then a state table per key, each off.
-    fn config(keys: &[&str]) -> String {
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let block = codex_hook_toml_block(Some(&link)).expect("block");
-        let state: String = keys
-            .iter()
-            .map(|k| format!("\n[hooks.state.{k}]\n{FLAG}"))
-            .collect();
-        format!(
-            "[[hooks.PreToolUse]]\nmatcher = \"Bash\"\n\n{block}\n{state}\n[tui]\nenabled = false\n"
-        )
-    }
-
-    // A hook of the user's that Codex has off stays off: on the same event in
-    // this file, in another file, or a second command under Bram's matcher.
-    #[test]
-    fn only_brams_own_hooks_are_found_and_switched_back_on() {
-        let ours = [
-            r"'C:\Users\a\.codex\config.toml:pre_tool_use:1:0'",
-            r#""C:\\Users\\a\\.codex\\config.toml:post_tool_use:0:0""#,
-        ];
-        let theirs = [
-            r"'C:\Users\a\.codex\config.toml:pre_tool_use:0:0'",
-            r"'C:\Users\a\.codex\config.toml:pre_tool_use:1:1'",
-            r"'C:\Users\a\.codex\hooks.json:permission_request:0:0'",
-            r"'D:\app\.codex\config.toml:post_tool_use:0:0'",
-        ];
-        let win = Path::new(WIN);
-        let cfg = config(&[&ours[..], &theirs[..]].concat());
-        assert_eq!(codex_disabled_bram_hooks(&cfg, win).len(), 2);
-        let fixed = strip_disabled_bram_hook_flags(&cfg, win);
-        assert!(codex_disabled_bram_hooks(&fixed, win).is_empty());
-        // The user's four, and the [tui] flag, which is no hook's.
-        assert_eq!(fixed.matches("enabled = false").count(), 5, "{fixed}");
-        assert_eq!(fixed.matches("trusted_hash").count(), 6);
-        assert_eq!(
-            codex_untrusted_bram_hooks(&cfg, win),
-            ["permission_request"]
-        );
-        assert!(codex_disabled_bram_hooks(&config(&theirs), win).is_empty());
-        assert_eq!(codex_untrusted_bram_hooks(&config(&theirs), win).len(), 3);
-        assert_eq!(strip_disabled_bram_hook_flags("a = 1\n", win), "a = 1\n");
-    }
-}
-
-// codex-hook-trust-survives-setup-and-is-visible: Codex records hook trust
-// as `[hooks.state."<path>:<event>:<g>:<i>"]` tables holding `trusted_hash`,
-// and inserts them after the last hooks table -- inside Bram's marker block
-// (Jon's 2026-08-22 backup). Setup rewrites that block whole, so every
-// Setup run, from ANY Bram instance (the config is global), discarded the
-// trust and Codex silently stopped running Bram's hooks: 2026-10-17 05:06Z,
-// a demo instance's auto-setup (codexNeeded=true wrote=10) did exactly this.
-// These lift the tables out of the old block so the rewrite keeps them.
-fn codex_hooks_state_tables(block: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut in_state = false;
-    for line in block.lines() {
-        let t = line.trim();
-        if t == ENHANCE_CODEX_TOML_MARKER_END {
-            break;
-        }
-        if t.starts_with('[') {
-            in_state = t == "[hooks.state]" || t.starts_with("[hooks.state.");
-        }
-        if in_state {
-            out.push(line);
-        }
-    }
-    while out.last().map_or(false, |l| l.trim().is_empty()) {
-        out.pop();
-    }
-    out.join("\n")
-}
-
-// `block` with `state` placed just before its end marker.
-fn codex_block_with_state(block: &str, state: &str) -> String {
-    if state.trim().is_empty() {
-        return block.to_string();
-    }
-    match block.rfind(ENHANCE_CODEX_TOML_MARKER_END) {
-        Some(i) => format!("{}\n{}\n{}", block[..i].trim_end(), state, &block[i..]),
-        None => block.to_string(),
-    }
-}
-
-// The events Bram registers that have no trust record: Codex won't run
-// those hooks until the user trusts them in Codex. Format from Codex 0.148
-// (the backup) and #443 (0.147); no 0.162 specimen of a trust write.
-fn codex_untrusted_bram_hooks(config: &str, config_path: &Path) -> Vec<&'static str> {
-    let ours = codex_bram_hook_groups(config);
-    let mut trusted: Vec<&'static str> = Vec::new();
-    let mut current: Option<&str> = None;
-    for line in config.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            current = codex_hooks_state_key(t);
-            continue;
-        }
-        if let Some(key) = current {
-            let squashed: String = t.chars().filter(|c| !c.is_whitespace()).collect();
-            if squashed.starts_with("trusted_hash=") {
-                trusted.extend(codex_key_bram_event(key, config_path, &ours));
-            }
-        }
-    }
-    CODEX_BRAM_HOOK_EVENTS
-        .iter()
-        .map(|(ev, _)| *ev)
-        .filter(|ev| !trusted.contains(ev))
-        .collect()
-}
-
-#[cfg(test)]
-mod codex_hook_trust_tests {
-    use super::*;
-    const STATE: &str = "[hooks.state]\n\n[hooks.state.\"/Users/example/.codex/config.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:pre\"\n\n[hooks.state.\"/Users/example/.codex/config.toml:permission_request:0:0\"]\ntrusted_hash = \"sha256:perm\"\n\n[hooks.state.\"/Users/example/.codex/config.toml:post_tool_use:0:0\"]\ntrusted_hash = \"sha256:post\"";
-
-    #[test]
-    fn windows_literal_keys_report_trust_and_disabled_hooks() {
-        // Shape captured from Jon's Windows config, 2026-10-28 (#455).
-        let state = r#"[hooks.state.'C:\Users\jon\.codex\config.toml:pre_tool_use:0:0']
-trusted_hash = "sha256:pre"
-enabled = false
-[hooks.state.'C:\Users\jon\.codex\config.toml:permission_request:0:0']
-trusted_hash = "sha256:perm"
-[hooks.state.'C:\Users\jon\.codex\config.toml:post_tool_use:0:0']
-trusted_hash = "sha256:post"
-"#;
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let block = codex_hook_toml_block(Some(&link)).expect("block");
-        let config = codex_block_with_state(&block, state);
-        let win = Path::new(r"C:\Users\jon\.codex\config.toml");
-        assert!(codex_untrusted_bram_hooks(&config, win).is_empty());
-        assert_eq!(codex_disabled_bram_hooks(&config, win).len(), 1);
-        let repaired = strip_disabled_bram_hook_flags(&config, win);
-        assert!(codex_disabled_bram_hooks(&repaired, win).is_empty());
-        assert!(codex_untrusted_bram_hooks(&repaired, win).is_empty());
-        let partial = config.replace("trusted_hash = \"sha256:post\"", "");
-        assert_eq!(
-            codex_untrusted_bram_hooks(&partial, win),
-            vec!["post_tool_use"]
-        );
-        assert_eq!(codex_hooks_state_tables(state), state.trim_end());
-        assert!(codex_hooks_state_key("[hooks.state.'mismatched\"]").is_none());
-        assert!(codex_hooks_state_key("[hooks.state.unquoted]").is_none());
-    }
-
-    fn block_with_state() -> String {
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let block = codex_hook_toml_block(Some(&link)).expect("block");
-        codex_block_with_state(&block, STATE)
-    }
-
-    #[test]
-    fn trust_tables_round_trip_through_a_rewrite() {
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let fresh = codex_hook_toml_block(Some(&link)).expect("block");
-        let old = block_with_state();
-        let lifted = codex_hooks_state_tables(&old);
-        assert_eq!(lifted, STATE);
-        // Rewriting a current block with its trust carried over changes nothing.
-        assert_eq!(codex_block_with_state(&fresh, &lifted), old);
-        // And the result still reads as current.
-        assert_eq!(normalize_codex_hook_block_for_currentness(&old), fresh);
-    }
-
-    #[test]
-    fn untrusted_lists_the_events_without_a_hash() {
-        let config = Path::new("/Users/example/.codex/config.toml");
-        assert!(codex_untrusted_bram_hooks(&block_with_state(), config).is_empty());
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let bare = codex_hook_toml_block(Some(&link)).expect("block");
-        assert_eq!(codex_untrusted_bram_hooks(&bare, config).len(), 3);
-        let partial = bare.replace(
-            ENHANCE_CODEX_TOML_MARKER_END,
-            "[hooks.state.\"/Users/example/.codex/config.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:x\"\n# bram:end",
-        );
-        assert_eq!(
-            codex_untrusted_bram_hooks(&partial, config),
-            vec!["permission_request", "post_tool_use"]
-        );
-    }
-}
-
-fn codex_hook_block_current(config_path: &Path, guard_link: Option<&Path>) -> bool {
-    // No installable link means no valid expected block, so an installed
-    // block (necessarily broken) reads as stale/unregistered.
-    let Some(expected) = codex_hook_toml_block(guard_link) else {
-        return false;
-    };
-    let Ok(disk) = std::fs::read_to_string(config_path) else {
-        return false;
-    };
-    // issue-443: a Bram hook Codex has switched off is not current, whatever
-    // the block says, so Status reads needs-setup and Setup repairs it.
-    if !codex_disabled_bram_hooks(&disk, config_path).is_empty() {
-        return false;
-    }
-    toml_block_range(
-        &disk,
-        ENHANCE_CODEX_TOML_MARKER_START,
-        ENHANCE_CODEX_TOML_MARKER_END,
-    )
-    .ok()
-    .flatten()
-    .is_some_and(|range| normalize_codex_hook_block_for_currentness(&disk[range]) == expected)
-}
-
-#[cfg(test)]
-mod codex_hook_currentness_tests {
-    use super::*;
-
-    fn write_temp_config(name: &str, body: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "bram-codex-hook-currentness-{}-{}",
-            std::process::id(),
-            name
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let path = dir.join("config.toml");
-        std::fs::write(&path, body).expect("write temp codex config");
-        path
-    }
-
-    #[test]
-    fn codex_hook_block_is_rust_only_and_link_gated() {
-        // retire-python-hooks-rust-only: the block references only the
-        // bram-guard link (no interpreter, no scripts, no shadow entries)
-        // and does not exist without the link.
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let block = codex_hook_toml_block(Some(&link)).expect("block with link");
-        assert!(block.contains("guard codex-worklist"), "{block}");
-        for name in [
-            "collaborationspawn_agent",
-            "collaborationfollowup_task",
-            "collaborationsend_message",
-        ] {
-            assert!(block.contains(name));
-        }
-        assert!(block.contains("guard codex-permission-menu"), "{block}");
-        assert!(!block.contains(".py"), "{block}");
-        assert!(!block.contains("shadow"), "{block}");
-        assert!(!block.contains("--authority"), "{block}");
-        assert!(codex_hook_toml_block(None).is_none());
-    }
-
-    #[test]
-    fn codex_hook_currentness_allows_trusted_hook_state_inside_marker_block() {
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let block = codex_hook_toml_block(Some(&link)).expect("block");
-        let with_state = block.replace(
-            ENHANCE_CODEX_TOML_MARKER_END,
-            "[hooks.state]\n\n[hooks.state.\"/Users/example/.codex/config.toml:pre_tool_use:0:0\"]\ntrusted_hash = \"sha256:pre\"\n\n[hooks.state.\"/Users/example/.codex/config.toml:permission_request:0:0\"]\ntrusted_hash = \"sha256:permission\"\n# bram:end",
-        );
-        let config_path = write_temp_config("trusted-state", &with_state);
-        assert!(codex_hook_block_current(&config_path, Some(&link)));
-    }
-
-    #[test]
-    fn codex_hook_currentness_rejects_stale_extra_hook_table() {
-        let link = PathBuf::from("/Users/example/.bram/bram-guard");
-        let block = codex_hook_toml_block(Some(&link))
-            .expect("block")
-            .replace(
-                ENHANCE_CODEX_TOML_MARKER_END,
-                "[[hooks.PermissionDenied]]\nmatcher = \"^(Bash|apply_patch|Write|Edit|mcp__.*)$\"\n\n[[hooks.PermissionDenied.hooks]]\ntype = \"command\"\ncommand = \"/Users/example/.bram/codex-permission-menu-hook.py\"\ntimeout = 2\nstatusMessage = \"Bram permission menu clear\"\n# bram:end",
-            );
-        let config_path = write_temp_config("stale-extra", &block);
-        assert!(!codex_hook_block_current(&config_path, Some(&link)));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_codex_hook_block_uses_powershell_call_operator() {
-        let link = PathBuf::from("C:\\Users\\jon\\.bram\\bram-guard.exe");
-        let block = codex_hook_toml_block(Some(&link)).expect("block");
-        assert!(
-            block.contains(
-                "command = \"& \\\"C:\\\\Users\\\\jon\\\\.bram\\\\bram-guard.exe\\\" guard codex-worklist\""
-            ),
-            "{block}"
-        );
-    }
 }
 
 // One trace line when the set of untrusted Bram hooks changes; the status
@@ -71383,409 +70352,6 @@ mod antigravity_rules_tests {
     }
 }
 
-// Bram's blocks in Codex's config.toml: the hook block and the
-// `developer_instructions` scalar. As with the instruction files (issue-396),
-// a config that can't be read, or a block whose end marker is lost, leaves
-// the file as it is and is reported in `skipped`: the rest is the user's
-// model, MCP servers and hook trust.
-fn install_codex_config(
-    config_path: &Path,
-    guard_link: Option<&Path>,
-    wrote: &mut Vec<String>,
-    skipped: &mut Vec<String>,
-) -> Result<(), String> {
-    let existing = match std::fs::read_to_string(config_path) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        Err(e) => {
-            skipped.push(format!(
-                "{} (read error: {}; left untouched). Save it as UTF-8, {}",
-                config_path.display(),
-                e,
-                SETUP_AGAIN
-            ));
-            return Ok(());
-        }
-    };
-    // retire-python-hooks-rust-only: no Python scripts are installed to
-    // ~/.bram; the config block references only the bram-guard link.
-    let hook_block = codex_hook_toml_block(guard_link);
-    let new_content = match codex_config_with_hooks(&existing, config_path, hook_block.as_deref())
-        .and_then(|text| codex_config_with_instructions(&text))
-    {
-        Ok(text) => text,
-        Err(reason) => {
-            skipped.push(format!("{} ({})", config_path.display(), reason));
-            return Ok(());
-        }
-    };
-    // Codex won't start on a config it can't read, so none is written.
-    if let Err(added) = toml::from_str::<toml::Table>(&new_content) {
-        let why = match toml::from_str::<toml::Table>(&existing) {
-            Err(theirs) => {
-                let line = theirs
-                    .span()
-                    .map_or(1, |span| existing[..span.start].matches('\n').count() + 1);
-                format!("not valid TOML, line {line}: {}", theirs.message())
-            }
-            Ok(_) => format!(
-                "Bram's settings can't be added beside yours: {}",
-                added.message()
-            ),
-        };
-        skipped.push(format!(
-            "{} ({why}; left untouched. Fix it, {SETUP_AGAIN})",
-            config_path.display()
-        ));
-        return Ok(());
-    }
-    if codex_own_instructions(&new_content).is_some() {
-        skipped.push(format!(
-            "{} (you set developer_instructions yourself, so Setup left Bram's out and Codex won't get them from this file; it still reads AGENTS.md. To use Bram's, remove yours, {SETUP_AGAIN})",
-            config_path.display()
-        ));
-    }
-    // issue-443: switch Bram's own hooks back on if Codex recorded them off.
-    let disabled = codex_disabled_bram_hooks(&existing, config_path);
-    if !disabled.is_empty() {
-        skipped.push(format!(
-            "re-enabled Bram hook(s) Codex had switched off: {}",
-            disabled.join(", ")
-        ));
-    }
-    if hook_block.is_none() {
-        skipped.push("bram-guard link not installed; Codex hook block removed".to_string());
-    }
-    if let Some(parent) = config_path.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| format!("create {}: {}", parent.display(), e))?;
-    }
-    write_template_if_changed(config_path, new_content.as_bytes(), wrote)
-}
-
-// Matcher covers codex's canonical apply_patch + Bash, the Claude-style
-// Write/Edit aliases codex accepts, and any MCP tool (mcp__<server>__<tool>).
-// The MCP surface matters: a user with [mcp_servers.filesystem] configured
-// can route file edits through mcp__filesystem__write_text_file / edit_file
-// and bypass apply_patch entirely. The guard branches by tool_name
-// and only blocks MCP calls whose names signal mutation (write/edit/create/
-// delete/move/...).
-//
-// The pre-emptive nudge (was UserPromptSubmit injection earlier) is now
-// carried by `developer_instructions` at top-level config — verified to
-// be rendered in the developer-role context part, higher priority than
-// AGENTS.md (which is user-role). codex_config_with_instructions
-// adds that field; this function only adds the runtime backstop.
-//
-// `block` None means no bram-guard link: no valid hook commands exist, so any
-// previously installed block (its commands would fail per call) goes.
-// run_enhance errors out on the Claude side before reaching here, so that arm
-// is defensive.
-fn codex_config_with_hooks(
-    existing: &str,
-    config_path: &Path,
-    block: Option<&str>,
-) -> Result<String, String> {
-    let (start, end) = (
-        ENHANCE_CODEX_TOML_MARKER_START,
-        ENHANCE_CODEX_TOML_MARKER_END,
-    );
-    let cleaned = strip_disabled_bram_hook_flags(existing, config_path);
-    let Some(block) = block else {
-        return strip_marker_block(&cleaned, start, end);
-    };
-    Ok(match toml_block_range(&cleaned, start, end)? {
-        Some(range) => {
-            // codex-hook-trust-survives-setup-and-is-visible: keep the
-            // trust records Codex wrote inside the old block.
-            let state = codex_hooks_state_tables(&cleaned[range.clone()]);
-            let mut s = cleaned;
-            s.replace_range(range, &codex_block_with_state(block, &state));
-            s
-        }
-        None if cleaned.trim().is_empty() => format!("{}\n", block),
-        // After the user's text as it stands, line endings and all.
-        None if cleaned.ends_with("\n\n") || cleaned.ends_with("\n\r\n") => {
-            format!("{cleaned}{block}\n")
-        }
-        None if cleaned.ends_with('\n') => format!("{cleaned}\n{block}\n"),
-        None => format!("{cleaned}\n\n{block}\n"),
-    })
-}
-
-fn codex_config_with_instructions(existing: &str) -> Result<String, String> {
-    let (start, end) = (
-        ENHANCE_CODEX_INSTR_MARKER_START,
-        ENHANCE_CODEX_INSTR_MARKER_END,
-    );
-    // TOML takes a key once: beside the user's own, Bram's block is left out
-    // (and one an earlier Setup added goes).
-    if codex_own_instructions(existing).is_some() {
-        return strip_marker_block(existing, start, end);
-    }
-    let block = format!(
-        "{start}\ndeveloper_instructions = {body}\n{end}",
-        body = toml_basic_string(ENHANCE_CODEX_GATE_PROSE),
-    );
-    Ok(match toml_block_range(existing, start, end)? {
-        Some(range) => {
-            let mut s = existing.to_string();
-            s.replace_range(range, &block);
-            s
-        }
-        None if existing.trim().is_empty() => format!("{}\n", block),
-        // Prepend at top of file. developer_instructions is a top-level scalar
-        // and TOML requires those before any [section] table.
-        None => {
-            // A byte-order mark stays first.
-            let rest = existing.trim_start_matches('\u{feff}');
-            let bom = &existing[..existing.len() - rest.len()];
-            format!("{bom}{block}\n\n{}", rest.trim_start_matches('\n'))
-        }
-    })
-}
-
-// The top-level `developer_instructions` the user set themselves: the one
-// outside Bram's blocks. None too when the rest doesn't read as TOML.
-fn codex_own_instructions(config: &str) -> Option<toml::Value> {
-    #[derive(serde::Deserialize)]
-    struct Config {
-        developer_instructions: Option<toml::Value>,
-    }
-    let rest = strip_marker_block(
-        config,
-        ENHANCE_CODEX_INSTR_MARKER_START,
-        ENHANCE_CODEX_INSTR_MARKER_END,
-    )
-    .ok()?;
-    toml::from_str::<Config>(&rest).ok()?.developer_instructions
-}
-
-// Bram's markers are comments, so a `#` inside one of the user's strings is
-// hidden (same length, so ranges still fit) before looking for them.
-fn toml_block_range(
-    content: &str,
-    start: &str,
-    end: &str,
-) -> Result<Option<std::ops::Range<usize>>, String> {
-    use toml_parser::lexer::TokenKind as Kind;
-    let mut seen = content.as_bytes().to_vec();
-    for token in toml_parser::Source::new(content).lex() {
-        if matches!(
-            token.kind(),
-            Kind::BasicString | Kind::LiteralString | Kind::MlBasicString | Kind::MlLiteralString
-        ) {
-            for byte in &mut seen[token.span().start()..token.span().end()] {
-                if *byte == b'#' {
-                    *byte = b'_';
-                }
-            }
-        }
-    }
-    let seen = String::from_utf8_lossy(&seen);
-    managed_block_range(&seen, start, end).map_err(|_| {
-        format!("a line `{start}` has no `{end}` line after it; left untouched. Put that line back at the end of Bram's block, then run Setup again")
-    })
-}
-
-// Removes the block with its line ending. At the top of the file the blank
-// line Setup put under it goes too, which leaves the user's bytes as they were.
-fn strip_marker_block(content: &str, start: &str, end: &str) -> Result<String, String> {
-    let mut result = content.to_string();
-    while let Some(range) = toml_block_range(&result, start, end)? {
-        let head = result[..range.start]
-            .trim_start_matches('\u{feff}')
-            .is_empty();
-        let mut cut_to = range.end;
-        for _ in 0..if head { 2 } else { 1 } {
-            let rest = &result[cut_to..];
-            cut_to += ["\r\n", "\n"]
-                .iter()
-                .find(|eol| rest.starts_with(*eol))
-                .map_or(0, |eol| eol.len());
-        }
-        result.replace_range(range.start..cut_to, "");
-    }
-    Ok(result)
-}
-
-#[cfg(test)]
-mod codex_config_install_tests {
-    use super::*;
-
-    const MINE: &str = "model = \"gpt\"\n\n[mcp_servers.fs]\ncommand = \"fs\"\n";
-
-    fn install(path: &Path) -> (Vec<String>, Vec<String>) {
-        let (mut wrote, mut skipped) = (Vec::new(), Vec::new());
-        let link = Path::new("/Users/x/.bram/bram-guard");
-        install_codex_config(path, Some(link), &mut wrote, &mut skipped).unwrap();
-        (wrote, skipped)
-    }
-
-    #[test]
-    fn a_config_that_cannot_be_merged_is_left_alone() {
-        let path = test_scratch("codex-config-damaged").join(".codex/config.toml");
-        install(&path);
-        let bram_only = std::fs::read_to_string(&path).unwrap();
-        let full = format!("{bram_only}\n{MINE}");
-        let mut cases = vec![[MINE.as_bytes(), b"# caf\xe9\n"].concat()];
-        for end in [
-            ENHANCE_CODEX_TOML_MARKER_END,
-            ENHANCE_CODEX_INSTR_MARKER_END,
-        ] {
-            assert!(full.contains(end));
-            cases.push(full.replace(&format!("{end}\n"), "").into_bytes());
-        }
-        for bytes in cases {
-            std::fs::write(&path, &bytes).unwrap();
-            let (wrote, skipped) = install(&path);
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-            assert!(wrote.is_empty());
-            assert!(
-                skipped.len() == 1 && skipped[0].contains("left untouched"),
-                "{skipped:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_users_config_keeps_its_text_and_a_second_run_writes_nothing() {
-        let path = test_scratch("codex-config-ok").join(".codex/config.toml");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, MINE).unwrap();
-        assert_eq!(install(&path).0.len(), 1);
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert!(text.contains(MINE.trim_end()));
-        assert!(codex_hook_block_current(
-            &path,
-            Some(Path::new("/Users/x/.bram/bram-guard"))
-        ));
-        assert!(codex_instr_block_current(&path));
-        assert!(install(&path).0.is_empty());
-    }
-
-    // Runs Setup twice on `text`: the second run changes nothing.
-    fn set_up(name: &str, text: &str) -> (String, Vec<String>) {
-        let path = test_scratch(name).join(".codex/config.toml");
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, text).unwrap();
-        let (_, skipped) = install(&path);
-        let after = std::fs::read_to_string(&path).unwrap();
-        assert!(install(&path).0.is_empty(), "second run wrote: {after:?}");
-        (after, skipped)
-    }
-
-    fn own_notices(skipped: &[String]) -> usize {
-        skipped
-            .iter()
-            .filter(|s| s.contains("you set developer_instructions yourself"))
-            .count()
-    }
-
-    #[test]
-    fn a_users_developer_instructions_are_never_doubled() {
-        for (i, text) in [
-            "developer_instructions = \"mine\"\nmodel = \"gpt\"\n",
-            "model = \"gpt\"\ndeveloper_instructions = \"mine\"\n\n[mcp_servers.fs]\ncommand = \"fs\"\n",
-            "\"developer_instructions\" = \"mine\"\n",
-            "'developer_instructions' = 'mine'\r\nmodel = \"gpt\"\r\n",
-            "\u{feff}developer_instructions = \"mine\"\n",
-            "developer_instructions = \"\"\"\n# bram-instructions:start\ndeveloper_instructions = \"x\"\n# bram-instructions:end\n# bram:start\n\"\"\"\n",
-            // Under comments that aren't Bram's markers, as in a block an
-            // earlier app wrote: the text is the user's.
-            "# old-instructions:start\ndeveloper_instructions = \"old\"\n# old-instructions:end\n\n[mcp_servers.fs]\ncommand = \"fs\"\n",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (after, skipped) = set_up(&format!("codex-own-{i}"), text);
-            assert!(after.starts_with(text), "{after:?}");
-            assert!(!after[text.len()..].contains("developer_instructions"));
-            assert!(toml::from_str::<toml::Table>(&after).is_ok(), "{after:?}");
-            assert_eq!(own_notices(&skipped), 1, "{skipped:?}");
-            let root = Path::new("/nowhere");
-            assert_eq!(setup_notices(&skipped, root).len(), 1, "{skipped:?}");
-        }
-    }
-
-    #[test]
-    fn the_same_name_that_is_not_the_setting_still_gets_brams_block() {
-        for (i, text) in [
-            "[profiles.x]\ndeveloper_instructions = \"mine\"\n",
-            "model = \"\"\"\ndeveloper_instructions = \"x\"\n# bram-instructions:start\n# bram-instructions:end\n\"\"\"\n",
-            "# developer_instructions = \"off\"\n",
-            "\u{feff}model = \"gpt\"\r\n",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (after, skipped) = set_up(&format!("codex-not-own-{i}"), text);
-            assert!(after.contains(text.trim_start_matches('\u{feff}').trim_end()));
-            assert!(after.trim_start_matches('\u{feff}').starts_with(ENHANCE_CODEX_INSTR_MARKER_START));
-            assert!(toml::from_str::<toml::Table>(&after).is_ok(), "{after:?}");
-            assert_eq!(own_notices(&skipped), 0, "{skipped:?}");
-        }
-    }
-
-    #[test]
-    fn a_config_an_earlier_setup_broke_is_repaired() {
-        let block = format!(
-            "{ENHANCE_CODEX_INSTR_MARKER_START}\ndeveloper_instructions = {}\n{ENHANCE_CODEX_INSTR_MARKER_END}",
-            toml_basic_string(ENHANCE_CODEX_GATE_PROSE)
-        );
-        for (i, theirs) in [
-            "developer_instructions = \"mine\"\n\n[a]\nb = 1\n",
-            "model = \"gpt\"\r\ndeveloper_instructions = \"mine\"\r\n",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            // As the old Setup left it: its hook block after, its
-            // instructions above.
-            let link = Path::new("/Users/x/.bram/bram-guard");
-            let hooks = codex_hook_toml_block(Some(link)).unwrap();
-            let rest = format!("{}\n\n{hooks}\n", theirs.trim_end());
-            let broken = format!("{block}\n\n{rest}");
-            assert!(toml::from_str::<toml::Table>(&broken).is_err());
-            let (after, _) = set_up(&format!("codex-repair-{i}"), &broken);
-            assert_eq!(after, rest);
-            assert!(toml::from_str::<toml::Table>(&after).is_ok(), "{after:?}");
-        }
-    }
-
-    #[test]
-    fn a_config_that_is_not_valid_toml_is_never_written() {
-        for (i, text) in [
-            "model = \"gpt\n",
-            "developer_instructions = \"mine\"\n[a\n",
-            "model = \"a\"\nmodel = \"b\"\n",
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let (after, skipped) = set_up(&format!("codex-invalid-{i}"), text);
-            assert_eq!(after, text);
-            assert_eq!(skipped.len(), 1, "{skipped:?}");
-            assert!(skipped[0].contains("not valid TOML, line "), "{skipped:?}");
-            assert!(skipped[0].contains(SETUP_AGAIN));
-        }
-    }
-
-    #[test]
-    fn switching_a_hook_back_on_keeps_crlf() {
-        let config = Path::new("/Users/x/.codex/config.toml");
-        let block = codex_hook_toml_block(Some(Path::new("/Users/x/.bram/bram-guard"))).unwrap();
-        let text = format!(
-            "{block}\n[hooks.state.\"/Users/x/.codex/config.toml:pre_tool_use:0:0\"]\nenabled = false\nx = 1\n"
-        )
-        .replace('\n', "\r\n");
-        assert_eq!(
-            strip_disabled_bram_hook_flags(&text, config),
-            text.replace("enabled = false\r\n", "")
-        );
-    }
-}
-
 // issue-396-setup-never-shrinks-instruction-files: the managed-block merge,
 // typed so an unterminated start marker can never mean "replace to the end of
 // the file". The old `unwrap_or(existing.len())` did exactly that: a CLAUDE.md
@@ -72044,26 +70610,6 @@ fn apply_instruction_file_plan<R: tauri::Runtime>(
         ),
     );
     Ok(())
-}
-
-// Quote a string as a TOML basic string literal — wraps in double quotes and
-// escapes backslashes / double quotes / control chars per TOML spec.
-fn toml_basic_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04X}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 // ============================================================================
@@ -91024,22 +89570,6 @@ enum LocalFileCompareTarget<'a> {
     Commit(&'a str),
 }
 
-fn git_output_in_dir(root: &std::path::Path, args: &[&str]) -> Option<Vec<u8>> {
-    let t0 = std::time::Instant::now();
-    let out = hidden_command("git").current_dir(root).args(args).output();
-    git_acct_add(t0.elapsed().as_millis());
-    let out = out.ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    Some(out.stdout)
-}
-
-fn git_stdout_in_dir(root: &std::path::Path, args: &[&str]) -> Option<String> {
-    let stdout = git_output_in_dir(root, args)?;
-    Some(String::from_utf8_lossy(&stdout).into_owned())
-}
-
 fn github_slug_from_remote(remote: &str) -> Option<String> {
     let html_base = remote_to_html(remote.trim());
     let rest = html_base
@@ -93988,37 +92518,6 @@ fn git_commit_patch_id(root: &Path, sha: &str) -> Option<String> {
         .split_whitespace()
         .next()
         .map(|s| s.to_string())
-}
-
-// Find the commit in recent origin/<branch> history whose patch-id matches.
-// Bounded scan; patch-ids computed lazily, first match wins (git log is
-// newest-first, and a rebased twin is expected near the tip).
-fn find_origin_commit_by_patch_id(
-    root: &Path,
-    branch: &str,
-    patch_id: &str,
-    limit: usize,
-) -> Option<String> {
-    let range = format!("origin/{}", branch);
-    let out = hidden_command("git")
-        .current_dir(root)
-        .args(["log", &range, &format!("-n{}", limit), "--format=%H"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    for sha in stdout.lines() {
-        let sha = sha.trim();
-        if sha.is_empty() {
-            continue;
-        }
-        if git_commit_patch_id(root, sha).as_deref() == Some(patch_id) {
-            return Some(sha.to_string());
-        }
-    }
-    None
 }
 
 // The commit on origin's copy of the current branch that carries `patch_id`.
@@ -104518,157 +103017,6 @@ fn commit_message_closing_keyword(message: &str) -> Option<String> {
     None
 }
 
-// git-tab-freestyle: the Git tab's two host routes. Working-tree state for
-// the pane, and a user-click commit that stages exactly the ticked paths
-// through a temporary index, so the user's own staged work is never swept in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
-enum WorktreeState {
-    Untracked,
-    Modified,
-    Deleted,
-    Staged,
-    StagedModified,
-    Renamed,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorktreeEntry {
-    path: String,
-    state: WorktreeState,
-    staged: bool,
-    /// The old name of a rename. The pane prints it in the commit dialog's
-    /// commands but sends only `path`, so the commit looks it up here to
-    /// record its removal.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    renamed_from: Option<String>,
-}
-
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct WorktreeStatus {
-    branch: String,
-    entries: Vec<WorktreeEntry>,
-    raw: String,
-    /// What `git ls-files` lists: the paths now tracked (Jon, 2026-11-23:
-    /// "a git ls-files option to see what is now tracked").
-    tracked: Vec<String>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GitTabCommitRequest {
-    #[serde(default)]
-    paths: Vec<String>,
-    #[serde(default)]
-    message: String,
-}
-
-fn git_in(root: &Path, index: Option<&Path>, args: &[&str]) -> Result<String, String> {
-    let mut cmd = hidden_command("git");
-    cmd.current_dir(root).args(args);
-    if let Some(i) = index {
-        cmd.env("GIT_INDEX_FILE", i);
-    }
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
-}
-
-fn parse_worktree_entry(xy: &str, path: &str) -> WorktreeEntry {
-    let mut it = xy.chars();
-    let x = it.next().unwrap_or(' ');
-    let y = it.next().unwrap_or(' ');
-    let (state, staged) = match (x, y) {
-        ('?', '?') => (WorktreeState::Untracked, false),
-        ('R', _) | ('C', _) if y == ' ' => (WorktreeState::Renamed, true),
-        ('D', ' ') => (WorktreeState::Deleted, true),
-        (' ', 'D') => (WorktreeState::Deleted, false),
-        (' ', _) => (WorktreeState::Modified, false),
-        (_, ' ') => (WorktreeState::Staged, true),
-        (_, _) => (WorktreeState::StagedModified, true),
-    };
-    WorktreeEntry {
-        path: path.replace('\\', "/"),
-        state,
-        staged,
-        renamed_from: None,
-    }
-}
-
-// `git status --porcelain=v1 -z`: "XY path\0"; a rename or copy carries the
-// old name as a second NUL-terminated field.
-fn parse_worktree_porcelain(raw: &str) -> Vec<WorktreeEntry> {
-    let mut out = Vec::new();
-    let mut fields = raw.split('\0').filter(|f| !f.is_empty());
-    while let Some(f) = fields.next() {
-        if f.len() < 4 {
-            continue;
-        }
-        let (xy, path) = (&f[..2], &f[3..]);
-        let mut entry = parse_worktree_entry(xy, path);
-        // Either column can say so: ` R` is a rename staged with `add -N`.
-        if xy.contains('R') || xy.contains('C') {
-            let old = fields.next().map(|p| p.replace('\\', "/"));
-            if xy.contains('R') {
-                entry.renamed_from = old;
-            }
-        }
-        out.push(entry);
-    }
-    out
-}
-
-fn git_worktree_entries(root: &Path) -> Result<Vec<WorktreeEntry>, String> {
-    git_in(
-        root,
-        None,
-        &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
-    )
-    .map(|raw| parse_worktree_porcelain(&raw))
-}
-
-fn git_worktree_status(root: &Path) -> Result<WorktreeStatus, String> {
-    let entries = git_worktree_entries(root)?;
-    let raw = git_in(root, None, &["status"]).unwrap_or_default();
-    let branch = git_in(root, None, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .or_else(|_| git_in(root, None, &["rev-parse", "--short", "HEAD"]))
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    let tracked: Vec<String> = git_in(root, None, &["ls-files", "-z"])
-        .unwrap_or_default()
-        .split('\0')
-        .filter(|s| !s.is_empty())
-        .map(|s| s.replace('\\', "/"))
-        .collect();
-    Ok(WorktreeStatus {
-        branch,
-        entries,
-        raw,
-        tracked,
-    })
-}
-
-// A path from the pane: relative, inside the repo, no `..`. Judged by
-// spelling so Windows absolutes are refused on every platform.
-fn git_tab_clean_path(p: &str) -> Result<String, String> {
-    let folded = p.trim().replace('\\', "/");
-    let b = folded.as_bytes();
-    let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
-    if folded.is_empty()
-        || folded.starts_with('/')
-        || drive
-        || Path::new(&folded).is_absolute()
-        || folded.split('/').any(|s| s == ".." || s == ".")
-    {
-        return Err(format!("path outside the repository: {}", p));
-    }
-    Ok(folded)
-}
-
 // The index as a tree, so a commit that stops part-way can put its own paths
 // back the way they were (git_reset_index_paths). None when the index holds
 // unresolved conflicts, which no tree can record.
@@ -104690,33 +103038,6 @@ fn git_reset_index_paths(root: &Path, rev: &str, pathspecs: &[String]) -> Result
         std::time::Duration::from_millis(INDEX_LOCK_RETRY_MAX_WAIT_MS),
         |_| {},
     )
-}
-
-// Why the chosen paths can't be committed on their own right now. git refuses
-// the same cases: the commit has one parent, so it would drop a merge, and it
-// takes files as they are on disk, conflict markers included.
-fn git_tab_commit_refusal(root: &Path, paths: &[String]) -> Option<String> {
-    for (head, what, cancel) in [
-        ("MERGE_HEAD", "merge", "git merge --abort"),
-        (
-            "CHERRY_PICK_HEAD",
-            "cherry-pick or rebase",
-            "git status shows how",
-        ),
-    ] {
-        if git_in(root, None, &["rev-parse", "-q", "--verify", head]).is_ok() {
-            return Some(format!(
-                "a {} is in progress, so files can't be committed one by one. Finish it or \
-                 cancel it in the terminal ({}), then commit here.",
-                what, cancel
-            ));
-        }
-    }
-    let file = unsettled_conflict(root, paths)?;
-    Some(format!(
-        "{}, then commit here.",
-        unsettled_conflict_advice(&file)
-    ))
 }
 
 // The first of `paths` (of the whole index, when there are none) that still
@@ -104807,313 +103128,15 @@ fn unrelated_staged_refusal(refusal: String, unfinished: Option<UnfinishedCommit
     }
 }
 
-// Run `git commit` for the Git tab. The project's hooks run, and git signs if
-// the project asks for it. The process gets no terminal: a passphrase prompt
-// on the one Bram was started from would wait there unseen, and without one it
-// fails with a message. A signing tool with its own window still works.
-fn git_tab_run_commit(root: &Path, args: &[&str]) -> Result<String, String> {
-    let mut cmd = hidden_command("git");
-    cmd.current_dir(root).args(args).env_remove("GPG_TTY");
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // SAFETY: setsid is async-signal-safe and touches no memory.
-        unsafe {
-            cmd.pre_exec(|| {
-                libc::setsid();
-                Ok(())
-            });
-        }
-    }
-    let out = cmd.output().map_err(|e| e.to_string())?;
-    if out.status.success() {
-        return Ok(String::new());
-    }
-    // Git sends a hook's output to stderr; its own refusals can be on stdout.
-    let said = [&out.stderr, &out.stdout]
-        .map(|b| String::from_utf8_lossy(b).trim().to_string())
-        .into_iter()
-        .find(|text| !text.is_empty());
-    Err(said.unwrap_or_else(|| {
-        "git commit refused and didn't say why. A hook in this project may have stopped it."
-            .to_string()
-    }))
-}
-
-// Commit exactly `paths` (working-tree content), with the commands the dialog
-// shows: `git add`, then `git commit -- <paths>`. Other staged work stays
-// staged and out of the commit. If git or a hook refuses, the paths go back to
-// how they were staged before.
-fn git_tab_commit(
-    root: &Path,
-    paths: &[String],
-    message: &str,
-) -> Result<(String, String), String> {
-    let chosen: Vec<String> = paths
-        .iter()
-        .map(|p| git_tab_clean_path(p))
-        .collect::<Result<_, _>>()?;
-    let entries: Vec<WorktreeEntry> = git_worktree_entries(root)?
-        .into_iter()
-        .filter(|e| chosen.contains(&e.path))
-        .collect();
-    let renamed_from: Vec<String> = entries
-        .iter()
-        .filter_map(|e| e.renamed_from.clone())
-        .filter(|old| !chosen.contains(old))
-        .collect();
-    // `git add` finds nothing at a path whose deletion is already staged.
-    let added: Vec<&str> = chosen
-        .iter()
-        .filter(|p| {
-            !entries
-                .iter()
-                .any(|e| e.path == **p && e.staged && e.state == WorktreeState::Deleted)
-        })
-        .map(|p| p.as_str())
-        .collect();
-    let locked = |run: &dyn Fn() -> Result<String, String>| {
-        retry_on_index_lock(
-            run,
-            std::time::Duration::from_millis(INDEX_LOCK_RETRY_STEP_MS),
-            std::time::Duration::from_millis(INDEX_LOCK_RETRY_MAX_WAIT_MS),
-            |_| {},
-        )
-        .map_err(|e| {
-            if index_lock_gave_up(&e) {
-                "another git command is running in this folder, so nothing was committed. \
-                 Click Commit again in a moment; if this repeats, ask the agent to look \
-                 at .git/index.lock."
-                    .to_string()
-            } else {
-                e
-            }
-        })
-    };
-    let index_before = git_index_tree(root);
-    let result = (|| -> Result<(), String> {
-        if !added.is_empty() {
-            let mut add = vec!["--literal-pathspecs", "add", "--"];
-            add.extend(&added);
-            locked(&|| git_in(root, None, &add))?;
-        }
-        let base = git_base_rev(root);
-        let staged = git_in(
-            root,
-            None,
-            &[
-                "diff",
-                "--cached",
-                "--name-only",
-                "--no-renames",
-                "-z",
-                &base,
-            ],
-        )?;
-        let (ours, others): (Vec<&str>, Vec<&str>) =
-            staged.split('\0').filter(|f| !f.is_empty()).partition(|f| {
-                chosen
-                    .iter()
-                    .chain(&renamed_from)
-                    .any(|p| staged_path_covered_by(p, f))
-            });
-        if ours.is_empty() {
-            return Err("nothing to commit: the chosen files match the last commit".to_string());
-        }
-        let mut commit = vec!["--literal-pathspecs", "commit", "-m", message.trim_end()];
-        let reused = renamed_from
-            .iter()
-            .find(|old| std::fs::symlink_metadata(root.join(old)).is_ok());
-        match reused {
-            // Something else now has a renamed file's old name, and git would
-            // commit that too if the name were given. With nothing else
-            // staged, what is staged is the commit.
-            Some(_) if others.is_empty() => {}
-            Some(old) => {
-                return Err(format!(
-                    "{old} was renamed, and something new has its old name, so this commit can't \
-                     leave out the other staged files. Commit or unstage those first."
-                ))
-            }
-            None => {
-                commit.push("--");
-                commit.extend(chosen.iter().chain(&renamed_from).map(|p| p.as_str()));
-            }
-        }
-        locked(&|| git_tab_run_commit(root, &commit)).map(|_| ())
-    })();
-    if let Err(e) = result {
-        // No tree while another file has a conflict: then take back only the
-        // new files.
-        let (rev, back) = match index_before {
-            Some(tree) => (tree, chosen),
-            None => (
-                git_base_rev(root),
-                entries
-                    .into_iter()
-                    .filter(|e| e.state == WorktreeState::Untracked)
-                    .map(|e| e.path)
-                    .collect(),
-            ),
-        };
-        let back: Vec<String> = back.iter().map(|p| format!(":(literal){}", p)).collect();
-        if !back.is_empty() {
-            let _ = git_reset_index_paths(root, &rev, &back);
-        }
-        return Err(e);
-    }
-    let made = git_in(root, None, &["log", "-1", "--format=%H%n%s"])?;
-    let (sha, subject) = made
-        .trim_end()
-        .split_once('\n')
-        .unwrap_or((made.trim(), ""));
-    Ok((sha.to_string(), subject.to_string()))
-}
-
-// Whether a repository is here or in a parent folder, readable or not: git
-// answers "not a repository" and "not yours to read" with the same exit code.
-fn has_git_dir(root: &Path) -> bool {
-    root.ancestors().any(|d| d.join(".git").exists())
-}
-
-fn git_tab_init(root: &Path) -> Result<String, String> {
-    if git_toplevel_of(root).is_some() {
-        return Err("already a git repository".to_string());
-    }
-    if has_git_dir(root) {
-        return Err("this folder has a repository that git can't read".to_string());
-    }
-    git_in(root, None, &["init", "-q"])?;
-    let branch = git_in(root, None, &["symbolic-ref", "--short", "-q", "HEAD"])
-        .map(|s| s.trim().to_string())
-        .unwrap_or_default();
-    Ok(branch)
-}
-
-fn handle_git_init<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
-    const TEXT: &str = "text/plain; charset=utf-8";
-    let Some(root) = project_root(Some(app)) else {
-        return (500, TEXT, b"no project root".to_vec());
-    };
-    match git_tab_init(&root) {
-        Ok(branch) => {
-            emit_replayable_signal(app, "git-status-changed");
-            emit_replayable_signal(app, "enhance-status-changed");
-            append_bram_trace_line(
-                app,
-                "git-init",
-                &format!("op=init branch={} source=git-tab", branch),
-            );
-            json_reply(200, serde_json::json!({ "ok": true, "branch": branch }))
-        }
-        Err(e) if e == "already a git repository" => (409, TEXT, e.into_bytes()),
-        Err(e) => (500, TEXT, e.into_bytes()),
-    }
-}
-
-fn handle_git_worktree<R: tauri::Runtime>(app: &AppHandle<R>) -> (u16, &'static str, Vec<u8>) {
-    const JSON: &str = "application/json; charset=utf-8";
-    let t0 = std::time::Instant::now();
-    let Some(root) = project_root(Some(app)) else {
-        return (
-            200,
-            JSON,
-            serde_json::json!({ "error": "not-a-git-repo" })
-                .to_string()
-                .into_bytes(),
-        );
-    };
-    match git_worktree_status(&root) {
-        Ok(status) => {
-            append_bram_trace_line(
-                app,
-                "git-worktree",
-                &format!(
-                    "op=read entries={} ms={}",
-                    status.entries.len(),
-                    t0.elapsed().as_millis()
-                ),
-            );
-            (200, JSON, serde_json::to_vec(&status).unwrap_or_default())
-        }
-        Err(e) => {
-            let error = if has_git_dir(&root) {
-                "git-failed"
-            } else {
-                "not-a-git-repo"
-            };
-            json_reply(200, serde_json::json!({ "error": error, "detail": e }))
-        }
-    }
-}
-
-fn handle_git_commit<R: tauri::Runtime>(
-    app: &AppHandle<R>,
-    body: &[u8],
-) -> (u16, &'static str, Vec<u8>) {
-    const TEXT: &str = "text/plain; charset=utf-8";
-    let bad = |m: &str| (400, TEXT, m.as_bytes().to_vec());
-    let req: GitTabCommitRequest = match serde_json::from_slice(body) {
-        Ok(r) => r,
-        Err(e) => return bad(&format!("invalid JSON body: {}", e)),
-    };
-    if req.paths.is_empty() {
-        return bad("no paths to commit");
-    }
-    if req.message.trim().is_empty() {
-        return bad("commit message is empty");
-    }
-    if let Some(phrase) = commit_message_closing_keyword(&req.message) {
-        return bad(&format!(
-            "commit message contains the forge closing keyword \"{}\" — the forge would auto-close that issue at push, bypassing the close-on-commit dialog. Rephrase as \"Refs #N\" (closing is decided in the dialog) and retry.",
-            phrase
-        ));
-    }
-    if guard_policy::contains_session_url(&req.message) {
-        return bad(
-            "commit message contains an agent session URL or Claude-Session trailer — session links are private telemetry and must not enter repository history. Remove the trailer/URL and retry.",
-        );
-    }
-    let Some(root) = project_root(Some(app)) else {
-        return (500, TEXT, b"no project root".to_vec());
-    };
-    if let Some(why) = git_tab_commit_refusal(&root, &req.paths) {
-        return (409, TEXT, why.into_bytes());
-    }
-    match git_tab_commit(&root, &req.paths, &req.message) {
-        Ok((sha, subject)) => {
-            emit_replayable_signal(app, "git-status-changed");
-            append_bram_trace_line(
-                app,
-                "git-commit",
-                &format!(
-                    "op=committed sha={} paths={} source=git-tab",
-                    &sha[..sha.len().min(7)],
-                    req.paths.len()
-                ),
-            );
-            json_reply(
-                200,
-                serde_json::json!({ "ok": true, "sha": sha, "subject": subject }),
-            )
-        }
-        Err(e) if e.starts_with("nothing to commit") || e.starts_with("path outside") => bad(&e),
-        Err(e) => {
-            eprintln!("[http /__git/commit] {}", e);
-            (500, TEXT, e.into_bytes())
-        }
-    }
-}
-
 #[cfg(test)]
 mod git_tab_tests {
     use super::*;
 
-    fn g(dir: &Path, args: &[&str]) -> String {
+    pub(crate) fn g(dir: &Path, args: &[&str]) -> String {
         git_in(dir, None, args).unwrap_or_else(|e| panic!("git {:?}: {}", args, e))
     }
 
-    fn temp_repo(tag: &str) -> PathBuf {
+    pub(crate) fn temp_repo(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "bram-git-tab-{}-{}-{}",
             tag,
@@ -105132,244 +103155,6 @@ mod git_tab_tests {
         g(&dir, &["add", "base.txt"]);
         g(&dir, &["commit", "-q", "-m", "init"]);
         dir
-    }
-
-    #[test]
-    fn worktree_status_maps_states() {
-        let dir = temp_repo("status");
-        std::fs::write(dir.join("base.txt"), "changed\n").unwrap();
-        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
-        std::fs::write(dir.join("staged.txt"), "s\n").unwrap();
-        g(&dir, &["add", "staged.txt"]);
-        let st = git_worktree_status(&dir).unwrap();
-        let find = |p: &str| st.entries.iter().find(|e| e.path == p).cloned().unwrap();
-        assert_eq!(find("new.txt").state, WorktreeState::Untracked);
-        assert!(!find("new.txt").staged);
-        assert_eq!(find("base.txt").state, WorktreeState::Modified);
-        assert!(!find("base.txt").staged);
-        assert_eq!(find("staged.txt").state, WorktreeState::Staged);
-        assert!(find("staged.txt").staged);
-        assert!(!st.branch.is_empty());
-        assert!(st.raw.contains("new.txt"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn commit_takes_only_given_paths() {
-        let dir = temp_repo("commit");
-        std::fs::write(dir.join("a.txt"), "a\n").unwrap();
-        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
-        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
-        g(&dir, &["add", "pre.txt"]);
-        let (sha, subject) = git_tab_commit(&dir, &["a.txt".to_string()], "Add a\n\nbody").unwrap();
-        assert_eq!(subject, "Add a");
-        assert_eq!(g(&dir, &["rev-parse", "HEAD"]).trim(), sha);
-        let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
-        assert!(tree.contains("a.txt") && tree.contains("base.txt"));
-        assert!(!tree.contains("other.txt") && !tree.contains("pre.txt"));
-        let st = git_worktree_status(&dir).unwrap();
-        let find = |p: &str| st.entries.iter().find(|e| e.path == p).cloned();
-        assert_eq!(find("other.txt").unwrap().state, WorktreeState::Untracked);
-        assert_eq!(find("pre.txt").unwrap().state, WorktreeState::Staged);
-        assert!(find("a.txt").is_none());
-        assert!(git_tab_commit(&dir, &["../x".to_string()], "m").is_err());
-        assert!(git_tab_commit(&dir, &["a.txt".to_string()], "m")
-            .unwrap_err()
-            .starts_with("nothing to commit"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn commit_blocked_by_index_lock_changes_nothing() {
-        let dir = temp_repo("lock");
-        std::fs::write(dir.join("base.txt"), "new\n").unwrap();
-        let head = g(&dir, &["rev-parse", "HEAD"]);
-        let lock = dir.join(".git").join("index.lock");
-        std::fs::write(&lock, "").unwrap();
-        let err = git_tab_commit(&dir, &["base.txt".to_string()], "m").unwrap_err();
-        assert!(err.starts_with("another git command is running"), "{err}");
-        std::fs::remove_file(&lock).unwrap();
-        assert_eq!(g(&dir, &["rev-parse", "HEAD"]), head);
-        assert_eq!(g(&dir, &["status", "--porcelain"]), " M base.txt\n");
-        // A lock that clears in time is waited out, and nothing stays staged.
-        std::fs::write(&lock, "").unwrap();
-        let release = lock.clone();
-        let t = std::thread::spawn(move || {
-            std::thread::sleep(std::time::Duration::from_millis(400));
-            std::fs::remove_file(release).unwrap();
-        });
-        git_tab_commit(&dir, &["base.txt".to_string()], "m").unwrap();
-        t.join().unwrap();
-        assert_eq!(g(&dir, &["status", "--porcelain"]), "");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn commit_of_a_rename_removes_the_old_name() {
-        let dir = temp_repo("rename");
-        std::fs::write(dir.join("base.txt"), "one\ntwo\nthree\nfour\n").unwrap();
-        g(&dir, &["commit", "-qam", "longer"]);
-        g(&dir, &["mv", "base.txt", "new.txt"]);
-        // A new file under the old name stays out of the commit.
-        std::fs::write(dir.join("base.txt"), "something else\n").unwrap();
-        let entries = git_worktree_status(&dir).unwrap().entries;
-        assert_eq!(entries[0].path, "new.txt");
-        assert_eq!(entries[0].state, WorktreeState::Renamed);
-        // The pane is sent the old name, and no such field for other files.
-        let sent = serde_json::to_value(&entries).unwrap();
-        assert_eq!(sent[0]["renamedFrom"], "base.txt");
-        assert!(sent[1].get("renamedFrom").is_none(), "{sent}");
-        git_tab_commit(&dir, &["new.txt".to_string()], "Rename").unwrap();
-        let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
-        assert_eq!(tree, "new.txt\n");
-        assert_eq!(g(&dir, &["status", "--porcelain"]), "?? base.txt\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[cfg(unix)]
-    fn hook(dir: &Path, name: &str, body: &str) {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(".git/hooks").join(name);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn a_hook_that_refuses_is_quoted_and_the_staging_goes_back() {
-        let dir = temp_repo("hook");
-        std::fs::write(dir.join("base.txt"), "staged part\n").unwrap();
-        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
-        g(&dir, &["add", "base.txt", "pre.txt"]);
-        std::fs::write(dir.join("base.txt"), "staged part\nand more\n").unwrap();
-        std::fs::write(dir.join("new.txt"), "n\n").unwrap();
-        let state = || {
-            (
-                g(&dir, &["ls-files", "-s"]),
-                g(&dir, &["status", "--porcelain"]),
-                g(&dir, &["rev-parse", "HEAD"]),
-            )
-        };
-        let before = state();
-        let both = ["base.txt".to_string(), "new.txt".to_string()];
-        hook(
-            &dir,
-            "pre-commit",
-            "echo 'line 1'\necho 'line 2' >&2\nexit 1",
-        );
-        assert_eq!(
-            git_tab_commit(&dir, &both, "m").unwrap_err(),
-            "line 1\nline 2"
-        );
-        assert_eq!(state(), before);
-        hook(&dir, "pre-commit", "exit 1");
-        let silent = git_tab_commit(&dir, &both, "m").unwrap_err();
-        assert!(silent.starts_with("git commit refused"), "{silent}");
-        assert_eq!(state(), before);
-        // Hooks that pass: one sees the files, one changes the message.
-        hook(
-            &dir,
-            "pre-commit",
-            "git diff --cached --name-only > .git/saw",
-        );
-        hook(&dir, "commit-msg", "echo 'From the hook' > \"$1\"");
-        let (_, subject) = git_tab_commit(&dir, &both, "m").unwrap();
-        assert_eq!(subject, "From the hook");
-        let saw = std::fs::read_to_string(dir.join(".git/saw")).unwrap();
-        assert_eq!(saw, "base.txt\nnew.txt\n");
-        assert_eq!(g(&dir, &["status", "--porcelain"]), "A  pre.txt\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn commit_beside_a_conflict_and_before_the_first_commit() {
-        let dir = temp_repo("beside");
-        std::fs::write(dir.join("base.txt"), "stashed\n").unwrap();
-        g(&dir, &["stash", "-q"]);
-        std::fs::write(dir.join("base.txt"), "ours\n").unwrap();
-        g(&dir, &["commit", "-qam", "ours"]);
-        assert!(git_in(&dir, None, &["stash", "pop"]).is_err());
-        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
-        let other = ["other.txt".to_string()];
-        // An empty message makes git refuse: the new file is untracked again.
-        assert!(git_tab_commit(&dir, &other, "").is_err());
-        let status = g(&dir, &["status", "--porcelain"]);
-        assert_eq!(status, "UU base.txt\n?? other.txt\n");
-        git_tab_commit(&dir, &other, "other").unwrap();
-        assert_eq!(g(&dir, &["status", "--porcelain"]), "UU base.txt\n");
-        // A repository with no commits yet.
-        g(&dir, &["reset", "-q", "--hard"]);
-        g(&dir, &["checkout", "-q", "--orphan", "fresh"]);
-        g(&dir, &["rm", "-rfq", "--cached", "."]);
-        assert!(git_tab_commit(&dir, &other, "").is_err());
-        assert_eq!(g(&dir, &["ls-files"]), "");
-        let (_, subject) = git_tab_commit(&dir, &other, "first").unwrap();
-        assert_eq!(subject, "first");
-        assert_eq!(g(&dir, &["ls-tree", "--name-only", "HEAD"]), "other.txt\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_reused_old_name_and_other_staged_work_is_refused() {
-        let dir = temp_repo("reused");
-        g(&dir, &["mv", "base.txt", "new.txt"]);
-        std::fs::write(dir.join("base.txt"), "something else\n").unwrap();
-        std::fs::write(dir.join("pre.txt"), "p\n").unwrap();
-        g(&dir, &["add", "pre.txt"]);
-        let before = g(&dir, &["status", "--porcelain"]);
-        let why = git_tab_commit(&dir, &["new.txt".to_string()], "m").unwrap_err();
-        assert!(why.starts_with("base.txt was renamed"), "{why}");
-        assert_eq!(g(&dir, &["status", "--porcelain"]), before);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn commit_of_a_file_moved_into_a_folder_of_its_own_name() {
-        let dir = temp_repo("rename-dir");
-        g(&dir, &["mv", "base.txt", "tmp"]);
-        std::fs::create_dir(dir.join("base.txt")).unwrap();
-        g(&dir, &["mv", "tmp", "base.txt/inner"]);
-        git_tab_commit(&dir, &["base.txt/inner".to_string()], "Move").unwrap();
-        let tree = g(&dir, &["ls-tree", "-r", "--name-only", "HEAD"]);
-        assert_eq!(tree, "base.txt/inner\n");
-        assert_eq!(g(&dir, &["status", "--porcelain"]), "");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn unfinished_merge_and_conflicts_are_refused() {
-        let dir = temp_repo("merge");
-        let base = vec!["base.txt".to_string()];
-        assert_eq!(git_tab_commit_refusal(&dir, &base), None);
-        // A stash that conflicts leaves unmerged files and no merge.
-        std::fs::write(dir.join("base.txt"), "stashed\n").unwrap();
-        g(&dir, &["stash", "-q"]);
-        std::fs::write(dir.join("base.txt"), "ours\n").unwrap();
-        g(&dir, &["commit", "-qam", "ours"]);
-        assert!(git_in(&dir, None, &["stash", "pop"]).is_err());
-        std::fs::write(dir.join("other.txt"), "o\n").unwrap();
-        let why = git_tab_commit_refusal(&dir, &base).unwrap();
-        assert!(why.starts_with("base.txt still has a conflict"), "{why}");
-        assert_eq!(
-            git_tab_commit_refusal(&dir, &["other.txt".to_string()]),
-            None
-        );
-        g(&dir, &["reset", "-q", "--hard"]);
-        // A merge blocks every file until it is finished.
-        g(&dir, &["checkout", "-q", "-b", "side", "HEAD~1"]);
-        std::fs::write(dir.join("base.txt"), "theirs\n").unwrap();
-        g(&dir, &["commit", "-qam", "theirs"]);
-        g(&dir, &["checkout", "-q", "-"]);
-        assert!(git_in(&dir, None, &["merge", "side"]).is_err());
-        for path in ["base.txt", "other.txt"] {
-            let why = git_tab_commit_refusal(&dir, &[path.to_string()]).unwrap();
-            assert!(why.starts_with("a merge is in progress"), "{why}");
-        }
-        std::fs::write(dir.join("base.txt"), "both\n").unwrap();
-        g(&dir, &["commit", "-qam", "merged"]);
-        assert_eq!(git_tab_commit_refusal(&dir, &base), None);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     // What a refused Worklist commit relies on: the paths it staged go back
@@ -105614,52 +103399,6 @@ mod git_tab_tests {
         assert_eq!(unfinished_commit(&dir), None);
         item_commit(&dir, &["a.txt", "base.txt"], "undo").unwrap();
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn first_commit_in_a_new_repository() {
-        let dir = temp_repo("unborn");
-        g(&dir, &["update-ref", "-d", "HEAD"]);
-        g(&dir, &["rm", "-q", "--cached", "base.txt"]);
-        std::fs::write(dir.join("staged.txt"), "s\n").unwrap();
-        g(&dir, &["add", "staged.txt"]);
-        git_tab_commit(&dir, &["base.txt".to_string()], "first").unwrap();
-        assert_eq!(g(&dir, &["rev-list", "--count", "HEAD"]).trim(), "1");
-        assert_eq!(g(&dir, &["status", "--porcelain"]), "A  staged.txt\n");
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn init_creates_repo_once() {
-        let dir = std::env::temp_dir().join(format!("bram-git-tab-init-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let branch = git_tab_init(&dir).unwrap();
-        assert!(!branch.is_empty());
-        assert!(dir.join(".git").exists());
-        assert_eq!(git_tab_init(&dir).unwrap_err(), "already a git repository");
-        // One git can't read is left as it is, not started over.
-        std::fs::write(dir.join(".git").join("HEAD"), "damaged").unwrap();
-        assert!(git_tab_init(&dir).unwrap_err().contains("can't read"));
-        assert_eq!(
-            std::fs::read_to_string(dir.join(".git").join("HEAD")).unwrap(),
-            "damaged"
-        );
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn wire_shape_pinned() {
-        let e = WorktreeEntry {
-            path: "a.py".into(),
-            state: WorktreeState::StagedModified,
-            staged: true,
-            renamed_from: None,
-        };
-        assert_eq!(
-            serde_json::to_string(&e).unwrap(),
-            r#"{"path":"a.py","state":"staged-modified","staged":true}"#
-        );
     }
 }
 
@@ -107907,21 +105646,6 @@ fn gate_worktree_snapshot<R: tauri::Runtime>(
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
     let root = project_root(Some(app)).ok_or_else(|| "no project root".to_string())?;
     gate_raw_snapshot_in(&root, files)
-}
-
-fn gate_git(
-    root: &std::path::Path,
-    args: &[impl AsRef<std::ffi::OsStr>],
-) -> Result<String, String> {
-    let out = hidden_command("git")
-        .current_dir(root)
-        .args(args)
-        .output()
-        .map_err(|e| e.to_string())?;
-    if !out.status.success() {
-        return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 // The paths a git listing names, as they are on disk: `-z` output is never
@@ -110871,44 +108595,6 @@ mod worklist_authorization_tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    // The loopback half of the hold: every state-changing route is refused
-    // with the obstacle, except the hold's own way out and pane plumbing that
-    // writes no state; reads pass.
-    #[test]
-    fn held_write_refusal_refuses_state_writes_only() {
-        use super::{held_write_refusal, StateHoldObstacle, HELD_ALLOWED_PATHS};
-        let held = Some(StateHoldObstacle::ForeignDotBram);
-        for path in [
-            "__worklist/mutate",
-            "__worklist/commit",
-            "__worklist/drop",
-            "__worklist/end",
-            "__worklist/reorder",
-            "__worklist/plan",
-            "__queue/save",
-            "__draft/save",
-            "__settings",
-            "__agent/session",
-            "__needs-you/dismiss",
-            "__paste-image",
-            "__test/switch",
-            "__anything-added-later",
-        ] {
-            assert_eq!(held_write_refusal("POST", path, held), held, "{path}");
-            assert_eq!(held_write_refusal("POST", path, None), None, "{path}");
-        }
-        for path in ["__worklist/resolve", "__enhance/run", "__sessions/delete"] {
-            assert_eq!(held_write_refusal("GET", path, held), held, "{path}");
-        }
-        for path in HELD_ALLOWED_PATHS {
-            assert_eq!(held_write_refusal("POST", path, held), None, "{path}");
-        }
-        for path in ["__worklist", "__enhance/status", "__bram/worklist.json"] {
-            assert_eq!(held_write_refusal("GET", path, held), None, "{path}");
-        }
-        assert_eq!(held_write_refusal("POST", "query", held), None);
-    }
-
     #[test]
     fn ensure_new_state_dir_empty_root_creates_dot_bram() {
         let root = state_dir_plan_temp_root();
@@ -111084,6 +108770,12 @@ mod worklist_authorization_tests {
             // issue-469-retire-resources: the guard reads `.bram/` only.
             ("guard.rs", include_str!("guard.rs")),
             ("guard_policy.rs", include_str!("guard_policy.rs")),
+            ("pty_input.rs", include_str!("pty_input.rs")),
+            ("codex_config.rs", include_str!("codex_config.rs")),
+            ("worklist_state_db.rs", include_str!("worklist_state_db.rs")),
+            ("git_cmd.rs", include_str!("git_cmd.rs")),
+            ("git_tab.rs", include_str!("git_tab.rs")),
+            ("loopback_gate.rs", include_str!("loopback_gate.rs")),
         ] {
             for (i, line) in src.lines().enumerate() {
                 if line.contains(marker) {
@@ -117947,88 +115639,6 @@ fn cors_allowed_origin(request_origin: Option<&str>) -> Option<&'static str> {
     }
 }
 
-// issue-465 (docs/security.md H6 send half, M7): the Origin rule for
-// state-changing requests. CORS stops a foreign page READING responses; it does
-// not stop the request, so a foreign Origin is refused outright. No-Origin
-// callers pass (the pane's own fetches, hooks, guards, scripts and curl send
-// none; a same-user local process is H6's accepted residual). The shell origin
-// passes. `Origin: null` (sandboxed iframes, file:// pages) is foreign. The
-// display-only target pane (`bramapp://localhost`) is foreign here too.
-// Pure for unit testing.
-fn state_change_origin_allowed(request_origin: Option<&str>) -> bool {
-    match request_origin {
-        None => true,
-        Some(o) => o == SHELL_ORIGIN,
-    }
-}
-
-// GET routes that change state or have side effects beyond reading. Origin
-// rule applies to them as to non-GET methods. Keep in step with route_request.
-const STATE_CHANGING_GET_PATHS: &[&str] = &[
-    "__issue/comment",    // forge write
-    "__enhance/run",      // runs Setup (writes files, hooks)
-    "__restart-server",   // restarts the spawned project server
-    "__worklist/resolve", // consumes the recorded approval
-    "__startup-ready",    // emits startup events
-    "__sessions/delete",  // removes a transcript
-    "__sessions/rename",
-    "__sessions/pair", // writes the pair record, as unpair does
-    "__sessions/unpair",
-];
-
-// POST routes that cannot change state because the engine enforces read-only
-// (for `query`: read-only open plus `PRAGMA query_only`, #355), so a project
-// page's own loopback origin may call them. Hand-kept like its sibling above.
-const READ_ONLY_POST_PATHS: &[&str] = &["query"];
-
-// doorway-stage-a-repo-prompt: POST routes a page this Bram serves may call
-// from its own loopback origin (http://127.0.0.1:<port> or
-// http://localhost:<port>, this port only). Not a same-origin allowance in
-// general: each route here must be safe for any such page to call. The
-// doorway is: a request can only NAME a prompt the repo declared in
-// committed `.bram.json`, and the text is staged in the message box, never
-// sent. Hand-kept like its siblings above.
-//
-// pane-doorway-stage: the target pane's origin (TARGET_ORIGIN) counts as a
-// page this Bram serves too, so an app shown inside Bram's window can do
-// what the same app in a browser tab already can. Any app, any provider:
-// nothing here names one. The pane's scheme handler passes these paths, and
-// only these, through to the loopback (handle_target_scheme).
-//
-// doorway-say-in-assistant-voice: `say` is safe on the same terms: a page
-// can only NAME a message the repo declared, and it is shown, never sent;
-// it reaches the agent only as a note on a message the user chose to send.
-const PAGE_ORIGIN_POST_PATHS: &[&str] = &["__doorway/stage", "__doorway/say"];
-
-fn page_origin_allowed(request_origin: Option<&str>, port: Option<u16>) -> bool {
-    let (Some(origin), Some(port)) = (request_origin, port) else {
-        return false;
-    };
-    let origin = origin.trim().to_ascii_lowercase();
-    origin == format!("http://127.0.0.1:{port}")
-        || origin == format!("http://localhost:{port}")
-        || origin == TARGET_ORIGIN
-}
-
-// pane-doorway-stage: whether the target pane's scheme handler passes this
-// request through to the loopback rather than refusing it. POST only, and
-// only the page-origin routes the loopback gate admits from a page.
-fn target_scheme_passes_page_post(method: &str, rel: &str) -> bool {
-    method == "POST" && PAGE_ORIGIN_POST_PATHS.contains(&rel)
-}
-
-// issue-469-retire-resources step 2: the routes that may still change
-// something while the start is held. None of them writes Bram's state: the
-// banner's button (migrate-relaunch), a self-update (a newer Bram is a way
-// out), the pane's trace (off under a hold), and the startup-ready signal.
-const HELD_ALLOWED_PATHS: &[&str] = &[
-    "__state-dir/migrate-relaunch",
-    "__self-update",
-    "__self-update/relaunch",
-    "__trace/pane",
-    "__startup-ready",
-];
-
 // Why this process may not write Bram's state: the held start's obstacle, or
 // the issue-448 refusal's kind (home, not-git, subfolder). None in a
 // writable project. The resolver reads `resources/` then
@@ -118049,19 +115659,6 @@ fn state_write_obstacle() -> Option<&'static str> {
     }
 }
 
-// The loopback gate's hold half, pure: Some(obstacle) when a request that
-// changes state (request_changes_state) arrives while `obstacle` holds and
-// isn't one of HELD_ALLOWED_PATHS. Every route added later is refused by
-// default.
-fn held_write_refusal(
-    method: &str,
-    path: &str,
-    obstacle: Option<StateHoldObstacle>,
-) -> Option<StateHoldObstacle> {
-    let obstacle = obstacle?;
-    (request_changes_state(method, path) && !HELD_ALLOWED_PATHS.contains(&path)).then_some(obstacle)
-}
-
 // The same refusal for the pane's Tauri commands that write state (a turn,
 // a feedback draft, an agent switch or new session, a push). Under a hold
 // no agent runs, so nothing is lost; the terminal's own keystrokes
@@ -118080,46 +115677,6 @@ fn held_command_refusal(command: &str) -> Result<(), String> {
         }
         None => Ok(()),
     }
-}
-
-fn request_changes_state(method: &str, path: &str) -> bool {
-    if method == "POST" && READ_ONLY_POST_PATHS.contains(&path) {
-        return false;
-    }
-    !matches!(method, "GET" | "HEAD" | "OPTIONS") || STATE_CHANGING_GET_PATHS.contains(&path)
-}
-
-// Host must be 127.0.0.1 or localhost at this instance's port; anything else
-// is a DNS-rebinding attempt. A missing Host passes: HTTP/1.1 requires one, so
-// only a hand-rolled HTTP/1.0 client omits it, and a browser (the rebinding
-// vector) always sends it. Pure for unit testing.
-fn loopback_host_allowed(host: Option<&str>, port: Option<u16>) -> bool {
-    let Some(host) = host else { return true };
-    let Some(port) = port else { return true };
-    let host = host.trim().to_ascii_lowercase();
-    host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}")
-}
-
-// The gate: Some(reason) when the request must be refused with 403.
-fn loopback_gate_refusal(
-    method: &str,
-    path: &str,
-    request_origin: Option<&str>,
-    request_host: Option<&str>,
-    port: Option<u16>,
-) -> Option<&'static str> {
-    if !loopback_host_allowed(request_host, port) {
-        return Some("bad-host");
-    }
-    if request_changes_state(method, path)
-        && !state_change_origin_allowed(request_origin)
-        && !(method == "POST"
-            && PAGE_ORIGIN_POST_PATHS.contains(&path)
-            && page_origin_allowed(request_origin, port))
-    {
-        return Some("foreign-origin");
-    }
-    None
 }
 
 // ---- local-file-links-open-in-browser: GET /__open-file --------------------
@@ -118693,23 +116250,7 @@ mod file_serve_tests {
 
 #[cfg(test)]
 mod cors_origin_tests {
-    use super::{
-        cors_allowed_origin, loopback_gate_refusal, loopback_host_allowed,
-        state_change_origin_allowed, target_scheme_passes_page_post, SHELL_ORIGIN, TARGET_ORIGIN,
-    };
-
-    #[test]
-    fn state_change_rule_passes_no_origin_and_shell_only() {
-        assert!(state_change_origin_allowed(None));
-        assert!(state_change_origin_allowed(Some(SHELL_ORIGIN)));
-        assert!(!state_change_origin_allowed(Some("https://evil.example")));
-        assert!(!state_change_origin_allowed(Some("bramapp://localhost")));
-        assert!(!state_change_origin_allowed(Some(
-            "http://bramapp.localhost"
-        )));
-        assert!(!state_change_origin_allowed(Some("null")));
-        assert!(!state_change_origin_allowed(Some("")));
-    }
+    use super::{cors_allowed_origin, SHELL_ORIGIN};
 
     #[test]
     fn ipc_caller_rule_refuses_frames_other_than_the_shell() {
@@ -118725,216 +116266,6 @@ mod cors_origin_tests {
         ] {
             assert_eq!(ipc_caller_decision(Some(o)), IpcCaller::Deny, "{o}");
         }
-    }
-
-    #[test]
-    fn host_must_be_loopback_at_our_port() {
-        let p = Some(5000u16);
-        assert!(loopback_host_allowed(Some("127.0.0.1:5000"), p));
-        assert!(loopback_host_allowed(Some("localhost:5000"), p));
-        assert!(loopback_host_allowed(Some("LocalHost:5000"), p));
-        assert!(loopback_host_allowed(None, p));
-        assert!(!loopback_host_allowed(Some("127.0.0.1:5001"), p));
-        assert!(!loopback_host_allowed(Some("127.0.0.1"), p));
-        assert!(!loopback_host_allowed(Some("evil.example:5000"), p));
-        assert!(!loopback_host_allowed(
-            Some("127.0.0.1.evil.example:5000"),
-            p
-        ));
-        assert!(!loopback_host_allowed(Some(""), p));
-    }
-
-    #[test]
-    fn gate_refuses_foreign_origin_on_state_changes_only() {
-        let h = Some("127.0.0.1:5000");
-        let p = Some(5000u16);
-        let evil = Some("https://evil.example");
-        // state-changing: POST, and the GET routes with side effects
-        assert_eq!(
-            loopback_gate_refusal("POST", "__worklist/reorder", evil, h, p),
-            Some("foreign-origin")
-        );
-        assert_eq!(
-            loopback_gate_refusal(
-                "POST",
-                "__worklist/reorder",
-                Some("bramapp://localhost"),
-                h,
-                p
-            ),
-            Some("foreign-origin")
-        );
-        assert_eq!(
-            loopback_gate_refusal("GET", "__enhance/run", evil, h, p),
-            Some("foreign-origin")
-        );
-        assert_eq!(
-            loopback_gate_refusal("GET", "__issue/comment", evil, h, p),
-            Some("foreign-origin")
-        );
-        for path in [
-            "__sessions/delete",
-            "__sessions/rename",
-            "__sessions/pair",
-            "__sessions/unpair",
-        ] {
-            assert_eq!(
-                loopback_gate_refusal("GET", path, evil, h, p),
-                Some("foreign-origin"),
-                "{path}"
-            );
-            // The pane's own fetch sends no Origin.
-            assert_eq!(loopback_gate_refusal("GET", path, None, h, p), None);
-        }
-        assert_eq!(
-            loopback_gate_refusal("POST", "__self-update", evil, h, p),
-            Some("foreign-origin")
-        );
-        // read-only POST: a page's own loopback origin may call /query
-        assert_eq!(
-            loopback_gate_refusal("POST", "query", Some("http://127.0.0.1:57373"), h, p),
-            None
-        );
-        assert_eq!(
-            loopback_gate_refusal("POST", "query", Some("bramapp://localhost"), h, p),
-            None
-        );
-        assert_eq!(
-            loopback_gate_refusal(
-                "POST",
-                "query",
-                Some("http://127.0.0.1:57373"),
-                Some("evil.example:5000"),
-                p
-            ),
-            Some("bad-host")
-        );
-        assert_eq!(
-            loopback_gate_refusal(
-                "POST",
-                "__worklist/reorder",
-                Some("http://127.0.0.1:57373"),
-                h,
-                p
-            ),
-            Some("foreign-origin")
-        );
-        assert_eq!(
-            loopback_gate_refusal("GET", "__enhance/run", Some("http://127.0.0.1:57373"), h, p),
-            Some("foreign-origin")
-        );
-        // doorway-stage-a-repo-prompt: the doorway accepts this Bram's own
-        // page origin, at this port only; nothing else widens.
-        // pane-doorway-stage: and the target pane's own origin, so an app
-        // inside Bram's window can do what it can in a browser tab.
-        for own in [
-            "http://127.0.0.1:5000",
-            "http://localhost:5000",
-            TARGET_ORIGIN,
-        ] {
-            assert_eq!(
-                loopback_gate_refusal("POST", "__doorway/stage", Some(own), h, p),
-                None,
-                "{own}"
-            );
-        }
-        // The other platform's spelling of the pane origin is not this
-        // platform's pane.
-        let other_pane = if TARGET_ORIGIN == "bramapp://localhost" {
-            "http://bramapp.localhost"
-        } else {
-            "bramapp://localhost"
-        };
-        for other in [
-            "http://127.0.0.1:5001",
-            "http://localhost:57373",
-            "https://127.0.0.1:5000",
-            "https://evil.example",
-            other_pane,
-            "bramapp://localhost:5000",
-            "bramapp://evil",
-            "null",
-            "",
-        ] {
-            assert_eq!(
-                loopback_gate_refusal("POST", "__doorway/stage", Some(other), h, p),
-                Some("foreign-origin"),
-                "{other}"
-            );
-        }
-        assert_eq!(
-            loopback_gate_refusal(
-                "POST",
-                "__worklist/reorder",
-                Some("http://127.0.0.1:5000"),
-                h,
-                p
-            ),
-            Some("foreign-origin"),
-            "the page origin opens only the doorway"
-        );
-        for route in ["__worklist/reorder", "__worklist/mutate", "__self-update"] {
-            assert_eq!(
-                loopback_gate_refusal("POST", route, Some(TARGET_ORIGIN), h, p),
-                Some("foreign-origin"),
-                "the pane origin opens only the doorway: {route}"
-            );
-        }
-        // pane-doorway-stage: the pane's scheme handler passes only a POST
-        // to a page-origin route; every other host route stays refused.
-        assert!(target_scheme_passes_page_post("POST", "__doorway/stage"));
-        assert!(target_scheme_passes_page_post("POST", "__doorway/say"));
-        for own in ["http://127.0.0.1:5000", TARGET_ORIGIN] {
-            assert_eq!(
-                loopback_gate_refusal("POST", "__doorway/say", Some(own), h, p),
-                None,
-                "{own}"
-            );
-        }
-        assert_eq!(
-            loopback_gate_refusal("POST", "__doorway/say", Some("https://evil.example"), h, p),
-            Some("foreign-origin")
-        );
-        for (method, rel) in [
-            ("GET", "__doorway/stage"),
-            ("GET", "__doorway/say"),
-            ("POST", "__doorway/say/x"),
-            ("POST", "__doorway/stage/x"),
-            ("POST", "__settings"),
-            ("POST", "__worklist/mutate"),
-            ("POST", "__worklist/commit"),
-            ("GET", "__file"),
-            ("POST", "query"),
-        ] {
-            assert!(
-                !target_scheme_passes_page_post(method, rel),
-                "{method} {rel}"
-            );
-        }
-        assert_eq!(
-            loopback_gate_refusal("POST", "__doorway/stage", None, h, p),
-            None
-        );
-        // legitimate
-        assert_eq!(
-            loopback_gate_refusal("POST", "__worklist/reorder", None, h, p),
-            None
-        );
-        assert_eq!(
-            loopback_gate_refusal("POST", "__worklist/reorder", Some(SHELL_ORIGIN), h, p),
-            None
-        );
-        // reads from a foreign origin still reach the handler (CORS governs reading)
-        assert_eq!(loopback_gate_refusal("GET", "__worklist", evil, h, p), None);
-        assert_eq!(
-            loopback_gate_refusal("OPTIONS", "__worklist", evil, h, p),
-            None
-        );
-        // bad Host refused even for a read
-        assert_eq!(
-            loopback_gate_refusal("GET", "__worklist", None, Some("evil.example:5000"), p),
-            Some("bad-host")
-        );
     }
 
     #[test]
@@ -127507,6 +124838,12 @@ mod hidden_spawn_tests {
         for (file, src) in [
             ("lib.rs", include_str!("lib.rs")),
             ("token_accounting.rs", include_str!("token_accounting.rs")),
+            ("pty_input.rs", include_str!("pty_input.rs")),
+            ("codex_config.rs", include_str!("codex_config.rs")),
+            ("worklist_state_db.rs", include_str!("worklist_state_db.rs")),
+            ("git_cmd.rs", include_str!("git_cmd.rs")),
+            ("git_tab.rs", include_str!("git_tab.rs")),
+            ("loopback_gate.rs", include_str!("loopback_gate.rs")),
         ] {
             let bad = unhidden_spawns(src);
             assert!(

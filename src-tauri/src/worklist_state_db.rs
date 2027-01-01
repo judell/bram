@@ -1,0 +1,137 @@
+//! Finding, moving and opening the session-groups database.
+
+use super::{
+    append_bram_trace_line, bram_trace_enabled, encode_path_for_filename, project_root,
+    worklist_state,
+};
+use std::path::{Path, PathBuf};
+use tauri::{AppHandle, Manager};
+
+// state-mirror-store-and-ledger: the phase-A shadow db for worklist
+// lifecycle state, one per project, same project-key derivation as
+// search_index_db_path above, and the same folder: session groups are stored
+// here and nowhere else, and the cache folder it used to be in may be cleared.
+pub(crate) fn worklist_state_db_path<R: tauri::Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
+    let data = app.path().app_local_data_dir().ok()?;
+    let root = project_root(Some(app))?;
+    let name = format!("{}.db", encode_path_for_filename(&root));
+    let dir = data.join(WORKLIST_STATE_DIR);
+    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(cache) = app.path().app_cache_dir() {
+        if let Err(e) = move_worklist_state_db(&cache.join(WORKLIST_STATE_DIR), &dir, &name) {
+            append_bram_trace_line(
+                app,
+                "state-mirror",
+                &format!("op=error stage=move-from-cache detail={}", e),
+            );
+        }
+    }
+    Some(dir.join(name))
+}
+
+pub(crate) const WORKLIST_STATE_DIR: &str = "worklist-state";
+
+// Move a project's database from `old` to `new`, unless `new` has one. The
+// database goes last, so an interrupted move is finished the next time.
+fn move_worklist_state_db(old: &Path, new: &Path, name: &str) -> std::io::Result<()> {
+    if new.join(name).exists() || !old.join(name).exists() {
+        return Ok(());
+    }
+    for suffix in ["-wal", "-shm", ""] {
+        let file = format!("{name}{suffix}");
+        match std::fs::rename(old.join(&file), new.join(&file)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod move_worklist_state_db_tests {
+    use super::move_worklist_state_db;
+
+    #[test]
+    fn a_database_moves_once_and_never_over_another() {
+        let root = std::env::temp_dir().join(format!("bram-state-move-{}", uuid::Uuid::new_v4()));
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::create_dir_all(&new).unwrap();
+        let groups = |path: &std::path::Path| -> i64 {
+            rusqlite::Connection::open(path)
+                .and_then(|c| c.query_row("SELECT count(*) FROM g", [], |r| r.get(0)))
+                .unwrap()
+        };
+        let live = rusqlite::Connection::open(old.join("p.db")).unwrap();
+        live.execute_batch(
+            "PRAGMA journal_mode=WAL; CREATE TABLE g (x); INSERT INTO g VALUES (1), (2);",
+        )
+        .unwrap();
+        // The rows are still in the -wal file, as after a Bram that crashed.
+        for suffix in ["", "-wal"] {
+            std::fs::copy(
+                old.join(format!("p.db{suffix}")),
+                old.join(format!("q.db{suffix}")),
+            )
+            .unwrap();
+        }
+        drop(live);
+        move_worklist_state_db(&old, &new, "q.db").unwrap();
+        assert!(!old.join("q.db").exists() && !old.join("q.db-wal").exists());
+        assert_eq!(groups(&new.join("q.db")), 2);
+        // An older Bram made another one in the old place: it stays there.
+        std::fs::write(old.join("q.db"), "older").unwrap();
+        move_worklist_state_db(&old, &new, "q.db").unwrap();
+        assert_eq!(groups(&new.join("q.db")), 2);
+        assert!(old.join("q.db").exists());
+        // Nothing to move, and one folder for both, as on Windows.
+        move_worklist_state_db(&old, &new, "none.db").unwrap();
+        move_worklist_state_db(&new, &new, "q.db").unwrap();
+        assert_eq!(groups(&new.join("q.db")), 2);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+// True on the FIRST successful open of the mirror db this process (used to
+// gate the one-time `op=open` trace line the item's prompt asks for).
+static WORKLIST_STATE_DB_OPENED_ONCE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+// Open the state-mirror db for `app`, tracing `op=open` on the first
+// successful open this process and `op=error stage=open` on any failure.
+// Returns None on any failure — every caller treats that as "mirror
+// unavailable, skip" and never blocks the file-write path.
+pub(crate) fn worklist_state_open<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+) -> Option<rusqlite::Connection> {
+    let path = worklist_state_db_path(app)?;
+    let existed = path.exists();
+    match worklist_state::open(&path.to_string_lossy()) {
+        Ok(conn) => {
+            if bram_trace_enabled()
+                && !WORKLIST_STATE_DB_OPENED_ONCE.swap(true, std::sync::atomic::Ordering::SeqCst)
+            {
+                append_bram_trace_line(
+                    app,
+                    "state-mirror",
+                    &format!(
+                        "op=open path={} state={}",
+                        path.display(),
+                        if existed { "existing" } else { "created" }
+                    ),
+                );
+            }
+            Some(conn)
+        }
+        Err(e) => {
+            if bram_trace_enabled() {
+                append_bram_trace_line(
+                    app,
+                    "state-mirror",
+                    &format!("op=error stage=open detail={}", e),
+                );
+            }
+            None
+        }
+    }
+}

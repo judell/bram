@@ -364,7 +364,7 @@
             label="{restartServerAct.value &amp;&amp; restartServerAct.value.busy ? 'Restarting…' : 'Restart project server'}"
             enabled="{!(restartServerAct.value &amp;&amp; restartServerAct.value.busy)}"
             size="sm"
-            onClick="window.__bramPaneAction('restartServer', '/__restart-server')" />
+            onClick="window.__bramPaneAction('restartServer', '/__restart-server', { method: 'POST' })" />
         </HStack>
         <Text when="{window.__bramRestartServerMessage(restartServerAct.value)}" fontSize="$fontSize-sm"
           value="{window.__bramRestartServerMessage(restartServerAct.value)}" />
@@ -1148,7 +1148,7 @@
 <HStack when="{window.__bramSetupBanner(enhanceStatus.value, 'runnable')}">
   <Button
     label="{window.__bramSetupBanner(enhanceStatus.value, 'button')}"
-    onClick="setupCompleteProvider = (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || 'setup'; window.__bramPaneAction('runEnhanceSetup', '/__enhance/run')" />
+    onClick="setupCompleteProvider = (enhanceStatus.value &amp;&amp; enhanceStatus.value.activeProvider) || 'setup'; window.__bramPaneAction('runEnhanceSetup', '/__enhance/run', { method: 'POST' })" />
 </HStack>
   </VStack>
 
@@ -1179,7 +1179,7 @@
       when="{enhanceStatus.value &amp;&amp; !enhanceStatus.value.providerNeedsSetup}"
       label="Run Setup again"
       size="xs"
-      onClick="window.__bramPaneAction('runEnhanceSetup', '/__enhance/run')" />
+      onClick="window.__bramPaneAction('runEnhanceSetup', '/__enhance/run', { method: 'POST' })" />
     <Button
       label="✕"
       variant="ghost"

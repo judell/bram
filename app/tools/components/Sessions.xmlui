@@ -173,7 +173,7 @@
         <Button
           label="Rename"
           enabled="{renameDraft &amp;&amp; renameDraft.trim().length > 0}"
-          onClick="let target = renamingSession; let title = renameDraft; lastRenameId = target.id; lastRenameProvider = target.provider; lastRenameOriginalTitle = target.title || ''; lastRenameTitle = title; pendingRenames = pendingRenames.includes(target.id) ? pendingRenames : pendingRenames.concat([target.id]); renamingSession = null; renameDraft = ''; window.__bramPaneAction('renameSession', '/__sessions/rename', { query: { id: target.id, provider: target.provider, title: title } })" />
+          onClick="let target = renamingSession; let title = renameDraft; lastRenameId = target.id; lastRenameProvider = target.provider; lastRenameOriginalTitle = target.title || ''; lastRenameTitle = title; pendingRenames = pendingRenames.includes(target.id) ? pendingRenames : pendingRenames.concat([target.id]); renamingSession = null; renameDraft = ''; window.__bramPaneAction('renameSession', '/__sessions/rename', { method: 'POST', query: { id: target.id, provider: target.provider, title: title } })" />
       </HStack>
     </VStack>
   </ModalDialog>
@@ -492,7 +492,7 @@
                 variant="ghost"
                 size="xs"
                 enabled="{window.__bramSessionEditEnabled($item, 'delete', pendingDeletes, pendingRenames) &amp;&amp; !(deleteSessionAct.value &amp;&amp; deleteSessionAct.value.busy)}"
-                onClick="lastDeleteId = $item.id; if (confirm('Delete session?', 'This cannot be undone.', 'Delete')) window.__bramPaneAction('deleteSession', '/__sessions/delete', { query: { id: $item.id, provider: $item.provider } })" />
+                onClick="lastDeleteId = $item.id; if (confirm('Delete session?', 'This cannot be undone.', 'Delete')) window.__bramPaneAction('deleteSession', '/__sessions/delete', { method: 'POST', query: { id: $item.id, provider: $item.provider } })" />
             </Tooltip>
             <!-- session-groups: a loose session can join a group that has no
                  session on this agent yet, and takes the group's name. Each

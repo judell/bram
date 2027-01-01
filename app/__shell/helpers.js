@@ -1411,7 +1411,7 @@ function __bramNoticeBridge(spec) {
     dismiss(value, "keep-click");
     window.fetch("/__sessions/pair?" + from + "=" + encodeURIComponent(value.fromSessionId || "") +
       "&" + to + "=" + encodeURIComponent(value.toSessionId || "") +
-      "&from=" + encodeURIComponent(from), { cache: "no-store" }).then(function (r) {
+      "&from=" + encodeURIComponent(from), { method: "POST", cache: "no-store" }).then(function (r) {
       if (!r.ok) return window.__bramHttpError(r);
     }).catch(function (e) {
       if (toastApi && typeof toastApi.error === "function") {
@@ -1586,7 +1586,7 @@ window.__bramSessionAddToGroup = function (entry, toastApi) {
   var url = "/__sessions/pair?" + encodeURIComponent(entry.anchorProvider) + "=" +
     encodeURIComponent(entry.anchorId) + "&" + encodeURIComponent(entry.provider) + "=" +
     encodeURIComponent(entry.id);
-  window.fetch(url, { cache: "no-store" }).then(function (r) {
+  window.fetch(url, { method: "POST", cache: "no-store" }).then(function (r) {
     if (!r.ok) return window.__bramHttpError(r);
     if (typeof toastApi === "function") toastApi("Added to '" + entry.name + "'");
   }).catch(function (e) {
@@ -1601,7 +1601,7 @@ window.__bramSessionAddToGroup = function (entry, toastApi) {
 window.__bramUnpairSession = function (provider, id, toastApi) {
   var url = "/__sessions/unpair?provider=" + encodeURIComponent(provider || "") +
     "&id=" + encodeURIComponent(id || "");
-  window.fetch(url, { cache: "no-store" }).then(function (r) {
+  window.fetch(url, { method: "POST", cache: "no-store" }).then(function (r) {
     if (!r.ok) throw new Error("HTTP " + r.status);
   }).catch(function (e) {
     if (toastApi && typeof toastApi.error === "function") {

@@ -329,7 +329,7 @@ fingerprint() {
 }
 
 # Fails when Setup didn't answer 2xx (a failed Setup answers 500 with text).
-run_setup() { api "__enhance/run?force=true" --fail > /dev/null; }
+run_setup() { api "__enhance/run?force=true" -X POST --fail > /dev/null; }
 
 # harness-two-modes: the first-wake chooser's click, headless. Prints the
 # response so a scenario can inspect it.

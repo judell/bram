@@ -6,8 +6,10 @@ pub(crate) const CLAUDE_CURL_ALLOW_PATTERNS: &[&str] = &[
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__worklist*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST \"http://127.0.0.1*__worklist*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 -X POST * \"http://127.0.0.1*__worklist*)",
-    // The read routes by name: `__issue*` and `__enhance*` would also approve
-    // /__issue/comment (a forge post) and /__enhance/run (Setup), both GETs.
+    // The read routes by name, not `__issue*` or `__enhance*`: those name
+    // /__issue/comment (a forge post) and /__enhance/run (Setup). The `*`s
+    // still match far more (docs/authorization.md, "Claude's pre-approved
+    // calls"), so the gate itself refuses a GET on what changes state.
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issue?number=*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__issues*)",
     "Bash(curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1 \"http://127.0.0.1*__enhance/status*)",
@@ -56,6 +58,14 @@ const STATE_CHANGING_GET_PATHS: &[&str] = &[
     "__sessions/rename",
     "__sessions/pair", // writes the pair record, as unpair does
     "__sessions/unpair",
+];
+
+// The two on that list a GET may still call. The rest answer only to POST: an
+// approved read is a GET with a wildcard in its address, so any GET route can
+// be reached by a command that mentions an approved word.
+const STATE_CHANGING_GET_ALLOWED: &[&str] = &[
+    "__worklist/resolve", // the agents' own call, approved on purpose
+    "__startup-ready",    // only repeats an event to the pane
 ];
 
 // POST routes that cannot change state because the engine enforces read-only
@@ -161,31 +171,83 @@ pub(crate) fn loopback_gate_refusal(
     {
         return Some("foreign-origin");
     }
+    // route_request ignores the method, so the refusal has to be here.
+    if method != "POST"
+        && STATE_CHANGING_GET_PATHS.contains(&path)
+        && !STATE_CHANGING_GET_ALLOWED.contains(&path)
+    {
+        return Some("post-only");
+    }
     None
 }
 
 #[cfg(test)]
 mod curl_allowlist_tests {
-    use super::STATE_CHANGING_GET_PATHS;
+    use super::{loopback_gate_refusal, CLAUDE_CURL_ALLOW_PATTERNS, STATE_CHANGING_GET_PATHS};
     use crate::guard_shadow_registration_tests::temp_settings;
     use crate::merge_claude_curl_allowlist_into_settings;
+
+    const CURL: &str = "curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1";
+
+    // `*` matches any characters, as in Claude Code's Bash permission patterns.
+    fn matches(pattern: &str, text: &str) -> bool {
+        match pattern.split_once('*') {
+            None => pattern == text,
+            Some((head, rest)) => text.strip_prefix(head).map_or(false, |t| {
+                (0..=t.len())
+                    .filter(|i| t.is_char_boundary(*i))
+                    .any(|i| matches(rest, &t[i..]))
+            }),
+        }
+    }
+
+    // The wildcard before the approved word lets any address through a GET
+    // pattern by carrying the word in its query, so the gate has to refuse it.
+    #[test]
+    fn no_approved_get_pattern_reaches_a_state_change() {
+        let mut tried = 0;
+        for pattern in CLAUDE_CURL_ALLOW_PATTERNS {
+            if pattern.contains("-X POST") {
+                continue;
+            }
+            let word = pattern
+                .split_once("127.0.0.1*")
+                .and_then(|(_, rest)| rest.strip_suffix("*)"))
+                .expect(pattern);
+            for route in [
+                "__issue/comment",
+                "__enhance/run",
+                "__restart-server",
+                "__sessions/delete",
+                "__sessions/rename",
+                "__sessions/pair",
+                "__sessions/unpair",
+            ] {
+                for slashes in ["/", "//"] {
+                    let target = format!("{slashes}{route}?x={word}");
+                    let command = format!("Bash({CURL} \"http://127.0.0.1:61455{target}\")");
+                    assert!(matches(pattern, &command), "{command}");
+                    // The path as handle_http takes it from the request.
+                    let path = target.split('?').next().unwrap().trim_start_matches('/');
+                    for method in ["GET", "HEAD"] {
+                        assert_eq!(
+                            loopback_gate_refusal(method, path, None, None, None),
+                            Some("post-only"),
+                            "{method} {command}"
+                        );
+                    }
+                    tried += 1;
+                }
+            }
+        }
+        assert!(tried > 0);
+    }
 
     // Setup's allowlist approves the issue and Setup-status reads, not the
     // forge post or the Setup run beside them, and takes out the broad
     // entries an earlier Setup wrote without touching the user's own.
     #[test]
     fn the_curl_allowlist_leaves_out_state_changing_gets() {
-        const CURL: &str = "curl -4 -sS --retry-connrefused --retry 3 --retry-delay 1";
-        fn matches(pattern: &str, text: &str) -> bool {
-            match pattern.split_once('*') {
-                None => pattern == text,
-                Some((head, rest)) => text.strip_prefix(head).map_or(false, |t| {
-                    (0..=t.len())
-                        .filter(|i| t.is_char_boundary(*i))
-                        .any(|i| matches(rest, &t[i..]))
-                }),
-            }
-        }
         let broad =
             ["__issue*", "__enhance*"].map(|r| format!("Bash({CURL} \"http://127.0.0.1*{r})"));
         let path = temp_settings("curl-allow", None);
@@ -307,6 +369,56 @@ mod cors_origin_tests {
         assert!(!loopback_host_allowed(Some(""), p));
     }
 
+    // A GET that changes state is one an approved read can be shaped into, so
+    // these answer only to POST, whoever asks.
+    #[test]
+    fn state_changing_addresses_answer_only_to_post() {
+        let h = Some("127.0.0.1:5000");
+        let p = Some(5000u16);
+        for path in [
+            "__issue/comment",
+            "__enhance/run",
+            "__restart-server",
+            "__sessions/delete",
+            "__sessions/rename",
+            "__sessions/pair",
+            "__sessions/unpair",
+        ] {
+            for origin in [None, Some(SHELL_ORIGIN)] {
+                for method in ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"] {
+                    assert_eq!(
+                        loopback_gate_refusal(method, path, origin, h, p),
+                        Some("post-only"),
+                        "{method} {path}"
+                    );
+                }
+                assert_eq!(
+                    loopback_gate_refusal("POST", path, origin, h, p),
+                    None,
+                    "{path}"
+                );
+            }
+            // POST opens nothing to a page or to the target pane.
+            for other in [
+                "https://evil.example",
+                "http://127.0.0.1:5000",
+                TARGET_ORIGIN,
+                "null",
+            ] {
+                assert_eq!(
+                    loopback_gate_refusal("POST", path, Some(other), h, p),
+                    Some("foreign-origin"),
+                    "{other} {path}"
+                );
+            }
+            assert!(!target_scheme_passes_page_post("POST", path), "{path}");
+        }
+        // The two that stay GET: the agents' approval read and the startup signal.
+        for path in ["__worklist/resolve", "__startup-ready"] {
+            assert_eq!(loopback_gate_refusal("GET", path, None, h, p), None);
+        }
+    }
+
     #[test]
     fn gate_refuses_foreign_origin_on_state_changes_only() {
         let h = Some("127.0.0.1:5000");
@@ -347,7 +459,7 @@ mod cors_origin_tests {
                 "{path}"
             );
             // The pane's own fetch sends no Origin.
-            assert_eq!(loopback_gate_refusal("GET", path, None, h, p), None);
+            assert_eq!(loopback_gate_refusal("POST", path, None, h, p), None);
         }
         assert_eq!(
             loopback_gate_refusal("POST", "__self-update", evil, h, p),

@@ -64,7 +64,7 @@ The template is the source; nothing flows from a site back to it
   otherwise skips seeded docs and skills, so `orientation/` here is refreshed
   like any site.
 - **The loop for an engine change:** edit the template, run Setup
-  (`GET /__enhance/run?force=true` on the loopback port, or the Setup
+  (`POST /__enhance/run?force=true` on the loopback port, or the Setup
   button), reload `orientation/` on the preview server, and commit the
   template and the refreshed `orientation/` files in one item. Editing
   `orientation/arch.js` or `Main.xmlui` directly is lost on the next Setup.
@@ -837,7 +837,7 @@ is what makes them assertable:
 | what | how |
 |---|---|
 | installed / needs-setup / currency flags | `GET /__enhance/status` |
-| run Setup headlessly | `GET /__enhance/run?force=true` |
+| run Setup headlessly | `POST /__enhance/run?force=true` |
 | what Setup seeded | the file tree (`.claude/`, `AGENTS.md`, `CLAUDE.md`, `resources/.worklist-authorization.json`) |
 | what startup did | `resources/bram-traces/bram-trace.log` |
 

@@ -101,9 +101,9 @@ class Run:
                 time.sleep(0.5)  # not listening yet, or a stale port file
         return 0, "connection refused"
 
-    def post(self, route: str, body: dict) -> tuple[int, str]:
+    def post(self, route: str, body: dict | None = None) -> tuple[int, str]:
         return self._send(lambda: urllib.request.Request(
-            self.url(route), data=json.dumps(body).encode(), method="POST",
+            self.url(route), data=json.dumps(body or {}).encode(), method="POST",
             headers={"Content-Type": "application/json"},
         ))
 
@@ -298,7 +298,7 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
             r.act("__test/switch", {"provider": "opencode"}, "opencode")
             m = r.act("__test/reload", {"provider": "opencode", "id": u}, "opencode")
             current = r.wait(m, rf"op=live-session-set provider=opencode session={re.escape(u)} .*via=reload")
-            r.get(f"__sessions/unpair?provider=opencode&id={u}")
+            r.post(f"__sessions/unpair?provider=opencode&id={u}")
             # session-groups: a switch from a loose session resumes the target's
             # newest *loose* session, never another group's.
             loose = sorted((s for s in r.sessions("claude") if not s.get("group")),
@@ -330,13 +330,13 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
     # delete: the running session is refused; a grouped one leaves its group.
     live = next((s for s in r.sessions("claude") if s.get("current")), None)
     if live:
-        code, _ = r.get(f"__sessions/delete?id={live['id']}&provider=claude")
+        code, _ = r.post(f"__sessions/delete?id={live['id']}&provider=claude")
         r.case("delete-running-refused", [(f"HTTP {code}, expected 409", code == 409)])
     else:
         r.skip("delete-running-refused", "no current claude session")
     if b:
         m = r.mark()
-        code, _ = r.get(f"__sessions/delete?id={b}&provider=opencode")
+        code, _ = r.post(f"__sessions/delete?id={b}&provider=opencode")
         r.case("delete-leaves-group", [
             (f"HTTP {code}, expected 200", code == 200),
             ("opencode deleted it", bool(r.wait(m, rf"op=opencode-delete session={b} status=0"))),
@@ -370,13 +370,13 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
     if grouping and grouping[1]:
         u, newest = grouping
         m4 = r.mark()
-        code, _ = r.get(f"__sessions/pair?opencode={u}&claude={newest}&from=opencode")
+        code, _ = r.post(f"__sessions/pair?opencode={u}&claude={newest}&from=opencode")
         r.case("add-to-group", [
             (f"HTTP {code}, expected 200", code == 200),
             ("grouped", bool(r.wait(m4, rf"op=pair-stamp opencode={re.escape(u)} claude={newest} source=offer-keep result=ok"))),
         ])
         m5 = r.mark()
-        r.get(f"__sessions/unpair?provider=opencode&id={u}")
+        r.post(f"__sessions/unpair?provider=opencode&id={u}")
         r.case("leave-group", [
             ("left", bool(r.wait(m5, rf"op=group-leave opencode={re.escape(u)} source=unpair result=ok"))),
         ])
@@ -386,7 +386,7 @@ def matrix(r: Run, turns: bool, agents: list[str], new_session_only: bool = Fals
         entry = (row.get("joinable") or [None])[0]
         if entry:
             m6 = r.mark()
-            code, _ = r.get(f"__sessions/pair?{entry['anchorProvider']}={entry['anchorId']}&opencode={u}")
+            code, _ = r.post(f"__sessions/pair?{entry['anchorProvider']}={entry['anchorId']}&opencode={u}")
             r.case("add-from-row", [
                 (f"HTTP {code}, expected 200", code == 200),
                 ("joined the group", bool(r.wait(m6, rf"op=pair-stamp {entry['anchorProvider']}={entry['anchorId']} opencode={re.escape(u)} .*result=ok"))),

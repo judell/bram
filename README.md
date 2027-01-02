@@ -426,10 +426,10 @@ winget install Gyan.FFmpeg
 # none; the dated build tags do). Extract it somewhere permanent and put
 # that directory on your PATH — the exe needs its DLLs beside it.
 mkdir "$env:LOCALAPPDATA\Programs\whisper"
-# ...extract the zip's contents there, then:
+# ...extract the zip there. Its files arrive in a Release folder, so then:
 [Environment]::SetEnvironmentVariable(
   'Path',
-  [Environment]::GetEnvironmentVariable('Path','User') + ";$env:LOCALAPPDATA\Programs\whisper",
+  [Environment]::GetEnvironmentVariable('Path','User') + ";$env:LOCALAPPDATA\Programs\whisper\Release",
   'User')
 
 # the model (~466 MB)

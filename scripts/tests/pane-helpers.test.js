@@ -823,6 +823,8 @@ test("voice setup gives each platform its own commands", () => {
   const win = view("windows", all);
   assert.ok(!/brew|mkdir -p|\\\n/.test(text(win)));
   assert.match(text(win), /^winget install Gyan\.FFmpeg\nmkdir -Force "\$env:LOCALAPPDATA\\Programs\\whisper"\n/);
+  // The zip holds its files in a Release folder.
+  assert.match(text(win), /";\$env:LOCALAPPDATA\\Programs\\whisper\\Release", 'User'\)/);
   assert.match(text(win), /^curl\.exe -L -o "\$env:USERPROFILE\\.*ggml-small\.en\.bin" https:/m);
   assert.match(win.intro, /then relaunch Bram and click/);
   same([win.after, view("windows", ["model"]).after, view("macos", all).after], ["Then relaunch Bram and click 🎤 again.", "Then click 🎤 again.", "Then click 🎤 again."]);

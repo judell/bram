@@ -666,10 +666,10 @@ It means: the user asked you to install what's missing. Handle it this way:
   - Linux: the package manager for `ffmpeg`; the README's source build
     (Voice input section) for `whisper-server`.
   - Windows: `winget install Gyan.FFmpeg` for `ffmpeg`; for the engine,
-    the whisper.cpp release asset `whisper-blas-bin-x64.zip` extracted to a
-    directory on PATH (`%LOCALAPPDATA%\Programs\whisper\` is a reasonable
-    home — the exe needs its DLLs beside it, so it can't sit loose in a
-    searched directory). The CUDA assets are NVIDIA-only; don't suggest
+    the whisper.cpp release asset `whisper-blas-bin-x64.zip`, extracted to
+    `%LOCALAPPDATA%\Programs\whisper\`. Its files arrive in a `Release`
+    folder there: put **that** folder on PATH, and leave the exe in it, since
+    it needs its DLLs beside it. The CUDA assets are NVIDIA-only; don't suggest
     them without checking the GPU. **A PATH change needs Bram relaunched**
     before the 🎤 sees it, since a running process keeps its launch-time
     environment.

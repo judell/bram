@@ -11383,10 +11383,11 @@ window.__bramVoiceSetupView = function (notice) {
       commands.push({
         id: "windows-whisper",
         label: "Install whisper-server: run this in PowerShell, then extract whisper-blas-bin-x64.zip into the new folder. " +
+          "Its files arrive in a Release folder there, which is what goes on the PATH. " +
           "The zip is on whisper.cpp's releases page (github.com/ggml-org/whisper.cpp/releases), under a release that lists Windows files.",
         text: [
           'mkdir -Force "$env:LOCALAPPDATA\\Programs\\whisper"',
-          "[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + \";$env:LOCALAPPDATA\\Programs\\whisper\", 'User')",
+          "[Environment]::SetEnvironmentVariable('Path', [Environment]::GetEnvironmentVariable('Path','User') + \";$env:LOCALAPPDATA\\Programs\\whisper\\Release\", 'User')",
         ].join("\n"),
       });
     }

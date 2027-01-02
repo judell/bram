@@ -4467,7 +4467,7 @@ window.sortLabel = function (label, currentField, currentDir, fieldName) {
 // Used by every Image preview in the agent pane.
 window.imageSrcForPath = function (path) {
   var p = path || "";
-  if (p.startsWith("data:") || p.startsWith("http")) return p;
+  if (p.startsWith("data:") || p.startsWith("http") || p.startsWith("/__tool-image?")) return p;
   var cleaned = p.startsWith("file://")
     ? p.replace(/^file:\/\/(localhost)?/, "")
     : p;
@@ -12165,6 +12165,22 @@ window.__bramRestoreQuestionReply = function (text) {
   return true;
 };
 
+// The addresses of the pictures a tool step read (`/__tool-image`). Each is
+// fetched only when the opened row shows it.
+window.__bramToolPictureUrls = function (turns, entry) {
+  var urls = [];
+  for (var n = 0; n < (entry.pictures || 0); n++) {
+    urls.push("/__tool-image?" + new URLSearchParams({
+      provider: turns.provider || "",
+      id: turns.sid || "",
+      agent: turns.agentId || "",
+      tool: entry.id || "",
+      n: String(n),
+    }));
+  }
+  return urls;
+};
+
 // Loose per-turn equality for reference preservation. Includes result
 // value + error/layout flags because tool results stream onto entries that
 // otherwise look unchanged.
@@ -12201,7 +12217,8 @@ window.__bramProjectedTurnEqual = function (a, b) {
         (x.menuAnswer || "") !== (y.menuAnswer || "") ||
         x.result !== y.result ||
         !!x.isError !== !!y.isError ||
-        !!x.resultStructured !== !!y.resultStructured
+        !!x.resultStructured !== !!y.resultStructured ||
+        (x.pictures || 0) !== (y.pictures || 0)
       ) return false;
       if ((x.agentId || "") !== (y.agentId || "")) return false;
     } else if (x.text !== y.text) {
@@ -15270,6 +15287,7 @@ window.__bramTranscriptEventsFromTurns = function (payload) {
               diff: e.diff || "",
               isError: !!e.isError,
               agentId: e.agentId || "",
+              pictureUrls: window.__bramToolPictureUrls(payload, e),
             }));
           }
         }
@@ -15282,7 +15300,14 @@ window.__bramTranscriptEventsFromTurns = function (payload) {
       // transcript-file-rows-images-only (Jon, 2026-11-23): only the images;
       // the host's `files` still names every file, for the Log's counts.
       if (Array.isArray(t.files) && t.files.length) {
-        var imageFiles = t.files.filter(function (f) { return f && f.image; });
+        // tool-step-shows-its-picture: a picture the turn only read is shown
+        // by its own step, once opened, so it isn't also shown here, always
+        // open (Jon, 2027-01-01: "it should default closed and open with the
+        // expander"). Pictures the turn wrote or named still show.
+        var stepShowsPicture = (t.entries || []).some(function (e) { return e && e.pictures > 0; });
+        var imageFiles = t.files.filter(function (f) {
+          return f && f.image && !(stepShowsPicture && f.via === "read");
+        });
         if (imageFiles.length) {
           slice.push({ id: baseId + "-files", kind: "files", role: t.role || "", files: imageFiles });
         }

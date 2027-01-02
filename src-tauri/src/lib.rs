@@ -44,6 +44,9 @@ mod safekeeping;
 // wrote here, and the state folder at quit.
 mod uninstall;
 
+// tool-step-shows-its-picture: the pictures a tool step read.
+mod tool_images;
+
 // parser-own-files: each family of hand-written parsers has its own file.
 mod codex_script;
 mod git_diff_text;
@@ -38154,13 +38157,14 @@ fn retire_stale_opencode_exports(dir: &Path) {
 // changes, as for ANTIGRAVITY_EXPORT_DIR. v2: replies read from `session_part`.
 // v3: compactions, subagents' reports, patches, and a call's subagent. v4: a
 // background command's end as a note. v3 and v4 were made on separate branches;
-// v5 is the first with both.
-const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v5";
+// v5 is the first with both. v6: the pictures a tool read.
+const OPENCODE_EXPORT_DIR: &str = "opencode-sessions-v6";
 const OPENCODE_RETIRED_EXPORT_DIRS: &[&str] = &[
     "opencode-sessions",
     "opencode-sessions-v2",
     "opencode-sessions-v3",
     "opencode-sessions-v4",
+    "opencode-sessions-v5",
 ];
 
 fn opencode_directory_spellings(canonical: &str, raw: &str) -> [String; 4] {
@@ -38486,6 +38490,13 @@ fn opencode_session_jsonl(
                                             .join("\n")
                                     })
                                     .unwrap_or_default()
+                            };
+                            // With a picture, the parts go as they are.
+                            let parts = &state["content"];
+                            let output = if tool_images::count(parts, None).0 > 0 {
+                                parts.clone()
+                            } else {
+                                output.into()
                             };
                             results.push(serde_json::json!({
                                 "type": "tool_result", "tool_use_id": tool_id,
@@ -39723,7 +39734,17 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
                     if let (Some(child), Some(name)) = (child, spawned.clone()) {
                         subagent_names.insert(child.to_string(), name);
                     }
-                    let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":answers.as_deref().unwrap_or(text),"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR"),"agentId":child});
+                    let text = answers.as_deref().unwrap_or(text);
+                    // The pictures it read, each a copy agy saved.
+                    let mut content = serde_json::Value::from(text);
+                    if let Some(media) = record["media"].as_array().filter(|m| !m.is_empty()) {
+                        let mut parts = vec![serde_json::json!({"type":"text","text":text})];
+                        parts.extend(media.iter().map(|m| {
+                            serde_json::json!({"type":"file","uri":m["uri"],"mime":m["mime_type"]})
+                        }));
+                        content = parts.into();
+                    }
+                    let result = serde_json::json!({"type":"tool_result","tool_use_id":tool_id,"content":content,"is_error":record.get("status").and_then(|v|v.as_str()) == Some("ERROR"),"agentId":child});
                     emit(
                         serde_json::json!({"type":"user","message":{"role":"user","content":[result]},"timestamp":stamp}),
                     )?;
@@ -39792,8 +39813,8 @@ fn antigravity_transcript_jsonl(id: &str, source: &str) -> Result<(String, Vec<S
 // v6: an MCP call under its server and tool, and a call's subagent; v7: every
 // change of a multi-change edit. v6 and v7 were made on separate branches; v8
 // is the first with both; v9: a subagent's report as another agent's message,
-// not a user turn.
-const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v9";
+// not a user turn; v10: the pictures a tool read.
+const ANTIGRAVITY_EXPORT_DIR: &str = "antigravity-sessions-v10";
 const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions",
     "antigravity-sessions-v2",
@@ -39803,6 +39824,7 @@ const ANTIGRAVITY_RETIRED_EXPORT_DIRS: &[&str] = &[
     "antigravity-sessions-v6",
     "antigravity-sessions-v7",
     "antigravity-sessions-v8",
+    "antigravity-sessions-v9",
 ];
 
 fn retire_stale_antigravity_exports(cache_dir: &Path, encoded_project: &str) {
@@ -53840,6 +53862,7 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                             {
                                 let searches = &intent_searches;
                                 st_write_tool_result(entry, tool_use_id, &txt, errored, searches);
+                                st_write_tool_pictures(entry, c.get("content"));
                                 // The child it started: Bram's OpenCode and
                                 // Antigravity exports name it on the result.
                                 if let Some(agent) = c.get("agentId").filter(|v| v.is_string()) {
@@ -54061,6 +54084,7 @@ fn st_parse_lines_to_turns_in(jsonl_text: &str, root: Option<&Path>) -> Vec<serd
                                     errored,
                                     &intent_searches,
                                 );
+                                st_write_tool_pictures(entry_obj, p.get("output"));
                             }
                             if let Some((cell_id, command)) = background_command {
                                 codex_background_commands.insert(cell_id, command);
@@ -54682,6 +54706,53 @@ fn st_write_tool_result(
         entry.insert("errorText".to_string(), first_line.into());
     } else {
         searches.label_result(id, text, entry);
+    }
+}
+
+// How many pictures the result holds. The pane asks `/__tool-image` for each.
+fn st_write_tool_pictures(
+    entry: &mut serde_json::Map<String, serde_json::Value>,
+    content: Option<&serde_json::Value>,
+) {
+    let Some(content) = content.filter(|c| c.is_array()) else {
+        return;
+    };
+    let (shown, gone) = tool_images::count(content, antigravity_data_dir().as_deref());
+    if shown > 0 {
+        entry.insert("pictures".to_string(), shown.into());
+    }
+    if gone {
+        entry.insert("pictureGone".to_string(), true.into());
+    }
+}
+
+// The session file a `/__tool-image` request names: a session of this
+// project, or one of its subagents.
+fn tool_image_session<R: tauri::Runtime>(app: &AppHandle<R>, query: &str) -> Option<PathBuf> {
+    let id = query_param(query, "id").unwrap_or_default();
+    let agent = query_param(query, "agent").unwrap_or_default();
+    if !session_id_is_safe(&id) || !(agent.is_empty() || session_id_is_safe(&agent)) {
+        return None;
+    }
+    let provider = query_param(query, "provider")
+        .as_deref()
+        .and_then(SessionProvider::from_str);
+    let (_, sessions) = sessions_for_provider(app, provider, None).ok()?;
+    let session = sessions.into_iter().find(|s| s.id == id)?.path;
+    if agent.is_empty() {
+        return Some(session);
+    }
+    match projected_turns_provider_label(&session) {
+        "codex" => codex_child_rollouts(&session)
+            .into_iter()
+            .find(|(id, _, _)| *id == agent)
+            .map(|(_, path, _)| path),
+        "claude" => st_subagent_files(&session)
+            .into_iter()
+            .find(|f| f.agent_id == agent)
+            .map(|f| f.jsonl_path),
+        // A child's export sits beside its parent's.
+        _ => Some(session.with_file_name(format!("{agent}.jsonl"))),
     }
 }
 
@@ -95779,6 +95850,23 @@ fn route_request<R: tauri::Runtime>(
                 eprintln!("[http /__turns] {}", e);
                 (500, "text/plain; charset=utf-8", e.into_bytes())
             }
+        };
+    }
+
+    // tool-step-shows-its-picture: one picture a tool step read.
+    if path == "__tool-image" {
+        let tool = query_param(query, "tool").unwrap_or_default();
+        let index = query_param(query, "n")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        let found = tool_image_session(app, query)
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| {
+                tool_images::find(&text, &tool, index, antigravity_data_dir().as_deref())
+            });
+        return match found {
+            Some((kind, bytes)) => (200, kind, bytes),
+            None => (404, "text/plain; charset=utf-8", Vec::new()),
         };
     }
 

@@ -256,6 +256,16 @@
                 fontSize="$fontSize-xs"
                 color="{$item.isError ? '$color-danger-600' : '$textColor-secondary'}"
                 value="{$item.result}" />
+              <!-- tool-step-shows-its-picture: what the step looked at, from the
+                   session record. "auto" sizes under two maxima keep it at its own size.
+                   https://www.xmlui.org/docs/reference/components/Image -->
+              <VStack when="{($item.pictureUrls || []).length > 0}" gap="$space-2" horizontalAlignment="start">
+                <Items data="{$item.pictureUrls}">
+                  <Image src="{$item}" width="auto" height="auto" maxWidth="100%" maxHeight="360px" fit="contain" />
+                </Items>
+              </VStack>
+              <Text when="{$item.pictureGone}" fontSize="$fontSize-sm" color="$textColor-secondary"
+                value="The agent no longer has its copy of this picture." />
               <SubagentPeek
                 when="{$item.agentId}"
                 agentId="{$item.agentId}" />

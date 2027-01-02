@@ -1,0 +1,31 @@
+# The JavaScript tests, on every push and pull request.
+#
+# Two of them stood broken from 2026-12-28 to 2027-01-01 because nothing ran
+# them (judell/bram#538, item 3). Like fmt.yml, this installs nothing: the
+# tests use only Node and files in the repo, and take seconds.
+#
+# To run the same thing locally, from the repo root:
+#   node --test "test/*.test.mjs" "scripts/tests/*.test.js"
+#   node scripts/check-bound-helpers.mjs
+name: JavaScript tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  js-tests:
+    name: node --test
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Run the tests
+        run: node --test "test/*.test.mjs" "scripts/tests/*.test.js"
+
+      - name: Check that pane bindings read only their arguments
+        run: node scripts/check-bound-helpers.mjs

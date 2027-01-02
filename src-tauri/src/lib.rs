@@ -48,6 +48,7 @@ mod uninstall;
 mod codex_script;
 mod git_diff_text;
 mod makefile;
+mod opencode_jobs;
 mod rust_test_blocks;
 mod shell_text;
 mod text_codecs;
@@ -79814,6 +79815,9 @@ fn delegated_inflight_rows<R: tauri::Runtime>(app: &AppHandle<R>) -> Vec<serde_j
                 // Claude that can TaskStop this agent is the live one.
                 "sessionId": b.session_id,
                 "deferral": deferral,
+                // Its stop can't free the item; the pane says what to do.
+                "opencodeTooOld": agent.starts_with("ses_")
+                    && opencode_open_db().is_some_and(|db| opencode_jobs::lacks_job_table(&db)),
             })
         })
         .collect()
@@ -83395,6 +83399,7 @@ fn coordination_status<R: tauri::Runtime>(app: &AppHandle<R>) -> Result<Vec<u8>,
                 opencode_plugin_state(app, proj),
                 file_modified_iso(&proj.join(ENHANCE_OPENCODE_PLUGIN_REL)),
             ));
+            hooks_rows.extend(opencode_jobs::status_row(opencode_open_db().as_ref()));
         }
         if antigravity_hooks_wanted(app, proj) {
             hooks_rows.push(antigravity_hooks_row(
@@ -114605,6 +114610,12 @@ fn handle_opencode_event<R: tauri::Runtime>(
     // token may be another terminal's OpenCode, so it isn't evidence.
     if from_this_terminal {
         remember_last_active_session(app, SessionProvider::Opencode, &sid);
+        // first-opencode-session-claims-its-name: as Antigravity's path does.
+        // The refresh below claims a queued name only when the session id
+        // changes, and a project's first OpenCode session has none before it.
+        // Asked at every boundary: with nothing queued it's one missing file,
+        // and the first report can come while the database is busy.
+        apply_pending_session_title(app, SessionProvider::Opencode, &sid, true);
     }
     if previous.as_deref() != Some(sid.as_str()) && bram_trace_enabled() {
         append_bram_trace_line(

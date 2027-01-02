@@ -4910,6 +4910,7 @@ window.__bramDelegatedWhy = function (claim, sel, roster) {
       ? window.__bramDelegatedDeferralLine(bs[0].deferral, label, id, window.__bramDelegatedStoppableIn(bs[0], roster))
       : "";
     if (deferral) return deferral;
+    if (bs.length && bs[0].opencodeTooOld) return window.__bramOpencodeTooOldLine();
     return "A subagent (" + label + ") is holding " + id +
       "; it unlocks when that work is handed back.";
   }
@@ -4932,7 +4933,15 @@ window.__bramDelegatedWhy = function (claim, sel, roster) {
         (stoppable
           ? "Click Stop to have Claude stop it and its command, or Release to unlock the items and leave the command running."
           : "Release if you don't expect it to finish.")
-      : "");
+      : "") +
+    (bs.some(function (b) { return b.opencodeTooOld; }) ? " " + window.__bramOpencodeTooOldLine() : "");
+};
+
+// first-opencode-session-claims-its-name: the host found no `job` table in
+// OpenCode's database, so this subagent's stop can't free the item.
+window.__bramOpencodeTooOldLine = function () {
+  return "This OpenCode is too old for Bram to see when its subagents finish. " +
+    "Update OpenCode, or click Release once the subagent is done.";
 };
 
 // delegated-release-after-deferred-stop: the line for a subagent that stopped
@@ -5024,10 +5033,10 @@ window.__bramDelegatedReleaseTip = function (claim, sel, roster) {
 };
 
 // The gate line's color: warning only when it names an action the person can
-// take (a stalled deferral: Release).
+// take (a stalled deferral: Release; an old OpenCode: update it).
 window.__bramGateDelegatedColor = function (claim, sel) {
   var bs = window.__bramDelegatedBindingsFor(claim, sel || []);
-  var stuck = bs.some(function (b) { return b.deferral && b.deferral.stalled; });
+  var stuck = bs.some(function (b) { return (b.deferral && b.deferral.stalled) || b.opencodeTooOld; });
   return stuck ? "$color-warn-700" : "$textColor-secondary";
 };
 
